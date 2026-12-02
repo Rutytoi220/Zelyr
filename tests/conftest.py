@@ -9,6 +9,12 @@ from unittest.mock import patch, MagicMock
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 _GLOBAL_TEST_TEMP_DIR = tempfile.TemporaryDirectory(prefix="zelyr_test_global_")
 os.environ.setdefault("ZELYR_MEMORY_DB", os.path.join(_GLOBAL_TEST_TEMP_DIR.name, "default_test_memory.db"))
+# Keep the default execution ledger per-worker only when xdist is active.  A
+# shared on-disk ledger lets workers contend on the same SQLite file and makes
+# independent orchestration tests order-dependent.  Serial runs retain the
+# normal on-disk default so persistence/default-path coverage is unchanged.
+if os.environ.get("PYTEST_XDIST_WORKER"):
+    os.environ.setdefault("ZELYR_LEDGER_DB", ":memory:")
 
 def pytest_configure(config):
     """Pytest configuration hook."""
