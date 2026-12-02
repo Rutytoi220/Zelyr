@@ -111,7 +111,7 @@ Zelyr has bubblewrap-based containment primitives, but they are **not** a mandat
 
 * **Orchestrator/plugin tools:** `SandboxRunner` verifies the presence of `bwrap`; if absent, it falls back to native execution with a degraded-security warning. When active, it can mount root read-only and isolate network/workspace access.
 * **Remote shell endpoint:** [`zelyr/server/node_api.py`](zelyr/server/node_api.py) runs commands natively as the service OS user by default. An optional `ZELYR_REMOTE_SHELL_ISOLATION=bwrap` mode mounts root read-only, keeps only the resolved workspace writable, and denies network unless `ZELYR_REMOTE_SHELL_ISOLATION_NETWORK=1`. It fails closed when `bwrap` is unavailable.
-* **Trade-off:** general-purpose administration and strict sandboxing cannot both be mandatory. The default remains native so authorized administrators retain full control; operators who need containment for non-mutating tasks can opt in, and should otherwise run the service as a dedicated low-privilege user. Workspace `cwd` confinement is not filesystem isolation.
+* **Trade-off:** general-purpose administration and strict sandboxing cannot both be mandatory. The default remains native so authorized administrators retain full control; operators who need containment for non-mutating tasks can opt in, and should otherwise run the service as a dedicated low-privilege user. Workspace `cwd` confinement is not filesystem isolation. Even in `bwrap` mode the read-only root remains readable, host Unix sockets (D-Bus/Wayland/X11) remain reachable, and no seccomp/cgroup resource isolation is applied.
 
 ---
 

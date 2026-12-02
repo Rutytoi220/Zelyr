@@ -38,12 +38,14 @@ def resolve_remote_shell_token_path(path: Optional[str | Path] = None) -> Path:
     return state_file(DEFAULT_REMOTE_SHELL_TOKEN_FILENAME)
 
 
-def _ensure_private_parent_directory(directory: Path) -> None:
+def _ensure_private_parent_directory(directory: Path) -> Path:
     """Create or tighten the token directory so it is owner-only.
 
     Existing directories are accepted only when they are real directories owned
     by the current user.  Group/world permissions are tightened to ``0700`` so a
-    freshly provisioned token can never inherit a permissive parent.
+    freshly provisioned token can never inherit a permissive parent.  The
+    resolved real directory is returned so callers write through the validated
+    path rather than an unvalidated symlink.
     """
     directory.mkdir(mode=PRIVATE_DIRECTORY_MODE, parents=True, exist_ok=True)
     try:
@@ -69,6 +71,7 @@ def _ensure_private_parent_directory(directory: Path) -> None:
             os.chmod(directory, PRIVATE_DIRECTORY_MODE)
         except OSError as exc:
             raise PermissionError(f"Unable to tighten token directory permissions: {exc}") from exc
+    return directory
 
 
 def provision_remote_shell_token(
@@ -92,38 +95,77 @@ def provision_remote_shell_token(
             the current user.
     """
     target = resolve_remote_shell_token_path(path)
-    if not target.name:
+    if target.name in ("", ".", ".."):
         raise ValueError("Token path must include a file name.")
     target = target.absolute()
-    _ensure_private_parent_directory(target.parent)
+    parent = _ensure_private_parent_directory(target.parent)
+    target = parent / target.name
 
-    flags = os.O_WRONLY | os.O_CREAT
-    flags |= os.O_TRUNC if overwrite else os.O_EXCL
-    # Refuse to follow a pre-existing symlink at the final path component.
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
+    if not hasattr(os, "O_NOFOLLOW"):
+        raise PermissionError(
+            "This platform cannot guarantee symlink-safe remote shell token creation."
+        )
+
+    flags = os.O_RDWR | os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    if hasattr(os, "O_NONBLOCK"):
+        # Prevent a pre-existing FIFO from blocking forever before fstat can
+        # reject it as a non-regular file.
+        flags |= os.O_NONBLOCK
+
+    created = False
+    if overwrite:
+        try:
+            fd = os.open(target, flags | os.O_CREAT | os.O_EXCL, PRIVATE_FILE_MODE)
+            created = True
+        except FileExistsError:
+            try:
+                fd = os.open(target, flags, PRIVATE_FILE_MODE)
+            except OSError as exc:
+                raise PermissionError(
+                    f"Unable to open existing remote shell token at {target}: {exc}"
+                ) from exc
+        except OSError as exc:
+            raise PermissionError(f"Unable to create remote shell token at {target}: {exc}") from exc
+    else:
+        try:
+            fd = os.open(target, flags | os.O_CREAT | os.O_EXCL, PRIVATE_FILE_MODE)
+            created = True
+        except FileExistsError:
+            raise FileExistsError(
+                f"Refusing to overwrite existing remote shell token at {target}; "
+                "use --force only if you intend to invalidate configured clients."
+            ) from None
+        except OSError as exc:
+            raise PermissionError(f"Unable to create remote shell token at {target}: {exc}") from exc
 
     try:
-        fd = os.open(target, flags, PRIVATE_FILE_MODE)
-    except FileExistsError:
-        raise FileExistsError(
-            f"Refusing to overwrite existing remote shell token at {target}; "
-            "use --force only if you intend to invalidate configured clients."
-        ) from None
-    except OSError as exc:
-        raise PermissionError(f"Unable to create remote shell token at {target}: {exc}") from exc
+        file_stat = os.fstat(fd)
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise PermissionError(f"Refusing non-regular remote shell token path: {target}")
+        if hasattr(os, "getuid") and file_stat.st_uid != os.getuid():
+            raise PermissionError(f"Refusing remote shell token owned by another user: {target}")
 
-    try:
         os.fchmod(fd, PRIVATE_FILE_MODE)
+        if overwrite and not created:
+            os.ftruncate(fd, 0)
+
         token = secrets.token_urlsafe(GENERATED_TOKEN_BYTES)
-        os.write(fd, (token + "\n").encode("utf-8"))
+        payload = memoryview((token + "\n").encode("utf-8"))
+        while payload:
+            written = os.write(fd, payload)
+            if written <= 0:
+                raise OSError("short write while provisioning remote shell token")
+            payload = payload[written:]
         os.fsync(fd)
     except BaseException:
         os.close(fd)
-        try:
-            target.unlink()
-        except OSError:
-            pass
+        if created:
+            try:
+                target.unlink()
+            except OSError:
+                pass
         raise
     else:
         os.close(fd)

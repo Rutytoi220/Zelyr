@@ -179,7 +179,11 @@ is only meaningful with one worker, so startup now fails closed when
 `UVICORN_WORKERS`, `WEB_CONCURRENCY`, `GUNICORN_WORKERS`,
 `ZELYR_NODE_WORKERS`, or a `--workers`/`-w` argument requests anything other
 than `1`. An exclusive lock on `state_file("node_api.instance.lock")` also
-prevents a second node process from sharing the same state directory.
+prevents a second node process from sharing the same state directory. The lock
+requires POSIX `fcntl` and `O_NOFOLLOW`; startup fails closed if either is
+unavailable. Its parent directory is tightened to `0700`, and the lock file must
+be a regular file owned by the current user with mode `0600`; symlinks and other
+file types are rejected rather than followed.
 
 ### Network binding and transport
 
@@ -235,9 +239,19 @@ service and prints only the path, not the token.
   Opt-in only. Root is mounted read-only, only the resolved workspace is
   writable, and network is denied unless
   `ZELYR_REMOTE_SHELL_ISOLATION_NETWORK=1`. When `bwrap` is missing or the
-  setting is invalid, startup and requests fail closed. This is not stealth:
-  the read-only root remains visible. It also breaks commands that need to
-  modify system files, so it is not suitable for full general administration.
+  setting is invalid, startup and requests fail closed. It also breaks commands
+  that need to modify system files, so it is not suitable for full general
+  administration.
+- **Bubblewrap limits (verified).** The read-only root is still *readable*:
+  files the service user can read, including the default remote-shell token
+  file, SSH keys, and browser profiles, remain visible inside the sandbox.
+  `--unshare-net` isolates IP networking but does **not** sever host Unix
+  sockets reachable through the read-only root, including user D-Bus, Wayland,
+  X11, and other local IPC sockets. There is no seccomp filter, no cgroup or
+  CPU/address-space quota, and no kernel isolation beyond the namespaces bwrap
+  creates; `--dev /dev` provides a sandbox-private device set, not host device
+  isolation. `/tmp` is read-only inside the sandbox, so commands that require a
+  writable temporary directory fail rather than write to the host.
 - **Resource limits.** The endpoint already bounds wall-clock time, combined
   output, request size, and concurrency. It does not impose per-command
   `RLIMIT_AS`, CPU quotas, or cgroups; a command can still consume host
@@ -260,3 +274,5 @@ service and prints only the path, not the token.
   enforcement mechanism, not a distributed rate limiter.
 - No seccomp profile, cgroup quota, or mandatory user namespace is applied in
   the default mode.
+- Optional `bwrap` mode does not hide host files readable by the service user
+  and does not block host Unix sockets such as D-Bus, Wayland, or X11.
