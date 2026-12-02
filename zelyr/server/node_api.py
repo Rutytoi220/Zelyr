@@ -204,6 +204,40 @@ MAX_SHELL_TIMEOUT_SECONDS = 300
 DEFAULT_MAX_CONCURRENT_SHELL_EXECUTIONS = 4
 NODE_INSTANCE_LOCK_FILENAME = "node_api.instance.lock"
 
+ISOLATION_WORKSPACE_PATH = "/workspace"
+ISOLATION_MAX_FILE_BYTES = 64 * 1024 * 1024
+ISOLATION_TMPFS_BYTES = 64 * 1024 * 1024
+_ISOLATION_SYSTEM_RO_BINDS = (
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/lib32",
+)
+_ISOLATION_ETC_RO_BINDS = (
+    "/etc/passwd",
+    "/etc/group",
+    "/etc/nsswitch.conf",
+    "/etc/hosts",
+    "/etc/os-release",
+    "/etc/localtime",
+    "/etc/ld.so.cache",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+    "/etc/alternatives",
+    "/etc/ssl/certs",
+    "/etc/ssl/cert.pem",
+    "/etc/ssl/openssl.cnf",
+    "/etc/ca-certificates",
+    "/etc/pki",
+)
+_ISOLATION_NETWORK_ETC_RO_BINDS = (
+    "/etc/resolv.conf",
+    "/etc/host.conf",
+    "/etc/gai.conf",
+)
+
 # The concurrency guard below is process-local.  Every supported launcher must
 # therefore run exactly one Uvicorn worker; this tuple is checked at startup.
 _WORKER_COUNT_ENV_VARS = (
@@ -459,23 +493,60 @@ def _get_remote_shell_isolation_mode() -> str:
     )
 
 
+def _find_isolation_prlimit() -> str | None:
+    """Return a prlimit binary that will also exist inside the sandbox.
+
+    Only system paths bound into the sandbox are accepted.  A tool from an
+    unbound path (for example a Nix store) would make the file-size limit
+    silently disappear at execution time.
+    """
+    candidate = shutil.which("prlimit")
+    if not candidate:
+        return None
+    try:
+        resolved = Path(candidate).resolve()
+    except OSError:
+        return None
+    for root in ("/usr", "/bin", "/sbin"):
+        if resolved == Path(root) or resolved.is_relative_to(Path(root)):
+            return candidate
+    return None
+
+
 def _validate_remote_shell_isolation_configuration() -> None:
     """Validate optional sandbox settings eagerly instead of at request time."""
     mode = _get_remote_shell_isolation_mode()
     _parse_boolean_env("ZELYR_REMOTE_SHELL_ISOLATION_NETWORK", default=False)
-    if mode == "bwrap" and shutil.which("bwrap") is None:
+    if mode != "bwrap":
+        return
+    if shutil.which("bwrap") is None:
         raise RuntimeError(
             "ZELYR_REMOTE_SHELL_ISOLATION=bwrap was requested but the 'bwrap' "
             "binary is unavailable. Install bubblewrap or set isolation to 'off'."
         )
+    if _find_isolation_prlimit() is None:
+        raise RuntimeError(
+            "ZELYR_REMOTE_SHELL_ISOLATION=bwrap requires a system 'prlimit' "
+            "binary under /usr, /bin, or /sbin to enforce the file-size limit. "
+            "Install util-linux or set isolation to 'off'."
+        )
+
+
+def _append_existing_ro_bind(args: list[str], path: str) -> None:
+    if os.path.exists(path):
+        args.extend(["--ro-bind", path, path])
 
 
 def _build_bwrap_command(command: str, resolved_cwd: Path) -> list[str]:
-    """Build a rootless bubblewrap invocation for optional strict mode.
+    """Build a rootless bubblewrap invocation with a minimal read-only root.
 
-    Root is read-only and only the resolved workspace is writable.  Network is
-    denied unless explicitly enabled.  This is isolation, not secrecy: the
-    sandbox can still read host files visible through the read-only root.
+    The sandbox gets only the system executable/library tree and a small /etc
+    allowlist.  Host home directories, user state, /var, /opt, /srv, /mnt,
+    /media, and /run are not bound.  The workspace is exposed at
+    ``/workspace``; /tmp, /run, and /var/tmp are private tmpfs mounts.  Network
+    is denied unless explicitly enabled.  A 64 MiB RLIMIT_FSIZE is applied via
+    prlimit.  This is containment, not secrecy: the selected /usr and /etc
+    files remain readable.
     """
     bwrap = shutil.which("bwrap")
     if not bwrap:
@@ -483,23 +554,60 @@ def _build_bwrap_command(command: str, resolved_cwd: Path) -> list[str]:
             status_code=503,
             detail="Remote shell isolation is enabled but 'bwrap' is unavailable.",
         )
+    prlimit = _find_isolation_prlimit()
+    if not prlimit:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Remote shell isolation requires a system 'prlimit' binary to "
+                "enforce the file-size limit."
+            ),
+        )
+
+    network_allowed = _parse_boolean_env("ZELYR_REMOTE_SHELL_ISOLATION_NETWORK", default=False)
     args = [
         bwrap,
-        "--ro-bind", "/", "/",
-        "--dev", "/dev",
-        "--proc", "/proc",
-        "--bind", str(resolved_cwd), str(resolved_cwd),
-        "--chdir", str(resolved_cwd),
         "--die-with-parent",
+        "--new-session",
+        "--cap-drop", "ALL",
         "--unshare-user",
         "--unshare-ipc",
         "--unshare-pid",
         "--unshare-uts",
         "--unshare-cgroup",
     ]
-    if not _parse_boolean_env("ZELYR_REMOTE_SHELL_ISOLATION_NETWORK", default=False):
+    for path in _ISOLATION_SYSTEM_RO_BINDS:
+        _append_existing_ro_bind(args, path)
+    for path in _ISOLATION_ETC_RO_BINDS:
+        _append_existing_ro_bind(args, path)
+    if network_allowed:
+        for path in _ISOLATION_NETWORK_ETC_RO_BINDS:
+            _append_existing_ro_bind(args, path)
+
+    # Private writable runtime/temp directories.  /run is deliberately not the
+    # host /run, which removes D-Bus, Wayland, X11, and systemd user sockets.
+    for path in ("/tmp", "/run", "/var", "/var/tmp"):
+        args.extend(["--size", str(ISOLATION_TMPFS_BYTES), "--tmpfs", path])
+    args.extend(["--symlink", "/run", "/var/run"])
+
+    args.extend([
+        "--dev", "/dev",
+        "--proc", "/proc",
+        "--bind", str(resolved_cwd), ISOLATION_WORKSPACE_PATH,
+        "--chdir", ISOLATION_WORKSPACE_PATH,
+        # Keep the private root tmpfs from becoming an unbounded writable sink
+        # outside the explicitly sized /tmp, /run, and /var mounts.
+        "--remount-ro", "/",
+    ])
+    if not network_allowed:
         args.append("--unshare-net")
-    args.extend(["--", "/bin/bash", "-c", command])
+    args.extend([
+        prlimit,
+        f"--fsize={ISOLATION_MAX_FILE_BYTES}",
+        "--core=0",
+        "--",
+        "/bin/bash", "-c", command,
+    ])
     return args
 
 
@@ -677,7 +785,12 @@ def _resolve_safe_shell_cwd(requested_cwd: str | None) -> Path:
     return resolved
 
 
-def _build_sanitized_shell_env(resolved_cwd: Path) -> dict[str, str]:
+def _build_sanitized_shell_env(
+    resolved_cwd: Path,
+    *,
+    sandbox_home: Path | None = None,
+    sandbox_tmp: Path | None = None,
+) -> dict[str, str]:
     """Construct a minimal, secret-free environment for remote shell subprocesses."""
     env: dict[str, str] = {}
     for key in _SAFE_SHELL_ENV_ALLOWLIST:
@@ -691,8 +804,11 @@ def _build_sanitized_shell_env(resolved_cwd: Path) -> dict[str, str]:
         if d and os.path.isabs(d) and d not in seen_dirs and os.path.isdir(d):
             seen_dirs.append(d)
     env["PATH"] = os.pathsep.join(seen_dirs) if seen_dirs else "/usr/bin:/bin"
-    env["HOME"] = str(resolved_cwd)
-    env["PWD"] = str(resolved_cwd)
+    home_dir = sandbox_home or resolved_cwd
+    env["HOME"] = str(home_dir)
+    env["PWD"] = str(home_dir)
+    if sandbox_tmp is not None:
+        env["TMPDIR"] = str(sandbox_tmp)
     env["PAGER"] = "cat"
     env["GIT_PAGER"] = "cat"
     env["GIT_TERMINAL_PROMPT"] = "0"
@@ -901,7 +1017,6 @@ async def execute_shell(request: Request):
         raise HTTPException(status_code=422, detail=_redact_shell_text(str(exc), extra_secrets=extra_secrets))
 
     resolved_cwd = _resolve_safe_shell_cwd(payload.cwd)
-    sanitized_env = _build_sanitized_shell_env(resolved_cwd)
     command = payload.command
     timeout = payload.timeout
     cmd_summary = _summarize_command_for_log(command, extra_secrets=extra_secrets)
@@ -913,6 +1028,12 @@ async def execute_shell(request: Request):
         safe_err = _redact_shell_text(str(exc), extra_secrets=extra_secrets)
         logger.error("Remote shell isolation configuration rejected: %s", safe_err)
         raise HTTPException(status_code=503, detail=safe_err)
+
+    sanitized_env = _build_sanitized_shell_env(
+        resolved_cwd,
+        sandbox_home=Path(ISOLATION_WORKSPACE_PATH) if isolation_argv is not None else None,
+        sandbox_tmp=Path("/tmp") if isolation_argv is not None else None,
+    )
 
     max_concurrent = _get_max_concurrent_shell_executions()
     if _SHELL_CONCURRENCY_STATE["active"] >= max_concurrent:
