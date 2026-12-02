@@ -15,8 +15,10 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import os
+import stat
 from pathlib import Path
 from typing import Any, Dict, List
+from unittest.mock import MagicMock
 
 from fastapi.testclient import TestClient
 import pytest
@@ -170,6 +172,96 @@ def test_instance_lock_prevents_two_node_processes(tmp_path: Path) -> None:
     node_api._release_single_instance_lock()
 
 
+def test_instance_lock_rejects_symlink_without_touching_target(tmp_path: Path, monkeypatch) -> None:
+    victim = tmp_path / "victim.txt"
+    victim.write_text("do-not-truncate\n", encoding="utf-8")
+    lock_path = tmp_path / "node_api.instance.lock"
+    lock_path.symlink_to(victim)
+    monkeypatch.setattr(node_api, "state_file", lambda *parts: lock_path)
+
+    with pytest.raises(RuntimeError, match="Unable to open instance lock"):
+        node_api._acquire_single_instance_lock()
+
+    assert node_api.state.instance_lock_fd is None
+    assert victim.read_text(encoding="utf-8") == "do-not-truncate\n"
+    assert lock_path.is_symlink()
+
+
+def test_instance_lock_tightens_state_directory_permissions(tmp_path: Path, monkeypatch) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    os.chmod(state_dir, 0o777)
+    lock_path = state_dir / "node_api.instance.lock"
+    monkeypatch.setattr(node_api, "state_file", lambda *parts: lock_path)
+
+    node_api._acquire_single_instance_lock()
+    try:
+        assert (os.lstat(state_dir).st_mode & 0o777) == 0o700
+    finally:
+        node_api._release_single_instance_lock()
+
+
+def test_instance_lock_tightens_existing_permissions(tmp_path: Path, monkeypatch) -> None:
+    lock_path = tmp_path / "node_api.instance.lock"
+    lock_path.write_text("stale\n", encoding="utf-8")
+    os.chmod(lock_path, 0o666)
+    monkeypatch.setattr(node_api, "state_file", lambda *parts: lock_path)
+
+    node_api._acquire_single_instance_lock()
+    try:
+        assert (os.lstat(lock_path).st_mode & 0o777) == 0o600
+    finally:
+        node_api._release_single_instance_lock()
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX FIFO support required")
+def test_instance_lock_rejects_non_regular_file(tmp_path: Path, monkeypatch) -> None:
+    lock_path = tmp_path / "node_api.instance.lock"
+    os.mkfifo(lock_path)
+    monkeypatch.setattr(node_api, "state_file", lambda *parts: lock_path)
+
+    with pytest.raises(RuntimeError, match="not a regular file"):
+        node_api._acquire_single_instance_lock()
+    assert node_api.state.instance_lock_fd is None
+
+
+def test_instance_lock_fails_closed_without_fcntl(monkeypatch) -> None:
+    monkeypatch.setattr(
+        node_api,
+        "_load_fcntl",
+        lambda: (_ for _ in ()).throw(ImportError("fcntl unavailable")),
+    )
+
+    with pytest.raises(RuntimeError, match="requires POSIX fcntl"):
+        node_api._acquire_single_instance_lock()
+    assert node_api.state.instance_lock_fd is None
+
+
+@pytest.mark.asyncio
+async def test_startup_releases_lock_when_engine_initialization_fails(monkeypatch) -> None:
+    def _fail_config():
+        raise RuntimeError("engine init boom")
+
+    monkeypatch.setattr(node_api, "get_config", _fail_config)
+    with pytest.raises(RuntimeError, match="engine init boom"):
+        await node_api.startup_event()
+    assert node_api.state.instance_lock_fd is None
+
+
+@pytest.mark.asyncio
+async def test_shutdown_releases_lock_even_when_engine_shutdown_fails(monkeypatch) -> None:
+    node_api._acquire_single_instance_lock()
+    engine = MagicMock()
+    engine.shutdown.side_effect = RuntimeError("shutdown boom")
+    monkeypatch.setattr(node_api.state, "engine", engine)
+    monkeypatch.setattr(node_api.state, "memory", MagicMock())
+    monkeypatch.setattr(node_api.state, "ollama", MagicMock())
+
+    with pytest.raises(RuntimeError, match="shutdown boom"):
+        await node_api.shutdown_event()
+    assert node_api.state.instance_lock_fd is None
+
+
 # ── Token provisioning ───────────────────────────────────────────────────────
 
 
@@ -220,6 +312,32 @@ def test_token_provisioning_rejects_symlink_destination(tmp_path: Path) -> None:
     with pytest.raises((FileExistsError, PermissionError)):
         provision_remote_shell_token(link, overwrite=True)
     assert link.is_symlink()
+    assert real.read_text(encoding="utf-8") == TEST_TOKEN
+
+
+def test_token_provisioning_tightens_parent_and_existing_file_permissions(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    os.chmod(state_dir, 0o777)
+    token_path = state_dir / "remote_shell.token"
+    token_path.write_text("old-token-value\n", encoding="utf-8")
+    os.chmod(token_path, 0o666)
+
+    provision_remote_shell_token(token_path, overwrite=True)
+
+    assert (os.lstat(state_dir).st_mode & 0o777) == 0o700
+    assert (os.lstat(token_path).st_mode & 0o777) == 0o600
+    assert token_path.read_text(encoding="utf-8").strip() != "old-token-value"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX FIFO support required")
+def test_token_provisioning_rejects_fifo_without_blocking(tmp_path: Path) -> None:
+    token_path = tmp_path / "remote_shell.token"
+    os.mkfifo(token_path)
+
+    with pytest.raises(PermissionError, match="non-regular"):
+        provision_remote_shell_token(token_path, overwrite=True)
+    assert stat.S_ISFIFO(os.lstat(token_path).st_mode)
 
 
 def test_provisioned_token_authenticates_and_insecure_mode_is_refused(

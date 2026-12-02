@@ -67,8 +67,8 @@ async def startup_event():
     _validate_remote_shell_isolation_configuration()
     _acquire_single_instance_lock()
 
-    logger.info("Initializing Zelyr Headless Engine...")
     try:
+        logger.info("Initializing Zelyr Headless Engine...")
         config = get_config()
         state.ollama = UniversalLLMClient(default_model=config.ollama_model)
         initialize_model_config(config, state.ollama)
@@ -114,13 +114,15 @@ async def startup_event():
 @app.on_event("shutdown")
 async def shutdown_event():
     logger.info("Shutting down Zelyr Headless Engine...")
-    if state.engine:
-        state.engine.shutdown()
-    if state.memory:
-        state.memory.close()
-    if state.ollama:
-        state.ollama.close()
-    _release_single_instance_lock()
+    try:
+        if state.engine:
+            state.engine.shutdown()
+        if state.memory:
+            state.memory.close()
+        if state.ollama:
+            state.ollama.close()
+    finally:
+        _release_single_instance_lock()
 
 @app.websocket("/ws/swarm")
 async def websocket_endpoint(websocket: WebSocket):
@@ -185,6 +187,7 @@ async def websocket_endpoint(websocket: WebSocket):
 
 from fastapi import Request, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+import errno
 import hmac
 import ipaddress
 import os
@@ -302,6 +305,46 @@ def _validate_single_worker_configuration(argv: list[str] | None = None) -> None
         )
 
 
+def _load_fcntl():
+    """Load the POSIX file-locking module, or fail closed with a clear error."""
+    import fcntl
+
+    return fcntl
+
+
+def _prepare_private_state_directory(directory: Path) -> Path:
+    """Return a real, owner-controlled directory safe for the instance lock.
+
+    The lock is created before the engine's normal state-directory setup, so it
+    must not follow a symlinked parent or inherit group/world access.  Existing
+    directories are tightened to ``0700``; directories owned by another user are
+    rejected.
+    """
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        directory_stat = os.lstat(directory)
+    except OSError as exc:
+        raise RuntimeError(f"Unable to inspect state directory {directory}: {exc}") from exc
+
+    if stat.S_ISLNK(directory_stat.st_mode):
+        try:
+            directory = directory.resolve(strict=True)
+            directory_stat = os.stat(directory)
+        except OSError as exc:
+            raise RuntimeError(f"Unable to resolve state directory {directory}: {exc}") from exc
+
+    if not stat.S_ISDIR(directory_stat.st_mode):
+        raise RuntimeError(f"State path is not a directory: {directory}")
+    if hasattr(os, "getuid") and directory_stat.st_uid != os.getuid():
+        raise RuntimeError(f"State directory is owned by another user: {directory}")
+    if (directory_stat.st_mode & 0o077) != 0:
+        try:
+            os.chmod(directory, 0o700)
+        except OSError as exc:
+            raise RuntimeError(f"Unable to tighten state directory permissions: {exc}") from exc
+    return directory
+
+
 def _acquire_single_instance_lock() -> None:
     """Take an exclusive lock so direct ``uvicorn --workers N`` cannot race.
 
@@ -314,28 +357,56 @@ def _acquire_single_instance_lock() -> None:
             "This Zelyr node_api process has already acquired the instance lock. "
             "The remote shell endpoint supports exactly one active worker."
         )
-    lock_path = Path(state_file(NODE_INSTANCE_LOCK_FILENAME))
-    lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    try:
-        import fcntl
-    except ImportError:  # pragma: no cover - Linux is the supported target
-        logger.warning(
-            "fcntl is unavailable; single-worker enforcement relies on startup "
-            "configuration validation only."
-        )
-        return
 
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    requested_path = Path(state_file(NODE_INSTANCE_LOCK_FILENAME))
+    lock_path = _prepare_private_state_directory(requested_path.parent) / requested_path.name
+
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        os.close(fd)
+        fcntl = _load_fcntl()
+    except ImportError as exc:
         raise RuntimeError(
-            "Another Zelyr node_api process already holds the instance lock "
-            f"({lock_path}). The remote shell endpoint supports exactly one "
-            "worker and one active node process per state directory."
-        ) from None
+            "The remote shell endpoint requires POSIX fcntl file locking to "
+            "enforce its single-worker invariant. Refusing to start on a "
+            "platform without fcntl."
+        ) from exc
+
+    if not hasattr(os, "O_NOFOLLOW"):
+        raise RuntimeError(
+            "The remote shell endpoint requires O_NOFOLLOW to create its instance "
+            "lock safely. Refusing to start on this platform."
+        )
+
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+
     try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError as exc:
+        raise RuntimeError(f"Unable to open instance lock {lock_path}: {exc}") from exc
+
+    try:
+        lock_stat = os.fstat(fd)
+        if not stat.S_ISREG(lock_stat.st_mode):
+            raise RuntimeError(f"Instance lock is not a regular file: {lock_path}")
+        if hasattr(os, "getuid") and lock_stat.st_uid != os.getuid():
+            raise RuntimeError(f"Instance lock is owned by another user: {lock_path}")
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError as exc:
+            raise RuntimeError(f"Unable to secure instance lock permissions: {exc}") from exc
+
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                raise RuntimeError(
+                    "Another Zelyr node_api process already holds the instance lock "
+                    f"({lock_path}). The remote shell endpoint supports exactly one "
+                    "worker and one active node process per state directory."
+                ) from None
+            raise RuntimeError(f"Unable to acquire instance lock {lock_path}: {exc}") from exc
+
         os.ftruncate(fd, 0)
         os.write(fd, f"pid={os.getpid()}\n".encode("ascii"))
     except BaseException:
