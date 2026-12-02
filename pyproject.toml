@@ -116,13 +116,14 @@ dev = [
     "ruff>=0.6.0",
     "build>=1.0",
     "twine>=4.0",
-    "pyinstaller>=6.0"
+    "pyinstaller>=6.0",
+    "pytest-xdist>=3.8.0",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 norecursedirs = ["tests/fixtures", "tests/unit", "tests/gui", "tests/e2e", "tests/integration", "tests/optional", "tests/simulation", "zelyr/tests", "dist", "build", "node_modules", ".venv"]
-addopts = "--ignore=tests/fixtures --ignore=tests/unit --ignore=tests/gui --ignore=tests/e2e --ignore=tests/integration --ignore=tests/optional --ignore=tests/simulation --ignore=zelyr/tests -m 'not e2e and not requires_wayland and not hardware'"
+addopts = "--ignore=tests/fixtures --ignore=tests/unit --ignore=tests/gui --ignore=tests/e2e --ignore=tests/integration --ignore=tests/optional --ignore=tests/simulation --ignore=zelyr/tests -m 'not e2e and not requires_wayland and not hardware' -n 2 --dist loadscope --durations=10"
 markers = [
     "unit: purely isolated unit tests",
     "integration: tests combining multiple systems",
