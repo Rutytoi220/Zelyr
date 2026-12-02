@@ -17,6 +17,7 @@ from __future__ import annotations
 import os
 import secrets
 import stat
+import tempfile
 from pathlib import Path
 from typing import Optional
 
@@ -74,6 +75,41 @@ def _ensure_private_parent_directory(directory: Path) -> Path:
     return directory
 
 
+def _validate_existing_token_target(target: Path) -> None:
+    """Reject unsafe existing destinations before an atomic replacement."""
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise PermissionError(f"Unable to inspect remote shell token at {target}: {exc}") from exc
+
+    if stat.S_ISLNK(st.st_mode):
+        raise PermissionError(f"Refusing symlink remote shell token path: {target}")
+    if not stat.S_ISREG(st.st_mode):
+        raise PermissionError(f"Refusing non-regular remote shell token path: {target}")
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        raise PermissionError(f"Refusing remote shell token owned by another user: {target}")
+
+
+def _fsync_directory(directory: Path) -> None:
+    """Best-effort parent-directory fsync after an atomic rename/link."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        fd = os.open(directory, flags)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 def provision_remote_shell_token(
     path: Optional[str | Path] = None,
     *,
@@ -106,50 +142,32 @@ def provision_remote_shell_token(
             "This platform cannot guarantee symlink-safe remote shell token creation."
         )
 
-    flags = os.O_RDWR | os.O_NOFOLLOW
-    if hasattr(os, "O_CLOEXEC"):
-        flags |= os.O_CLOEXEC
-    if hasattr(os, "O_NONBLOCK"):
-        # Prevent a pre-existing FIFO from blocking forever before fstat can
-        # reject it as a non-regular file.
-        flags |= os.O_NONBLOCK
-
-    created = False
     if overwrite:
-        try:
-            fd = os.open(target, flags | os.O_CREAT | os.O_EXCL, PRIVATE_FILE_MODE)
-            created = True
-        except FileExistsError:
-            try:
-                fd = os.open(target, flags, PRIVATE_FILE_MODE)
-            except OSError as exc:
-                raise PermissionError(
-                    f"Unable to open existing remote shell token at {target}: {exc}"
-                ) from exc
-        except OSError as exc:
-            raise PermissionError(f"Unable to create remote shell token at {target}: {exc}") from exc
+        _validate_existing_token_target(target)
     else:
         try:
-            fd = os.open(target, flags | os.O_CREAT | os.O_EXCL, PRIVATE_FILE_MODE)
-            created = True
-        except FileExistsError:
+            os.lstat(target)
+        except FileNotFoundError:
+            pass
+        else:
             raise FileExistsError(
                 f"Refusing to overwrite existing remote shell token at {target}; "
                 "use --force only if you intend to invalidate configured clients."
-            ) from None
-        except OSError as exc:
-            raise PermissionError(f"Unable to create remote shell token at {target}: {exc}") from exc
+            )
 
+    fd: int | None = None
+    temp_path: Path | None = None
     try:
-        file_stat = os.fstat(fd)
-        if not stat.S_ISREG(file_stat.st_mode):
-            raise PermissionError(f"Refusing non-regular remote shell token path: {target}")
-        if hasattr(os, "getuid") and file_stat.st_uid != os.getuid():
-            raise PermissionError(f"Refusing remote shell token owned by another user: {target}")
-
+        # Exclusive creation in the destination directory guarantees that the
+        # atomic rename/link below never crosses filesystems.
+        fd, temp_name = tempfile.mkstemp(
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            dir=str(parent),
+        )
+        temp_path = Path(temp_name)
+        os.set_inheritable(fd, False)
         os.fchmod(fd, PRIVATE_FILE_MODE)
-        if overwrite and not created:
-            os.ftruncate(fd, 0)
 
         token = secrets.token_urlsafe(GENERATED_TOKEN_BYTES)
         payload = memoryview((token + "\n").encode("utf-8"))
@@ -159,15 +177,35 @@ def provision_remote_shell_token(
                 raise OSError("short write while provisioning remote shell token")
             payload = payload[written:]
         os.fsync(fd)
-    except BaseException:
         os.close(fd)
-        if created:
+        fd = None
+
+        if overwrite:
+            # Atomic replacement: readers observe either the old complete token
+            # or the new complete token, never a truncated destination.
+            os.replace(temp_path, target)
+        else:
             try:
-                target.unlink()
+                # Hard-link creation is atomic and refuses to overwrite.
+                os.link(temp_path, target)
+            except FileExistsError:
+                raise FileExistsError(
+                    f"Refusing to overwrite existing remote shell token at {target}; "
+                    "use --force only if you intend to invalidate configured clients."
+                ) from None
+            os.unlink(temp_path)
+        _fsync_directory(parent)
+    except BaseException:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if temp_path is not None:
+            try:
+                temp_path.unlink()
             except OSError:
                 pass
         raise
-    else:
-        os.close(fd)
 
     return target

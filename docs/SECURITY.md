@@ -224,8 +224,11 @@ python -c "from zelyr.server.remote_shell_credentials import provision_remote_sh
 
 The helper writes a `secrets.token_urlsafe(32)` value with `O_EXCL` and mode
 `0600`, and refuses to overwrite an existing token unless `--force` is passed.
-`scripts/install_daemon.sh` performs the same provisioning for the systemd
-service and prints only the path, not the token.
+`--force` writes a temporary file in the same directory, fsyncs it, and
+atomically replaces the destination, so concurrent readers see either the old
+complete token or the new complete token. `scripts/install_daemon.sh`
+provisions the same file for the systemd service only when it is absent and
+prints only the path, not the token.
 
 ### OS-level isolation options and trade-offs
 
@@ -237,36 +240,60 @@ service and prints only the path, not the token.
   starting directory and rejects traversal/symlink escapes. It does **not**
   provide filesystem isolation; commands can still use absolute paths.
 - **Optional bubblewrap mode (`ZELYR_REMOTE_SHELL_ISOLATION=bwrap`).**
-  Opt-in only. Root is mounted read-only, only the resolved workspace is
-  writable, and network is denied unless
-  `ZELYR_REMOTE_SHELL_ISOLATION_NETWORK=1`. When `bwrap` is missing or the
-  setting is invalid, startup and requests fail closed. It also breaks commands
-  that need to modify system files, so it is not suitable for full general
-  administration.
-- **Bubblewrap limits (verified).** The read-only root is still *readable*:
-  files the service user can read, including the default remote-shell token
-  file, SSH keys, and browser profiles, remain visible inside the sandbox.
-  `--unshare-net` isolates IP networking but does **not** sever host Unix
-  sockets reachable through the read-only root, including user D-Bus, Wayland,
-  X11, and other local IPC sockets. There is no seccomp filter, no cgroup or
-  CPU/address-space quota, and no kernel isolation beyond the namespaces bwrap
+  Opt-in only and fail-closed. The sandbox is built from an empty root with a
+  selected read-only system layout:
+  - `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/lib32` (when present) for
+    executables and libraries.
+  - A narrow `/etc` allowlist: passwd/group, NSS, hosts, os-release, localtime,
+    dynamic-linker config, alternatives, and CA certificate trees. `/etc/shadow`,
+    SSH host keys, sudoers, and the rest of `/etc` are not mounted.
+  - The resolved cwd is mounted read-write at `/workspace`; the original
+    workspace path is not preserved inside the sandbox.
+  - `/tmp`, `/run`, `/var`, and `/var/tmp` are private 64 MiB tmpfs mounts.
+    `/run` is not the host `/run`, so D-Bus, Wayland, X11, and user-session
+    sockets are absent. `/var/run` points at the private `/run`.
+  - After the bind mounts, the private root tmpfs is remounted read-only. Only
+    `/workspace` and the explicitly sized private tmpfs mounts remain writable.
+  - Host home directories, `/root`, `/var`, `/opt`, `/srv`, `/mnt`, `/media`,
+    `/boot`, and `/sys` are not mounted.
+  - `--unshare-net` is the default. With
+    `ZELYR_REMOTE_SHELL_ISOLATION_NETWORK=1`, the host network namespace and a
+    narrow resolver allowlist (`/etc/resolv.conf`, host.conf, gai.conf) are
+    used. This deliberately gives up network-namespace isolation; abstract
+    Unix sockets in the host network namespace become reachable again, while
+    pathname sockets remain hidden by the private mounts.
+  - `prlimit` applies `RLIMIT_FSIZE=64 MiB` and `RLIMIT_CORE=0` inside the
+    sandbox. Missing `bwrap` or `prlimit` fails closed; there is no native
+    fallback.
+- **Bubblewrap compatibility limits.** The sandbox intentionally hides most of
+  the host. Commands that need paths outside `/usr`, the `/etc` allowlist,
+  `/workspace`, or the private temp directories fail. In particular, a
+  repository virtualenv, `/opt` tools, Nix store paths, and host user data are
+  unavailable. Isolation mode is suitable for contained read-only or
+  workspace-local tasks, not full host administration.
+- **Bubblewrap residual limitations.** The selected `/usr` tree and `/etc`
+  allowlist remain readable. There is no seccomp filter, no cgroup or CPU/
+  address-space quota, and no kernel isolation beyond the namespaces bwrap
   creates; `--dev /dev` provides a sandbox-private device set, not host device
-  isolation. `/tmp` is read-only inside the sandbox, so commands that require a
-  writable temporary directory fail rather than write to the host.
-- **Resource limits.** The endpoint already bounds wall-clock time, combined
-  output, request size, and concurrency. It does not impose per-command
-  `RLIMIT_AS`, CPU quotas, or cgroups; a command can still consume host
-  resources until timeout.
+  isolation. Process-count limits were not added because `RLIMIT_NPROC` is a
+  per-user limit rather than a sandbox-scoped quota; cgroups or systemd
+  delegation would be required. The three private tmpfs mounts are capped at
+  64 MiB each, but process memory and CPU are still bounded only by the
+  existing timeout/output/concurrency controls.
+- **Resource limits.** Native mode bounds wall-clock time, combined output,
+  request size, and concurrency, but not memory or CPU. Isolation mode adds the
+  file-size and core limits above. CPU/memory quotas remain a cgroup/systemd
+  deployment requirement.
 - **General administration vs. strict sandboxing.** These goals conflict under
   the current design. Keep the default unsandboxed mode for trusted
   administrators, run the service as a low-privilege user, and use opt-in
-  `bwrap` only for tasks that do not require host mutation. A mandatory sandbox
-  would silently break legitimate administration and is intentionally not
-  enabled by default.
+  `bwrap` only for contained tasks. A mandatory sandbox would silently break
+  legitimate administration and is intentionally not enabled by default.
 
 ### Remaining deployment risks
 
-- A compromised bearer token grants the service user's full filesystem access.
+- A compromised bearer token grants the service user's full filesystem access
+  in native mode.
 - HTTP traffic is unencrypted unless carried inside Tailscale/WireGuard or
   another authenticated tunnel.
 - Application-layer IP checks cannot identify a client behind a same-host
@@ -275,5 +302,6 @@ service and prints only the path, not the token.
   enforcement mechanism, not a distributed rate limiter.
 - No seccomp profile, cgroup quota, or mandatory user namespace is applied in
   the default mode.
-- Optional `bwrap` mode does not hide host files readable by the service user
-  and does not block host Unix sockets such as D-Bus, Wayland, or X11.
+- Isolation mode still shares the host kernel and has no seccomp, CPU, memory,
+  or process-count quota. It hides host user data and sockets by mount layout,
+  not by a kernel security boundary.

@@ -16,6 +16,7 @@ import asyncio
 import importlib.util
 import os
 import stat
+import threading
 from pathlib import Path
 from typing import Any, Dict, List
 from unittest.mock import MagicMock
@@ -24,6 +25,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from zelyr.server import node_api
+from zelyr.server import remote_shell_credentials as credentials_module
 from zelyr.server.remote_shell_credentials import (
     MIN_REMOTE_SHELL_TOKEN_LENGTH,
     provision_remote_shell_token,
@@ -340,6 +342,78 @@ def test_token_provisioning_rejects_fifo_without_blocking(tmp_path: Path) -> Non
     assert stat.S_ISFIFO(os.lstat(token_path).st_mode)
 
 
+def test_atomic_token_replacement_never_exposes_partial_token(tmp_path: Path) -> None:
+    token_path = tmp_path / "remote_shell.token"
+    provision_remote_shell_token(token_path)
+
+    observed: List[str] = []
+    stop = threading.Event()
+
+    def _reader() -> None:
+        while not stop.is_set():
+            try:
+                observed.append(token_path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                observed.append("")
+
+    reader = threading.Thread(target=_reader)
+    reader.start()
+    try:
+        for _ in range(20):
+            provision_remote_shell_token(token_path, overwrite=True)
+    finally:
+        stop.set()
+        reader.join(timeout=5)
+
+    assert observed
+    for value in observed:
+        assert value.endswith("\n")
+        assert len(value.strip()) >= MIN_REMOTE_SHELL_TOKEN_LENGTH
+    assert (os.lstat(token_path).st_mode & 0o777) == 0o600
+
+
+def test_atomic_token_replacement_failure_preserves_old_and_cleans_temp(
+    tmp_path: Path, monkeypatch
+) -> None:
+    token_path = tmp_path / "remote_shell.token"
+    provision_remote_shell_token(token_path)
+    old_value = token_path.read_text(encoding="utf-8")
+
+    def _fail_replace(_src, _dst):
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr("zelyr.server.remote_shell_credentials.os.replace", _fail_replace)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        provision_remote_shell_token(token_path, overwrite=True)
+
+    assert token_path.read_text(encoding="utf-8") == old_value
+    leftovers = [p for p in tmp_path.iterdir() if p.name.startswith(f".{token_path.name}.")]
+    assert leftovers == []
+
+
+def test_atomic_token_replacement_uses_same_directory_and_fsyncs_parent(
+    tmp_path: Path, monkeypatch
+) -> None:
+    token_path = tmp_path / "remote_shell.token"
+    provision_remote_shell_token(token_path)
+
+    captured: Dict[str, Any] = {}
+    fsynced: List[Path] = []
+    real_mkstemp = credentials_module.tempfile.mkstemp
+
+    def _capture_mkstemp(*args, **kwargs):
+        captured["dir"] = kwargs.get("dir")
+        return real_mkstemp(*args, **kwargs)
+
+    monkeypatch.setattr(credentials_module.tempfile, "mkstemp", _capture_mkstemp)
+    monkeypatch.setattr(credentials_module, "_fsync_directory", lambda p: fsynced.append(p))
+
+    provision_remote_shell_token(token_path, overwrite=True)
+
+    assert captured["dir"] == str(tmp_path)
+    assert fsynced == [tmp_path]
+
+
 def test_provisioned_token_authenticates_and_insecure_mode_is_refused(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -476,6 +550,19 @@ def test_isolation_configuration_fails_closed_when_invalid_or_unavailable(monkey
     with pytest.raises(RuntimeError, match="bwrap"):
         node_api._validate_remote_shell_isolation_configuration()
 
+    monkeypatch.setattr(
+        node_api.shutil,
+        "which",
+        lambda name: "/usr/bin/bwrap" if name == "bwrap" else None,
+    )
+    with pytest.raises(RuntimeError, match="prlimit"):
+        node_api._validate_remote_shell_isolation_configuration()
+
+
+def test_prlimit_must_be_inside_bound_system_tree(monkeypatch) -> None:
+    monkeypatch.setattr(node_api.shutil, "which", lambda _name: "/nix/store/example/prlimit")
+    assert node_api._find_isolation_prlimit() is None
+
 
 def test_isolation_request_fails_closed_without_spawning(monkeypatch) -> None:
     monkeypatch.setenv("ZELYR_REMOTE_SHELL_TOKEN", TEST_TOKEN)
@@ -494,10 +581,35 @@ def test_isolation_request_fails_closed_without_spawning(monkeypatch) -> None:
     assert "bwrap" in resp.json()["detail"]
 
 
+def test_isolation_request_fails_closed_without_prlimit(monkeypatch) -> None:
+    monkeypatch.setenv("ZELYR_REMOTE_SHELL_TOKEN", TEST_TOKEN)
+    monkeypatch.setenv("ZELYR_REMOTE_SHELL_ISOLATION", "bwrap")
+    monkeypatch.setattr(
+        node_api.shutil,
+        "which",
+        lambda name: "/usr/bin/bwrap" if name == "bwrap" else None,
+    )
+
+    async def _fail_spawn(*_a, **_kw):
+        raise AssertionError("No subprocess may spawn without the file-size limiter")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_shell", _fail_spawn)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fail_spawn)
+
+    client = TestClient(node_api.app, client=("127.0.0.1", 50000))
+    resp = client.post("/execute_shell", headers=_auth_headers(), json={"command": "id"})
+    assert resp.status_code == 503
+    assert "prlimit" in resp.json()["detail"]
+
+
 def test_isolation_mode_uses_bwrap_exec_and_network_flag(monkeypatch) -> None:
     monkeypatch.setenv("ZELYR_REMOTE_SHELL_TOKEN", TEST_TOKEN)
     monkeypatch.setenv("ZELYR_REMOTE_SHELL_ISOLATION", "bwrap")
-    monkeypatch.setattr(node_api.shutil, "which", lambda name: "/usr/bin/bwrap" if name == "bwrap" else None)
+    monkeypatch.setattr(
+        node_api.shutil,
+        "which",
+        lambda name: {"bwrap": "/usr/bin/bwrap", "prlimit": "/usr/bin/prlimit"}.get(name),
+    )
     calls: List[tuple[List[str], Dict[str, Any]]] = []
 
     async def _mock_exec(*args, **kwargs):
@@ -517,16 +629,32 @@ def test_isolation_mode_uses_bwrap_exec_and_network_flag(monkeypatch) -> None:
 
     argv, kwargs = calls[0]
     assert argv[0].endswith("bwrap")
-    assert "--ro-bind" in argv and "/" in argv
+    assert "--ro-bind" in argv and "/usr" in argv and "/bin" in argv
+    assert "/lib" in argv and "/lib64" in argv
+    assert not any(
+        argv[i] == "--ro-bind" and argv[i + 1] == "/" and argv[i + 2] == "/"
+        for i in range(len(argv) - 2)
+    )
+    assert "/home" not in argv and "/root" not in argv and "/etc/shadow" not in argv
+    assert "/workspace" in argv
+    assert "--tmpfs" in argv and "/tmp" in argv and "/run" in argv and "/var/tmp" in argv
+    assert "--symlink" in argv and "/var/run" in argv
+    assert "--remount-ro" in argv and "/" in argv
     assert "--unshare-net" in argv
+    assert "/usr/bin/prlimit" in argv
+    assert any(arg.startswith("--fsize=") for arg in argv)
     assert argv[-3:] == ["/bin/bash", "-c", "echo sandboxed"]
     assert kwargs["cwd"]
+    assert kwargs["env"]["HOME"] == "/workspace"
+    assert kwargs["env"]["PWD"] == "/workspace"
+    assert kwargs["env"]["TMPDIR"] == "/tmp"
 
     calls.clear()
     monkeypatch.setenv("ZELYR_REMOTE_SHELL_ISOLATION_NETWORK", "1")
     resp_net = client.post("/execute_shell", headers=_auth_headers(), json={"command": "echo net"})
     assert resp_net.status_code == 200
     assert "--unshare-net" not in calls[0][0]
+    assert "/etc/resolv.conf" in calls[0][0]
 
 
 # ── Launcher binding defaults ────────────────────────────────────────────────
