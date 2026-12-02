@@ -81,7 +81,7 @@ To prevent "Context Rot" and SQLite bloat during 24/7 operation, the `SystemHeal
 
 ## 5. Swarm Tailscale Node Execution & File Teleportation
 
-The Swarm protocol enables local LLMs to manage remote machines over an encrypted mesh. The execution endpoints mandate exact Tailscale IP subsets.
+The Swarm protocol enables local LLMs to manage remote machines over an encrypted mesh. `POST /execute_shell` accepts loopback, RFC 1918 LAN, and Tailscale CGNAT (`100.64.0.0/10`) sources, requires a constant-time Bearer token, and rejects proxy forwarding headers. The node must run exactly one Uvicorn worker because its concurrency limit is process-local; startup fails closed otherwise. See [`docs/SECURITY.md`](docs/SECURITY.md#8-remote-shell-deployment-boundary-verified) for deployment requirements.
 
 ```mermaid
 sequenceDiagram
@@ -107,10 +107,11 @@ sequenceDiagram
 
 ## 6. Sandboxing & Execution Boundaries (Bubblewrap)
 
-To protect the host operating system from rogue shell commands and untrusted tool executions, Zelyr implements a strict containment boundary utilizing **Bubblewrap (bwrap)**.
+Zelyr has bubblewrap-based containment primitives, but they are **not** a mandatory OS sandbox for the default remote shell path.
 
-* **Capability Detection:** The `SandboxRunner` abstraction verifies the presence of `bwrap`. If absent, Zelyr intentionally falls back to native execution but broadcasts a `DEGRADED_SECURITY` alert to the EventBus.
-* **Isolation Mechanics:** When `bwrap` is active, the Orchestrator executes payloads inside an isolated namespace. The host filesystem is mounted as entirely read-only (`--ro-bind / /`), network access can be disabled dynamically (`--unshare-net`), and the system provisions an ephemeral read-write workspace (`/tmp/zelyr_sandbox`) bound locally for the payload to operate within.
+* **Orchestrator/plugin tools:** `SandboxRunner` verifies the presence of `bwrap`; if absent, it falls back to native execution with a degraded-security warning. When active, it can mount root read-only and isolate network/workspace access.
+* **Remote shell endpoint:** [`zelyr/server/node_api.py`](zelyr/server/node_api.py) runs commands natively as the service OS user by default. An optional `ZELYR_REMOTE_SHELL_ISOLATION=bwrap` mode mounts root read-only, keeps only the resolved workspace writable, and denies network unless `ZELYR_REMOTE_SHELL_ISOLATION_NETWORK=1`. It fails closed when `bwrap` is unavailable.
+* **Trade-off:** general-purpose administration and strict sandboxing cannot both be mandatory. The default remains native so authorized administrators retain full control; operators who need containment for non-mutating tasks can opt in, and should otherwise run the service as a dedicated low-privilege user. Workspace `cwd` confinement is not filesystem isolation.
 
 ---
 

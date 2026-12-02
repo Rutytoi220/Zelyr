@@ -1,4 +1,5 @@
 from zelyr.compat import state_dir, state_file
+from zelyr.server.remote_shell_credentials import MIN_REMOTE_SHELL_TOKEN_LENGTH
 import logging
 import json
 import asyncio
@@ -44,6 +45,7 @@ class NodeState:
         self.ollama = None
         self.orchestrator = None
         self.remote_shell_token = None
+        self.instance_lock_fd = None
 
 state = NodeState()
 
@@ -60,46 +62,54 @@ async def health_check():
 
 @app.on_event("startup")
 async def startup_event():
+    # Deployment invariants must fail closed before any engine or tool starts.
+    _validate_single_worker_configuration()
+    _validate_remote_shell_isolation_configuration()
+    _acquire_single_instance_lock()
+
     logger.info("Initializing Zelyr Headless Engine...")
-    
-    config = get_config()
-    state.ollama = UniversalLLMClient(default_model=config.ollama_model)
-    initialize_model_config(config, state.ollama)
-    
-    # Setup Memory
-    zelyr_dir = state_dir()
-    zelyr_dir.mkdir(exist_ok=True, parents=True)
-    db_path = str(state_file("zelyr.db", "axiom.db"))
-    state.memory = SyncMemoryStore(db_path, embedding_provider=state.ollama)
-    
-    # Engine & Registry
-    state.engine = Engine(memory=state.memory)
-    state.engine.initialize()
-    
-    tool_registry = ToolRegistry(state.engine.registry)
-    
-    # Load default tools
-    tools = [
-        EchoTool(), ShellTool(), FileReadTool('.'), FileWriteTool('.'), SystemInfoTool(),
-        SystemAdminTool()
-    ]
-    tools.extend(create_legacy_tools())
-    for tool in tools:
-        state.engine.registry.register_tool(tool.tool_id, tool)
-        
-    load_plugins(tool_registry)
-    
-    # Orchestrator
-    state.orchestrator = OrchestratorAgent(
-        tool_registry, 
-        state.engine.event_bus, 
-        state.memory, 
-        llm=state.ollama
-    )
-    state.engine.registry.register_agent(state.orchestrator.name, state.orchestrator)
-    state.memory.create_conversation('Zelyr Node Session')
-    
-    logger.info("Zelyr Headless Engine Online.")
+    try:
+        config = get_config()
+        state.ollama = UniversalLLMClient(default_model=config.ollama_model)
+        initialize_model_config(config, state.ollama)
+
+        # Setup Memory
+        zelyr_dir = state_dir()
+        zelyr_dir.mkdir(exist_ok=True, parents=True)
+        db_path = str(state_file("zelyr.db", "axiom.db"))
+        state.memory = SyncMemoryStore(db_path, embedding_provider=state.ollama)
+
+        # Engine & Registry
+        state.engine = Engine(memory=state.memory)
+        state.engine.initialize()
+
+        tool_registry = ToolRegistry(state.engine.registry)
+
+        # Load default tools
+        tools = [
+            EchoTool(), ShellTool(), FileReadTool('.'), FileWriteTool('.'), SystemInfoTool(),
+            SystemAdminTool()
+        ]
+        tools.extend(create_legacy_tools())
+        for tool in tools:
+            state.engine.registry.register_tool(tool.tool_id, tool)
+
+        load_plugins(tool_registry)
+
+        # Orchestrator
+        state.orchestrator = OrchestratorAgent(
+            tool_registry,
+            state.engine.event_bus,
+            state.memory,
+            llm=state.ollama
+        )
+        state.engine.registry.register_agent(state.orchestrator.name, state.orchestrator)
+        state.memory.create_conversation('Zelyr Node Session')
+
+        logger.info("Zelyr Headless Engine Online.")
+    except BaseException:
+        _release_single_instance_lock()
+        raise
 
 @app.on_event("shutdown")
 async def shutdown_event():
@@ -110,6 +120,7 @@ async def shutdown_event():
         state.memory.close()
     if state.ollama:
         state.ollama.close()
+    _release_single_instance_lock()
 
 @app.websocket("/ws/swarm")
 async def websocket_endpoint(websocket: WebSocket):
@@ -178,6 +189,7 @@ import hmac
 import ipaddress
 import os
 import re
+import shutil
 import signal
 import stat
 import sys
@@ -186,8 +198,33 @@ MAX_SHELL_REQUEST_BYTES = 64 * 1024  # 64 KiB max HTTP request body
 MAX_SHELL_COMMAND_BYTES = 16 * 1024  # 16 KiB max command string
 MAX_SHELL_OUTPUT_BYTES = 256 * 1024  # 256 KiB combined stdout+stderr cap
 MAX_SHELL_TIMEOUT_SECONDS = 300
-MIN_REMOTE_SHELL_TOKEN_LENGTH = 16
 DEFAULT_MAX_CONCURRENT_SHELL_EXECUTIONS = 4
+NODE_INSTANCE_LOCK_FILENAME = "node_api.instance.lock"
+
+# The concurrency guard below is process-local.  Every supported launcher must
+# therefore run exactly one Uvicorn worker; this tuple is checked at startup.
+_WORKER_COUNT_ENV_VARS = (
+    "UVICORN_WORKERS",
+    "WEB_CONCURRENCY",
+    "GUNICORN_WORKERS",
+    "ZELYR_NODE_WORKERS",
+)
+
+# Headers added by reverse proxies.  Without an explicit trusted-proxy model we
+# must not use them for client identity, and we fail closed when they are
+# present so a proxy cannot silently turn the real peer into loopback.
+_FORWARDED_IDENTITY_HEADERS = (
+    "forwarded",
+    "x-forwarded-for",
+    "x-real-ip",
+    "x-client-ip",
+    "x-cluster-client-ip",
+    "cf-connecting-ip",
+    "true-client-ip",
+)
+
+_TRUTHY_ENV_VALUES = {"1", "true", "yes", "on"}
+_FALSY_ENV_VALUES = {"0", "false", "no", "off"}
 
 _TAILSCALE_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 _TRUSTED_PRIVATE_NETWORKS = (
@@ -206,6 +243,210 @@ _SAFE_SHELL_ENV_ALLOWLIST = (
     "LOGNAME",
 )
 _SHELL_CONCURRENCY_STATE = {"active": 0}
+
+
+def _configured_worker_counts(argv: list[str] | None = None) -> dict[str, int]:
+    """Collect worker counts from supported environment variables and argv."""
+    counts: dict[str, int] = {}
+    for var in _WORKER_COUNT_ENV_VARS:
+        raw = os.environ.get(var)
+        if raw is None or not raw.strip():
+            continue
+        try:
+            counts[var] = int(raw.strip())
+        except ValueError:
+            raise RuntimeError(
+                f"{var} must be an integer, got {raw!r}. "
+                "The remote shell endpoint requires exactly one worker."
+            ) from None
+
+    args = list(sys.argv if argv is None else argv)
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        raw_count: str | None = None
+        if arg in ("--workers", "-w") and index + 1 < len(args):
+            raw_count = args[index + 1]
+            index += 1
+        elif arg.startswith("--workers="):
+            raw_count = arg.split("=", 1)[1]
+        elif arg.startswith("-w") and len(arg) > 2 and arg[2:].isdigit():
+            raw_count = arg[2:]
+        if raw_count is not None:
+            try:
+                counts["argv"] = int(raw_count)
+            except ValueError:
+                raise RuntimeError(
+                    f"Worker count argument {raw_count!r} is not an integer. "
+                    "The remote shell endpoint requires exactly one worker."
+                ) from None
+        index += 1
+    return counts
+
+
+def _validate_single_worker_configuration(argv: list[str] | None = None) -> None:
+    """Fail closed unless the process is configured for exactly one worker.
+
+    ``_SHELL_CONCURRENCY_STATE`` is an in-process counter.  Multiple Uvicorn
+    workers would each enforce their own limit and each handle independent
+    requests, defeating the configured concurrency ceiling.
+    """
+    counts = _configured_worker_counts(argv)
+    unsafe = {name: value for name, value in counts.items() if value != 1}
+    if unsafe:
+        details = ", ".join(f"{name}={value}" for name, value in sorted(unsafe.items()))
+        raise RuntimeError(
+            "Refusing to start the remote shell node with multiple workers "
+            f"({details}). The in-process concurrency limit requires exactly one "
+            "Uvicorn worker. Remove --workers/-w or set the worker count to 1."
+        )
+
+
+def _acquire_single_instance_lock() -> None:
+    """Take an exclusive lock so direct ``uvicorn --workers N`` cannot race.
+
+    Worker-count validation catches supported launch paths, while this lock
+    catches any launcher that starts multiple processes without exposing a
+    worker-count flag.  Locks are released automatically when the process exits.
+    """
+    if getattr(state, "instance_lock_fd", None) is not None:
+        raise RuntimeError(
+            "This Zelyr node_api process has already acquired the instance lock. "
+            "The remote shell endpoint supports exactly one active worker."
+        )
+    lock_path = Path(state_file(NODE_INSTANCE_LOCK_FILENAME))
+    lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - Linux is the supported target
+        logger.warning(
+            "fcntl is unavailable; single-worker enforcement relies on startup "
+            "configuration validation only."
+        )
+        return
+
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        raise RuntimeError(
+            "Another Zelyr node_api process already holds the instance lock "
+            f"({lock_path}). The remote shell endpoint supports exactly one "
+            "worker and one active node process per state directory."
+        ) from None
+    try:
+        os.ftruncate(fd, 0)
+        os.write(fd, f"pid={os.getpid()}\n".encode("ascii"))
+    except BaseException:
+        # Closing the descriptor releases the flock as well.
+        os.close(fd)
+        raise
+    state.instance_lock_fd = fd
+
+
+def _release_single_instance_lock() -> None:
+    fd = getattr(state, "instance_lock_fd", None)
+    if fd is None:
+        return
+    try:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except (ImportError, OSError):
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    state.instance_lock_fd = None
+
+
+def _parse_boolean_env(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    value = raw.strip().lower()
+    if value in _TRUTHY_ENV_VALUES:
+        return True
+    if value in _FALSY_ENV_VALUES:
+        return False
+    raise RuntimeError(
+        f"{name} must be one of {sorted(_TRUTHY_ENV_VALUES | _FALSY_ENV_VALUES)}, got {raw!r}."
+    )
+
+
+def _get_remote_shell_isolation_mode() -> str:
+    raw = os.environ.get("ZELYR_REMOTE_SHELL_ISOLATION", "off").strip().lower()
+    if raw in ("", "off", "none", "disabled"):
+        return "off"
+    if raw in ("bwrap", "bubblewrap"):
+        return "bwrap"
+    raise RuntimeError(
+        "ZELYR_REMOTE_SHELL_ISOLATION must be 'off' or 'bwrap', "
+        f"got {raw!r}."
+    )
+
+
+def _validate_remote_shell_isolation_configuration() -> None:
+    """Validate optional sandbox settings eagerly instead of at request time."""
+    mode = _get_remote_shell_isolation_mode()
+    _parse_boolean_env("ZELYR_REMOTE_SHELL_ISOLATION_NETWORK", default=False)
+    if mode == "bwrap" and shutil.which("bwrap") is None:
+        raise RuntimeError(
+            "ZELYR_REMOTE_SHELL_ISOLATION=bwrap was requested but the 'bwrap' "
+            "binary is unavailable. Install bubblewrap or set isolation to 'off'."
+        )
+
+
+def _build_bwrap_command(command: str, resolved_cwd: Path) -> list[str]:
+    """Build a rootless bubblewrap invocation for optional strict mode.
+
+    Root is read-only and only the resolved workspace is writable.  Network is
+    denied unless explicitly enabled.  This is isolation, not secrecy: the
+    sandbox can still read host files visible through the read-only root.
+    """
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        raise HTTPException(
+            status_code=503,
+            detail="Remote shell isolation is enabled but 'bwrap' is unavailable.",
+        )
+    args = [
+        bwrap,
+        "--ro-bind", "/", "/",
+        "--dev", "/dev",
+        "--proc", "/proc",
+        "--bind", str(resolved_cwd), str(resolved_cwd),
+        "--chdir", str(resolved_cwd),
+        "--die-with-parent",
+        "--unshare-user",
+        "--unshare-ipc",
+        "--unshare-pid",
+        "--unshare-uts",
+        "--unshare-cgroup",
+    ]
+    if not _parse_boolean_env("ZELYR_REMOTE_SHELL_ISOLATION_NETWORK", default=False):
+        args.append("--unshare-net")
+    args.extend(["--", "/bin/bash", "-c", command])
+    return args
+
+
+def _reject_forwarded_identity_headers(request: Request) -> None:
+    """Refuse proxy-added identity headers because no trusted proxy is modeled."""
+    present = [name for name in _FORWARDED_IDENTITY_HEADERS if request.headers.get(name)]
+    if present:
+        logger.warning(
+            "Rejected /execute_shell request carrying untrusted proxy headers: %s",
+            ", ".join(present),
+        )
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Forbidden: proxy forwarding headers are not trusted for remote "
+                "shell access. Connect directly over loopback, LAN, or Tailscale."
+            ),
+        )
 
 
 class ShellRequest(BaseModel):
@@ -546,6 +787,8 @@ async def execute_shell(request: Request):
         logger.warning("Rejected /execute_shell from untrusted IP: %s", client_ip)
         raise HTTPException(status_code=403, detail="Forbidden: Tailscale or LAN IP required.")
 
+    _reject_forwarded_identity_headers(request)
+
     provided_token = _extract_bearer_token(request)
     if not provided_token:
         logger.warning("Rejected unauthenticated /execute_shell request from %s", client_ip)
@@ -592,6 +835,14 @@ async def execute_shell(request: Request):
     timeout = payload.timeout
     cmd_summary = _summarize_command_for_log(command, extra_secrets=extra_secrets)
 
+    try:
+        isolation_mode = _get_remote_shell_isolation_mode()
+        isolation_argv = _build_bwrap_command(command, resolved_cwd) if isolation_mode == "bwrap" else None
+    except RuntimeError as exc:
+        safe_err = _redact_shell_text(str(exc), extra_secrets=extra_secrets)
+        logger.error("Remote shell isolation configuration rejected: %s", safe_err)
+        raise HTTPException(status_code=503, detail=safe_err)
+
     max_concurrent = _get_max_concurrent_shell_executions()
     if _SHELL_CONCURRENCY_STATE["active"] >= max_concurrent:
         logger.warning("Rejected /execute_shell from %s due to concurrency limit (%d)", client_ip, max_concurrent)
@@ -605,15 +856,18 @@ async def execute_shell(request: Request):
     process = None
     try:
         logger.info("Executing remote shell command from %s (%s) cwd=%s", client_ip, cmd_summary, resolved_cwd)
-        process = await asyncio.create_subprocess_shell(
-            command,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=str(resolved_cwd),
-            env=sanitized_env,
-            start_new_session=True,
-        )
+        spawn_kwargs = {
+            "stdin": asyncio.subprocess.DEVNULL,
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+            "cwd": str(resolved_cwd),
+            "env": sanitized_env,
+            "start_new_session": True,
+        }
+        if isolation_argv is None:
+            process = await asyncio.create_subprocess_shell(command, **spawn_kwargs)
+        else:
+            process = await asyncio.create_subprocess_exec(*isolation_argv, **spawn_kwargs)
 
         async def _collect() -> tuple[bytes, bytes, bool, int | None]:
             out_b, err_b, is_trunc = await _read_bounded_streams(

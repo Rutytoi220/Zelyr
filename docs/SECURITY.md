@@ -151,3 +151,112 @@ All tool dispatches across `NativeOrchestrator` (native `tool_calls` and `Fallba
 | **Shell Auth Fail-Closed** | [`zelyr/tools/__init__.py:_request_shell_authorization`](../zelyr/tools/__init__.py#L11-L26) | Returns False if `not sys.stdin.isatty()` | **`[VERIFIED]`** | `test_non_interactive_fails_closed` |
 | **Shell Auth Interactive** | [`zelyr/tools/__init__.py:_request_shell_authorization`](../zelyr/tools/__init__.py#L11-L26) | Prompts user on interactive TTY | **`[VERIFIED]`** | `test_interactive_approved`, `test_interactive_denied` |
 | **Tool Permission Parity** | [`zelyr/tool_registry.py:authorize_and_validate_tool_call`](../zelyr/tool_registry.py) | Enforces canonicalization, `allowed_tools`, fail-closed `caller_ring`, and schema validation across all dispatch paths | **`[VERIFIED]`** | `test_tool_permission_parity.py`, `test_custom_executor_isolation.py` |
+| **Remote Shell Single Worker** | [`zelyr/server/node_api.py:_validate_single_worker_configuration`](../zelyr/server/node_api.py) | Refuses multi-worker env/argv and takes an exclusive instance lock | **`[VERIFIED]`** | `test_remote_shell_deployment_security.py` |
+| **Remote Shell Proxy Headers** | [`zelyr/server/node_api.py:_reject_forwarded_identity_headers`](../zelyr/server/node_api.py) | Rejects `Forwarded` / `X-Forwarded-For` instead of trusting them | **`[VERIFIED]`** | `test_remote_shell_deployment_security.py` |
+| **Remote Shell Token File** | [`zelyr/server/remote_shell_credentials.py`](../zelyr/server/remote_shell_credentials.py) | Random token, `O_EXCL`, mode `0600`, owner-only directory | **`[VERIFIED]`** | `test_remote_shell_deployment_security.py` |
+| **Remote Shell Optional bwrap** | [`zelyr/server/node_api.py:_build_bwrap_command`](../zelyr/server/node_api.py) | Opt-in only; fails closed when `bwrap` is unavailable | **`[VERIFIED]`** | `test_remote_shell_deployment_security.py` |
+
+---
+
+## 8. Remote Shell Deployment Boundary `[VERIFIED]`
+
+`zelyr/server/node_api.py` exposes an intentionally powerful administrator
+endpoint (`POST /execute_shell`). Application controls — trusted-source IP
+filtering, constant-time Bearer authentication, request/output limits,
+timeouts, cwd confinement, and concurrency limits — are **authorization and
+blast-radius controls, not an OS sandbox**. An authorized command still runs as
+the service OS user and can read anything that user can read.
+
+### Supported launch paths
+
+- `python zelyr-node.py` (optionally inside the repository `.venv`).
+- `scripts/install_daemon.sh`, which writes `/etc/systemd/system/zelyr-node.service`
+  and runs `zelyr-node.py` as `$SUDO_USER`.
+- Direct `uvicorn zelyr.server.node_api:app ...` invocation.
+
+All supported paths use one Uvicorn worker. The in-process concurrency counter
+is only meaningful with one worker, so startup now fails closed when
+`UVICORN_WORKERS`, `WEB_CONCURRENCY`, `GUNICORN_WORKERS`,
+`ZELYR_NODE_WORKERS`, or a `--workers`/`-w` argument requests anything other
+than `1`. An exclusive lock on `state_file("node_api.instance.lock")` also
+prevents a second node process from sharing the same state directory.
+
+### Network binding and transport
+
+- `zelyr-node.py` binds to the Tailscale `100.x` mesh IP when available.
+- Without Tailscale, the default is `127.0.0.1`. LAN exposure requires the
+  explicit `--no-tailscale` flag (binds `0.0.0.0`) or an explicit `--bind`.
+- `zelyr-node.py` serves **plain HTTP**. There is no built-in TLS listener.
+- No reverse proxy is expected. `/execute_shell` rejects `Forwarded`,
+  `X-Forwarded-For`, and similar identity headers rather than trusting them.
+  A proxy that reaches the node from loopback and strips those headers would
+  still make remote clients look local; do not expose this listener through a
+  proxy. Use Tailscale (or a separate mutually authenticated tunnel) instead.
+
+### Bearer-token provisioning
+
+Supported sources, in precedence order:
+
+1. `state.remote_shell_token` (programmatic embedding only).
+2. `ZELYR_REMOTE_SHELL_TOKEN`.
+3. `ZELYR_REMOTE_SHELL_TOKEN_FILE`.
+4. `state_file("remote_shell.token")` (normally `~/.zelyr/remote_shell.token`,
+   or the legacy `~/.axiom/remote_shell.token`).
+
+Tokens shorter than 16 characters, symlinks, non-regular files, files owned by
+another user, and files with group/world permissions are refused. A missing or
+invalid token disables the endpoint with HTTP 503 rather than falling back to a
+default credential.
+
+Provision the default file without putting the secret in argv, a unit file, or
+a log:
+
+```bash
+zelyr remote-shell init-token
+# or, if a state directory must be chosen explicitly:
+python -c "from zelyr.server.remote_shell_credentials import provision_remote_shell_token as p; print(p())"
+```
+
+The helper writes a `secrets.token_urlsafe(32)` value with `O_EXCL` and mode
+`0600`, and refuses to overwrite an existing token unless `--force` is passed.
+`scripts/install_daemon.sh` performs the same provisioning for the systemd
+service and prints only the path, not the token.
+
+### OS-level isolation options and trade-offs
+
+- **Dedicated low-privilege service user (recommended deployment control).**
+  Run `zelyr-node.service` as a dedicated account with no sudo rights and no
+  access to other users' homes. This changes *which files* an authorized
+  command can reach; it does not prevent access to that account's files.
+- **Workspace confinement (`cwd`).** `_resolve_safe_shell_cwd` restricts the
+  starting directory and rejects traversal/symlink escapes. It does **not**
+  provide filesystem isolation; commands can still use absolute paths.
+- **Optional bubblewrap mode (`ZELYR_REMOTE_SHELL_ISOLATION=bwrap`).**
+  Opt-in only. Root is mounted read-only, only the resolved workspace is
+  writable, and network is denied unless
+  `ZELYR_REMOTE_SHELL_ISOLATION_NETWORK=1`. When `bwrap` is missing or the
+  setting is invalid, startup and requests fail closed. This is not stealth:
+  the read-only root remains visible. It also breaks commands that need to
+  modify system files, so it is not suitable for full general administration.
+- **Resource limits.** The endpoint already bounds wall-clock time, combined
+  output, request size, and concurrency. It does not impose per-command
+  `RLIMIT_AS`, CPU quotas, or cgroups; a command can still consume host
+  resources until timeout.
+- **General administration vs. strict sandboxing.** These goals conflict under
+  the current design. Keep the default unsandboxed mode for trusted
+  administrators, run the service as a low-privilege user, and use opt-in
+  `bwrap` only for tasks that do not require host mutation. A mandatory sandbox
+  would silently break legitimate administration and is intentionally not
+  enabled by default.
+
+### Remaining deployment risks
+
+- A compromised bearer token grants the service user's full filesystem access.
+- HTTP traffic is unencrypted unless carried inside Tailscale/WireGuard or
+  another authenticated tunnel.
+- Application-layer IP checks cannot identify a client behind a same-host
+  proxy that strips forwarding headers.
+- The concurrency limit is per process; the single-worker lock is the
+  enforcement mechanism, not a distributed rate limiter.
+- No seccomp profile, cgroup quota, or mandatory user namespace is applied in
+  the default mode.
