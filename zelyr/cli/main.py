@@ -17,6 +17,7 @@ zelyr test             – Run the pytest suite in headless mode.
 zelyr eval [args...]   – Run Zelyr evaluation benchmark suite.
 zelyr daemon           – Launch the background Zelyr daemon process.
 zelyr serve            – Start the distributed FastAPI server.
+zelyr remote-shell     – Provision a private remote shell bearer token.
 """
 
 from __future__ import annotations
@@ -216,6 +217,31 @@ def cmd_ui(_args: argparse.Namespace) -> None:
     except ImportError as exc:
         _print(f"[bold red]✗[/bold red] Could not import zelyr.gui.app: {exc}")
         sys.exit(1)
+
+
+def cmd_remote_shell(args: argparse.Namespace) -> None:
+    """Provision deployment credentials for the remote shell node."""
+    if getattr(args, "remote_shell_cmd", None) != "init-token":
+        _print("[bold red]Usage:[/bold red] zelyr remote-shell init-token [--token-file PATH] [--force]")
+        sys.exit(2)
+
+    from zelyr.server.remote_shell_credentials import provision_remote_shell_token
+
+    try:
+        token_path = provision_remote_shell_token(
+            getattr(args, "token_file", None),
+            overwrite=bool(getattr(args, "force", False)),
+        )
+    except FileExistsError as exc:
+        _print(f"[bold yellow]Refusing to overwrite:[/bold yellow] {exc}")
+        sys.exit(1)
+    except (PermissionError, OSError, ValueError) as exc:
+        _print(f"[bold red]✗[/bold red] Could not provision remote shell token: {exc}")
+        sys.exit(1)
+
+    _print(f"[bold green]✓[/bold green] Remote shell token written to [cyan]{token_path}[/cyan] (mode 0600).")
+    _print("[dim]Read the file with your own account when configuring a client. Do not[/dim]")
+    _print("[dim]put the token in a service unit, process argument, or world-readable file.[/dim]")
 
 
 def cmd_server(_args: argparse.Namespace) -> None:
@@ -3462,6 +3488,27 @@ def _build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--host", default="0.0.0.0")
     p_serve.add_argument("--port", type=int, default=9412)
 
+    p_remote_shell = sub.add_parser(
+        "remote-shell",
+        help="Provision credentials for the headless remote shell node",
+    )
+    remote_shell_sub = p_remote_shell.add_subparsers(dest="remote_shell_cmd")
+    p_rs_token = remote_shell_sub.add_parser(
+        "init-token",
+        help="Create a random bearer token file with mode 0600",
+    )
+    p_rs_token.add_argument(
+        "--token-file",
+        default=None,
+        help="Explicit token path (defaults to state_file('remote_shell.token'))",
+    )
+    p_rs_token.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help="Replace an existing token (invalidates configured clients)",
+    )
+
     p_mcp = sub.add_parser("mcp", help="Model Context Protocol (MCP) server gateway")
     mcp_sub = p_mcp.add_subparsers(dest="mcp_cmd")
     p_mcp_serve = mcp_sub.add_parser("serve", help="Start the MCP server gateway")
@@ -3653,6 +3700,7 @@ def main() -> None:
         "eval":   cmd_eval,
         "daemon": cmd_daemon,
         "serve":  cmd_serve,
+        "remote-shell": cmd_remote_shell,
     }
 
     if args.command == "tool":

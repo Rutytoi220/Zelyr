@@ -206,6 +206,9 @@ zelyr tool list
 # Execute a tool directly by ID
 zelyr tool run query_system_journal --args '{"lines": 10}'
 
+# Provision a 0600 remote shell bearer token (no secret in argv or logs)
+zelyr remote-shell init-token
+
 # Show system and daemon telemetry
 zelyr status
 
@@ -229,6 +232,7 @@ Zelyr operates under a transparent, single-user workstation security model:
 - **Prompt Injection Isolation:** Web content and search results are enclosed in `<external_web_content>` XML boundaries with tag escaping.
 - **Fail-Closed Shell Confirmation:** Arbitrary shell commands require explicit interactive user approval via [`zelyr/tools/__init__.py`](zelyr/tools/__init__.py) (`_request_shell_authorization`) and fail closed in non-interactive sessions unless `ZELYR_TESTING=1` or `ZELYR_AUTOPILOT=1` is explicitly set.
 - **Built-in vs. Dynamic Plugin Execution Reality:** Built-in Ring-0 core actuators execute in-process (or via `asyncio.to_thread`) under the host user's UID. User-created dynamic plugins (`REQUIRED_RING >= 1` in `~/.config/zelyr/tools.d/`) execute in a separate child process via [`SandboxedPluginRunner`](zelyr/core/plugin_sandbox.py) with `RLIMIT_AS` (512 MB address space cap), `RLIMIT_CORE = 0`, `/dev/null` stdin, and bounded wall-clock timeouts (`SIGTERM` followed by `SIGKILL`) for crash and memory containment. Because child processes still run under the host user's UID without kernel user/mount/network namespaces, `seccomp`, or `chroot`, this is resource/crash containment rather than an OS-level kernel sandbox.
+- **Remote Shell Deployment Boundary:** The headless node binds to Tailscale when available and otherwise defaults to `127.0.0.1`; LAN binding requires explicit `--no-tailscale`/`--bind`. It serves plain HTTP with no trusted reverse-proxy mode, rejects forwarding headers, requires exactly one Uvicorn worker (startup fails closed otherwise), and accepts only loopback/LAN/Tailscale sources with a Bearer token. Application controls are not an OS sandbox: authorized commands run as the service user. Provision tokens with `zelyr remote-shell init-token`; see [`docs/SECURITY.md`](docs/SECURITY.md#8-remote-shell-deployment-boundary-verified).
 - **Local Default & Explicit Remote Ollama Configuration:** By default, inference traffic remains on local loopback (`http://127.0.0.1:11434`) with zero external analytics or telemetry. Operators can explicitly point Zelyr to a remote or LAN Ollama endpoint via `ZELYR_OLLAMA_BASE_URL`, `config.ollama_base_url`, or `zelyr run --base-url <url>` (validated by [`validate_ollama_base_url`](zelyr/config.py), with keep-alive and read timeouts resolved via `ZELYR_OLLAMA_KEEP_ALIVE` / `get_effective_keep_alive` and `ZELYR_OLLAMA_READ_TIMEOUT` / `get_effective_read_timeout`).
 
 For full technical specifications, read [`docs/SECURITY.md`](docs/SECURITY.md) and [`docs/security_model.md`](docs/security_model.md).

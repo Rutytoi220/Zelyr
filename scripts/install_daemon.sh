@@ -39,6 +39,47 @@ else
     fi
 fi
 
+RUN_HOME=$(getent passwd "$RUN_USER" | cut -d: -f6)
+if [ -z "$RUN_HOME" ] || [ ! -d "$RUN_HOME" ]; then
+    echo "Error: Could not resolve home directory for $RUN_USER."
+    exit 1
+fi
+
+# Match zelyr.compat.state_file(): prefer an existing ~/.zelyr, otherwise an
+# existing legacy ~/.axiom directory, otherwise create ~/.zelyr.
+if [ -e "$RUN_HOME/.zelyr" ]; then
+    STATE_DIR="$RUN_HOME/.zelyr"
+elif [ -e "$RUN_HOME/.axiom" ]; then
+    STATE_DIR="$RUN_HOME/.axiom"
+else
+    STATE_DIR="$RUN_HOME/.zelyr"
+fi
+TOKEN_FILE="$STATE_DIR/remote_shell.token"
+
+install -d -m 700 -o "$RUN_USER" -g "$RUN_GROUP" "$STATE_DIR"
+
+if [ -e "$TOKEN_FILE" ]; then
+    echo "Existing remote shell token found; leaving it unchanged."
+    TOKEN_MODE=$(stat -c '%a' "$TOKEN_FILE" 2>/dev/null || echo "unknown")
+    TOKEN_OWNER=$(stat -c '%U' "$TOKEN_FILE" 2>/dev/null || echo "unknown")
+    if [ "$TOKEN_MODE" != "600" ] || [ "$TOKEN_OWNER" != "$RUN_USER" ]; then
+        echo "Warning: $TOKEN_FILE must be owned by $RUN_USER with mode 0600."
+        echo "         The endpoint will refuse this token until permissions are fixed:"
+        echo "         sudo chown $RUN_USER:$RUN_GROUP $TOKEN_FILE && sudo chmod 600 $TOKEN_FILE"
+    fi
+else
+    echo "Provisioning a random remote shell bearer token (mode 0600)..."
+    if ( umask 077; set -C; python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > "$TOKEN_FILE" ); then
+        chown "$RUN_USER:$RUN_GROUP" "$TOKEN_FILE"
+        chmod 600 "$TOKEN_FILE"
+    fi
+    if [ ! -s "$TOKEN_FILE" ]; then
+        rm -f "$TOKEN_FILE"
+        echo "Error: Failed to provision remote shell token."
+        exit 1
+    fi
+fi
+
 SERVICE_FILE="/etc/systemd/system/zelyr-node.service"
 
 echo "Generating systemd service file at $SERVICE_FILE..."
@@ -56,6 +97,9 @@ WorkingDirectory=$PROJECT_ROOT
 ExecStart=$EXEC_START
 Restart=on-failure
 RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+# Keep files created by remote commands owner-only by default.
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target
@@ -72,5 +116,8 @@ systemctl restart zelyr-node.service
 
 echo ""
 echo "Zelyr Node daemon installed and started successfully!"
+echo "Remote shell bearer token: $TOKEN_FILE (mode 0600)"
+echo "Retrieve it with: sudo -u $RUN_USER cat $TOKEN_FILE"
+echo "The node runs with exactly one Uvicorn worker; do not add --workers."
 echo "Check status with: sudo systemctl status zelyr-node.service"
 echo "View logs with: sudo journalctl -u zelyr-node.service -f"
