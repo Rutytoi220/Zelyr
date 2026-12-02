@@ -181,9 +181,10 @@ is only meaningful with one worker, so startup now fails closed when
 than `1`. An exclusive lock on `state_file("node_api.instance.lock")` also
 prevents a second node process from sharing the same state directory. The lock
 requires POSIX `fcntl` and `O_NOFOLLOW`; startup fails closed if either is
-unavailable. Its parent directory is tightened to `0700`, and the lock file must
-be a regular file owned by the current user with mode `0600`; symlinks and other
-file types are rejected rather than followed.
+unavailable. Its parent directory is tightened to `0700`; the lock file must be a
+regular file owned by the current user, symlinks and other file types are
+rejected rather than followed, and group/world permissions are tightened to
+`0600`.
 
 ### Network binding and transport
 
