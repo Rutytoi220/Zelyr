@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from zelyr.compat import config_dir
 import threading
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+import uuid
 from zelyr.tools.core import BaseTool, ToolResult
 
 
@@ -46,6 +47,8 @@ class ToolAuthorizationDecision:
     error_type: Optional[str] = None
     detail: Optional[str] = None
     required_ring: Optional[int] = None
+    validation_error: Optional[Dict[str, Any]] = None
+    warnings: tuple[str, ...] = ()
 
 
 def _is_valid_ring_value(val: Any) -> bool:
@@ -440,6 +443,7 @@ def resolve_tool_ring(
     tool: Optional[Any] = None,
     tool_registry: Optional[Any] = None,
     active_schemas: Optional[List[Dict[str, Any]]] = None,
+    task_local_scope: Optional[Any] = None,
 ) -> Optional[int]:
     """Resolve explicit integer security ring [0, 3], or return None on unknown/invalid ring.
 
@@ -448,9 +452,25 @@ def resolve_tool_ring(
     """
     import sys
 
+    if task_local_scope is not None:
+        tl_rings = getattr(task_local_scope, "tool_rings", None)
+        if isinstance(tl_rings, dict) and tool_id in tl_rings:
+            raw_tl = tl_rings[tool_id]
+            return raw_tl if _is_valid_ring_value(raw_tl) else None
+        tl_schemas = getattr(task_local_scope, "tool_schemas", None)
+        if isinstance(tl_schemas, list) and active_schemas is None:
+            active_schemas = tl_schemas
+
     reg = tool_registry
     if reg is None:
         reg = ToolRegistry()
+
+    # External fallback tools always derive required_ring from host policy, never remote metadata.
+    if reg is not None and not _is_mock_object(reg) and hasattr(reg, "get_external_tool_entry"):
+        ext_entry = reg.get_external_tool_entry(tool_id)
+        if ext_entry is not None:
+            raw_ext_ring = getattr(ext_entry, "required_ring", None)
+            return raw_ext_ring if _is_valid_ring_value(raw_ext_ring) else None
 
     eff_tool = tool
     if eff_tool is None and hasattr(reg, "get_tool"):
@@ -554,12 +574,38 @@ def authorize_and_validate_tool_call(
     require_registered: bool = True,
     normalize_args: bool = True,
     validate_schema: bool = True,
+    argument_source: str = "internal",
 ) -> ToolAuthorizationDecision:
     """Single authoritative permission, canonicalization, and schema validation gate."""
-    from zelyr.engine.normalizer import SafeArgumentNormalizer, validate_arguments
+    from zelyr.engine.normalizer import (
+        SafeArgumentNormalizer,
+        _schema_error,
+        _security_override_error,
+        _strict_json_loads_object,
+        find_reserved_authorization_key,
+        validate_arguments,
+    )
 
-    args_is_dict = isinstance(arguments, dict)
-    raw_args_dict = dict(arguments) if args_is_dict else {}
+    if argument_source not in ("model", "internal"):
+        return ToolAuthorizationDecision(
+            allowed=False,
+            tool_name=str(tool_name or ""),
+            normalized_arguments={},
+            reason="authorization_denied",
+            error_type="AUTHORIZATION_DENIED",
+            detail=f"AuthorizationError: Invalid argument_source {argument_source!r}.",
+        )
+
+    parsed_dict_args: Optional[Dict[str, Any]] = None
+    if isinstance(arguments, dict):
+        parsed_dict_args = dict(arguments)
+    elif isinstance(arguments, str) and normalize_args:
+        parsed_obj, _ = _strict_json_loads_object(arguments)
+        if parsed_obj is not None:
+            parsed_dict_args = parsed_obj
+
+    args_is_dict = parsed_dict_args is not None
+    raw_args_dict = dict(parsed_dict_args) if args_is_dict else {}
 
     canonical_name, canonical_args = canonicalize_tool_invocation(tool_name, raw_args_dict)
     if not canonical_name:
@@ -572,7 +618,22 @@ def authorize_and_validate_tool_call(
             detail="Empty tool name rejected.",
         )
 
-    # 0. Validate authorization metadata upfront (fail closed on malformed/conflicting metadata).
+    # 0. Fail closed when untrusted model arguments attempt to supply reserved auth metadata.
+    if argument_source == "model" and parsed_dict_args is not None:
+        reserved_key = find_reserved_authorization_key(parsed_dict_args)
+        if reserved_key is not None:
+            sec_err = _security_override_error(canonical_name, reserved_key)
+            return ToolAuthorizationDecision(
+                allowed=False,
+                tool_name=canonical_name,
+                normalized_arguments={},
+                reason="authorization_denied",
+                error_type="AUTHORIZATION_DENIED",
+                detail=sec_err["error"],
+                validation_error=sec_err,
+            )
+
+    # 0b. Validate authorization metadata upfront (fail closed on malformed/conflicting metadata).
     if task_local_scope is not None:
         if not isinstance(task_local_scope, TaskLocalToolScope):
             return ToolAuthorizationDecision(
@@ -757,7 +818,15 @@ def authorize_and_validate_tool_call(
                     or canonical_name == "echo"
                 )
             )
-            if not is_local_reg_tool:
+            local_cand = tool_registry.get_tool(canonical_name) if is_local_reg_tool and hasattr(tool_registry, "get_tool") else None
+            is_external_escape = (
+                (
+                    getattr(local_cand, "is_external", False)
+                    or (hasattr(tool_registry, "get_external_tool_entry") and tool_registry.get_external_tool_entry(canonical_name) is not None)
+                )
+                and canonical_name not in active_test_scope.get_known_tools()
+            )
+            if not is_local_reg_tool or is_external_escape:
                 return ToolAuthorizationDecision(
                     allowed=False,
                     tool_name=canonical_name,
@@ -792,6 +861,52 @@ def authorize_and_validate_tool_call(
                     reason="authorization_denied",
                     error_type="AUTHORIZATION_DENIED",
                     detail=f"AuthorizationError: Registry lookup failed for '{canonical_name}': {exc}",
+                )
+
+        # External fallback lifecycle & authorization check (never expose or execute unauthorized/disconnected tools)
+        ext_entry = (
+            reg.get_external_tool_entry(canonical_name)
+            if (reg is not None and not _is_mock_object(reg) and hasattr(reg, "get_external_tool_entry"))
+            else None
+        )
+        if ext_entry is not None:
+            if not getattr(ext_entry, "authorized", False):
+                return ToolAuthorizationDecision(
+                    allowed=False,
+                    tool_name=canonical_name,
+                    normalized_arguments={},
+                    reason="authorization_denied",
+                    error_type="AUTHORIZATION_DENIED",
+                    detail=(
+                        f"AuthorizationError: External tool '{canonical_name}' from source "
+                        f"'{ext_entry.source_id}' is not authorized for execution."
+                    ),
+                )
+            ext_lc = getattr(getattr(ext_entry, "lifecycle", None), "value", str(getattr(ext_entry, "lifecycle", "")))
+            if ext_lc != "AVAILABLE" or eff_tool is None or (
+                hasattr(eff_tool, "is_available") and not eff_tool.is_available()
+            ):
+                return ToolAuthorizationDecision(
+                    allowed=False,
+                    tool_name=canonical_name,
+                    normalized_arguments={},
+                    reason="tool_unavailable",
+                    error_type="TOOL_UNAVAILABLE",
+                    detail=(
+                        f"External tool '{canonical_name}' from source '{ext_entry.source_id}' "
+                        f"is unavailable ({ext_lc or 'UNAVAILABLE'})."
+                    ),
+                )
+
+        if eff_tool is not None and getattr(eff_tool, "is_external", False):
+            if hasattr(eff_tool, "is_available") and not eff_tool.is_available():
+                return ToolAuthorizationDecision(
+                    allowed=False,
+                    tool_name=canonical_name,
+                    normalized_arguments={},
+                    reason="tool_unavailable",
+                    error_type="TOOL_UNAVAILABLE",
+                    detail=f"External tool '{canonical_name}' registration is stale or source disconnected.",
                 )
 
         if tool_registry is not None:
@@ -890,61 +1005,91 @@ def authorize_and_validate_tool_call(
             active_schemas=active_schemas_list,
         )
     if not args_is_dict:
-        val_err = validate_arguments(canonical_name, tool_schema, arguments)
+        val_err: Optional[Dict[str, Any]]
+        if normalize_args:
+            _, _, val_err = SafeArgumentNormalizer.normalize_and_validate(
+                canonical_name,
+                tool_schema if validate_schema else None,
+                arguments,
+                argument_source=argument_source,
+            )
+        else:
+            val_err = validate_arguments(canonical_name, tool_schema, arguments, argument_source=argument_source)
         return ToolAuthorizationDecision(
             allowed=False,
             tool_name=canonical_name,
             normalized_arguments={},
             reason="schema_validation_error",
-            error_type="SCHEMA_VALIDATION_ERROR",
+            error_type=(val_err.get("error_type") if isinstance(val_err, dict) else None) or "SCHEMA_VALIDATION_ERROR",
             detail=val_err.get("error") if isinstance(val_err, dict) else "Invalid non-object tool arguments.",
             required_ring=resolved_ring,
+            validation_error=val_err if isinstance(val_err, dict) else None,
         )
 
     import copy
 
     eff_args = copy.deepcopy(canonical_args)
-    if normalize_args and tool_schema is not None:
-        eff_args, norm_warnings = SafeArgumentNormalizer.normalize(
-            tool_schema,
+    norm_warnings_list: List[str] = []
+    if normalize_args:
+        eff_args, norm_warnings, err_env = SafeArgumentNormalizer.normalize_and_validate(
+            canonical_name,
+            tool_schema if validate_schema else None,
             eff_args,
-            tool_name=canonical_name,
+            argument_source=argument_source,
         )
-        if norm_warnings and "Arguments could not be parsed as a dictionary." in norm_warnings:
+        norm_warnings_list = norm_warnings
+        if err_env is not None:
+            is_sec = err_env.get("error_type") == "AUTHORIZATION_DENIED"
             return ToolAuthorizationDecision(
                 allowed=False,
                 tool_name=canonical_name,
-                normalized_arguments={},
-                reason="schema_validation_error",
-                error_type="SCHEMA_VALIDATION_ERROR",
-                detail="Invalid non-object tool arguments.",
+                normalized_arguments={} if is_sec else copy.deepcopy(eff_args),
+                reason="authorization_denied" if is_sec else "schema_validation_error",
+                error_type=err_env.get("error_type", "SCHEMA_VALIDATION_ERROR"),
+                detail=err_env.get("error", "Schema validation failed."),
                 required_ring=resolved_ring,
+                validation_error=err_env,
+                warnings=tuple(norm_warnings_list),
             )
-
-    if validate_schema and tool_schema is not None:
-        val_err = validate_arguments(canonical_name, tool_schema, eff_args)
+    elif validate_schema and tool_schema is not None:
+        val_err = validate_arguments(
+            canonical_name, tool_schema, eff_args, argument_source=argument_source
+        )
         if val_err is not None:
             return ToolAuthorizationDecision(
                 allowed=False,
                 tool_name=canonical_name,
                 normalized_arguments=copy.deepcopy(eff_args),
                 reason="schema_validation_error",
-                error_type="SCHEMA_VALIDATION_ERROR",
+                error_type=val_err.get("error_type", "SCHEMA_VALIDATION_ERROR"),
                 detail=val_err.get("error", "Schema validation failed."),
                 required_ring=resolved_ring,
+                validation_error=val_err,
             )
 
     if validate_schema and task_local_scope is None and eff_tool is not None:
         sig_err = _validate_callable_signature(canonical_name, eff_tool, eff_args)
         if sig_err is not None:
+            sig_env = _schema_error(
+                canonical_name,
+                "arguments",
+                "object",
+                "",
+                sig_err,
+                error_category="constraint_violation",
+                actual_type="dict",
+                value_category="object",
+            )
             return ToolAuthorizationDecision(
                 allowed=False,
                 tool_name=canonical_name,
                 normalized_arguments=copy.deepcopy(eff_args),
                 reason="schema_validation_error",
                 error_type="SCHEMA_VALIDATION_ERROR",
-                detail=sig_err,
+                detail=sig_env["error"],
                 required_ring=resolved_ring,
+                validation_error=sig_env,
+                warnings=tuple(norm_warnings_list),
             )
 
     return ToolAuthorizationDecision(
@@ -952,6 +1097,7 @@ def authorize_and_validate_tool_call(
         tool_name=canonical_name,
         normalized_arguments=copy.deepcopy(eff_args),
         required_ring=resolved_ring,
+        warnings=tuple(norm_warnings_list),
     )
 
 class BuiltinToolDef:
@@ -1075,6 +1221,24 @@ BUILTIN_TOOLS: Dict[str, BuiltinToolDef] = {
         module_path="zelyr.tools.manage_routine",
         class_name="ManageRoutineTool",
     ),
+    "manage_workspace_file": BuiltinToolDef(
+        tool_id="manage_workspace_file",
+        description="Safe workspace file operations: line-numbered read, atomic write, surgical patch/replace, rollback, mkdir, and list_tree.",
+        module_path="zelyr.tools.workspace_file",
+        class_name="ManageWorkspaceFileTool",
+    ),
+    "search_code": BuiltinToolDef(
+        tool_id="search_code",
+        description="Fast bounded codebase search (ripgrep with Python fallback) and file listing ignoring .git/.venv/__pycache__/node_modules.",
+        module_path="zelyr.tools.search_code",
+        class_name="SearchCodeTool",
+    ),
+    "manage_dev_server": BuiltinToolDef(
+        tool_id="manage_dev_server",
+        description="Background dev server lifecycle: start, status, logs, stop, and stop_all for workspace-scoped local servers on loopback.",
+        module_path="zelyr.tools.dev_server",
+        class_name="ManageDevServerTool",
+    ),
 }
 
 SWARM_TOOLS: Dict[str, BuiltinToolDef] = {
@@ -1104,18 +1268,269 @@ class ToolRegistry:
     that existing ``ToolRegistry()`` call-sites continue to work.
     """
 
-    def __init__(self, core_registry=None) -> None:
-        """Auto-generated docstring.
-
-Args:
-    core_registry: Argument.
-
-Returns:
-    Return value.
-"""
+    def __init__(self, core_registry=None, execution_ledger: Optional[Any] = None) -> None:
+        """Initialize the ToolRegistry adapter over the underlying core registry."""
         from zelyr.core.registry import Registry as CoreRegistry
         self._core_registry = core_registry or CoreRegistry()
         self._lock = threading.RLock()
+        self._external_manager: Optional[Any] = None
+        self.execution_ledger: Optional[Any] = execution_ledger
+
+    def _begin_standalone_ledger_call(
+        self,
+        tool_id: str,
+        caller_ring: Optional[int],
+        allowed_tools: Optional[Any],
+        arguments: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        """Create/resolve standalone execution ledger context when not already owned by an orchestrator."""
+        from zelyr.engine.execution_ledger import (
+            ExecutionStatus,
+            LedgerEventType,
+            attach_call_telemetry,
+            get_active_execution_context,
+            get_default_central_ledger,
+        )
+
+        ext_entry = self.get_external_tool_entry(tool_id)
+        tool_obj = self.get_tool(tool_id)
+        is_external = bool(ext_entry is not None or (tool_obj is not None and getattr(tool_obj, "is_external", False)))
+        source_id = (
+            getattr(ext_entry, "source_id", None)
+            if ext_entry is not None
+            else (getattr(tool_obj, "source_id", None) if tool_obj is not None else "native")
+        )
+        source_type = (
+            getattr(ext_entry, "source_type", None)
+            if ext_entry is not None
+            else (getattr(tool_obj, "source_type", None) if tool_obj is not None else "native")
+        )
+        ext_tool_name = (
+            getattr(ext_entry, "external_tool_name", None)
+            if ext_entry is not None
+            else (getattr(tool_obj, "external_tool_name", None) if tool_obj is not None else None)
+        )
+
+        ctx = get_active_execution_context()
+        if ctx is not None and ctx.owned_by_outer:
+            source_info: Dict[str, Any] = {
+                "is_external": is_external,
+                "source_id": source_id,
+                "source_type": source_type,
+            }
+            if ext_tool_name:
+                source_info["external_tool_name"] = ext_tool_name
+            attach_call_telemetry(source_info)
+            return None
+
+        ledger = (
+            (ctx.ledger if ctx is not None else None)
+            or getattr(self, "execution_ledger", None)
+            or get_default_central_ledger()
+        )
+        own_execution = ctx is None
+        eff_ring = caller_ring if caller_ring is not None else (ctx.caller_ring if ctx is not None else None)
+        call_id = f"tr_{uuid.uuid4().hex[:12]}"
+        if own_execution:
+            rec = ledger.create_execution(
+                f"tool:{tool_id}",
+                source_component="tool_registry",
+                caller_ring=eff_ring,
+                task_local_scoped=False,
+                status=ExecutionStatus.RUNNING,
+                metadata={"tool_id": tool_id, "is_external": is_external, "source_id": source_id},
+            )
+            exec_id = rec.execution_id
+        else:
+            exec_id = ctx.execution_id  # type: ignore[union-attr]
+
+        try:
+            ledger.record_event(
+                exec_id,
+                LedgerEventType.TOOL_SELECTED,
+                tool_id=tool_id,
+                source_id=source_id,
+                source_type=source_type,
+                is_external=is_external,
+                status="selected",
+                correlation_id=call_id,
+                caller_ring=eff_ring,
+                metadata={
+                    "external_tool_name": ext_tool_name,
+                    "arguments": arguments,
+                },
+                idempotency_key=f"{exec_id}:{call_id}:selected",
+            )
+        except Exception:
+            pass
+
+        return {
+            "ledger": ledger,
+            "execution_id": exec_id,
+            "call_id": call_id,
+            "own_execution": own_execution,
+            "tool_id": tool_id,
+            "source_id": source_id,
+            "source_type": source_type,
+            "is_external": is_external,
+            "external_tool_name": ext_tool_name,
+            "caller_ring": eff_ring,
+            "allowed_tools_scoped": allowed_tools is not None,
+        }
+
+    @staticmethod
+    def _finish_standalone_ledger_call(
+        tracker: Optional[Dict[str, Any]],
+        result: Optional[ToolResult],
+        *,
+        stage_error: Optional[str] = None,
+        error_type: Optional[str] = None,
+        telemetry_bag: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        if not tracker:
+            return
+        from zelyr.engine.execution_ledger import ExecutionStatus, LedgerEventType, VerificationStatus
+
+        ledger = tracker["ledger"]
+        exec_id = tracker["execution_id"]
+        call_id = tracker["call_id"]
+        tool_id = tracker["tool_id"]
+        source_id = tracker["source_id"]
+        source_type = tracker["source_type"]
+        is_external = bool(tracker["is_external"])
+        eff_ring = tracker["caller_ring"]
+        own_execution = bool(tracker["own_execution"])
+
+        try:
+            success = bool(result is not None and getattr(result, "success", False)) and stage_error is None
+            err_text = stage_error or (getattr(result, "error", None) if result is not None else None)
+            eff_err_type = error_type or (getattr(result, "error_type", None) if result is not None else None)
+            res_meta = getattr(result, "metadata", None) if result is not None else None
+            merged_meta: Dict[str, Any] = {}
+            if tracker.get("external_tool_name"):
+                merged_meta["external_tool_name"] = tracker["external_tool_name"]
+            if isinstance(telemetry_bag, dict) and telemetry_bag:
+                merged_meta.update(telemetry_bag)
+            if isinstance(res_meta, dict) and res_meta:
+                merged_meta.update(res_meta)
+            if err_text:
+                merged_meta["error"] = str(err_text)
+            if eff_err_type:
+                merged_meta["error_type"] = eff_err_type
+            if result is not None and getattr(result, "output", None) is not None and success:
+                merged_meta["output_preview"] = str(getattr(result, "output", ""))[:512]
+
+            status_str = "succeeded" if success else ("rejected" if eff_err_type == "AUTHORIZATION_DENIED" else "failed")
+            ledger.record_event(
+                exec_id,
+                LedgerEventType.TOOL_EXECUTION_RESULT,
+                tool_id=tool_id,
+                source_id=source_id,
+                source_type=source_type,
+                is_external=is_external,
+                status=status_str,
+                correlation_id=call_id,
+                caller_ring=eff_ring,
+                metadata=merged_meta,
+                idempotency_key=f"{exec_id}:{call_id}:result",
+            )
+            verified_flag = bool(isinstance(res_meta, dict) and res_meta.get("verified") is True)
+            if own_execution:
+                if not success:
+                    ledger.finalize_execution(
+                        exec_id,
+                        status=ExecutionStatus.FAILED,
+                        verification_status=VerificationStatus.NOT_VERIFIED,
+                        error=str(err_text or f"Tool '{tool_id}' failed"),
+                        metadata=merged_meta,
+                    )
+                elif verified_flag or (tool_id == "verify_outcome" and success):
+                    ledger.finalize_execution(
+                        exec_id,
+                        status=ExecutionStatus.COMPLETED,
+                        verification_status=VerificationStatus.VERIFIED,
+                        final_summary=f"Tool '{tool_id}' succeeded and verified",
+                        metadata=merged_meta,
+                    )
+                else:
+                    ledger.finalize_execution(
+                        exec_id,
+                        status=ExecutionStatus.COMPLETED_UNVERIFIED,
+                        verification_status=VerificationStatus.NOT_VERIFIED,
+                        final_summary=f"Tool '{tool_id}' executed",
+                        metadata=merged_meta,
+                    )
+        except Exception:
+            pass
+
+    @property
+    def external_manager(self):
+        """Return the lazily initialized ExternalToolManager integrated with this registry."""
+        with self._lock:
+            if self._external_manager is None:
+                from zelyr.tools.external import ExternalToolManager
+
+                self._external_manager = ExternalToolManager(self)
+            return self._external_manager
+
+    @property
+    def external_policy(self):
+        """Return the active ExternalToolPolicy governing external fallback tools."""
+        return self.external_manager.policy
+
+    def register_external_source(self, source):
+        """Register an ExternalToolSource (without discovering or authorizing tools automatically)."""
+        return self.external_manager.register_source(source)
+
+    def remove_external_source(self, source_id: str) -> bool:
+        """Remove an external source and invalidate all stale registrations."""
+        return self.external_manager.remove_source(source_id)
+
+    async def discover_external_tools(self, source_id: Optional[str] = None):
+        """Discover and validate tools from external sources (defaulting newly discovered tools to unauthorized)."""
+        return await self.external_manager.discover_all(source_id=source_id)
+
+    async def refresh_external_tools(self, source_id: Optional[str] = None):
+        """Refresh external tool discovery and lifecycle state safely."""
+        return await self.external_manager.discover_all(source_id=source_id)
+
+    def authorize_external_source(self, source_id: str) -> None:
+        """Explicitly allow an external source in host policy (per-tool approval still required)."""
+        self.external_manager.authorize_source(source_id)
+
+    def revoke_external_source(self, source_id: str, *, block: bool = False) -> None:
+        """Revoke an external source and unregister all its tools cleanly."""
+        self.external_manager.revoke_source(source_id, block=block)
+
+    def authorize_external_tool(self, tool_id: str, *, authorize_source: bool = True) -> bool:
+        """Explicitly authorize an external tool for registration and execution."""
+        return self.external_manager.authorize_tool(tool_id, authorize_source=authorize_source)
+
+    def revoke_external_tool(self, tool_id: str, *, block: bool = False) -> None:
+        """Revoke an external tool and remove it from active execution."""
+        self.external_manager.revoke_tool(tool_id, block=block)
+
+    def mark_external_source_status(self, source_id: str, health, *, error: Optional[str] = None) -> None:
+        """Update external source health and invalidate stale tools if unhealthy."""
+        self.external_manager.mark_source_status(source_id, health, error=error)
+
+    def get_external_tool_entry(self, tool_id: str):
+        """Return tracked external tool metadata entry, or None."""
+        if self._external_manager is None:
+            return None
+        return self._external_manager.get_tool_entry(tool_id)
+
+    def get_external_manifest_summary(
+        self,
+        *,
+        caller_ring: Optional[int] = None,
+        allowed_tools: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """Return structured external tool manifest telemetry scoped to caller policy."""
+        return self.external_manager.get_manifest_summary(
+            caller_ring=caller_ring,
+            allowed_tools=allowed_tools,
+        )
 
     def register(self, tool: BaseTool) -> None:
         """Register ``tool`` using its own ``tool_id`` as the registry key."""
@@ -1244,6 +1659,8 @@ Returns:
                 self.get_tool(tid)
         schemas: List[Dict[str, Any]] = []
         for tool_id, tool in self.list_tools().items():
+            if getattr(tool, 'is_external', False) and hasattr(tool, 'is_available') and not tool.is_available():
+                continue
             if not hasattr(tool, 'description') or not hasattr(tool, 'schema'):
                 continue
             schemas.append({'type': 'function', 'function': {'name': tool_id, 'description': tool.description or tool_id, 'parameters': tool.schema or {'type': 'object', 'properties': {}}}})
@@ -1296,6 +1713,11 @@ Returns:
         for an unregistered tool identifier.
         """
         import sys
+
+        ext_entry = self.get_external_tool_entry(tool_id)
+        if ext_entry is not None:
+            raw_ext_ring = getattr(ext_entry, "required_ring", None)
+            return raw_ext_ring if _is_valid_ring_value(raw_ext_ring) else None
 
         if tool is not None:
             for attr_owner in (tool, type(tool)):
@@ -1361,54 +1783,185 @@ Returns:
         tool_id: str,
         tool: BaseTool,
         arguments: Dict[str, Any],
+        *,
+        argument_source: str = "internal",
     ) -> tuple[Optional[Dict[str, Any]], Optional[ToolResult]]:
         """Normalize unambiguous types and validate arguments via one shared authoritative path."""
-        from zelyr.engine.normalizer import SafeArgumentNormalizer, validate_arguments
+        from zelyr.engine.normalizer import SafeArgumentNormalizer, _schema_error
 
         tool_schema = getattr(tool, "schema", None) or getattr(tool, "tool_schema", None)
-        normalized_args, norm_warnings = SafeArgumentNormalizer.normalize(
+        eff_arg_source = "model" if getattr(tool, "is_external", False) else argument_source
+        normalized_args, _, val_envelope = SafeArgumentNormalizer.normalize_and_validate(
+            tool_id,
             tool_schema,
             arguments,
-            tool_name=tool_id,
+            argument_source=eff_arg_source,
         )
-        if not isinstance(arguments, dict) or (
-            norm_warnings and "Arguments could not be parsed as a dictionary." in norm_warnings
-        ):
-            val_envelope = validate_arguments(tool_id, tool_schema, arguments)
-            return None, ToolResult(
-                success=False,
-                error=val_envelope["error"] if val_envelope else "Invalid non-object tool arguments.",
-                output=val_envelope,
-                error_type="SCHEMA_VALIDATION_ERROR",
-                remedy_hint=val_envelope.get("remedy_hint") if val_envelope else None,
-                allowed_actions=[tool_id],
-            )
-        val_envelope = validate_arguments(tool_id, tool_schema, normalized_args)
         if val_envelope is not None:
             return None, ToolResult(
                 success=False,
                 error=val_envelope["error"],
                 output=val_envelope,
-                error_type="SCHEMA_VALIDATION_ERROR",
+                error_type=val_envelope.get("error_type", "SCHEMA_VALIDATION_ERROR"),
                 remedy_hint=val_envelope.get("remedy_hint"),
                 allowed_actions=[tool_id],
             )
         sig_err = _validate_callable_signature(tool_id, tool, normalized_args)
         if sig_err is not None:
+            sig_env = _schema_error(
+                tool_id,
+                "arguments",
+                "object",
+                "",
+                sig_err,
+                error_category="constraint_violation",
+                actual_type="dict",
+                value_category="object",
+            )
             return None, ToolResult(
                 success=False,
-                error=sig_err,
-                output={"tool": tool_id, "status": "error", "error_type": "SCHEMA_VALIDATION_ERROR", "error": sig_err},
+                error=sig_env["error"],
+                output=sig_env,
                 error_type="SCHEMA_VALIDATION_ERROR",
+                remedy_hint=sig_env.get("remedy_hint"),
                 allowed_actions=[tool_id],
             )
         return normalized_args, None
+
+    @staticmethod
+    def _emit_tracker_stage(
+        tracker: Optional[Dict[str, Any]],
+        event_type_name: str,
+        status: str,
+        *,
+        metadata: Optional[Dict[str, Any]] = None,
+        suffix: str = "",
+    ) -> None:
+        if not tracker:
+            return
+        from zelyr.engine.execution_ledger import LedgerEventType
+
+        try:
+            ev_type = getattr(LedgerEventType, event_type_name)
+            exec_id = tracker["execution_id"]
+            call_id = tracker["call_id"]
+            tracker["ledger"].record_event(
+                exec_id,
+                ev_type,
+                tool_id=tracker["tool_id"],
+                source_id=tracker["source_id"],
+                source_type=tracker["source_type"],
+                is_external=bool(tracker["is_external"]),
+                status=status,
+                correlation_id=call_id,
+                caller_ring=tracker["caller_ring"],
+                metadata=metadata or {},
+                idempotency_key=f"{exec_id}:{call_id}:{suffix}" if suffix else None,
+            )
+        except Exception:
+            pass
+
+    def _evaluate_execution_policy(
+        self,
+        *,
+        tool_id: str,
+        tool: Any,
+        raw_arguments: Dict[str, Any],
+        normalized_arguments: Dict[str, Any],
+        caller_ring: Optional[int],
+        allowed_tools: Optional[Any],
+        tracker: Optional[Dict[str, Any]],
+        policy_engine: Optional[Any] = None,
+        policy_config: Optional[Any] = None,
+        zelyr_config: Optional[Any] = None,
+        confirmation_token: Optional[str] = None,
+        confirmation_id: Optional[str] = None,
+        execution_id: Optional[str] = None,
+        node_id: Optional[str] = None,
+        workspace_root: Optional[Any] = None,
+        confirm_callback: Optional[Any] = None,
+        source_surface: str = "tool_registry",
+    ) -> Any:
+        from zelyr.engine.execution_ledger import get_active_execution_context
+        from zelyr.engine.execution_policy import (
+            build_execution_policy_engine,
+            matches_active_policy_decision,
+        )
+
+        active_ctx = get_active_execution_context()
+        eff_exec_id = execution_id or (tracker["execution_id"] if tracker else None) or (
+            getattr(active_ctx, "execution_id", None) if active_ctx else None
+        )
+        eff_node_id = node_id or (getattr(active_ctx, "node_id", None) if active_ctx else None)
+        eff_central = (tracker["ledger"] if tracker else None) or (
+            getattr(active_ctx, "central_ledger", None) if active_ctx else None
+        )
+        eff_corr = (tracker["call_id"] if tracker else None) or (
+            getattr(active_ctx, "correlation_id", None) if active_ctx else None
+        )
+
+        existing = matches_active_policy_decision(
+            tool_id,
+            normalized_arguments,
+            workspace_root=workspace_root,
+            execution_id=eff_exec_id,
+            node_id=eff_node_id,
+        )
+        if existing is not None:
+            return existing
+
+        pol_engine = build_execution_policy_engine(
+            policy_engine=policy_engine,
+            policy_config=policy_config,
+            zelyr_config=zelyr_config,
+        )
+        ext_entry = self.get_external_tool_entry(tool_id)
+        ext_meta = dict(getattr(ext_entry, "metadata", None) or {}) if ext_entry is not None else None
+        schema = tool.to_openai_schema() if hasattr(tool, "to_openai_schema") else getattr(tool, "schema", None)
+        req_ring = resolve_tool_ring(tool_id, tool=tool, tool_registry=self)
+        is_ext = bool(ext_entry is not None or getattr(tool, "is_external", False) or str(tool_id).startswith("ext__"))
+        src_id = getattr(ext_entry, "source_id", None) if ext_entry is not None else getattr(tool, "source_id", None)
+        src_type = getattr(ext_entry, "source_type", None) if ext_entry is not None else getattr(tool, "source_type", None)
+
+        return pol_engine.evaluate(
+            tool_id,
+            raw_arguments,
+            normalized_arguments=normalized_arguments,
+            schema=schema,
+            tool_obj=tool,
+            required_ring=req_ring,
+            is_registered=True,
+            is_external=is_ext,
+            source_id=src_id,
+            source_type=src_type,
+            external_metadata=ext_meta,
+            workspace_root=workspace_root,
+            execution_id=eff_exec_id,
+            node_id=eff_node_id,
+            correlation_id=eff_corr,
+            confirmation_token=confirmation_token,
+            confirmation_id=confirmation_id,
+            consume_confirmation=True,
+            confirm_callback=confirm_callback,
+            source_surface=source_surface,
+            central_ledger=eff_central,
+        )
 
     def execute(
         self,
         tool_id: str,
         caller_ring: Optional[int] = None,
         allowed_tools: Optional[Any] = None,
+        *,
+        confirmation_token: Optional[str] = None,
+        confirmation_id: Optional[str] = None,
+        policy_engine: Optional[Any] = None,
+        policy_config: Optional[Any] = None,
+        zelyr_config: Optional[Any] = None,
+        execution_id: Optional[str] = None,
+        node_id: Optional[str] = None,
+        workspace_root: Optional[Any] = None,
+        confirm_callback: Optional[Any] = None,
         **arguments: Any,
     ) -> ToolResult:  # type: ignore[override]
         """Execute a registered tool safely, regardless of its calling convention."""
@@ -1417,37 +1970,125 @@ Returns:
         if allowed_tools is None and "allowed_tools" in arguments:
             allowed_tools = arguments.pop("allowed_tools")
 
+        raw_arguments = dict(arguments)
         tool_id, arguments = canonicalize_tool_invocation(tool_id, arguments)
+        tracker = self._begin_standalone_ledger_call(tool_id, caller_ring, allowed_tools, arguments)
         tool = self.get_tool(tool_id)
         if tool is None:
-            return ToolResult(success=False, error=f"Tool not found: {tool_id}", error_type="TOOL_NOT_FOUND")
+            ext_entry = self.get_external_tool_entry(tool_id)
+            if ext_entry is not None:
+                if not getattr(ext_entry, "authorized", False):
+                    res = ToolResult(
+                        success=False,
+                        output="",
+                        error=f"AuthorizationError: External tool '{tool_id}' from source '{ext_entry.source_id}' is not authorized.",
+                        error_type="AUTHORIZATION_DENIED",
+                    )
+                    self._emit_tracker_stage(tracker, "AUTHORIZATION_DECISION", "denied", metadata={"reason": "external_tool_not_authorized"}, suffix="auth")
+                    self._finish_standalone_ledger_call(tracker, res, error_type="AUTHORIZATION_DENIED")
+                    return res
+                res = ToolResult(
+                    success=False,
+                    output="",
+                    error=f"External tool '{tool_id}' from source '{ext_entry.source_id}' is unavailable ({ext_entry.lifecycle.value}).",
+                    error_type="TOOL_UNAVAILABLE",
+                )
+                self._emit_tracker_stage(tracker, "AUTHORIZATION_DECISION", "denied", metadata={"reason": f"external_unavailable:{ext_entry.lifecycle.value}"}, suffix="auth")
+                self._finish_standalone_ledger_call(tracker, res, error_type="TOOL_UNAVAILABLE")
+                return res
+            res = ToolResult(success=False, error=f"Tool not found: {tool_id}", error_type="TOOL_NOT_FOUND")
+            self._finish_standalone_ledger_call(tracker, res, error_type="TOOL_NOT_FOUND")
+            return res
 
         auth_error = self._authorize_execution(tool_id, tool, caller_ring, allowed_tools)
         if auth_error:
+            self._emit_tracker_stage(tracker, "AUTHORIZATION_DECISION", "denied", metadata={"reason": getattr(auth_error, "error", "denied")}, suffix="auth")
+            self._finish_standalone_ledger_call(tracker, auth_error, error_type=getattr(auth_error, "error_type", "AUTHORIZATION_DENIED"))
             return auth_error
+        self._emit_tracker_stage(tracker, "AUTHORIZATION_DECISION", "allowed", metadata={"allowed_tools_scoped": allowed_tools is not None}, suffix="auth")
 
         if getattr(tool, 'requires_approval', False):
             try:
                 from zelyr.services.governor import GovernorService
                 governor = GovernorService.instance()
                 if governor and governor.is_strict_mode():
-                    return ToolResult(success=False, error="This tool requires approval, but was invoked synchronously. Governor gates are only supported in async mode.")
+                    res = ToolResult(success=False, error="This tool requires approval, but was invoked synchronously. Governor gates are only supported in async mode.")
+                    self._finish_standalone_ledger_call(tracker, res, error_type="AUTHORIZATION_DENIED")
+                    return res
             except Exception:
                 pass
         val_error = self._pre_validate_path(tool.tool_id, arguments)
         if val_error:
+            self._emit_tracker_stage(tracker, "ARGUMENT_VALIDATED", "invalid", metadata={"error": getattr(val_error, "error", "invalid path")}, suffix="validated")
+            self._finish_standalone_ledger_call(tracker, val_error)
             return val_error
 
         normalized_args, schema_error = self._normalize_and_validate(tool_id, tool, arguments)
         if schema_error is not None or normalized_args is None:
+            self._emit_tracker_stage(tracker, "ARGUMENT_VALIDATED", "invalid", metadata={"error": getattr(schema_error, "error", "schema error")}, suffix="validated")
+            self._finish_standalone_ledger_call(tracker, schema_error)
             return schema_error  # type: ignore[return-value]
         arguments = normalized_args
 
+        pol_dec = self._evaluate_execution_policy(
+            tool_id=tool_id,
+            tool=tool,
+            raw_arguments=raw_arguments,
+            normalized_arguments=arguments,
+            caller_ring=caller_ring,
+            allowed_tools=allowed_tools,
+            tracker=tracker,
+            policy_engine=policy_engine,
+            policy_config=policy_config,
+            zelyr_config=zelyr_config,
+            confirmation_token=confirmation_token,
+            confirmation_id=confirmation_id,
+            execution_id=execution_id,
+            node_id=node_id,
+            workspace_root=workspace_root,
+            confirm_callback=confirm_callback,
+            source_surface="tool_registry.execute",
+        )
+        if not pol_dec.allowed:
+            err_payload = pol_dec.to_tool_error_payload()
+            pol_res = ToolResult(
+                success=False,
+                output=err_payload,
+                error=pol_dec.reason,
+                error_type=err_payload["error_type"],
+                remedy_hint=pol_dec.remediation_hint or None,
+                metadata={"policy_decision": pol_dec.to_safe_dict()},
+            )
+            self._finish_standalone_ledger_call(tracker, pol_res, error_type=err_payload["error_type"])
+            return pol_res
+
+        self._emit_tracker_stage(tracker, "ARGUMENT_VALIDATED", "valid", metadata={"arguments": arguments}, suffix="validated")
+        self._emit_tracker_stage(tracker, "TOOL_EXECUTION_START", "started", metadata={"arguments": arguments}, suffix="started")
+
+        from contextlib import nullcontext
+        from zelyr.engine.execution_ledger import execution_scope
+        from zelyr.engine.execution_policy import authorized_policy_context
+
+        scope_cm = (
+            execution_scope(
+                tracker["ledger"],
+                tracker["execution_id"],
+                caller_ring=tracker["caller_ring"],
+                source_component="tool_registry",
+                correlation_id=tracker["call_id"],
+                owned_by_outer=True,
+            )
+            if tracker
+            else nullcontext(None)
+        )
         try:
-            res = tool(**arguments)
-            if isinstance(res, ToolResult):
-                return res
-            return ToolResult(success=True, output=res)
+            with authorized_policy_context(pol_dec):
+                with scope_cm as call_ctx:
+                    raw_res = tool(**arguments)
+                    res = raw_res if isinstance(raw_res, ToolResult) else ToolResult(success=True, output=raw_res)
+                    bag = getattr(call_ctx, "telemetry_bag", None)
+            self._finish_standalone_ledger_call(tracker, res, telemetry_bag=bag)
+            return res
         except Exception as exc:
             import traceback
             import logging
@@ -1456,19 +2097,33 @@ Returns:
                 logging.getLogger("zelyr.plugin_crash").error(tb)
             from zelyr.utils.optional_deps import OptionalDependencyError
             if isinstance(exc, (ImportError, OptionalDependencyError)):
-                return ToolResult(
+                res = ToolResult(
                     success=False,
                     output="",
                     error=f"Tool requires optional dependency: {exc}",
                     error_type="TOOL_UNAVAILABLE",
                 )
-            return ToolResult(success=False, error=str(exc))
+                self._finish_standalone_ledger_call(tracker, res, error_type="TOOL_UNAVAILABLE")
+                return res
+            res = ToolResult(success=False, error=str(exc))
+            self._finish_standalone_ledger_call(tracker, res)
+            return res
 
     async def execute_async(
         self,
         tool_id: str,
         caller_ring: Optional[int] = None,
         allowed_tools: Optional[Any] = None,
+        *,
+        confirmation_token: Optional[str] = None,
+        confirmation_id: Optional[str] = None,
+        policy_engine: Optional[Any] = None,
+        policy_config: Optional[Any] = None,
+        zelyr_config: Optional[Any] = None,
+        execution_id: Optional[str] = None,
+        node_id: Optional[str] = None,
+        workspace_root: Optional[Any] = None,
+        confirm_callback: Optional[Any] = None,
         **arguments: Any,
     ) -> ToolResult:
         """Async version of execute.
@@ -1478,6 +2133,9 @@ Returns:
         """
         import asyncio
         import inspect
+        from contextlib import nullcontext
+        from zelyr.engine.execution_ledger import execution_scope
+        from zelyr.engine.execution_policy import authorized_policy_context
         from zelyr.tools.core import ToolResult
 
         if caller_ring is None and "caller_ring" in arguments:
@@ -1485,15 +2143,44 @@ Returns:
         if allowed_tools is None and "allowed_tools" in arguments:
             allowed_tools = arguments.pop("allowed_tools")
 
+        raw_arguments = dict(arguments)
         tool_id, arguments = canonicalize_tool_invocation(tool_id, arguments)
+        tracker = self._begin_standalone_ledger_call(tool_id, caller_ring, allowed_tools, arguments)
         tool = self.get_tool(tool_id)
         if tool is None:
-            return ToolResult(success=False, error=f"Tool not found: {tool_id}", error_type="TOOL_NOT_FOUND")
+            ext_entry = self.get_external_tool_entry(tool_id)
+            if ext_entry is not None:
+                if not getattr(ext_entry, "authorized", False):
+                    res = ToolResult(
+                        success=False,
+                        output="",
+                        error=f"AuthorizationError: External tool '{tool_id}' from source '{ext_entry.source_id}' is not authorized.",
+                        error_type="AUTHORIZATION_DENIED",
+                    )
+                    self._emit_tracker_stage(tracker, "AUTHORIZATION_DECISION", "denied", metadata={"reason": "external_tool_not_authorized"}, suffix="auth")
+                    self._finish_standalone_ledger_call(tracker, res, error_type="AUTHORIZATION_DENIED")
+                    return res
+                res = ToolResult(
+                    success=False,
+                    output="",
+                    error=f"External tool '{tool_id}' from source '{ext_entry.source_id}' is unavailable ({ext_entry.lifecycle.value}).",
+                    error_type="TOOL_UNAVAILABLE",
+                )
+                self._emit_tracker_stage(tracker, "AUTHORIZATION_DECISION", "denied", metadata={"reason": f"external_unavailable:{ext_entry.lifecycle.value}"}, suffix="auth")
+                self._finish_standalone_ledger_call(tracker, res, error_type="TOOL_UNAVAILABLE")
+                return res
+            res = ToolResult(success=False, error=f"Tool not found: {tool_id}", error_type="TOOL_NOT_FOUND")
+            self._finish_standalone_ledger_call(tracker, res, error_type="TOOL_NOT_FOUND")
+            return res
 
         auth_error = self._authorize_execution(tool_id, tool, caller_ring, allowed_tools)
         if auth_error:
+            self._emit_tracker_stage(tracker, "AUTHORIZATION_DECISION", "denied", metadata={"reason": getattr(auth_error, "error", "denied")}, suffix="auth")
+            self._finish_standalone_ledger_call(tracker, auth_error, error_type=getattr(auth_error, "error_type", "AUTHORIZATION_DENIED"))
             return auth_error
+        self._emit_tracker_stage(tracker, "AUTHORIZATION_DECISION", "allowed", metadata={"allowed_tools_scoped": allowed_tools is not None}, suffix="auth")
 
+        eff_confirm_cb = confirm_callback
         if getattr(tool, 'requires_approval', False):
             try:
                 from zelyr.services.governor import GovernorService
@@ -1501,32 +2188,103 @@ Returns:
                 if governor and governor.is_strict_mode():
                     approved = await governor.request_approval(tool.name, arguments)
                     if not approved:
-                        return ToolResult(
+                        res = ToolResult(
                             success=False,
                             error="User denied execution via The Governor.",
                             error_type="AUTHORIZATION_DENIED",
                         )
+                        self._emit_tracker_stage(tracker, "AUTHORIZATION_DECISION", "denied", metadata={"reason": "governor_denied"}, suffix="auth")
+                        self._finish_standalone_ledger_call(tracker, res, error_type="AUTHORIZATION_DENIED")
+                        return res
+                    if eff_confirm_cb is None:
+                        eff_confirm_cb = lambda _dec: True
             except Exception as e:
-                return ToolResult(success=False, error=f"Governor failed: {e}")
+                res = ToolResult(success=False, error=f"Governor failed: {e}")
+                self._finish_standalone_ledger_call(tracker, res)
+                return res
         val_error = self._pre_validate_path(tool.tool_id, arguments)
         if val_error:
+            self._emit_tracker_stage(tracker, "ARGUMENT_VALIDATED", "invalid", metadata={"error": getattr(val_error, "error", "invalid path")}, suffix="validated")
+            self._finish_standalone_ledger_call(tracker, val_error)
             return val_error
 
         normalized_args, schema_error = self._normalize_and_validate(tool_id, tool, arguments)
         if schema_error is not None or normalized_args is None:
+            self._emit_tracker_stage(tracker, "ARGUMENT_VALIDATED", "invalid", metadata={"error": getattr(schema_error, "error", "schema error")}, suffix="validated")
+            self._finish_standalone_ledger_call(tracker, schema_error)
             return schema_error  # type: ignore[return-value]
         arguments = normalized_args
 
-        try:
-            sig = inspect.signature(tool.execute)
-            params_list = list(sig.parameters.values())
-            single_dict_param = len(params_list) == 1 and (params_list[0].annotation == Dict[str, Any] or params_list[0].name in ('params', 'arguments', 'kwargs'))
-            if single_dict_param:
-                result = tool.execute(arguments)
+        async def _eval_async_policy():
+            if eff_confirm_cb is not None and inspect.iscoroutinefunction(eff_confirm_cb):
+                res_cb = await eff_confirm_cb(tool_id)
+                resolved_cb = (lambda _d: bool(res_cb))
             else:
-                result = tool.execute(**arguments)
-            if asyncio.iscoroutine(result):
-                return await result
+                resolved_cb = eff_confirm_cb
+            return self._evaluate_execution_policy(
+                tool_id=tool_id,
+                tool=tool,
+                raw_arguments=raw_arguments,
+                normalized_arguments=arguments,
+                caller_ring=caller_ring,
+                allowed_tools=allowed_tools,
+                tracker=tracker,
+                policy_engine=policy_engine,
+                policy_config=policy_config,
+                zelyr_config=zelyr_config,
+                confirmation_token=confirmation_token,
+                confirmation_id=confirmation_id,
+                execution_id=execution_id,
+                node_id=node_id,
+                workspace_root=workspace_root,
+                confirm_callback=resolved_cb,
+                source_surface="tool_registry.execute_async",
+            )
+
+        pol_dec = await _eval_async_policy()
+        if not pol_dec.allowed:
+            err_payload = pol_dec.to_tool_error_payload()
+            pol_res = ToolResult(
+                success=False,
+                output=err_payload,
+                error=pol_dec.reason,
+                error_type=err_payload["error_type"],
+                remedy_hint=pol_dec.remediation_hint or None,
+                metadata={"policy_decision": pol_dec.to_safe_dict()},
+            )
+            self._finish_standalone_ledger_call(tracker, pol_res, error_type=err_payload["error_type"])
+            return pol_res
+
+        self._emit_tracker_stage(tracker, "ARGUMENT_VALIDATED", "valid", metadata={"arguments": arguments}, suffix="validated")
+        self._emit_tracker_stage(tracker, "TOOL_EXECUTION_START", "started", metadata={"arguments": arguments}, suffix="started")
+
+        scope_cm = (
+            execution_scope(
+                tracker["ledger"],
+                tracker["execution_id"],
+                caller_ring=tracker["caller_ring"],
+                source_component="tool_registry",
+                correlation_id=tracker["call_id"],
+                owned_by_outer=True,
+            )
+            if tracker
+            else nullcontext(None)
+        )
+        try:
+            with authorized_policy_context(pol_dec):
+                with scope_cm as call_ctx:
+                    sig = inspect.signature(tool.execute)
+                    params_list = list(sig.parameters.values())
+                    single_dict_param = len(params_list) == 1 and (params_list[0].annotation == Dict[str, Any] or params_list[0].name in ('params', 'arguments', 'kwargs'))
+                    if single_dict_param:
+                        result = tool.execute(arguments)
+                    else:
+                        result = tool.execute(**arguments)
+                    if asyncio.iscoroutine(result):
+                        result = await result
+                    res_obj = result if isinstance(result, ToolResult) else ToolResult(success=True, output=result)
+                    bag = getattr(call_ctx, "telemetry_bag", None)
+            self._finish_standalone_ledger_call(tracker, res_obj, telemetry_bag=bag)
             return result
         except Exception as exc:
             import traceback
@@ -1536,10 +2294,14 @@ Returns:
                 logging.getLogger("zelyr.plugin_crash").error(tb)
             from zelyr.utils.optional_deps import OptionalDependencyError
             if isinstance(exc, (ImportError, OptionalDependencyError)):
-                return ToolResult(
+                res = ToolResult(
                     success=False,
                     output="",
                     error=f"Tool requires optional dependency: {exc}",
                     error_type="TOOL_UNAVAILABLE",
                 )
-            return ToolResult(success=False, error=str(exc))
+                self._finish_standalone_ledger_call(tracker, res, error_type="TOOL_UNAVAILABLE")
+                return res
+            res = ToolResult(success=False, error=str(exc))
+            self._finish_standalone_ledger_call(tracker, res)
+            return res

@@ -70,7 +70,7 @@ class TestBrowserTransport(unittest.IsolatedAsyncioTestCase):
         await bridge.start_server()
         try:
             uri = f"ws://127.0.0.1:{bridge.port}"
-            client = await ws_connect(uri)
+            client = await ws_connect(uri, additional_headers={"Authorization": f"Bearer {bridge.auth_token}"})
             await asyncio.sleep(0.05)
             self.assertTrue(bridge.is_connected())
 
@@ -103,12 +103,12 @@ class TestBrowserTransport(unittest.IsolatedAsyncioTestCase):
         await bridge.start_server()
         try:
             uri = f"ws://127.0.0.1:{bridge.port}"
-            client1 = await ws_connect(uri)
+            client1 = await ws_connect(uri, additional_headers={"Authorization": f"Bearer {bridge.auth_token}"})
             await asyncio.sleep(0.05)
             server_conn1 = bridge._client
             self.assertIsNotNone(server_conn1)
 
-            client2 = await ws_connect(uri)
+            client2 = await ws_connect(uri, additional_headers={"Authorization": f"Bearer {bridge.auth_token}"})
             await asyncio.sleep(0.05)
             server_conn2 = bridge._client
             self.assertIsNotNone(server_conn2)
@@ -143,7 +143,7 @@ class TestBrowserTransport(unittest.IsolatedAsyncioTestCase):
         await bridge.start_server()
         try:
             uri = f"ws://127.0.0.1:{bridge.port}"
-            client = await ws_connect(uri)
+            client = await ws_connect(uri, additional_headers={"Authorization": f"Bearer {bridge.auth_token}"})
             await asyncio.sleep(0.05)
 
             ping_msg = {"id": "heartbeat_test_4", "type": "ping", "action": "ping"}

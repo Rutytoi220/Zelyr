@@ -31,14 +31,18 @@ HISTORICAL_TEMPLATE_HASHES: Dict[str, Set[str]] = {
         "015fc4c94b4085015605b9f04f33ade5ead868b928d1879e2ead3d41f1ebe7ac",  # v1 (subprocess.run baseline, unescaped)
         "ead3aa6b79254f2a587b991c314262683641b3f39a18a6ce3ae25d9476d62627",  # v2 (asyncio.create_subprocess_exec Day 2)
         "f06413f020b18cd892ea1c3e692f48d1527ee1691419963bee230f3aa04a263c",  # v3 (PTY and non-interactive isolation)
+        "6e3e4395c75b3ce65f73362ed9f03007118fd63cce2606f36a4d4b922b60f837",  # v4 (before cwd schema clarification)
+        "9d2d05e77be7314ea89dedbac2134b62d54ad081ebe914d798f7569e2b20804b",  # v5 (raw string output before structured envelope)
     },
 }
 
 _EXECUTE_COMMAND_TEMPLATE = (
     "import asyncio\n"
+    "import json\n"
     "import os\n"
     "import re\n"
     "import signal\n"
+    "from pathlib import Path\n"
     "try:\n"
     "    import pty as _pty_mod\n"
     "except ImportError:\n"
@@ -49,12 +53,13 @@ _EXECUTE_COMMAND_TEMPLATE = (
     '    "type": "function",\n'
     '    "function": {\n'
     '        "name": "execute_command",\n'
-    '        "description": "Executes a shell command via bash and returns stdout and stderr.",\n'
+    '        "description": "Executes a shell command via bash in the active workspace and returns structured exit_code, stdout, stderr, cwd, and timeout/truncation state.",\n'
     '        "parameters": {\n'
     '            "type": "object",\n'
     '            "properties": {\n'
     '                "command": {"type": "string", "description": "Command to execute"},\n'
-    '                "cwd": {"type": "string", "description": "Optional working directory for execution"},\n'
+    '                "cwd": {"type": "string", "description": "Optional working directory override (omit to execute in the current workspace root)"},\n'
+    '                "timeout": {"type": "number", "description": "Execution timeout in seconds (default 60, max 300)", "default": 60},\n'
     '                "pty": {\n'
     '                    "type": "boolean",\n'
     '                    "description": "Execute inside a pseudo-terminal (TTY). Enable for commands requiring a controlling terminal or checking isatty().",\n'
@@ -67,22 +72,89 @@ _EXECUTE_COMMAND_TEMPLATE = (
     "}\n"
     'TUI_HINT = "⚙️ Executing system command..."\n'
     "REQUIRED_RING = 0\n\n"
-    '_ANSI_RE = re.compile(r"\\x1b(?:[@-Z\\\\-_]|\\[[0-?]*[ -/]*[@-~])")\n\n'
+    '_ANSI_RE = re.compile(r"\\x1b(?:[@-Z\\\\-_]|\\[[0-?]*[ -/]*[@-~])")\n'
+    '_SENSITIVE_ENV_RE = re.compile(\n'
+    '    r"(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|CREDENTIAL|AUTH_HEADER|SESSION_KEY|AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|GEMINI_API_KEY|HF_TOKEN|GITHUB_TOKEN|GH_TOKEN|NPM_TOKEN|PYPI_TOKEN|BEARER)",\n'
+    '    re.IGNORECASE,\n'
+    ')\n'
+    '_SECRET_VALUE_PATTERNS = (\n'
+    '    re.compile(r"(?i)(Bearer\\s+)[A-Za-z0-9._\\-+/=]{8,}"),\n'
+    '    re.compile(r"(?i)(https?://[^:/@\\s]+:)[^/@\\s]+(@)"),\n'
+    '    re.compile(r"(?i)((?:api[_-]?key|secret|token|password|passwd|passphrase|psk|wifi-sec\\.psk|802-11-wireless-security\\.psk)\\s*[=:]\\s*)(?:\'[^\']*\'|\\"[^\\"]*\\"|[^\\s,;\\"\\\']{1,})"),\n'
+    '    re.compile(r"(?i)(--?(?:password|passwd|passphrase|psk|secret|api[-_]?key|token)\\s+)(?:\'[^\']*\'|\\"[^\\"]*\\"|[^\\s;&|]+)"),\n'
+    '    re.compile(r"(?i)(nmcli\\b[^\\n;|&]*?\\b(?:password|passwd|wifi-sec\\.psk|802-11-wireless-security\\.psk)\\s+)(?:\'[^\']*\'|\\"[^\\"]*\\"|[^\\s;&|]+)"),\n'
+    '    re.compile(r"(?i)((?:wifi-sec\\.psk|802-11-wireless-security\\.psk)\\s+)(?:\'[^\']*\'|\\"[^\\"]*\\"|[^\\s;&|]+)"),\n'
+    '    re.compile(r"(?i)(wpa_passphrase\\s+(?:\'[^\']*\'|\\"[^\\"]*\\"|[^\\s;&|]+)\\s+)(?:\'[^\']*\'|\\"[^\\"]*\\"|[^\\s;&|]+)"),\n'
+    '    re.compile(r"(?i)(sshpass\\s+-p\\s+)(?:\'[^\']*\'|\\"[^\\"]*\\"|[^\\s;&|]+)"),\n'
+    '    re.compile(r"(?i)(curl\\b[^\\n;|&]*?(?:-u|--user)\\s+[\'\\"]?[^:\\s\'\\"]+:)[^\'\\"\\s;&|]+"),\n'
+    '    re.compile(r"\\b(?:sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})\\b"),\n'
+    ')\n\n'
     "def _strip_ansi_codes(text: str) -> str:\n"
     '    """Strip ANSI escape sequences from text while preserving formatting."""\n'
     "    if not text:\n"
     '        return ""\n'
     '    return _ANSI_RE.sub("", text)\n\n'
-    "async def execute(command: str = '', timeout: float = 60.0, pty: bool = False, cwd: str = None, **kwargs) -> str:\n"
-    "    if cwd is None:\n"
-    '        cwd = kwargs.get("cwd")\n'
-    "    env = os.environ.copy()\n"
+    "def _redact_output(text: str) -> str:\n"
+    "    if not text:\n"
+    '        return ""\n'
+    "    out = text\n"
+    "    for pat in _SECRET_VALUE_PATTERNS:\n"
+    '        if pat.groups == 2:\n'
+    '            out = pat.sub(r"\\1[REDACTED]\\2", out)\n'
+    '        elif pat.groups == 1:\n'
+    '            out = pat.sub(r"\\1[REDACTED]", out)\n'
+    "        else:\n"
+    '            out = pat.sub("[REDACTED]", out)\n'
+    "    return out\n\n"
+    "def _build_safe_env() -> dict:\n"
+    "    env = {}\n"
+    "    for k, v in os.environ.items():\n"
+    "        if _SENSITIVE_ENV_RE.search(k):\n"
+    "            continue\n"
+    "        env[k] = v\n"
     '    env.setdefault("PAGER", "cat")\n'
     '    env.setdefault("TERM", "dumb")\n'
     '    env.setdefault("DEBIAN_FRONTEND", "noninteractive")\n'
     '    env.setdefault("CI", "1")\n'
-    '    env.setdefault("PYTHONUNBUFFERED", "1")\n\n'
-    "    max_bytes = 2 * 1024 * 1024\n"
+    '    env.setdefault("PYTHONUNBUFFERED", "1")\n'
+    '    env["HISTFILE"] = "/dev/null"\n'
+    '    env["HISTFILESIZE"] = "0"\n'
+    '    env["HISTCONTROL"] = "ignorespace:erasedups"\n'
+    "    return env\n\n"
+    "def _validate_cwd(cwd):\n"
+    "    if cwd is None:\n"
+    "        return os.getcwd(), None\n"
+    "    if not isinstance(cwd, str):\n"
+    '        return None, "Working directory must be a string."\n'
+    "    raw = cwd.strip()\n"
+    "    if not raw:\n"
+    "        return os.getcwd(), None\n"
+    '    if "\\x00" in raw:\n'
+    '        return None, "Working directory contains illegal NUL byte."\n'
+    "    resolved = Path(raw).expanduser().resolve()\n"
+    "    if not resolved.exists() or not resolved.is_dir():\n"
+    '        return None, f"Working directory does not exist or is not a directory: {raw}"\n'
+    '    ws_root = os.environ.get("ZELYR_WORKSPACE_ROOT", "").strip()\n'
+    '    if ws_root and os.environ.get("ZELYR_ENFORCE_WORKSPACE_CONFINEMENT", "").strip() == "1":\n'
+    "        root_path = Path(ws_root).expanduser().resolve()\n"
+    "        if not resolved.is_relative_to(root_path):\n"
+    '            return None, f"Working directory \'{resolved}\' is outside authorized workspace \'{root_path}\'."\n'
+    "    return str(resolved), None\n\n"
+    "async def execute(command: str = '', timeout: float = 60.0, pty: bool = False, cwd: str = None, **kwargs) -> str:\n"
+    "    if cwd is None:\n"
+    '        cwd = kwargs.get("cwd")\n'
+    "    resolved_cwd, cwd_err = _validate_cwd(cwd)\n"
+    "    if cwd_err is not None:\n"
+    '        return json.dumps({"success": False, "status": "error", "exit_code": -1, "stdout": "", "stderr": cwd_err, "cwd": str(cwd or ""), "timed_out": False, "cancelled": False, "truncated": False, "error": cwd_err, "summary": f"Error executing command: {cwd_err}"})\n'
+    "    try:\n"
+    "        eff_timeout = max(0.1, min(float(timeout), 300.0))\n"
+    "    except (TypeError, ValueError):\n"
+    "        eff_timeout = 60.0\n"
+    "    env = _build_safe_env()\n"
+    "    try:\n"
+    '        max_bytes = max(4096, min(int(kwargs.get("max_output_bytes") or os.environ.get("ZELYR_MAX_CMD_OUTPUT_BYTES") or (256 * 1024)), 2 * 1024 * 1024))\n'
+    "    except (TypeError, ValueError):\n"
+    "        max_bytes = 256 * 1024\n"
     "    use_pty = bool(pty and _pty_mod is not None and hasattr(_pty_mod, 'openpty'))\n\n"
     "    if use_pty and _pty_mod is not None:\n"
     "        master_fd, slave_fd = _pty_mod.openpty()\n"
@@ -94,7 +166,7 @@ _EXECUTE_COMMAND_TEMPLATE = (
     "                stderr=slave_fd,\n"
     "                start_new_session=True,\n"
     "                env=env,\n"
-    "                cwd=cwd,\n"
+    "                cwd=resolved_cwd,\n"
     "            )\n"
     "        except Exception as e:\n"
     "            try:\n"
@@ -105,7 +177,8 @@ _EXECUTE_COMMAND_TEMPLATE = (
     "                os.close(master_fd)\n"
     "            except OSError:\n"
     "                pass\n"
-    '            return f"Error executing command: {e}"\n'
+    '            err_msg = _redact_output(f"Error executing command: {e}")\n'
+    '            return json.dumps({"success": False, "status": "error", "exit_code": -1, "stdout": "", "stderr": err_msg, "cwd": resolved_cwd, "timed_out": False, "cancelled": False, "truncated": False, "error": err_msg, "summary": err_msg})\n'
     "        finally:\n"
     "            try:\n"
     "                os.close(slave_fd)\n"
@@ -135,15 +208,22 @@ _EXECUTE_COMMAND_TEMPLATE = (
     "                except Exception:\n"
     "                    pass\n\n"
     "        buf = bytearray()\n"
+    "        truncated = False\n"
     "        loop = asyncio.get_running_loop()\n"
     "        reader_future = loop.create_future()\n"
     "        os.set_blocking(master_fd, False)\n\n"
     "        def _on_pty_readable():\n"
+    "            nonlocal truncated\n"
     "            try:\n"
     "                chunk = os.read(master_fd, 65536)\n"
     "                if chunk:\n"
     "                    if len(buf) < max_bytes:\n"
-    "                        buf.extend(chunk[:max_bytes - len(buf)])\n"
+    "                        remaining = max_bytes - len(buf)\n"
+    "                        if len(chunk) > remaining:\n"
+    "                            truncated = True\n"
+    "                        buf.extend(chunk[:remaining])\n"
+    "                    else:\n"
+    "                        truncated = True\n"
     "                else:\n"
     "                    loop.remove_reader(master_fd)\n"
     "                    if not reader_future.done():\n"
@@ -159,11 +239,12 @@ _EXECUTE_COMMAND_TEMPLATE = (
     "            try:\n"
     "                await asyncio.wait_for(\n"
     "                    asyncio.gather(reader_future, proc.wait()),\n"
-    "                    timeout=timeout,\n"
+    "                    timeout=eff_timeout,\n"
     "                )\n"
     "            except (asyncio.TimeoutError, TimeoutError):\n"
     "                await _cleanup_pty_proc()\n"
-    '                return f"Exit code 124\\nError executing command: Command \'{command}\' timed out after {timeout} seconds"\n'
+    '                msg = f"Error executing command: Command \'{_redact_output(command)}\' timed out after {eff_timeout} seconds"\n'
+    '                return json.dumps({"success": False, "status": "timed_out", "exit_code": 124, "stdout": _redact_output(_strip_ansi_codes(bytes(buf).decode("utf-8", errors="replace"))), "stderr": msg, "cwd": resolved_cwd, "timed_out": True, "cancelled": False, "truncated": truncated, "error": msg, "summary": f"Exit code 124\\n{msg}"})\n'
     "            except (asyncio.CancelledError, BaseException):\n"
     "                await _cleanup_pty_proc()\n"
     "                raise\n"
@@ -177,8 +258,10 @@ _EXECUTE_COMMAND_TEMPLATE = (
     "            except OSError:\n"
     "                pass\n\n"
     "        raw_out = bytes(buf).decode('utf-8', errors='replace')\n"
-    "        body = _strip_ansi_codes(raw_out)\n"
-    '        return f"Exit code {proc.returncode}\\n{body}".strip() if body else f"Exit code {proc.returncode}"\n\n'
+    "        body = _redact_output(_strip_ansi_codes(raw_out))\n"
+    "        rc = proc.returncode if proc.returncode is not None else -1\n"
+    '        summary = f"Exit code {rc}\\n{body}".strip() if body else f"Exit code {rc}"\n'
+    '        return json.dumps({"success": rc == 0, "status": "success" if rc == 0 else "error", "exit_code": rc, "stdout": body, "stderr": "", "cwd": resolved_cwd, "timed_out": False, "cancelled": False, "truncated": truncated, "summary": summary})\n\n'
     "    start_new_session = hasattr(os, 'setsid')\n"
     "    try:\n"
     "        proc = await asyncio.create_subprocess_exec(\n"
@@ -188,22 +271,29 @@ _EXECUTE_COMMAND_TEMPLATE = (
     "            stderr=asyncio.subprocess.PIPE,\n"
     "            start_new_session=start_new_session,\n"
     "            env=env,\n"
-    "            cwd=cwd,\n"
+    "            cwd=resolved_cwd,\n"
     "        )\n"
     "    except Exception as e:\n"
-    '        return f"Error executing command: {e}"\n\n'
+    '        err_msg = _redact_output(f"Error executing command: {e}")\n'
+    '        return json.dumps({"success": False, "status": "error", "exit_code": -1, "stdout": "", "stderr": err_msg, "cwd": resolved_cwd, "timed_out": False, "cancelled": False, "truncated": False, "error": err_msg, "summary": err_msg})\n\n'
     "    async def _read_stream(stream):\n"
     "        buf = bytearray()\n"
+    "        stream_truncated = False\n"
     "        try:\n"
     "            while True:\n"
     "                chunk = await stream.read(65536)\n"
     "                if not chunk:\n"
     "                    break\n"
     "                if len(buf) < max_bytes:\n"
-    "                    buf.extend(chunk[:max_bytes - len(buf)])\n"
+    "                    remaining = max_bytes - len(buf)\n"
+    "                    if len(chunk) > remaining:\n"
+    "                        stream_truncated = True\n"
+    "                    buf.extend(chunk[:remaining])\n"
+    "                else:\n"
+    "                    stream_truncated = True\n"
     "        except (asyncio.CancelledError, Exception):\n"
     "            pass\n"
-    "        return bytes(buf)\n\n"
+    "        return bytes(buf), stream_truncated\n\n"
     "    async def _cleanup_proc():\n"
     "        has_pg = hasattr(os, 'killpg') and hasattr(os, 'getpgid')\n"
     "        try:\n"
@@ -228,18 +318,24 @@ _EXECUTE_COMMAND_TEMPLATE = (
     "            except Exception:\n"
     "                pass\n\n"
     "    try:\n"
-    "        stdout_bytes, stderr_bytes = await asyncio.wait_for(\n"
+    "        (stdout_bytes, out_trunc), (stderr_bytes, err_trunc) = await asyncio.wait_for(\n"
     "            asyncio.gather(_read_stream(proc.stdout), _read_stream(proc.stderr)),\n"
-    "            timeout=timeout,\n"
+    "            timeout=eff_timeout,\n"
     "        )\n"
     "        await proc.wait()\n"
-    "        out = _strip_ansi_codes(stdout_bytes.decode('utf-8', errors='replace'))\n"
-    "        err = _strip_ansi_codes(stderr_bytes.decode('utf-8', errors='replace'))\n"
+    "        out = _redact_output(_strip_ansi_codes(stdout_bytes.decode('utf-8', errors='replace')))\n"
+    "        err = _redact_output(_strip_ansi_codes(stderr_bytes.decode('utf-8', errors='replace')))\n"
+    "        rc = proc.returncode if proc.returncode is not None else -1\n"
     "        body = (out or '') + (err or '')\n"
-    '        return f"Exit code {proc.returncode}\\n{body}".strip() if body else f"Exit code {proc.returncode}"\n'
+    '        summary = f"Exit code {rc}\\n{body}".strip() if body else f"Exit code {rc}"\n'
+    '        payload = {"success": rc == 0, "status": "success" if rc == 0 else "error", "exit_code": rc, "stdout": out, "stderr": err, "cwd": resolved_cwd, "timed_out": False, "cancelled": False, "truncated": bool(out_trunc or err_trunc), "summary": summary}\n'
+    "        if rc != 0:\n"
+    '            payload["error"] = (err.strip() or f"Command exited with code {rc}")[:500]\n'
+    "        return json.dumps(payload)\n"
     "    except (asyncio.TimeoutError, TimeoutError):\n"
     "        await _cleanup_proc()\n"
-    '        return f"Exit code 124\\nError executing command: Command \'{command}\' timed out after {timeout} seconds"\n'
+    '        msg = f"Error executing command: Command \'{_redact_output(command)}\' timed out after {eff_timeout} seconds"\n'
+    '        return json.dumps({"success": False, "status": "timed_out", "exit_code": 124, "stdout": "", "stderr": msg, "cwd": resolved_cwd, "timed_out": True, "cancelled": False, "truncated": False, "error": msg, "summary": f"Exit code 124\\n{msg}"})\n'
     "    except (asyncio.CancelledError, BaseException):\n"
     "        await _cleanup_proc()\n"
     "        raise\n"
@@ -529,6 +625,50 @@ def load_plugins() -> None:
             ),
         ),
         (
+            TOOLS_DIR / "search_code.py",
+            (
+                "import json\n"
+                "from zelyr.tools.search_code import SearchCodeTool\n\n"
+                "_tool = SearchCodeTool()\n\n"
+                "TOOL_SCHEMA = {\n"
+                '    "type": "function",\n'
+                '    "function": {\n'
+                '        "name": _tool.name,\n'
+                '        "description": _tool.description,\n'
+                '        "parameters": _tool.schema,\n'
+                "    }\n"
+                "}\n"
+                'TUI_HINT = "🔎 Searching workspace codebase..."\n'
+                "REQUIRED_RING = 0\n\n"
+                "async def execute(query: str = '', mode: str = 'content', path: str = '.', file_glob: str = '', regex: bool = False, case_sensitive: bool = False, max_results: int = 40, **kwargs) -> str:\n"
+                '    params = {"query": query, "mode": mode, "path": path, "file_glob": file_glob, "regex": regex, "case_sensitive": case_sensitive, "max_results": max_results, **kwargs}\n'
+                "    res = await _tool.execute(params)\n"
+                "    return json.dumps(res.to_dict(tool=_tool.name, arguments=params))\n"
+            ),
+        ),
+        (
+            TOOLS_DIR / "manage_dev_server.py",
+            (
+                "import json\n"
+                "from zelyr.tools.dev_server import ManageDevServerTool\n\n"
+                "_tool = ManageDevServerTool()\n\n"
+                "TOOL_SCHEMA = {\n"
+                '    "type": "function",\n'
+                '    "function": {\n'
+                '        "name": _tool.name,\n'
+                '        "description": _tool.description,\n'
+                '        "parameters": _tool.schema,\n'
+                "    }\n"
+                "}\n"
+                'TUI_HINT = "🖥️ Managing background dev server..."\n'
+                "REQUIRED_RING = 0\n\n"
+                "async def execute(action: str = 'status', server_id: str = '', command: str = '', cwd: str = '', workspace_root: str = '', port: int = 0, host: str = '127.0.0.1', health_url: str = '', ready_timeout_s: float = 15.0, max_chars: int = 3000, **kwargs) -> str:\n"
+                '    params = {"action": action, "server_id": server_id, "command": command, "cwd": cwd, "workspace_root": workspace_root, "port": port or None, "host": host, "health_url": health_url, "ready_timeout_s": ready_timeout_s, "max_chars": max_chars, **kwargs}\n'
+                "    res = await _tool.execute(params)\n"
+                "    return json.dumps(res.to_dict(tool=_tool.name, arguments=params))\n"
+            ),
+        ),
+        (
             TOOLS_DIR / "send_desktop_notification.py",
             (
                 "import json\n"
@@ -612,10 +752,10 @@ def load_plugins() -> None:
                 '        "parameters": _tool.schema,\n'
                 '    }\n'
                 "}\n"
-                'TUI_HINT = "🌐 Interacting with browser (CDP)..."\n'
+                'TUI_HINT = "🌐 Interacting with browser extension..."\n'
                 "REQUIRED_RING = 0\n\n"
-                "async def execute(action: str, selector: str = '', text: str = '', expression: str = '', port: int = 9222, **kwargs) -> str:\n"
-                '    params = {"action": action, "selector": selector, "text": text, "expression": expression, "port": port, **kwargs}\n'
+                "async def execute(action: str, selector: str = '', text: str = '', expression: str = '', **kwargs) -> str:\n"
+                '    params = {"action": action, "selector": selector, "text": text, "expression": expression, **kwargs}\n'
                 "    res = await _tool.execute(params)\n"
                 "    return json.dumps(res.to_dict(tool=_tool.name, arguments=params))\n"
             ),
@@ -662,6 +802,68 @@ def load_plugins() -> None:
                 '    params = {"url": url, "max_chars": max_chars, **kwargs}\n'
                 "    res = await _tool.execute(params)\n"
                 "    return json.dumps(res.to_dict(tool=_tool.name, arguments=params))\n"
+            ),
+        ),
+        (
+            TOOLS_DIR / "capture_screen.py",
+            (
+                "import json\n"
+                "from zelyr.tools.screen_perception import CaptureScreenTool\n\n"
+                "_tool = CaptureScreenTool()\n\n"
+                "TOOL_SCHEMA = {\n"
+                '    "type": "function",\n'
+                '    "function": {\n'
+                '        "name": "capture_screen",\n'
+                '        "description": _tool.description,\n'
+                '        "parameters": _tool.schema,\n'
+                '    }\n'
+                "}\n"
+                'TUI_HINT = "📸 Observing desktop screen..."\n'
+                "REQUIRED_RING = 1\n"
+                "TIER = 3\n"
+                "IS_CORE = False\n"
+                "REQUIRES_WINDOW = True\n\n"
+                "async def execute(target: str = 'active_monitor', window: str = '', monitor: str = '', region: str = '', include_image: bool = True, **kwargs) -> str:\n"
+                '    params = {"target": target, "include_image": include_image, **kwargs}\n'
+                "    if window:\n"
+                '        params["window"] = window\n'
+                "    if monitor:\n"
+                '        params["monitor"] = monitor\n'
+                "    if region:\n"
+                '        params["region"] = region\n'
+                "    res = await _tool.execute(params)\n"
+                "    payload = res.to_dict(tool=_tool.name, arguments=params)\n"
+                '    if isinstance(res.metadata, dict) and res.metadata.get("_vision_b64"):\n'
+                '        payload["_vision_b64"] = res.metadata["_vision_b64"]\n'
+                "    return json.dumps(payload)\n"
+            ),
+        ),
+        (
+            TOOLS_DIR / "desktop_control.py",
+            (
+                "import json\n"
+                "from zelyr.tools.desktop_control import DesktopAutomationTool\n\n"
+                "_tool = DesktopAutomationTool()\n\n"
+                "TOOL_SCHEMA = {\n"
+                '    "type": "function",\n'
+                '    "function": {\n'
+                '        "name": "desktop_control",\n'
+                '        "description": _tool.description,\n'
+                '        "parameters": _tool.schema,\n'
+                '    }\n'
+                "}\n"
+                'TUI_HINT = "🖱️ Interacting with desktop UI..."\n'
+                "REQUIRED_RING = 0\n"
+                "TIER = 3\n"
+                "IS_CORE = False\n"
+                "REQUIRES_WINDOW = True\n\n"
+                "async def execute(action: str = 'get_screen_size', **kwargs) -> str:\n"
+                '    params = {"action": action, **kwargs}\n'
+                "    res = await _tool.execute(params)\n"
+                '    payload = res.to_dict(tool="desktop_control", arguments=params)\n'
+                '    if isinstance(res.metadata, dict) and res.metadata.get("_vision_b64"):\n'
+                '        payload["_vision_b64"] = res.metadata["_vision_b64"]\n'
+                "    return json.dumps(payload)\n"
             ),
         ),
         (
@@ -759,6 +961,9 @@ TIER_1_BUILTIN = {
     "query_system_journal",
     "manage_media_playback",
     "manage_workspace_file",
+    "search_code",
+    "verify_outcome",
+    "manage_dev_server",
     "send_desktop_notification",
     "inspect_network",
 }
@@ -839,13 +1044,13 @@ def _extract_capability(mod: Any, name: str):
             requires_window=(name == "interact_with_browser"),
             token_cost=250,
         )
-    if name in ("interact_with_ui", "vision", "capture_som_screen", "som_click", "som_type", "som_key"):
+    if name in ("interact_with_ui", "vision", "capture_som_screen", "som_click", "som_type", "som_key", "capture_screen", "desktop_control"):
         return ToolCapability(
             tier=3,
             is_core=False,
             requires_bridge=False,
             requires_window=True,
-            token_cost=600,
+            token_cost=350 if name in ("capture_screen", "desktop_control") else 600,
         )
     return ToolCapability(
         tier=None,
@@ -954,6 +1159,9 @@ TIER_1_TOOLS = DynamicCapabilitySet(
         "query_system_journal",
         "manage_media_playback",
         "manage_workspace_file",
+        "search_code",
+        "verify_outcome",
+        "manage_dev_server",
         "send_desktop_notification",
         "inspect_network",
     },
@@ -966,18 +1174,23 @@ TIER_2_TOOLS = DynamicCapabilitySet(
 
 TIER_3_TOOLS = DynamicCapabilitySet(
     lambda n, c: getattr(c, "tier", None) == 3,
-    {"interact_with_ui"},
+    {"interact_with_ui", "capture_screen", "desktop_control"},
 )
 
 
-def filter_tool_schemas_by_tier(schemas: List[Dict[str, Any]], tier: str, is_browser: bool = False) -> List[Dict[str, Any]]:
+def filter_tool_schemas_by_tier(
+    schemas: List[Dict[str, Any]],
+    tier: str,
+    is_browser: bool = False,
+    include_tiers: Optional[Any] = None,
+) -> List[Dict[str, Any]]:
     """Filter dynamic tool schemas based on the detected automation tier.
 
     - Always includes core system tools: execute_command, manage_desktop_window.
-    - If Tier 1: includes Core + Tier 1 tools.
-    - If Tier 2: includes Core + Tier 2 tools.
+    - If Tier 1: includes Core + Tier 1 tools (plus any explicit include_tiers).
+    - If Tier 2: includes Core + Tier 2 tools (plus any explicit include_tiers).
     - If Tier 3 / Ambiguous / General: includes the full registry.
-    - If is_browser is True, interact_with_ui is strictly purged from exposed schemas.
+    - If is_browser is True, interact_with_ui and desktop_control are purged from exposed schemas.
     """
     tier_lower = (tier or "").lower().strip()
     if tier_lower in ("tier1", "tier1_ipc", "1"):
@@ -987,19 +1200,32 @@ def filter_tool_schemas_by_tier(schemas: List[Dict[str, Any]], tier: str, is_bro
     else:
         target_tier = None
 
+    explicit_tiers: set[int] = set()
+    if include_tiers is not None:
+        for extra_t in include_tiers:
+            try:
+                explicit_tiers.add(int(extra_t))
+            except (TypeError, ValueError):
+                pass
+
     if target_tier is not None:
+        allowed_tiers = {target_tier} | explicit_tiers
         filtered = []
         for s in schemas:
             name = s.get("function", {}).get("name") or s.get("name")
             cap = get_tool_capability(name)
-            if cap.is_core or cap.tier == 0 or cap.tier == target_tier:
+            if cap.is_core or cap.tier == 0 or cap.tier in allowed_tiers:
                 filtered.append(s)
         result = filtered if filtered else list(schemas)
     else:
         result = list(schemas)
 
     if is_browser:
-        result = [s for s in result if (s.get("function", {}).get("name") or s.get("name")) != "interact_with_ui"]
+        purged_browser_tools = ("interact_with_ui", "desktop_control")
+        result = [
+            s for s in result
+            if (s.get("function", {}).get("name") or s.get("name")) not in purged_browser_tools
+        ]
 
     return result
 
@@ -1034,10 +1260,14 @@ PROVISIONED_TOOLS = {
     "query_system_journal",
     "manage_media_playback",
     "manage_workspace_file",
+    "search_code",
+    "manage_dev_server",
     "send_desktop_notification",
     "inspect_network",
     "interact_with_browser",
     "interact_with_ui",
+    "capture_screen",
+    "desktop_control",
     "vision",
     "capture_som_screen",
     "click_tag",
@@ -1055,10 +1285,13 @@ PROVISIONED_TOOLS = {
 
 TIER_TIMEOUTS: Dict[str, float] = {
     "interact_with_ui": 35.0,
+    "capture_screen": 12.0,
+    "desktop_control": 15.0,
     "vision": 35.0,
     "capture_som_screen": 35.0,
     "click_tag": 35.0,
     "interact_with_browser": 10.0,
+    "search_code": 10.0,
 }
 
 def get_tier_timeout(tool_name: str) -> float:
@@ -1074,9 +1307,25 @@ async def execute_tool(
     *,
     caller_ring: Optional[int] = None,
     allowed_tools: Optional[Any] = None,
+    confirmation_token: Optional[str] = None,
+    confirmation_id: Optional[str] = None,
+    execution_id: Optional[str] = None,
+    node_id: Optional[str] = None,
+    policy_engine: Optional[Any] = None,
+    policy_config: Optional[Any] = None,
+    zelyr_config: Optional[Any] = None,
+    workspace_root: Optional[Any] = None,
+    confirm_callback: Optional[Any] = None,
     **kwargs,
 ) -> str:
     from zelyr.tool_registry import authorize_and_validate_tool_call, get_active_task_local_scope
+    from zelyr.engine.execution_policy import (
+        UNTRUSTED_POLICY_OVERRIDE_KEYS,
+        authorized_policy_context,
+        build_execution_policy_engine,
+        matches_active_policy_decision,
+    )
+    from zelyr.engine.execution_ledger import get_active_execution_context
 
     if get_active_task_local_scope() is not None:
         return json.dumps({
@@ -1105,20 +1354,78 @@ async def execute_tool(
             "reason": decision.reason or "authorization_denied",
         })
 
+    smuggled = [str(k) for k in kwargs.keys() if str(k).strip() in UNTRUSTED_POLICY_OVERRIDE_KEYS]
+    if smuggled:
+        return json.dumps({
+            "success": False,
+            "error": f"Policy denied '{name}': untrusted authorization/policy keys {sorted(set(smuggled))} rejected.",
+            "error_type": "POLICY_DENIED",
+            "reason": "policy_denied",
+        })
+
     name = decision.tool_name
     kwargs = decision.normalized_arguments
+
+    matched_schema = next(
+        (s for s in _schemas if isinstance(s, dict) and s.get("function", {}).get("name") == name),
+        None,
+    )
+    active_ctx = get_active_execution_context()
+    eff_exec_id = execution_id or (getattr(active_ctx, "execution_id", None) if active_ctx else None)
+    eff_node_id = node_id or (getattr(active_ctx, "node_id", None) if active_ctx else None)
+    eff_central = getattr(active_ctx, "central_ledger", None) if active_ctx else None
+    eff_corr = getattr(active_ctx, "correlation_id", None) if active_ctx else None
+
+    pol_dec = matches_active_policy_decision(
+        name,
+        kwargs,
+        workspace_root=workspace_root,
+        execution_id=eff_exec_id,
+        node_id=eff_node_id,
+    )
+    if pol_dec is None:
+        pol_engine = build_execution_policy_engine(
+            policy_engine=policy_engine,
+            policy_config=policy_config,
+            zelyr_config=zelyr_config,
+        )
+        is_reg = (name in _executors) or (name in _rings) or (matched_schema is not None)
+        pol_dec = await pol_engine.evaluate_async(
+            name,
+            kwargs,
+            normalized_arguments=kwargs,
+            schema=matched_schema,
+            required_ring=_rings.get(name),
+            auth_decision=decision,
+            is_registered=is_reg,
+            is_external=str(name).startswith("ext__"),
+            workspace_root=workspace_root,
+            execution_id=eff_exec_id,
+            node_id=eff_node_id,
+            correlation_id=eff_corr,
+            confirmation_token=confirmation_token,
+            confirmation_id=confirmation_id,
+            consume_confirmation=True,
+            confirm_callback=confirm_callback,
+            source_surface="plugin_execute_tool",
+            central_ledger=eff_central,
+        )
+
+    if not pol_dec.allowed:
+        return json.dumps(pol_dec.to_tool_error_payload())
 
     if name not in _executors:
         try:
             from zelyr.tool_registry import ToolRegistry
             registry = ToolRegistry()
             if registry.get_tool(name) is not None:
-                res = await registry.execute_async(
-                    name,
-                    caller_ring=caller_ring,
-                    allowed_tools=allowed_tools,
-                    **kwargs,
-                )
+                with authorized_policy_context(pol_dec):
+                    res = await registry.execute_async(
+                        name,
+                        caller_ring=caller_ring,
+                        allowed_tools=allowed_tools,
+                        **kwargs,
+                    )
                 if hasattr(res, "to_dict"):
                     return json.dumps(res.to_dict(tool=name, arguments=kwargs))
                 return str(res)
@@ -1130,6 +1437,12 @@ async def execute_tool(
     func = _executors[name]
     
     timeout = get_tier_timeout(name)
+    if name in ("execute_command", "interact_with_browser") and "timeout" in kwargs:
+        try:
+            req_timeout = max(0.1, min(float(kwargs["timeout"]), 300.0))
+            timeout = max(timeout, req_timeout + 5.0)
+        except (TypeError, ValueError):
+            pass
     timeout_int = int(timeout)
     is_builtin = (
         name in TIER_1_BUILTIN
@@ -1138,26 +1451,23 @@ async def execute_tool(
     )
 
     if is_builtin:
-        def thread_worker():
-            if asyncio.iscoroutinefunction(func):
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                try:
-                    return loop.run_until_complete(func(**kwargs))
-                finally:
-                    loop.close()
-            else:
-                return func(**kwargs)
-
         try:
-            res = await asyncio.wait_for(
-                asyncio.to_thread(thread_worker),
-                timeout=timeout
-            )
+            with authorized_policy_context(pol_dec):
+                if asyncio.iscoroutinefunction(func):
+                    res = await asyncio.wait_for(func(**kwargs), timeout=timeout)
+                else:
+                    res = await asyncio.wait_for(
+                        asyncio.to_thread(func, **kwargs),
+                        timeout=timeout,
+                    )
             return str(res)
+        except asyncio.CancelledError:
+            raise
         except (TimeoutError, asyncio.TimeoutError):
             return json.dumps({
                 "success": False,
+                "status": "timed_out",
+                "timed_out": True,
                 "error": f"Tool execution timed out after {timeout_int}s. Try a faster Tier 1 command or verify active window.",
             })
         except Exception as e:
@@ -1165,7 +1475,8 @@ async def execute_tool(
     else:
         from zelyr.core.plugin_sandbox import SandboxedPluginRunner
         runner = SandboxedPluginRunner(func, name=name, timeout=timeout)
-        tool_res = await runner.run_async(**kwargs)
+        with authorized_policy_context(pol_dec):
+            tool_res = await runner.run_async(**kwargs)
         if not tool_res.success:
             return json.dumps({"success": False, "error": tool_res.error})
         if isinstance(tool_res.output, str):

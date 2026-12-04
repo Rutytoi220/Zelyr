@@ -30,7 +30,8 @@ TOOL_SCHEMA = {
             "Tier 1 Hyprland System IPC: Deterministically manage desktop windows, workspaces, "
             "and focus via direct UNIX domain socket IPC or hyprctl CLI. "
             "Actions: 'list', 'get_active', 'focus', 'workspace', 'move_to_workspace', "
-            "'toggle_floating', 'fullscreen', 'close'."
+            "'toggle_floating', 'fullscreen', 'close', 'observe' (unified desktop + browser snapshot required "
+            "before coordinate clicks)."
         ),
         "parameters": {
             "type": "object",
@@ -46,6 +47,7 @@ TOOL_SCHEMA = {
                         "toggle_floating",
                         "fullscreen",
                         "close",
+                        "observe",
                     ],
                     "description": "The window management action to perform.",
                 },
@@ -74,6 +76,12 @@ async def _handle_window_action(
     """Execute window action through HyprlandIPCClient and return structured result dict."""
     act = (action or "").strip().lower()
     tgt = str(target or "").strip()
+
+    if act == "observe":
+        from zelyr.perception.unified_observer import capture_unified_observation, get_latest_state_delta
+
+        obs = await capture_unified_observation(hypr_client=client)
+        return {"status": "success", **obs.to_dict(), "state_delta": get_latest_state_delta()}
 
     if not client.can_connect():
         return {
@@ -253,7 +261,8 @@ class ManageDesktopWindowTool(BaseTool):
             description=(
                 "Tier 1 Hyprland System IPC: Deterministically manage desktop windows, workspaces, "
                 "and focus via direct UNIX domain socket IPC or hyprctl. Actions: 'list', 'get_active', "
-                "'focus', 'workspace', 'move_to_workspace', 'toggle_floating', 'fullscreen', 'close'."
+                "'focus', 'workspace', 'move_to_workspace', 'toggle_floating', 'fullscreen', 'close', "
+                "'observe' (unified desktop + browser snapshot required before coordinate clicks)."
             ),
             tier=1,
             is_core=True,
@@ -265,7 +274,8 @@ class ManageDesktopWindowTool(BaseTool):
             ToolParameter(
                 name="action",
                 type="string",
-                description="The window management action to perform: 'list', 'get_active', 'focus', 'workspace', 'move_to_workspace', 'toggle_floating', 'fullscreen', 'close'.",
+                description="Hyprland window/workspace management action.",
+                enum=["list", "get_active", "focus", "workspace", "move_to_workspace", "toggle_floating", "fullscreen", "close", "observe"],
                 required=True,
             ),
             ToolParameter(
@@ -298,8 +308,8 @@ class ManageDesktopWindowTool(BaseTool):
         target = str(merged.get("target", "") or "").strip()
         verify = bool(merged.get("verify", True))
 
-        # Check if environment is completely missing
-        if not self.client.can_connect() and not shutil.which("hyprctl"):
+        # Check if environment is completely missing (observe tolerates a browser-only session)
+        if action != "observe" and not self.client.can_connect() and not shutil.which("hyprctl"):
             return ToolResult(
                 False,
                 error="hyprctl binary not found. This tool requires the Hyprland Wayland compositor.",
@@ -314,6 +324,14 @@ class ManageDesktopWindowTool(BaseTool):
         # Synchronize client._run_hyprctl with self._run_hyprctl in case it was patched by tests
         self.client._run_hyprctl = self._run_hyprctl  # type: ignore[assignment]
 
+        is_mutating = action not in ("list", "list_windows", "clients", "get_active", "active", "activewindow", "observe")
+        before_win: Dict[str, Any] = {}
+        if is_mutating:
+            try:
+                before_win = await self.client.get_active_window() or {}
+            except Exception:
+                before_win = {}
+
         res_dict = await _handle_window_action(self.client, action=action, target=target, verify=verify)
 
         if res_dict.get("status") == "error":
@@ -322,6 +340,23 @@ class ManageDesktopWindowTool(BaseTool):
                 error=res_dict.get("error", "Error executing desktop window action"),
                 output=res_dict,
             )
+
+        if is_mutating:
+            try:
+                from zelyr.perception.unified_observer import _compact_window, _window_identity, record_state_delta
+
+                after_win = await self.client.get_active_window() or {}
+                b_c = _compact_window(before_win) if before_win else {}
+                a_c = _compact_window(after_win) if after_win else {}
+                delta = record_state_delta({
+                    "action": action,
+                    "before": {"active_window": b_c},
+                    "after": {"active_window": a_c},
+                    "changed": {"window_changed": _window_identity(b_c) != _window_identity(a_c)},
+                })
+                res_dict["state_delta"] = delta
+            except Exception:
+                pass
 
         return ToolResult(True, output=res_dict)
 
