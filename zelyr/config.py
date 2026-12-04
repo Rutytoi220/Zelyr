@@ -221,7 +221,7 @@ Returns:
     api_keys: dict = field(default_factory=dict)
     ollama_model: str = 'qwen3:8b'
     ollama_num_ctx: int = DEFAULT_NUM_CTX
-    ollama_keep_alive: str = '5m'
+    ollama_keep_alive: str = '10m'
     ollama_read_timeout: float = 300.0
     power_saving_model: str = 'qwen2.5:1.5b'
     embedding_model: str = 'nomic-embed-text'
@@ -595,7 +595,7 @@ Returns:
         if cfg_ka is not None and cfg_ka != "":
             return cfg_ka
 
-        return "5m"
+        return "10m"
 
     def get_effective_read_timeout(self, caller_override: Optional[Any] = None) -> float:
         """Resolve Ollama HTTP stream read timeout (seconds) with fallback to 300.0."""

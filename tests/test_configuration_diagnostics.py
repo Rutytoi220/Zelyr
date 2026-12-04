@@ -168,3 +168,57 @@ def test_secret_redaction_and_cli_config_commands(tmp_path: Path) -> None:
     missing_file = tmp_path / "does_not_exist.json"
     r_missing = _run_cli(["config", "show", "--config-path", str(missing_file), "--json"], config_dir_path=cfg_dir)
     assert r_missing.returncode != 0
+
+
+def test_ollama_cache_diagnostics_recommends_flash_attention_and_q8_for_32k() -> None:
+    from zelyr.config import ZelyrConfig
+    from zelyr.engine.config_diagnostics import collect_ollama_cache_diagnostics
+
+    cfg = ZelyrConfig(ollama_num_ctx=32768, ollama_model="qwen3:8b")
+    calls = []
+
+    def fake_request(url, payload, timeout):
+        calls.append((url, payload))
+        return {
+            "prompt_eval_count": 5,
+            "prompt_eval_duration": 12_500_000,
+        }
+
+    report = collect_ollama_cache_diagnostics(
+        config=cfg,
+        env={},
+        base_url="http://127.0.0.1:11434",
+        request_fn=fake_request,
+    )
+    assert report["high_context"] is True
+    assert report["flash_attention"]["ok"] is False
+    assert report["kv_cache_type"]["ok"] is False
+    assert "export OLLAMA_FLASH_ATTENTION=1" in report["recommendations"]
+    assert "export OLLAMA_KV_CACHE_TYPE=q8_0" in report["recommendations"]
+    assert report["warm_prompt_eval"]["warm_prompt_eval_ms"] == 12.5
+    assert len(calls) == 2
+
+
+def test_ollama_cache_diagnostics_accepts_configured_environment() -> None:
+    from zelyr.config import ZelyrConfig
+    from zelyr.engine.config_diagnostics import (
+        collect_ollama_cache_diagnostics,
+        format_ollama_cache_diagnostics,
+    )
+
+    cfg = ZelyrConfig(ollama_num_ctx=65536, ollama_model="qwen3:8b")
+    report = collect_ollama_cache_diagnostics(
+        config=cfg,
+        env={
+            "OLLAMA_FLASH_ATTENTION": "1",
+            "OLLAMA_KV_CACHE_TYPE": "q8_0",
+        },
+        request_fn=lambda url, payload, timeout: {"prompt_eval_duration": 1_000_000},
+    )
+    assert report["flash_attention"]["ok"] is True
+    assert report["kv_cache_type"]["ok"] is True
+    assert report["recommendations"] == []
+    rendered = format_ollama_cache_diagnostics(report)
+    assert "OLLAMA_FLASH_ATTENTION: 1" in rendered
+    assert "OLLAMA_KV_CACHE_TYPE: q8_0" in rendered
+    assert "warm prompt_eval: 1.0 ms" in rendered

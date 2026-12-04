@@ -19,7 +19,7 @@ _SANDBOX_SENSITIVE_ENV_RE = re.compile(
 def _sanitized_sandbox_env() -> Dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not _SANDBOX_SENSITIVE_ENV_RE.search(k)}
     env.setdefault("PAGER", "cat")
-    env.setdefault("TERM", "dumb")
+    env["TERM"] = "dumb"
     env.setdefault("DEBIAN_FRONTEND", "noninteractive")
     env.setdefault("CI", "1")
     env.setdefault("PYTHONUNBUFFERED", "1")

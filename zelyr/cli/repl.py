@@ -1827,6 +1827,19 @@ class InlineRepl:
             console.print()
             console.print(table)
 
+            try:
+                from zelyr.engine.config_diagnostics import (
+                    collect_ollama_cache_diagnostics,
+                    format_ollama_cache_diagnostics,
+                )
+
+                cache_report = collect_ollama_cache_diagnostics(config=self.config)
+                console.print()
+                console.print(format_ollama_cache_diagnostics(cache_report))
+                console.print()
+            except Exception as exc:
+                console.print(f"[dim]KV-cache diagnostics unavailable: {exc}[/dim]\n")
+
             pass_count = sum(1 for _, s, _ in subsystems if s == "PASS")
             total_count = len(subsystems)
             if pass_count == total_count:

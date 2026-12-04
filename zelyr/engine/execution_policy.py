@@ -2211,16 +2211,24 @@ class ExecutionPolicyEngine:
             and not confirmation_token
             and not confirmation_id
         ):
-            return _finalize(
-                PolicyDecisionOutcome.REQUIRE_CONFIRMATION,
-                f"Read-only shell inspection for '{tid}' requires confirmation under {self.config.policy_mode} mode.",
-                reason_code="read_only_shell_confirmation",
-                precedence_stage="rule5:risk_policy",
-                determining_rule_id="rule5:read_only_shell_confirmation",
-                conf_req=True,
-                conf_status="pending",
-                remediation="Approve this read-only inspection command once, or use balanced/autopilot mode for frictionless diagnostics.",
-            )
+            if confirm_callback is not None:
+                base_outcome = PolicyDecisionOutcome.REQUIRE_CONFIRMATION
+                rule_ids.append("rule5:read_only_shell_confirmation")
+                baseline_stage = "rule5:risk_policy"
+                baseline_rule_id = "rule5:read_only_shell_confirmation"
+                baseline_reason_code = "read_only_shell_confirmation"
+            else:
+                rule_ids.append("rule6:confirmation_missing")
+                return _finalize(
+                    PolicyDecisionOutcome.REQUIRE_CONFIRMATION,
+                    f"Read-only shell inspection for '{tid}' requires confirmation under {self.config.policy_mode} mode.",
+                    reason_code="read_only_shell_confirmation",
+                    precedence_stage="rule5:risk_policy",
+                    determining_rule_id="rule5:read_only_shell_confirmation",
+                    conf_req=True,
+                    conf_status="pending",
+                    remediation="Approve this read-only inspection command once, or use balanced/autopilot mode for frictionless diagnostics.",
+                )
 
         # Unknown and Irreversible default to DENY under Rule 5 and NEVER accept casual overrides unless trusted policy explicitly permitted confirmation.
         if base_outcome == PolicyDecisionOutcome.DENY:

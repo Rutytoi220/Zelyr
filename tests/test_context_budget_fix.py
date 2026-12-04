@@ -30,9 +30,9 @@ class TestContextBudgetFix(unittest.IsolatedAsyncioTestCase):
         filtered = filter_tool_schemas_by_tier(self.all_schemas, tier)
         filtered_names = {s["function"]["name"] for s in filtered}
 
-        # Should be strictly smaller than full registry (~9 tools vs 36)
+        # Should be strictly smaller than the full registry (11 Tier 1 tools under pytest).
         self.assertLess(len(filtered), len(self.all_schemas))
-        self.assertEqual(len(filtered), 9)
+        self.assertEqual(len(filtered), 11, f"filtered={sorted(filtered_names)}")
 
         # Must include core and Tier 1 tools
         expected_tier1 = {
@@ -43,6 +43,8 @@ class TestContextBudgetFix(unittest.IsolatedAsyncioTestCase):
             "query_system_journal",
             "manage_media_playback",
             "manage_workspace_file",
+            "search_code",
+            "manage_dev_server",
             "send_desktop_notification",
             "inspect_network",
         }
@@ -166,9 +168,20 @@ class TestContextBudgetFix(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(req_body["options"]["temperature"], 0.3)
             self.assertEqual(req_body["options"]["top_p"], 0.85)
 
-            # 3. Tool schemas must be pruned to Tier 1 (~9 tools instead of 36)
-            self.assertEqual(len(req_body["tools"]), 9)
+            # 3. Small-model schema narrowing caps the Tier 1 surface at six tools.
+            self.assertEqual(len(req_body["tools"]), 6)
             tool_names = [t["function"]["name"] for t in req_body["tools"]]
+            self.assertEqual(
+                set(tool_names),
+                {
+                    "execute_command",
+                    "manage_desktop_window",
+                    "manage_workspace_file",
+                    "manage_dev_server",
+                    "send_desktop_notification",
+                    "inspect_network",
+                },
+            )
             self.assertIn("send_desktop_notification", tool_names)
             self.assertNotIn("interact_with_browser", tool_names)
 

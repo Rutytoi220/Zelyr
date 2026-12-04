@@ -49,8 +49,8 @@ class TestRemoteOllamaConfig:
         cfg = ZelyrConfig()
         assert cfg.ollama_base_url == "http://127.0.0.1:11434"
         assert cfg.get_effective_ollama_base_url() == "http://127.0.0.1:11434"
-        assert cfg.ollama_keep_alive == "5m"
-        assert cfg.get_effective_keep_alive() == "5m"
+        assert cfg.ollama_keep_alive == "10m"
+        assert cfg.get_effective_keep_alive() == "10m"
 
     def test_base_url_precedence_and_normalization(self, monkeypatch):
         cfg = ZelyrConfig(ollama_base_url="http://192.0.2.50:11434/")
