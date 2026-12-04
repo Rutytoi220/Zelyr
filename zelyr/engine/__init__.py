@@ -62,6 +62,15 @@ from zelyr.engine.observation_framing import (
     StructuredObservation,
 )
 from zelyr.engine.schema_compact import CompactSchemaGenerator
+from zelyr.engine.task_progress import (
+    TASK_PROGRESS_VERSION,
+    TaskMilestone,
+    TaskProgressError,
+    TaskProgressTracker,
+    VALID_MILESTONE_STATUSES,
+    format_task_progress_block,
+    merge_task_progress_payload,
+)
 from zelyr.engine.task_graph import (
     TASK_GRAPH_VERSION,
     CorruptedTaskGraphError,
@@ -205,6 +214,13 @@ __all__ = [
     "StaleCheckpointError",
     "StructuredObservation",
     "TaskCheckpoint",
+    "TASK_PROGRESS_VERSION",
+    "TaskMilestone",
+    "TaskProgressError",
+    "TaskProgressTracker",
+    "VALID_MILESTONE_STATUSES",
+    "format_task_progress_block",
+    "merge_task_progress_payload",
     "TASK_GRAPH_VERSION",
     "CorruptedTaskGraphError",
     "NodeConflictProfile",

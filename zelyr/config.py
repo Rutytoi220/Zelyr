@@ -116,6 +116,12 @@ Returns:
     ollama_read_timeout: float = 300.0
     power_saving_model: str = 'qwen2.5:1.5b'
     embedding_model: str = 'nomic-embed-text'
+    # Opt-in local tier routing derived from empirical scaling results.
+    # Defaults stay untouched so existing installs keep their selected ollama_model.
+    auto_route_local_models: bool = False
+    local_fast_model: str = 'qwen3.5:2b'
+    local_balanced_model: str = 'qwen3.5:4b'
+    local_heavy_model: str = 'qwen3:8b'
     ollama_temperature: float = 0.7
     db_path: str = 'zelyr.db'
     max_history: int = 1000
@@ -168,6 +174,15 @@ Returns:
     execution_policy_resource_restrictions: dict = field(default_factory=dict)
     execution_policy_confirmation_ttl_seconds: float = 300.0
     execution_policy_max_confirmation_lifetime_seconds: float = 900.0
+
+    # Adaptive ReAct Execution Budgets (trusted application configuration)
+    react_normal_max_turns: int = 15
+    react_complex_max_turns: int = 30
+    react_extended_max_turns: int = 50
+    react_max_tool_calls: int = 25
+    react_task_timeout_seconds: float = 300.0
+    react_max_recovery_attempts: int = 6
+    react_max_generation_chars_per_turn: int = 65536
     _explicit_fields: set[str] = field(default_factory=set, repr=False, compare=False)
     _config_source_path: Optional[str] = field(default=None, repr=False, compare=False)
     _unknown_keys: list[str] = field(default_factory=list, repr=False, compare=False)
@@ -244,6 +259,33 @@ Returns:
                 filtered['execution_policy_max_confirmation_lifetime_seconds'] = max(ttl_floor, min(max_val, 86400.0))
             except (TypeError, ValueError):
                 filtered['execution_policy_max_confirmation_lifetime_seconds'] = 900.0
+
+        for int_key, default_v, min_v, max_v in (
+            ('react_normal_max_turns', 15, 1, 500),
+            ('react_complex_max_turns', 30, 1, 500),
+            ('react_extended_max_turns', 50, 1, 500),
+            ('react_max_tool_calls', 25, 1, 1000),
+            ('react_max_recovery_attempts', 6, 0, 100),
+            ('react_max_generation_chars_per_turn', 65536, 256, 2_000_000),
+        ):
+            if int_key in filtered:
+                raw_iv = filtered[int_key]
+                try:
+                    if isinstance(raw_iv, bool):
+                        raise ValueError("bool not allowed")
+                    parsed_iv = int(raw_iv)
+                    filtered[int_key] = max(min_v, min(parsed_iv, max_v))
+                except (TypeError, ValueError):
+                    filtered[int_key] = default_v
+
+        if 'react_task_timeout_seconds' in filtered:
+            raw_tv = filtered['react_task_timeout_seconds']
+            try:
+                if isinstance(raw_tv, bool):
+                    raise ValueError("bool not allowed")
+                filtered['react_task_timeout_seconds'] = max(0.05, min(float(raw_tv), 86400.0))
+            except (TypeError, ValueError):
+                filtered['react_task_timeout_seconds'] = 300.0
         filtered['_explicit_fields'] = explicit_fields
         filtered['_unknown_keys'] = unknown_keys
         filtered['_migrated_keys'] = migrated_keys
@@ -257,7 +299,11 @@ Returns:
             'log_level': self.log_level, 
             'proactive_kernel': self.proactive_kernel, 
             'ollama_base_url': self.ollama_base_url, 
-            'ollama_model': self.ollama_model, 
+            'ollama_model': self.ollama_model,
+            'auto_route_local_models': self.auto_route_local_models,
+            'local_fast_model': self.local_fast_model,
+            'local_balanced_model': self.local_balanced_model,
+            'local_heavy_model': self.local_heavy_model,
             'ollama_num_ctx': self.ollama_num_ctx,
             'ollama_keep_alive': self.ollama_keep_alive,
             'ollama_read_timeout': self.ollama_read_timeout,
@@ -307,6 +353,13 @@ Returns:
             'execution_policy_resource_restrictions': self.execution_policy_resource_restrictions,
             'execution_policy_confirmation_ttl_seconds': self.execution_policy_confirmation_ttl_seconds,
             'execution_policy_max_confirmation_lifetime_seconds': self.execution_policy_max_confirmation_lifetime_seconds,
+            'react_normal_max_turns': self.react_normal_max_turns,
+            'react_complex_max_turns': self.react_complex_max_turns,
+            'react_extended_max_turns': self.react_extended_max_turns,
+            'react_max_tool_calls': self.react_max_tool_calls,
+            'react_task_timeout_seconds': self.react_task_timeout_seconds,
+            'react_max_recovery_attempts': self.react_max_recovery_attempts,
+            'react_max_generation_chars_per_turn': self.react_max_generation_chars_per_turn,
         }
 
     def get_effective_num_ctx(self, caller_override: Optional[Any] = None) -> int:
@@ -327,6 +380,33 @@ Returns:
             return validate_and_clamp_num_ctx(self.ollama_num_ctx)
 
         return 8192
+
+    def resolve_local_model(self, tier: Any) -> str:
+        """Resolve an opt-in local model for a routing tier.
+
+        When ``auto_route_local_models`` is False (the default), always return
+        ``ollama_model`` so existing installs and explicit user model selection
+        are never changed. When enabled, map fast/balanced/heavy tier aliases to
+        the empirically selected 2B/4B/8B local models.
+        """
+        if not bool(getattr(self, "auto_route_local_models", False)):
+            return str(getattr(self, "ollama_model", "") or "")
+        norm = str(tier or "").strip().lower().replace("-", "_")
+        fast_aliases = {"fast", "tier1", "tier1_ipc", "tier_1", "tier_1_ipc", "1", "small"}
+        balanced_aliases = {
+            "balanced", "tier2", "tier2_browser", "tier_2", "tier_2_browser", "2", "medium"
+        }
+        heavy_aliases = {
+            "heavy", "tier3", "tier3_vision", "tier_3", "tier_3_vision",
+            "3", "large", "complex", "extended",
+        }
+        if norm in fast_aliases:
+            return str(getattr(self, "local_fast_model", "qwen3.5:2b") or "")
+        if norm in balanced_aliases:
+            return str(getattr(self, "local_balanced_model", "qwen3.5:4b") or "")
+        if norm in heavy_aliases:
+            return str(getattr(self, "local_heavy_model", "qwen3:8b") or "")
+        return str(getattr(self, "ollama_model", "") or "")
 
     def get_effective_ollama_base_url(self, caller_override: Optional[Any] = None) -> str:
         """Resolve effective Ollama base URL with explicit precedence:
@@ -392,6 +472,37 @@ Returns:
             return cfg_val
 
         return 300.0
+
+    def get_effective_execution_budget(
+        self,
+        *,
+        budget_tier: Optional[str] = None,
+        allow_complex_budget: bool = False,
+        authorize_extended_budget: bool = False,
+        max_orchestration_turns: Optional[int] = None,
+        max_steps: Optional[int] = None,
+        max_depth: Optional[int] = None,
+        max_tool_calls: Optional[int] = None,
+        task_timeout_seconds: Optional[float] = None,
+        max_recovery_attempts: Optional[int] = None,
+        max_generation_chars_per_turn: Optional[int] = None,
+    ) -> Any:
+        """Resolve an immutable ExecutionBudget using strict trusted precedence."""
+        from zelyr.engine.execution_budget import resolve_execution_budget
+
+        return resolve_execution_budget(
+            config=self,
+            budget_tier=budget_tier,
+            allow_complex_budget=allow_complex_budget,
+            authorize_extended_budget=authorize_extended_budget,
+            max_orchestration_turns=max_orchestration_turns,
+            max_steps=max_steps,
+            max_depth=max_depth,
+            max_tool_calls=max_tool_calls,
+            task_timeout_seconds=task_timeout_seconds,
+            max_recovery_attempts=max_recovery_attempts,
+            max_generation_chars_per_turn=max_generation_chars_per_turn,
+        )
 
     def save(self, path: Optional[Union[str, Path]] = None) -> None:
         """Save configuration to an explicit path or ~/.config/zelyr/config.json."""

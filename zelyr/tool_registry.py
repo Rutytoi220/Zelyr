@@ -1221,6 +1221,24 @@ BUILTIN_TOOLS: Dict[str, BuiltinToolDef] = {
         module_path="zelyr.tools.manage_routine",
         class_name="ManageRoutineTool",
     ),
+    "manage_workspace_file": BuiltinToolDef(
+        tool_id="manage_workspace_file",
+        description="Safe workspace file operations: line-numbered read, atomic write, surgical patch/replace, rollback, mkdir, and list_tree.",
+        module_path="zelyr.tools.workspace_file",
+        class_name="ManageWorkspaceFileTool",
+    ),
+    "search_code": BuiltinToolDef(
+        tool_id="search_code",
+        description="Fast bounded codebase search (ripgrep with Python fallback) and file listing ignoring .git/.venv/__pycache__/node_modules.",
+        module_path="zelyr.tools.search_code",
+        class_name="SearchCodeTool",
+    ),
+    "manage_dev_server": BuiltinToolDef(
+        tool_id="manage_dev_server",
+        description="Background dev server lifecycle: start, status, logs, stop, and stop_all for workspace-scoped local servers on loopback.",
+        module_path="zelyr.tools.dev_server",
+        class_name="ManageDevServerTool",
+    ),
 }
 
 SWARM_TOOLS: Dict[str, BuiltinToolDef] = {

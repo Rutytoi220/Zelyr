@@ -50,6 +50,7 @@ COMMANDS = {
     "/model": "Switch the active language or vision model",
     "/session": "Display session stats or switch/create conversation sessions",
     "/resume": "Reload and resume the previous session history",
+    "/progress": "Show current multi-step milestone progress and resume cursor",
     "/clear": "Clear the screen and reset the conversation context window",
     "/effort": "Adjust reasoning effort tier (low -> adhd)",
     "/thought": "Display the last reasoning trace (or toggle with Ctrl+O)",
@@ -60,7 +61,7 @@ COMMANDS = {
     "/env": "Inspect the structured runtime environment and capability manifest",
     "/policy": "Inspect policy config, explain a tool decision, or view policy history (/policy show|explain <tool>|history)",
     "/diagnose": "Run read-only lifecycle diagnostics for an execution ID (/diagnose <execution_id> [--json])",
-    "/status": "Display live system, bridge, desktop, and tool telemetry",
+    "/status": "Display live system, bridge, desktop, tool, and execution-budget telemetry (/status [--json])",
     "/doctor": "Run diagnostic health checks across all 6 subsystems",
     "/undo": "Rollback the last modified file to its previous state",
     "/exit": "Quit the Zelyr REPL cleanly",
@@ -84,6 +85,81 @@ slash_completer = WordCompleter(
     sentence=True,
     ignore_case=True,
 )
+
+# ---------------------------------------------------------------------------
+# Policy Confirmation UX
+# ---------------------------------------------------------------------------
+
+
+def format_policy_confirmation(policy_decision: Any) -> str:
+    """Render a compact, redacted summary for a REQUIRE_CONFIRMATION decision."""
+    from zelyr.engine.execution_ledger import _redact_sensitive_text
+
+    tool_id = str(getattr(policy_decision, "tool_id", "") or "unknown")
+    risk = getattr(policy_decision, "risk_level", None)
+    risk_val = getattr(risk, "value", risk) or "unknown"
+    args = getattr(policy_decision, "normalized_arguments", None)
+    args = dict(args) if isinstance(args, dict) else {}
+    parts = [f"tool={tool_id}", f"risk={risk_val}"]
+    for key in ("action", "target", "path", "url", "command", "query"):
+        raw = args.get(key)
+        if raw is None or str(raw).strip() == "":
+            continue
+        safe = _redact_sensitive_text(str(raw)).replace("\n", " ")[:240]
+        parts.append(f"{key}={safe}")
+    rule_ids = list(getattr(policy_decision, "rule_ids", None) or [])
+    if rule_ids:
+        parts.append("rules=" + ",".join(str(r) for r in rule_ids[:4]))
+    digest = str(getattr(policy_decision, "arg_digest", "") or "")
+    if digest:
+        parts.append(f"digest={digest[:12]}")
+    return " ".join(parts)
+
+
+def interactive_policy_confirm(
+    policy_decision: Any,
+    *,
+    session_allowlist: Optional[set[str]] = None,
+    input_fn: Any = None,
+    isatty_fn: Any = None,
+    console_obj: Optional[Console] = None,
+) -> bool:
+    """Interactive approval for REQUIRE_CONFIRMATION with [y]es/[a]lways/[n]o.
+
+    Non-TTY/headless sessions fail closed without calling ``input()``.
+    Returning False lets the model receive a structured policy denial.
+    """
+    tool_id = str(getattr(policy_decision, "tool_id", "") or "").strip()
+    if session_allowlist is not None and tool_id and tool_id in session_allowlist:
+        return True
+
+    tty_check = isatty_fn if isatty_fn is not None else (lambda: sys.stdin.isatty())
+    try:
+        if not tty_check():
+            return False
+    except Exception:
+        return False
+
+    ask = input_fn if input_fn is not None else input
+    out = console_obj or console
+    summary = format_policy_confirmation(policy_decision)
+    out.print(
+        f"\n  [bold yellow]⚠ Policy confirmation required[/bold yellow]\n"
+        f"  [tool.name]{summary}[/tool.name]\n"
+        "  [dim][y]es approve once  •  [a]lways allow this tool for this session  •  [n]o deny[/dim]"
+    )
+    try:
+        ans = str(ask("  Approve exact action? [y/a/N]: ") or "").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    if ans in ("y", "yes", "approve"):
+        return True
+    if ans in ("a", "always", "session", "allow"):
+        if session_allowlist is not None and tool_id:
+            session_allowlist.add(tool_id)
+            out.print(f"  [success]✓ Session allowlist updated for '{tool_id}'.[/success]\n")
+        return True
+    return False
 
 # ---------------------------------------------------------------------------
 # Tokyo Night / Slate Theme Palette (High Contrast)
@@ -292,11 +368,12 @@ class InlineRepl:
         self.history_dir.mkdir(parents=True, exist_ok=True)
         self.history_file = self.history_dir / "repl_history"
 
-        self.orchestrator = NativeOrchestrator()
+        self.orchestrator = NativeOrchestrator(config=self.config)
         load_plugins()
 
         self.last_thought: str = ""
         self._current_task: Optional[asyncio.Task] = None
+        self._session_approved_tools: set[str] = set()
         kb = KeyBindings()
 
         @kb.add("c-o")
@@ -315,6 +392,42 @@ class InlineRepl:
         self.bridge = None
         self._bridge_server = None
         ensure_ollama_running(self.config.ollama_base_url)
+
+    def get_budget_status(self) -> Dict[str, Any]:
+        """Return effective adaptive execution budget and last-turn usage without duplicating budget state."""
+        orch = getattr(self, "orchestrator", None)
+        ledger = getattr(orch, "current_ledger", None) if orch is not None else None
+        if ledger is not None and hasattr(ledger, "get_budget_report"):
+            report = ledger.get_budget_report()
+            if report.get("configured_limits"):
+                return report
+        resolved = (
+            orch.resolve_budget()
+            if (orch is not None and hasattr(orch, "resolve_budget"))
+            else self.config.get_effective_execution_budget()
+        )
+        limits = resolved.to_dict() if hasattr(resolved, "to_dict") else {}
+        return {
+            "configured_limits": limits,
+            "usage": {
+                "orchestration_turns": 0,
+                "model_requests": 0,
+                "tool_calls": 0,
+                "rejected_tool_calls": 0,
+                "failed_tool_calls": 0,
+                "recovery_attempts": 0,
+                "wall_clock_seconds": 0.0,
+            },
+            "remaining_budget": {
+                "orchestration_turns": limits.get("max_orchestration_turns", 15),
+                "tool_calls": limits.get("max_tool_calls", 25),
+                "recovery_attempts": limits.get("max_recovery_attempts", 6),
+                "task_timeout_seconds": limits.get("task_timeout_seconds", 300.0),
+            },
+            "stop_reason": "idle",
+            "verified": False,
+            "verification_status": "not_verified",
+        }
 
     def toggle_thinking(self) -> bool:
         """Toggles thinking visibility between expanded and collapsed, and saves to config."""
@@ -432,6 +545,20 @@ class InlineRepl:
                 console.print()
                 return True
 
+        elif cmd == "/progress":
+            ledger_obj = getattr(getattr(self, "orchestrator", None), "current_ledger", None)
+            tracker_obj = (
+                ledger_obj.get_task_progress()
+                if ledger_obj is not None and hasattr(ledger_obj, "get_task_progress")
+                else None
+            )
+            if tracker_obj is None or not tracker_obj.get_milestones():
+                console.print("[dim]No multi-step task progress recorded yet.[/dim]\n")
+                return True
+            console.print(f"\n[title]{tracker_obj.progress_line()}[/title]")
+            console.print(tracker_obj.format_prompt_block() + "\n")
+            return True
+
         elif cmd == "/resume":
             messages = self.session_mgr.get_messages(self.session_id)
             if not messages:
@@ -448,6 +575,12 @@ class InlineRepl:
                     console.print(f"\n[prompt.glyph]❯[/] [user.input]{content}[/]")
                 elif role == "assistant":
                     console.print(f"\n[#7aa2f7]◈ Zelyr:[/]\n{content}")
+            ledger_obj = getattr(getattr(self, "orchestrator", None), "current_ledger", None)
+            if ledger_obj is not None and hasattr(ledger_obj, "get_task_progress"):
+                tracker_obj = ledger_obj.get_task_progress()
+                if tracker_obj is not None and tracker_obj.get_milestones():
+                    console.print(f"\n[title]Task progress:[/title] [value]{tracker_obj.progress_line()}[/value]")
+                    console.print(tracker_obj.format_prompt_block() + "\n")
             console.print()
             return True
 
@@ -713,7 +846,11 @@ class InlineRepl:
             want_json = "--json" in {t.lower() for t in rest_toks}
 
             orch = getattr(self, "orchestrator", None)
-            pol_eng = getattr(orch, "policy_engine", None) if orch is not None else None
+            pol_eng = (
+                (getattr(orch, "execution_policy_engine", None) or getattr(orch, "policy_engine", None))
+                if orch is not None
+                else None
+            )
             pol_cfg = getattr(pol_eng, "config", None) if pol_eng is not None else ExecutionPolicyConfig.from_zelyr_config(self.config)
 
             if subcmd == "show":
@@ -883,6 +1020,14 @@ class InlineRepl:
             import subprocess
             from zelyr.tools.browser_extension import get_bridge
 
+            want_json = "--json" in {t.lower() for t in parts[1:]}
+            budget_status = self.get_budget_status()
+            b_lim = budget_status.get("configured_limits") or {}
+            b_use = budget_status.get("usage") or {}
+            b_rem = budget_status.get("remaining_budget") or {}
+            b_stop = budget_status.get("stop_reason") or "idle"
+            b_ver = budget_status.get("verification_status") or "not_verified"
+
             # 1. WebSocket Extension Bridge Telemetry
             bridge = get_bridge()
             is_listening = bridge.server is not None
@@ -939,11 +1084,56 @@ class InlineRepl:
             except Exception as e:
                 cuda_status = f"Unknown ({e})"
 
+            ledger_obj = getattr(getattr(self, "orchestrator", None), "current_ledger", None)
+            tracker_obj = (
+                ledger_obj.get_task_progress()
+                if ledger_obj is not None and hasattr(ledger_obj, "get_task_progress")
+                else None
+            )
+
+            if want_json:
+                console.print(
+                    json.dumps(
+                        {
+                            "model": getattr(self.config, "ollama_model", None),
+                            "session_id": self.session_id,
+                            "bridge_listening": is_listening,
+                            "bridge_clients": client_count,
+                            "registered_tool_count": len(schemas),
+                            "task_progress": tracker_obj.to_dict() if tracker_obj is not None else None,
+                            "execution_budget": budget_status,
+                        },
+                        indent=2,
+                    )
+                )
+                return True
+
+            budget_limits_line = (
+                f"tier=[value]{b_lim.get('tier', 'normal')}[/value] · "
+                f"max_turns=[value]{b_lim.get('max_orchestration_turns', 15)}[/value] · "
+                f"max_tool_calls=[value]{b_lim.get('max_tool_calls', 25)}[/value] · "
+                f"max_recoveries=[value]{b_lim.get('max_recovery_attempts', 6)}[/value] · "
+                f"timeout=[value]{b_lim.get('task_timeout_seconds', 300.0)}s[/value]"
+            )
+            budget_usage_line = (
+                f"turns=[value]{b_use.get('orchestration_turns', 0)}[/value] (rem={b_rem.get('orchestration_turns', 0)}) · "
+                f"model_reqs=[value]{b_use.get('model_requests', 0)}[/value] · "
+                f"tool_calls=[value]{b_use.get('tool_calls', 0)}[/value] (failed={b_use.get('failed_tool_calls', 0)}, rejected={b_use.get('rejected_tool_calls', 0)}, rem={b_rem.get('tool_calls', 0)}) · "
+                f"recoveries=[value]{b_use.get('recovery_attempts', 0)}[/value] (rem={b_rem.get('recovery_attempts', 0)}) · "
+                f"stop=[value]{b_stop}[/value] · verification=[value]{b_ver}[/value]"
+            )
+            progress_line = (
+                tracker_obj.progress_line() if tracker_obj is not None else "No multi-step progress recorded."
+            )
+
             panel_content = (
                 f"[label]WebSocket Extension Bridge:[/label] {bridge_status}\n"
                 f"[label]Desktop Environment:[/label] {desktop_status}\n"
                 f"[label]Audio / Media (MPRIS):[/label] [value]{media_status}[/value]\n"
                 f"[label]Registered Tool Count:[/label] {tool_status}\n"
+                f"[label]Task Progress:[/label] [value]{progress_line}[/value]\n"
+                f"[label]Execution Budget Limits:[/label] {budget_limits_line}\n"
+                f"[label]Execution Budget Usage:[/label] {budget_usage_line}\n"
                 f"[label]VRAM / CUDA Grounding:[/label] {cuda_status}"
             )
             console.print()
@@ -1194,6 +1384,14 @@ class InlineRepl:
 
         return False
 
+    def confirm_policy_decision(self, policy_decision: Any) -> bool:
+        """Interactive approval hook used by the REPL tool-dispatch policy gate."""
+        return interactive_policy_confirm(
+            policy_decision,
+            session_allowlist=getattr(self, "_session_approved_tools", None),
+            console_obj=console,
+        )
+
     async def stream_response(self, user_prompt: str) -> None:
         """Streams LLM tokens and reasoning blocks directly to stdout."""
         # 0. Ensure local AI engine is responsive
@@ -1203,10 +1401,33 @@ class InlineRepl:
         self.session_mgr.append_message(self.session_id, "user", user_prompt)
         add_message(self.session_id, "user", user_prompt)
 
-        # 2. Build payload with dynamic tools and session history
-        tier = self.orchestrator.route_tier(user_prompt)
-        from zelyr.core.plugins import filter_tool_schemas_by_tier
-        dynamic_tools = filter_tool_schemas_by_tier(get_tool_schemas(0), tier)
+        # 2. Build payload with dynamic tools and session history (honoring explicit orchestrator schemas/allowlists/registry)
+        explicit_schemas = getattr(self.orchestrator, "tool_schemas", None)
+        explicit_allowed = getattr(self.orchestrator, "allowed_tools", None)
+        if explicit_schemas is not None:
+            dynamic_tools = list(explicit_schemas)
+        else:
+            tier = self.orchestrator.route_tier(user_prompt)
+            from zelyr.core.plugins import filter_tool_schemas_by_tier
+            dynamic_tools = filter_tool_schemas_by_tier(get_tool_schemas(0), tier)
+            orch_reg = getattr(self.orchestrator, "tool_registry", None)
+            if orch_reg is not None and callable(getattr(orch_reg, "get_schemas", None)):
+                existing_names = {
+                    (s.get("function") or {}).get("name") or s.get("name")
+                    for s in dynamic_tools
+                    if isinstance(s, dict)
+                }
+                for reg_schema in orch_reg.get_schemas():
+                    r_name = (reg_schema.get("function") or {}).get("name") or reg_schema.get("name")
+                    if r_name and r_name not in existing_names:
+                        dynamic_tools.append(reg_schema)
+                        existing_names.add(r_name)
+        if explicit_allowed is not None:
+            allowed_set = set(explicit_allowed)
+            dynamic_tools = [
+                s for s in dynamic_tools
+                if isinstance(s, dict) and (((s.get("function") or {}).get("name") or s.get("name")) in allowed_set)
+            ]
         history = self.session_mgr.get_messages(self.session_id)
         messages: List[Dict[str, Any]] = []
         for h in history:
@@ -1221,11 +1442,24 @@ class InlineRepl:
             messages.append({"role": "user", "content": user_prompt})
 
         payload = {
+            "model": (
+                self.config.resolve_local_model(self.orchestrator.route_tier(user_prompt))
+                if (
+                    bool(getattr(self.config, "auto_route_local_models", False))
+                    and hasattr(self.config, "resolve_local_model")
+                    and self.orchestrator is not None
+                    and hasattr(self.orchestrator, "route_tier")
+                )
+                else getattr(self.config, "ollama_model", "qwen3:8b")
+            ),
             "stream": True,
             "tools": dynamic_tools,
             "messages": messages,
             "session_id": self.session_id,
         }
+        orch_acc = getattr(self.orchestrator, "acceptance_criteria", None)
+        if orch_acc is not None:
+            payload["acceptance_criteria"] = orch_acc
 
         # 3. Intercept execute_tool to render transient spinners during tool dispatch
         original_execute = nat_orch.execute_tool
@@ -1244,13 +1478,42 @@ class InlineRepl:
             kwargs = NativeOrchestrator.normalize_tool_arguments(
                 name, kwargs, original_name=raw_name, active_schemas=payload.get("tools")
             )
+            orch_obj = getattr(self, "orchestrator", None)
+            eff_caller_ring = getattr(orch_obj, "caller_ring", None) if orch_obj is not None else None
+            if eff_caller_ring is None:
+                eff_caller_ring = getattr(nat_orch, "caller_ring", None)
+            eff_allowed_tools = getattr(orch_obj, "allowed_tools", None) if orch_obj is not None else None
+            if eff_allowed_tools is None:
+                eff_allowed_tools = getattr(nat_orch, "allowed_tools", None)
+            if eff_allowed_tools is not None and getattr(self, "_session_approved_tools", None):
+                eff_allowed_tools = list(
+                    dict.fromkeys(
+                        list(eff_allowed_tools) + sorted(self._session_approved_tools)
+                    )
+                )
+            eff_tool_registry = getattr(orch_obj, "tool_registry", None) if orch_obj is not None else None
+            if eff_tool_registry is None:
+                eff_tool_registry = getattr(nat_orch, "tool_registry", None)
+            eff_acceptance = getattr(orch_obj, "acceptance_criteria", None) if orch_obj is not None else None
+            if eff_acceptance is None:
+                eff_acceptance = getattr(nat_orch, "acceptance_criteria", None)
+            eff_confirm_cb = getattr(orch_obj, "confirm_callback", None) if orch_obj is not None else None
+            if eff_confirm_cb is None:
+                eff_confirm_cb = getattr(nat_orch, "confirm_callback", None)
+            eff_pol_engine = getattr(orch_obj, "execution_policy_engine", None) if orch_obj is not None else None
+            if eff_pol_engine is None:
+                eff_pol_engine = getattr(nat_orch, "execution_policy_engine", None)
+            eff_pol_config = getattr(orch_obj, "execution_policy_config", None) if orch_obj is not None else None
+            if eff_pol_config is None:
+                eff_pol_config = getattr(nat_orch, "execution_policy_config", None)
+
             decision = authorize_and_validate_tool_call(
                 name,
                 kwargs,
-                caller_ring=getattr(nat_orch, "caller_ring", None),
-                allowed_tools=getattr(nat_orch, "allowed_tools", None),
+                caller_ring=eff_caller_ring,
+                allowed_tools=eff_allowed_tools,
                 active_schemas=payload.get("tools"),
-                tool_registry=getattr(nat_orch, "tool_registry", None),
+                tool_registry=eff_tool_registry,
                 validate_schema=False,
                 argument_source="model",
             )
@@ -1268,7 +1531,7 @@ class InlineRepl:
                 name,
                 kwargs,
                 user_prompt=user_prompt,
-                acceptance_spec=getattr(nat_orch, "acceptance_criteria", None),
+                acceptance_spec=eff_acceptance,
             )
             if guard_hit is not None:
                 guard_reason, guard_detail = guard_hit
@@ -1284,30 +1547,21 @@ class InlineRepl:
                 authorized_policy_context,
                 evaluate_direct_tool_policy_async,
             )
+            from zelyr.engine.execution_ledger import _redact_sensitive_text
             from zelyr.tool_registry import resolve_tool_ring
 
             def _repl_confirm(pol_d: Any) -> bool:
-                if getattr(nat_orch, "confirm_callback", None) is not None:
-                    return bool(nat_orch.confirm_callback(pol_d))
-                if not sys.stdin.isatty():
-                    return False
-                console.print(
-                    f"\n  [bold yellow]⚠ Policy confirmation required[/bold yellow] "
-                    f"tool={pol_d.tool_id} risk={pol_d.risk_level.value} digest={pol_d.arg_digest[:12]}"
-                )
-                try:
-                    ans = input("  Approve exact action? [y/N]: ").strip().lower()
-                    return ans in ("y", "yes")
-                except (EOFError, KeyboardInterrupt):
-                    return False
+                if eff_confirm_cb is not None:
+                    return bool(eff_confirm_cb(pol_d))
+                return self.confirm_policy_decision(pol_d)
 
             matched_repl_schema = next(
                 (s for s in (payload.get("tools") or []) if isinstance(s, dict) and (s.get("function") or {}).get("name") == name),
                 None,
             )
             reg_tool_repl = (
-                nat_orch.tool_registry.get_tool(name)
-                if getattr(nat_orch, "tool_registry", None) is not None and callable(getattr(nat_orch.tool_registry, "get_tool", None))
+                eff_tool_registry.get_tool(name)
+                if eff_tool_registry is not None and callable(getattr(eff_tool_registry, "get_tool", None))
                 else None
             )
             pol_dec = await evaluate_direct_tool_policy_async(
@@ -1319,9 +1573,9 @@ class InlineRepl:
                 auth_decision=decision,
                 is_registered=bool(decision.allowed),
                 is_external=bool(getattr(reg_tool_repl, "is_external", False) or str(name).startswith("ext__")),
-                confirm_callback=_repl_confirm if (getattr(nat_orch, "confirm_callback", None) is not None or sys.stdin.isatty()) else None,
-                policy_engine=getattr(nat_orch, "execution_policy_engine", None),
-                policy_config=getattr(nat_orch, "execution_policy_config", None),
+                confirm_callback=_repl_confirm if (eff_confirm_cb is not None or sys.stdin.isatty()) else None,
+                policy_engine=eff_pol_engine,
+                policy_config=eff_pol_config,
                 zelyr_config=getattr(self, "config", None),
                 source_surface="cli.repl",
             )
@@ -1331,26 +1585,68 @@ class InlineRepl:
                 return json.dumps(err_p)
 
             hint = f"Executing {name}..."
-            console.print(f"\n  [tool.badge]⚡ Tool Dispatch:[/tool.badge] [tool.name]{name}[/tool.name] [dim]{json.dumps(kwargs)}[/dim]")
+            safe_args_str = _redact_sensitive_text(json.dumps(kwargs)) or "{}"
+            console.print(f"\n  [tool.badge]⚡ Tool Dispatch:[/tool.badge] [tool.name]{name}[/tool.name] [dim]{safe_args_str}[/dim]")
             from zelyr.core.plugins import get_tier_timeout
             timeout = get_tier_timeout(name)
+            if name in ("execute_command", "interact_with_browser") and "timeout" in kwargs:
+                try:
+                    timeout = max(timeout, min(float(kwargs["timeout"]), 300.0) + 5.0)
+                except (TypeError, ValueError):
+                    pass
             timeout_int = int(timeout)
             try:
+                from zelyr.core.plugins import _executors as _repl_plugin_executors
+
+                use_registry_exec = bool(
+                    reg_tool_repl is not None
+                    and eff_tool_registry is not None
+                    and callable(getattr(eff_tool_registry, "execute_async", None))
+                    and (getattr(reg_tool_repl, "is_external", False) or name not in _repl_plugin_executors)
+                )
                 with authorized_policy_context(pol_dec), console.status(f"  [#e0af68]{hint}[/#e0af68]", spinner="dots"):
-                    res = await asyncio.wait_for(original_execute(name, **kwargs), timeout=timeout)
+                    if use_registry_exec:
+                        exec_coro = eff_tool_registry.execute_async(
+                            name,
+                            caller_ring=eff_caller_ring,
+                            allowed_tools=eff_allowed_tools,
+                            **kwargs,
+                        )
+                    else:
+                        exec_coro = original_execute(name, **kwargs)
+                    res = await asyncio.wait_for(exec_coro, timeout=timeout)
             except (TimeoutError, asyncio.TimeoutError):
                 err_dict = {
                     "success": False,
+                    "status": "timed_out",
+                    "timed_out": True,
                     "error": f"Tool execution timed out after {timeout_int}s. Try a faster Tier 1 command or verify active window.",
                 }
                 res = json.dumps(err_dict)
                 console.print(f"  [bold red]✗ {name} timed out ({timeout_int}s)[/bold red]\n")
                 return res
 
-            # Summarize result cleanly
-            res_str = str(res)
+            # Summarize result cleanly (redacted), distinguishing success vs structured failure
+            is_err_res = False
+            if hasattr(res, "success") and getattr(res, "success") is False:
+                is_err_res = True
+            elif isinstance(res, dict) and (res.get("success") is False or res.get("status") in ("error", "failed", "rejected")):
+                is_err_res = True
+            elif isinstance(res, str):
+                s_strip = res.strip()
+                if s_strip.startswith("{") and s_strip.endswith("}"):
+                    try:
+                        p_res = json.loads(s_strip)
+                        if isinstance(p_res, dict) and (p_res.get("success") is False or p_res.get("status") in ("error", "failed", "rejected")):
+                            is_err_res = True
+                    except Exception:
+                        pass
+            res_str = _redact_sensitive_text(str(res)) or ""
             short_res = res_str[:160] + "..." if len(res_str) > 160 else res_str
-            console.print(f"  [tool.output]✓ {name} completed:[/tool.output] [dim]{short_res}[/dim]\n")
+            if is_err_res:
+                console.print(f"  [bold yellow]✗ {name} failed:[/bold yellow] [dim]{short_res}[/dim]\n")
+            else:
+                console.print(f"  [tool.output]✓ {name} completed:[/tool.output] [dim]{short_res}[/dim]\n")
             return res
 
         nat_orch.execute_tool = inline_execute_tool
@@ -1489,9 +1785,29 @@ class InlineRepl:
             return pass_tool_calls
 
         try:
-            max_fallback_steps = getattr(self.orchestrator, "max_steps", 5)
+            active_budget = (
+                self.orchestrator.resolve_budget(payload)
+                if hasattr(self.orchestrator, "resolve_budget")
+                else self.config.get_effective_execution_budget()
+            )
+            max_fallback_steps = int(getattr(active_budget, "max_orchestration_turns", getattr(self.orchestrator, "max_steps", 15)))
+            terminal_stop_reasons = {
+                "max_orchestration_turns_reached",
+                "tool_call_budget_exceeded",
+                "step_limit_reached",
+                "task_timeout",
+                "cancelled",
+                "repeated_failure_loop",
+                "no_progress_loop",
+                "non_retryable_error",
+                "recovery_budget_exceeded",
+                "excessive_generation",
+            }
             for step_idx in range(max_fallback_steps):
                 pass_tcs = await _consume_stream_pass()
+                cur_stop = getattr(getattr(self.orchestrator, "current_ledger", None), "stop_reason", None)
+                if cur_stop in terminal_stop_reasons:
+                    break
                 if pass_tcs or not full_content:
                     break
                 accumulated_text = "".join(full_content).strip()
@@ -1564,6 +1880,21 @@ class InlineRepl:
                 tool_calls=tool_calls_emitted if tool_calls_emitted else None,
             )
             add_message(self.session_id, "assistant", final_text)
+
+        # 7. Display concise post-turn execution budget & verification telemetry when tools ran or budget stopped turn
+        b_rep = self.get_budget_status()
+        b_use = b_rep.get("usage") or {}
+        b_lim = b_rep.get("configured_limits") or {}
+        b_stop = b_rep.get("stop_reason") or "completed"
+        if b_use.get("tool_calls", 0) > 0 or b_use.get("rejected_tool_calls", 0) > 0 or b_stop not in ("completed", "idle"):
+            console.print(
+                f"[dim]  [budget] turns={b_use.get('orchestration_turns', 0)}/{b_lim.get('max_orchestration_turns', 15)} · "
+                f"model_reqs={b_use.get('model_requests', 0)} · "
+                f"tool_calls={b_use.get('tool_calls', 0)}/{b_lim.get('max_tool_calls', 25)} "
+                f"(failed={b_use.get('failed_tool_calls', 0)}, rejected={b_use.get('rejected_tool_calls', 0)}) · "
+                f"recoveries={b_use.get('recovery_attempts', 0)}/{b_lim.get('max_recovery_attempts', 6)} · "
+                f"stop={b_stop} · verification={b_rep.get('verification_status', 'not_verified')}[/dim]\n"
+            )
 
     async def start_services(self) -> None:
         """Eagerly starts background services including WebExtension bridge."""

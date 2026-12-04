@@ -134,8 +134,42 @@ def _collect_sensitive_env_values() -> Tuple[str, ...]:
     return result
 
 
+_SENSITIVE_ARG_KEYS = frozenset(
+    {
+        "password",
+        "passwd",
+        "passphrase",
+        "psk",
+        "wifi_password",
+        "wifi_psk",
+        "secret",
+        "api_key",
+        "apikey",
+        "token",
+        "access_token",
+        "auth_token",
+        "refresh_token",
+        "private_key",
+        "authorization",
+        "cookie",
+        "credential",
+        "credentials",
+    }
+)
+_SENSITIVE_ARG_KEY_SUFFIXES = (
+    "_password",
+    "_passwd",
+    "_passphrase",
+    "_psk",
+    "_secret",
+    "_token",
+    "_api_key",
+    "_private_key",
+)
+
+
 def _redact_sensitive_text(text: Optional[str]) -> Optional[str]:
-    """Scrub common credentials/tokens and sensitive env values before storing strings in the ledger."""
+    """Scrub common credentials/tokens, CLI/NetworkManager passwords, and sensitive env values."""
     if text is None:
         return None
     raw = str(text)
@@ -148,9 +182,51 @@ def _redact_sensitive_text(text: Optional[str]) -> Optional[str]:
     scrubbed = re.sub(r"\bgithub_pat_[A-Za-z0-9_]{16,}", "[REDACTED]", scrubbed)
     scrubbed = re.sub(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}", "[REDACTED]", scrubbed)
     scrubbed = re.sub(r"\bAKIA[0-9A-Z]{16}\b", "[REDACTED]", scrubbed)
+    # Key=value or key: value credentials (supports quoted and unquoted values)
     scrubbed = re.sub(
-        r"(?i)\b(api[_-]?key|token|secret|password|passwd|authorization|cookie)\s*([=:])\s*['\"]?([^\s,'\"&;]+)['\"]?",
+        r"(?i)\b(api[_-]?key|token|secret|password|passwd|passphrase|psk|wifi-sec\.psk|802-11-wireless-security\.psk|authorization|cookie)\s*([=:])\s*(?:'[^']*'|\"[^\"]*\"|[^\s,'\"&;]+)",
         r"\1\2[REDACTED]",
+        scrubbed,
+    )
+    # CLI flags with whitespace-separated secrets (--password, --passwd, --passphrase, --psk, --secret, --token, --api-key)
+    scrubbed = re.sub(
+        r"(?i)(--?(?:password|passwd|passphrase|psk|secret|api[-_]?key|token)\s+)(?:'[^']*'|\"[^\"]*\"|[^\s;&|]+)",
+        r"\1[REDACTED]",
+        scrubbed,
+    )
+    # NetworkManager / nmcli whitespace-separated passwords and PSK properties
+    scrubbed = re.sub(
+        r"(?i)\b(nmcli\b[^\n;|&]*?\b(?:password|passwd|wifi-sec\.psk|802-11-wireless-security\.psk)\s+)(?:'[^']*'|\"[^\"]*\"|[^\s;&|]+)",
+        r"\1[REDACTED]",
+        scrubbed,
+    )
+    scrubbed = re.sub(
+        r"(?i)\b((?:wifi-sec\.psk|802-11-wireless-security\.psk)\s+)(?:'[^']*'|\"[^\"]*\"|[^\s;&|]+)",
+        r"\1[REDACTED]",
+        scrubbed,
+    )
+    # wpa_passphrase <ssid> <passphrase>
+    scrubbed = re.sub(
+        r"(?i)\b(wpa_passphrase\s+(?:'[^']*'|\"[^\"]*\"|[^\s;&|]+)\s+)(?:'[^']*'|\"[^\"]*\"|[^\s;&|]+)",
+        r"\1[REDACTED]",
+        scrubbed,
+    )
+    # sshpass -p <secret>
+    scrubbed = re.sub(
+        r"(?i)\b(sshpass\s+-p\s+)(?:'[^']*'|\"[^\"]*\"|[^\s;&|]+)",
+        r"\1[REDACTED]",
+        scrubbed,
+    )
+    # curl -u user:pass / --user user:pass
+    scrubbed = re.sub(
+        r"(?i)\b(curl\b[^\n;|&]*?(?:-u|--user)\s+['\"]?[^:\s'\"]+:)[^'\"\s;&|]+",
+        r"\1[REDACTED]",
+        scrubbed,
+    )
+    # echo/printf <password> | sudo -S
+    scrubbed = re.sub(
+        r"(?i)\b((?:echo|printf)\s+(?:-[ne]+\s+)?)(?:'[^']*'|\"[^\"]*\"|[^\s;&|]+)(\s*\|\s*sudo\b[^\n;|&]*?-S\b)",
+        r"\1[REDACTED]\2",
         scrubbed,
     )
     for env_secret in _collect_sensitive_env_values():
@@ -159,9 +235,48 @@ def _redact_sensitive_text(text: Optional[str]) -> Optional[str]:
     return scrubbed
 
 
+def _redact_sensitive_value(val: Any) -> Any:
+    """Recursively redact sensitive keys and credential strings in structured payloads."""
+    if isinstance(val, str):
+        return _redact_sensitive_text(val)
+    if isinstance(val, dict):
+        out: Dict[str, Any] = {}
+        for k, v in val.items():
+            k_low = str(k).strip().lower()
+            if k_low in _SENSITIVE_ARG_KEYS or k_low.endswith(_SENSITIVE_ARG_KEY_SUFFIXES):
+                out[k] = "[REDACTED]" if v not in (None, "") else v
+            else:
+                out[k] = _redact_sensitive_value(v)
+        return out
+    if isinstance(val, list):
+        return [_redact_sensitive_value(item) for item in val]
+    if isinstance(val, tuple):
+        return tuple(_redact_sensitive_value(item) for item in val)
+    return val
+
+
+def classify_execution_surface(tool_name: str, arguments: Optional[Dict[str, Any]] = None) -> str:
+    """Classify a tool invocation into a canonical execution surface."""
+    name = (tool_name or "").strip().lower()
+    if name in ("execute_command", "shell", "shell_command", "run_command", "bash", "sh", "system_admin", "python_exec"):
+        return "shell"
+    if name in ("interact_with_browser", "web_search", "fetch_web_page"):
+        return "browser"
+    if name in ("desktop_control", "desktop_automation", "interact_with_ui", "capture_screen", "vision", "gui_actuate", "gui_inspect", "capture_som_screen", "click_tag", "som_click", "som_type", "som_key", "move_mouse", "click_mouse", "type_text", "press_key"):
+        return "desktop_gui"
+    if name in ("manage_desktop_window",):
+        return "window_ipc"
+    if name in ("manage_workspace_file", "search_code", "read_file", "write_file", "file_read", "file_write"):
+        return "filesystem"
+    if name in ("verify_outcome",):
+        return "verification"
+    return "other"
+
+
 class ActionState(str, Enum):
     """Lifecycle states of an agent action."""
 
+    REQUESTED = "requested"
     PROPOSED = "proposed"
     VALIDATED = "validated"
     AUTHORIZED = "authorized"
@@ -178,6 +293,7 @@ class ActionState(str, Enum):
     OBSERVED = "observed"
     VERIFIED = "verified"
     UNVERIFIED = "unverified"
+    UNSUPPORTED = "unsupported"
 
 
 @dataclass(frozen=True)
@@ -201,16 +317,27 @@ class ActionRecord:
     verification_failed: bool = False
     failed_targets: List[str] = field(default_factory=list)
     verified_targets: List[str] = field(default_factory=list)
+    request_id: Optional[str] = None
+    surface: Optional[str] = None
+    started_at: Optional[float] = None
+    completed_at: Optional[float] = None
+    timed_out: bool = False
+    cancelled: bool = False
+    verification_status: str = "not_verified"
+    result: Optional[Any] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert record to a serializable dictionary."""
         d = asdict(self)
+        d["arguments"] = _redact_sensitive_value(self.arguments)
+        d["error"] = _redact_sensitive_text(self.error)
         d["state"] = self.state.value if isinstance(self.state, ActionState) else str(self.state)
         d["terminal"] = self.terminal
         d["recovery_attempts"] = self.recovery_attempts
         d["verification_failed"] = self.verification_failed
         d["failed_targets"] = list(self.failed_targets)
         d["verified_targets"] = list(self.verified_targets)
+        d["surface"] = self.surface or classify_execution_surface(self.tool_name, self.arguments)
         return d
 
     @classmethod
@@ -278,6 +405,17 @@ class ActionRecord:
             verification_failed=verification_failed,
             failed_targets=failed_targets,
             verified_targets=verified_targets,
+            request_id=data.get("request_id"),
+            surface=data.get("surface") or classify_execution_surface(str(data.get("tool_name", "")), dict(data.get("arguments") or {})),
+            started_at=data.get("started_at"),
+            completed_at=data.get("completed_at"),
+            timed_out=bool(data.get("timed_out", False)),
+            cancelled=bool(data.get("cancelled", state == ActionState.CANCELLED)),
+            verification_status=str(
+                data.get("verification_status")
+                or ("verified" if verified else ("verification_failed" if verification_failed else ("unsupported" if state == ActionState.UNSUPPORTED else "not_verified")))
+            ),
+            result=data.get("result"),
         )
 
 
@@ -907,6 +1045,7 @@ def _is_inspection_action(tool_name: str, arguments: Dict[str, Any]) -> bool:
         act = str(arguments.get("action", "read")).lower()
         return act in ("read", "view", "list", "list_tree", "stat", "exists", "inspect", "check")
     if t_lower in (
+        "search_code",
         "read_file",
         "view_file",
         "list_dir",
@@ -1387,7 +1526,181 @@ class TurnExecutionLedger:
         self._model_request_count: int = 0
         self._model_request_duration_ms: float = 0.0
         self._orchestration_step_count: int = 0
+        self._tool_call_count: int = 0
+        self._rejected_tool_call_count: int = 0
+        self._failed_tool_call_count: int = 0
+        self._recovery_attempt_count: int = 0
+        self._task_started_monotonic: float = time.monotonic()
+        self._budget_config: Optional[Dict[str, Any]] = None
+        self._stop_reason: Optional[str] = None
         self._cached_desktop_vision_b64: Optional[str] = None
+        self._task_progress: Optional[Any] = None
+
+    @property
+    def total_recovery_attempts(self) -> int:
+        """Total recovery attempts recorded during this execution."""
+        with self._lock:
+            action_sum = sum(int(getattr(r, "recovery_attempts", 0) or 0) for r in self._records.values())
+            return max(int(getattr(self, "_recovery_attempt_count", 0)), action_sum)
+
+    @property
+    def stop_reason(self) -> Optional[str]:
+        """Exact stop reason explaining why orchestration ended."""
+        return getattr(self, "_stop_reason", None)
+
+    @property
+    def task_progress(self) -> Any:
+        """Return the multi-step progress tracker (created lazily)."""
+        return self.get_task_progress()
+
+    def get_task_progress(self) -> Any:
+        """Return the turn's TaskProgressTracker, creating it on first access."""
+        with self._sync_lock():
+            tracker = getattr(self, "_task_progress", None)
+            if tracker is None:
+                from zelyr.engine.task_progress import TaskProgressTracker
+
+                tracker = TaskProgressTracker()
+                self._task_progress = tracker
+            return tracker
+
+    def set_task_progress(self, progress: Any) -> Any:
+        """Replace/seed the turn's progress tracker from a tracker or dict payload."""
+        from zelyr.engine.task_progress import TaskProgressTracker
+
+        if progress is None:
+            tracker = TaskProgressTracker()
+        elif isinstance(progress, TaskProgressTracker):
+            tracker = progress
+        elif isinstance(progress, dict):
+            tracker = TaskProgressTracker.from_dict(progress)
+        else:
+            raise ValueError("task progress must be a TaskProgressTracker or dictionary payload")
+        with self._sync_lock():
+            self._task_progress = tracker
+        return tracker
+
+    def add_task_milestone(
+        self,
+        step_id: str,
+        title: str,
+        *,
+        status: str = "pending",
+        evidence: str = "",
+    ) -> Any:
+        """Add or update a milestone on the turn progress tracker."""
+        return self.get_task_progress().upsert_milestone(
+            step_id, title, status=status, evidence=evidence
+        )
+
+    def update_task_milestone(self, step_id: str, status: str, *, evidence: Optional[str] = None) -> Any:
+        """Update a milestone status/evidence on the turn progress tracker."""
+        return self.get_task_progress().update_status(step_id, status, evidence=evidence)
+
+    def persist_checkpoint(
+        self,
+        *,
+        status: Optional[Union[ExecutionStatus, str]] = "interrupted",
+        verification_status: Optional[Union[VerificationStatus, str]] = "interrupted",
+        task_prompt: Optional[str] = None,
+        planning_state: Optional[Dict[str, Any]] = None,
+        task_graph: Optional[Dict[str, Any]] = None,
+        pending_actions: Optional[List[Dict[str, Any]]] = None,
+        emit_event: bool = False,
+        strict: Optional[bool] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Persist this turn ledger plus current milestones as an atomic checkpoint.
+
+        This is the clean interruption/checkpoint hook: progress milestones and
+        completed-action fingerprints are captured together so a new process can
+        resume strictly from remaining milestones.
+        """
+        central = getattr(self, "_central_ledger", None)
+        execution_id = getattr(self, "_execution_id", None)
+        if central is None or not execution_id:
+            return None
+        from zelyr.engine.checkpoint import CheckpointManager
+
+        progress_payload: Optional[Dict[str, Any]] = None
+        try:
+            tracker_progress = self.get_task_progress()
+            if tracker_progress is not None:
+                candidate = tracker_progress.to_dict()
+                if isinstance(candidate, dict) and candidate.get("milestones"):
+                    progress_payload = candidate
+        except Exception:
+            progress_payload = None
+
+        return CheckpointManager.capture_checkpoint(
+            central,
+            execution_id,
+            turn_ledger=self,
+            status=status,
+            verification_status=verification_status,
+            task_prompt=task_prompt,
+            planning_state=planning_state,
+            pending_actions=pending_actions,
+            task_graph=task_graph,
+            task_progress=progress_payload,
+            emit_event=emit_event,
+            strict=strict,
+        )
+
+
+    @_synchronized
+    def set_budget_config(self, budget: Any) -> None:
+        """Attach resolved ExecutionBudget limits to this turn ledger."""
+        if budget is None:
+            self._budget_config = None
+        elif hasattr(budget, "to_dict"):
+            self._budget_config = dict(budget.to_dict())
+        elif isinstance(budget, dict):
+            self._budget_config = dict(budget)
+
+    @_synchronized
+    def set_stop_reason(self, reason: Optional[str]) -> None:
+        """Record the authoritative stop reason (first terminal stop reason wins unless overwritten explicitly)."""
+        if reason:
+            self._stop_reason = str(reason)
+
+    @_synchronized
+    def record_tool_call(self, *, rejected: bool = False) -> None:
+        """Record a single tool-call budget consumption (executed or pre-dispatch rejected)."""
+        if rejected:
+            self._rejected_tool_call_count += 1
+        else:
+            self._tool_call_count += 1
+
+    @_synchronized
+    def record_failed_tool_call(self) -> None:
+        """Record an executed tool call that returned a failure without double-counting tool_calls."""
+        self._failed_tool_call_count += 1
+
+    @_synchronized
+    def record_budget_recovery_attempt(
+        self,
+        call_id: Optional[str] = None,
+        *,
+        tool_name: Optional[str] = None,
+        reason: str = "corrective_retry",
+        detail: Optional[str] = None,
+    ) -> int:
+        """Record a distinct recovery attempt (separate from tool-call and turn counters)."""
+        self._recovery_attempt_count += 1
+        attempt_no = self._recovery_attempt_count
+        self._emit_central_event(
+            LedgerEventType.RECOVERY_ATTEMPT,
+            call_id=call_id,
+            tool_id=tool_name,
+            status=reason,
+            metadata={
+                "attempt": attempt_no,
+                "reason": reason,
+                "detail": _redact_sensitive_text(detail) if detail else None,
+            },
+            idempotency_suffix=f"recovery_budget:{attempt_no}:{reason}",
+        )
+        return attempt_no
 
     @_synchronized
     def record_model_request(self, duration_ms: float) -> None:
@@ -1400,16 +1713,86 @@ class TurnExecutionLedger:
 
     @_synchronized
     def record_orchestration_step(self, count: int = 1) -> None:
-        """Increment measured orchestration step counter cleanly in memory."""
+        """Increment measured orchestration turn counter cleanly in memory."""
         self._orchestration_step_count += max(0, int(count or 0))
 
     @_synchronized
-    def get_observability_counters(self) -> Dict[str, Any]:
-        """Return measured in-memory orchestration & model request counters."""
+    def get_budget_report(self) -> Dict[str, Any]:
+        """Return separate execution-budget accounting (configured limits, usage, remaining, stop reason, verification)."""
+        elapsed_s = round(max(0.0, time.monotonic() - float(getattr(self, "_task_started_monotonic", time.monotonic()))), 4)
+        cfg = dict(self._budget_config) if isinstance(self._budget_config, dict) else {}
+        orch_turns = int(getattr(self, "_orchestration_step_count", 0))
+        model_reqs = int(getattr(self, "_model_request_count", 0))
+        executed_tools = int(getattr(self, "_tool_call_count", 0))
+        rejected_tools = int(getattr(self, "_rejected_tool_call_count", 0))
+        failed_tools = int(getattr(self, "_failed_tool_call_count", 0))
+        if executed_tools == 0 and self._records:
+            executed_tools = sum(
+                1 for r in self._records.values()
+                if r.state not in (ActionState.PROPOSED, ActionState.REJECTED)
+                and not r.rejection_reason
+            )
+        if failed_tools == 0 and self._records:
+            failed_tools = sum(
+                1 for r in self._records.values()
+                if r.state == ActionState.FAILED and not r.rejection_reason
+            )
+        recoveries = self.total_recovery_attempts
+
+        remaining: Dict[str, Any] = {}
+        if "max_orchestration_turns" in cfg:
+            remaining["orchestration_turns"] = max(0, int(cfg["max_orchestration_turns"]) - orch_turns)
+        if "max_tool_calls" in cfg:
+            remaining["tool_calls"] = max(0, int(cfg["max_tool_calls"]) - (executed_tools + rejected_tools))
+        if "max_recovery_attempts" in cfg:
+            remaining["recovery_attempts"] = max(0, int(cfg["max_recovery_attempts"]) - recoveries)
+        if "task_timeout_seconds" in cfg:
+            remaining["task_timeout_seconds"] = round(max(0.0, float(cfg["task_timeout_seconds"]) - elapsed_s), 4)
+
+        records = [self._records[cid] for cid in self._order]
+        if self._verification_status_override is not None:
+            ver_status = self._verification_status_override
+        elif self.verified_actions() and not _assess_desktop_verification_state(self)["has_only_window_ipc_verified"]:
+            ver_status = VerificationStatus.VERIFIED.value
+        elif any(getattr(r, "verification_failed", False) for r in records):
+            ver_status = VerificationStatus.VERIFICATION_FAILED.value
+        else:
+            ver_status = VerificationStatus.NOT_VERIFIED.value
+
         return {
-            "model_request_count": int(getattr(self, "_model_request_count", 0)),
+            "configured_limits": cfg,
+            "usage": {
+                "orchestration_turns": orch_turns,
+                "model_requests": model_reqs,
+                "tool_calls": executed_tools,
+                "rejected_tool_calls": rejected_tools,
+                "failed_tool_calls": failed_tools,
+                "recovery_attempts": recoveries,
+                "wall_clock_seconds": elapsed_s,
+            },
+            "remaining_budget": remaining,
+            "stop_reason": self._stop_reason or "completed",
+            "verified": ver_status == VerificationStatus.VERIFIED.value,
+            "verification_status": ver_status,
+        }
+
+    @_synchronized
+    def get_observability_counters(self) -> Dict[str, Any]:
+        """Return measured in-memory orchestration, model, tool, and recovery counters."""
+        report = self.get_budget_report()
+        usage = report["usage"]
+        return {
+            "model_request_count": usage["model_requests"],
             "model_request_duration_ms": round(float(getattr(self, "_model_request_duration_ms", 0.0)), 3),
-            "orchestration_step_count": int(getattr(self, "_orchestration_step_count", 0)),
+            "orchestration_step_count": usage["orchestration_turns"],
+            "tool_call_count": usage["tool_calls"],
+            "rejected_tool_call_count": usage["rejected_tool_calls"],
+            "failed_tool_call_count": usage["failed_tool_calls"],
+            "recovery_attempt_count": usage["recovery_attempts"],
+            "wall_clock_seconds": usage["wall_clock_seconds"],
+            "stop_reason": report["stop_reason"],
+            "configured_limits": report["configured_limits"],
+            "remaining_budget": report["remaining_budget"],
         }
 
     def flush_observability_metrics(self) -> Optional[ExecutionEvent]:
@@ -1871,7 +2254,7 @@ class TurnExecutionLedger:
                 ),
             )
         now = time.time()
-        clean_args = dict(arguments) if isinstance(arguments, dict) else {}
+        clean_args = _redact_sensitive_value(dict(arguments)) if isinstance(arguments, dict) else {}
         rec = ActionRecord(
             call_id=call_id,
             tool_name=tool_name,
@@ -1879,6 +2262,8 @@ class TurnExecutionLedger:
             state=ActionState.PROPOSED,
             turn=turn,
             raw_name=raw_name or tool_name,
+            request_id=self._execution_id,
+            surface=classify_execution_surface(tool_name, clean_args),
         )
         self._records[call_id] = rec
         if call_id not in self._order:
@@ -2052,6 +2437,8 @@ class TurnExecutionLedger:
             self._pending_call_ids.remove(call_id)
         self._update_proposal_lifecycle(call_id, "dispatched", dispatch_attempted=True)
         if old is not None:
+            dispatch_ts = time.time()
+            eff_surface = old.surface or classify_execution_surface(old.tool_name, old.arguments)
             self._records[call_id] = ActionRecord(
                 call_id=old.call_id,
                 tool_name=old.tool_name,
@@ -2066,6 +2453,14 @@ class TurnExecutionLedger:
                 raw_name=old.raw_name,
                 rejection_reason=old.rejection_reason,
                 verification_failed=old.verification_failed,
+                request_id=old.request_id or self._execution_id,
+                surface=eff_surface,
+                started_at=old.started_at or dispatch_ts,
+                completed_at=old.completed_at,
+                timed_out=old.timed_out,
+                cancelled=old.cancelled,
+                verification_status=old.verification_status,
+                result=old.result,
             )
             if emit_event:
                 self._emit_central_event(
@@ -2073,7 +2468,12 @@ class TurnExecutionLedger:
                     call_id=call_id,
                     tool_id=old.tool_name,
                     status="started",
-                    metadata={"arguments": old.arguments},
+                    metadata={
+                        "arguments": old.arguments,
+                        "surface": eff_surface,
+                        "request_id": old.request_id or self._execution_id,
+                        "started_at": dispatch_ts,
+                    },
                     idempotency_suffix="started",
                 )
         else:
@@ -2220,6 +2620,14 @@ class TurnExecutionLedger:
             turn=old.turn if old else None,
             raw_name=old.raw_name if old else None,
             rejection_reason=safe_reason or (old.rejection_reason if old else None),
+            request_id=(old.request_id if old else None) or self._execution_id,
+            surface=(old.surface if old else None) or classify_execution_surface(tool_name, arguments),
+            started_at=old.started_at if old else None,
+            completed_at=time.time(),
+            timed_out=bool(old.timed_out) if old else False,
+            cancelled=True,
+            verification_status="not_verified",
+            result=old.result if old else None,
         )
         if call_id not in self._order:
             self._order.append(call_id)
@@ -2541,6 +2949,32 @@ class TurnExecutionLedger:
         tool_name = old.tool_name if old else ""
         arguments = old.arguments if old else {}
         orig_ts = old.timestamp if old else time.time()
+        completed_ts = time.time()
+        eff_surface = (old.surface if old else None) or classify_execution_surface(tool_name, arguments)
+        is_timed_out = bool(
+            status == "timed_out"
+            or (isinstance(parsed_output, dict) and parsed_output.get("timed_out") is True)
+            or (isinstance(effective_error, str) and "timed out" in effective_error.lower() and is_failure)
+        )
+        is_cancelled = bool(
+            status == "cancelled"
+            or (isinstance(parsed_output, dict) and parsed_output.get("cancelled") is True)
+        )
+        is_unsupported = bool(
+            isinstance(parsed_output, dict) and str(parsed_output.get("result") or "").upper() == "UNSUPPORTED"
+        )
+        if effective_verified and not effective_verification_failed:
+            eff_ver_status = "verified"
+        elif is_unsupported:
+            eff_ver_status = "unsupported"
+        elif effective_verification_failed:
+            eff_ver_status = "verification_failed"
+        else:
+            eff_ver_status = "not_verified"
+        bounded_result: Optional[str] = None
+        if output is not None:
+            raw_res = json.dumps(output, default=str) if isinstance(output, (dict, list)) else str(output)
+            bounded_result = (_redact_sensitive_text(raw_res) or "")[:1024]
 
         self._records[call_id] = ActionRecord(
             call_id=call_id,
@@ -2558,6 +2992,14 @@ class TurnExecutionLedger:
             verification_failed=effective_verification_failed,
             failed_targets=eff_failed_targets,
             verified_targets=eff_verified_targets,
+            request_id=(old.request_id if old else None) or self._execution_id,
+            surface=eff_surface,
+            started_at=old.started_at if old else None,
+            completed_at=completed_ts,
+            timed_out=is_timed_out,
+            cancelled=is_cancelled,
+            verification_status=eff_ver_status,
+            result=bounded_result,
         )
         if call_id not in self._order:
             self._order.append(call_id)
@@ -2860,6 +3302,7 @@ class TurnExecutionLedger:
         if call_id in self._records:
             old = self._records[call_id]
             new_attempts = old.recovery_attempts + 1
+            self._recovery_attempt_count = max(self._recovery_attempt_count + 1, new_attempts)
             self._records[call_id] = ActionRecord(
                 call_id=old.call_id,
                 tool_name=old.tool_name,
@@ -3039,6 +3482,23 @@ class TurnExecutionLedger:
             "pending_proposals": [a.to_dict() for a in self.get_pending_proposals()],
             "records": [r.to_dict() for r in records],
         }
+        progress_obj = getattr(self, "_task_progress", None)
+        if progress_obj is not None:
+            try:
+                progress_payload = progress_obj.to_dict()
+            except Exception:
+                progress_payload = {}
+            if progress_payload.get("milestones"):
+                out["task_progress"] = progress_payload
+        if (
+            self._execution_id is not None
+            or self._central_ledger is not None
+            or self._budget_config is not None
+            or self._stop_reason is not None
+        ):
+            out["total_recovery_attempts"] = self.total_recovery_attempts
+            out["stop_reason"] = self._stop_reason or "completed"
+            out["budget_report"] = self.get_budget_report()
         if self._execution_id is not None or self._central_ledger is not None:
             out["execution_id"] = self._execution_id
             if self._verification_status_override is not None:
@@ -3164,7 +3624,9 @@ def is_unresolvable_terminal_blocker(
     """Determine if a tool failure represents an unresolvable external environment boundary."""
     err_lower = (error_message or "").lower()
     etype_upper = (error_type or "").upper()
-    if etype_upper == "PERMISSION_DENIED" or "permission denied" in err_lower or "operation not permitted" in err_lower:
+    if etype_upper in ("PERMISSION_DENIED", "AUTHENTICATION_FAILED") or "permission denied" in err_lower or "operation not permitted" in err_lower:
+        return True
+    if any(k in err_lower for k in ("authentication failed", "secrets were required, but not provided", "invalid password", "wrong password")):
         return True
     if any(k in err_lower for k in ("read-only file system", "hardware error", "no space left on device", "read-only")):
         return True
@@ -3955,6 +4417,8 @@ def has_valid_inaction_justification(text: str) -> bool:
 
 KNOWN_BROWSER_CHECKS = {
     "browser_url",
+    "browser_url_contains",
+    "browser_dom_contains",
     "browser_navigation",
     "browser_origin",
     "browser_title",
@@ -3969,6 +4433,7 @@ KNOWN_DESKTOP_CHECKS = {
     "desktop_window_exists",
     "desktop_window_title",
     "desktop_active_window",
+    "window_active",
     "desktop_visible_text",
     "desktop_widget_state",
     "desktop_text",
@@ -4756,6 +5221,7 @@ class VerificationStatus(str, Enum):
     NOT_VERIFIED = "not_verified"
     VERIFIED = "verified"
     VERIFICATION_FAILED = "verification_failed"
+    UNSUPPORTED = "unsupported"
     CLAIMED_UNVERIFIED = "claimed_unverified"
     INTERRUPTED = "interrupted"
 
@@ -6611,6 +7077,7 @@ class CentralExecutionLedger:
         recovery_summary: Optional[Dict[str, Any]] = None,
         pending_actions: Optional[List[Dict[str, Any]]] = None,
         task_graph: Optional[Dict[str, Any]] = None,
+        task_progress: Optional[Dict[str, Any]] = None,
         expected_checkpoint_seq: Optional[int] = None,
         emit_event: bool = True,
         strict: Optional[bool] = None,
@@ -6630,6 +7097,9 @@ class CentralExecutionLedger:
             max_bytes=MAX_LEDGER_TEXT_BYTES,
             strip_injection=True,
         )
+        if task_progress:
+            planning_state = dict(planning_state or {})
+            planning_state["task_progress"] = dict(task_progress)
         safe_plan, p_red, p_trunc = sanitize_ledger_payload(planning_state, max_bytes=MAX_LEDGER_METADATA_BYTES)
         safe_env, e_red, e_trunc = sanitize_ledger_payload(environment_snapshot, max_bytes=4096)
         safe_ext_list_wrap, x_red, x_trunc = sanitize_ledger_payload({"items": external_tools_used or []}, max_bytes=4096)
@@ -6637,8 +7107,54 @@ class CentralExecutionLedger:
         safe_vt_wrap, v_red, v_trunc = sanitize_ledger_payload({"targets": verified_targets or []}, max_bytes=4096)
         safe_vt = [str(x) for x in (safe_vt_wrap.get("targets") or [])] if isinstance(safe_vt_wrap.get("targets"), list) else []
         safe_rec, r_red, r_trunc = sanitize_ledger_payload(recovery_summary, max_bytes=4096)
-        safe_pa_wrap, pa_red, pa_trunc = sanitize_ledger_payload({"items": pending_actions or []}, max_bytes=16384)
-        safe_pa = list(safe_pa_wrap.get("items") or []) if isinstance(safe_pa_wrap.get("items"), list) else []
+        raw_pa_list = list(pending_actions or [])
+        pa_red, pa_trunc = False, False
+        if len(raw_pa_list) > MAX_LEDGER_COLLECTION_ITEMS:
+            pa_trunc = True
+            _term_statuses = {"completed", "failed", "cancelled", "discarded", "expired"}
+            active_pa = [
+                item
+                for item in raw_pa_list
+                if isinstance(item, dict) and str(item.get("status") or "").lower() not in _term_statuses
+            ]
+            terminal_pa = [
+                item
+                for item in raw_pa_list
+                if isinstance(item, dict) and str(item.get("status") or "").lower() in _term_statuses
+            ]
+            keep_term = max(0, MAX_LEDGER_COLLECTION_ITEMS - len(active_pa))
+            raw_pa_list = active_pa[:MAX_LEDGER_COLLECTION_ITEMS] + (terminal_pa[-keep_term:] if keep_term else [])
+
+        safe_pa: List[Dict[str, Any]] = []
+        pa_budget_bytes = 16384
+        for item in raw_pa_list:
+            if not isinstance(item, dict):
+                continue
+            item_copy = dict(item)
+            if isinstance(item_copy.get("normalized_arguments"), dict):
+                s_args, a_red, a_trunc = sanitize_ledger_payload(item_copy["normalized_arguments"], max_bytes=1024)
+                item_copy["normalized_arguments"] = s_args
+                pa_red = pa_red or a_red
+                pa_trunc = pa_trunc or a_trunc
+            if isinstance(item_copy.get("blocked_reason"), str) and item_copy["blocked_reason"]:
+                s_br, b_red, b_trunc = sanitize_ledger_text(item_copy["blocked_reason"], max_bytes=256, strip_injection=True)
+                item_copy["blocked_reason"] = s_br
+                pa_red = pa_red or b_red
+                pa_trunc = pa_trunc or b_trunc
+            safe_pa.append(item_copy)
+
+        while (
+            len(safe_pa) > 1
+            and len(json.dumps(safe_pa, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8"))
+            > pa_budget_bytes
+        ):
+            pa_trunc = True
+            _term_statuses = {"completed", "failed", "cancelled", "discarded", "expired"}
+            drop_idx = next(
+                (i for i, p in enumerate(safe_pa) if str(p.get("status") or "").lower() in _term_statuses),
+                0,
+            )
+            safe_pa.pop(drop_idx)
         safe_tg: Dict[str, Any] = {}
         tg_red, tg_trunc = False, False
         if task_graph:

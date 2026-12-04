@@ -797,6 +797,7 @@ class CheckpointManager:
         verification_status: Optional[Any] = None,
         task_prompt: Optional[str] = None,
         planning_state: Optional[Dict[str, Any]] = None,
+        task_progress: Optional[Dict[str, Any]] = None,
         pending_proposals: Optional[Sequence[Dict[str, Any]]] = None,
         pending_actions: Optional[Sequence[Union[PendingActionProposal, Dict[str, Any]]]] = None,
         task_graph: Optional[Union[TaskGraph, Dict[str, Any]]] = None,
@@ -816,6 +817,16 @@ class CheckpointManager:
 
         # Build compact planning cursor without copying raw message logs or raw outputs
         raw_plan = dict(planning_state or {})
+        if task_progress is None and turn_ledger is not None and hasattr(turn_ledger, "get_task_progress"):
+            try:
+                tracker_progress = turn_ledger.get_task_progress()
+                progress_payload = tracker_progress.to_dict() if tracker_progress is not None else None
+                if isinstance(progress_payload, dict) and progress_payload.get("milestones"):
+                    task_progress = progress_payload
+            except Exception:
+                task_progress = None
+        if task_progress:
+            raw_plan["task_progress"] = dict(task_progress)
         clean_proposals: List[Dict[str, Any]] = []
         durable_proposals: List[PendingActionProposal] = []
         seen_prop_keys: Set[str] = set()
@@ -2094,6 +2105,11 @@ class CheckpointManager:
             warnings.append(g_err)
         requires_explicit = False
         planning_state = dict(cp.planning_state) if cp is not None else dict(rec.metadata or {})
+        if hasattr(turn_ledger, "set_task_progress"):
+            try:
+                turn_ledger.set_task_progress(planning_state.get("task_progress"))
+            except Exception as exc:
+                warnings.append(f"Could not restore task progress tracker: {exc}")
 
         raw_plan_ver = planning_state.get("plan_version")
         if raw_plan_ver is not None:
@@ -3074,6 +3090,8 @@ class CheckpointManager:
         }
         if plan.get("acceptance_criteria"):
             payload["acceptance_criteria"] = str(plan["acceptance_criteria"])
+        if isinstance(plan.get("task_progress"), dict) and plan["task_progress"].get("milestones"):
+            payload["task_progress"] = dict(plan["task_progress"])
         eff_model = model or plan.get("model")
         if eff_model and isinstance(eff_model, str) and eff_model.strip():
             payload["model"] = eff_model.strip()
@@ -3237,7 +3255,15 @@ class CheckpointManager:
                     turn_ledger._pending_call_ids.append(pa.original_call_id)
         if assessment.task_graph is not None:
             turn_ledger.attach_task_graph(assessment.task_graph)
-            payload["task_graph"] = assessment.task_graph
+            tg_payload: Optional[Dict[str, Any]]
+            if hasattr(assessment.task_graph, "to_dict"):
+                tg_payload = dict(assessment.task_graph.to_dict())
+            elif isinstance(assessment.task_graph, dict):
+                tg_payload = dict(assessment.task_graph)
+            else:
+                tg_payload = None
+            if tg_payload:
+                payload["task_graph"] = tg_payload
         turn_ledger.attach_central_ledger(
             central_ledger,
             execution_id,

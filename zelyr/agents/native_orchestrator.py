@@ -24,7 +24,7 @@ class NativeOrchestrator:
     def __init__(
         self,
         max_context_tokens: Optional[int] = None,
-        max_steps: int = 5,
+        max_steps: Optional[int] = None,
         model_provider: Optional[Any] = None,
         tool_schemas: Optional[list] = None,
         execute_tool: Optional[Any] = None,
@@ -40,12 +40,31 @@ class NativeOrchestrator:
         task_local_scope: Optional[Any] = None,
         central_ledger: Optional[Any] = None,
         max_concurrency: int = 1,
+        max_tool_calls: Optional[int] = None,
+        task_timeout_seconds: Optional[float] = None,
+        budget_tier: Optional[str] = None,
+        allow_complex_budget: bool = False,
+        authorize_extended_budget: bool = False,
+        max_recovery_attempts: Optional[int] = None,
+        max_generation_chars_per_turn: Optional[int] = None,
     ):
         if not isinstance(max_concurrency, int) or isinstance(max_concurrency, bool) or max_concurrency < 1:
             raise ValueError(f"max_concurrency must be a positive integer >= 1, got {max_concurrency!r}.")
         self._explicit_max_context_tokens = max_context_tokens
-        self._max_steps = max_depth if max_depth is not None else max_steps
-        self._max_depth = self._max_steps
+        self._explicit_max_steps = max_steps
+        self._explicit_max_depth = max_depth
+        self._explicit_max_tool_calls = max_tool_calls
+        self._explicit_task_timeout_seconds = task_timeout_seconds
+        self._budget_tier = budget_tier
+        self._allow_complex_budget = bool(allow_complex_budget)
+        self._authorize_extended_budget = bool(authorize_extended_budget)
+        self._explicit_max_recovery_attempts = max_recovery_attempts
+        self._explicit_max_generation_chars = max_generation_chars_per_turn
+        self.config = config
+
+        init_budget = self.resolve_budget()
+        self._max_steps = init_budget.max_orchestration_turns
+        self._max_depth = init_budget.max_orchestration_turns
         self.enable_cycle_detection = enable_cycle_detection
         self.stream_provider = stream_provider or model_provider
         self.model_provider = self.stream_provider
@@ -53,7 +72,6 @@ class NativeOrchestrator:
         self.tool_executor = tool_executor
         self._execute_tool = execute_tool or tool_executor
         self.db_path = db_path
-        self.config = config
         self.tool_registry = tool_registry
         self.caller_ring = caller_ring
         self.allowed_tools = allowed_tools
@@ -62,30 +80,149 @@ class NativeOrchestrator:
         self.max_concurrency = int(max_concurrency)
         self.current_ledger: Optional[Any] = None
         self.last_finish_reason: Optional[str] = None
+        self.last_budget: Optional[Any] = init_budget
 
         from zelyr.engine.budget_manager import ContextBudgetEngine
         self.budget_engine = ContextBudgetEngine(
             default_max_tokens=self._explicit_max_context_tokens or 8192,
         )
 
+    def resolve_budget(
+        self,
+        payload: Optional[Dict[str, Any]] = None,
+        *,
+        max_depth_override: Optional[int] = None,
+    ) -> Any:
+        """Resolve an immutable ExecutionBudget from trusted caller/config parameters only."""
+        from zelyr.engine.execution_budget import resolve_execution_budget
+
+        p = payload if isinstance(payload, dict) else {}
+        eff_tier = p.get("budget_tier") if p.get("budget_tier") is not None else getattr(self, "_budget_tier", None)
+        eff_allow_complex = bool(p.get("allow_complex_budget", False) or getattr(self, "_allow_complex_budget", False))
+        eff_auth_ext = bool(
+            p.get("authorize_extended_budget", False) or getattr(self, "_authorize_extended_budget", False)
+        )
+        eff_max_turns = p.get("max_orchestration_turns")
+        eff_max_depth = max_depth_override if max_depth_override is not None else getattr(self, "_explicit_max_depth", None)
+        eff_max_steps = p.get("max_steps") if p.get("max_steps") is not None else getattr(self, "_explicit_max_steps", None)
+        eff_max_tool_calls = (
+            p.get("max_tool_calls")
+            if p.get("max_tool_calls") is not None
+            else getattr(self, "_explicit_max_tool_calls", None)
+        )
+        eff_timeout = (
+            p.get("task_timeout_seconds")
+            if p.get("task_timeout_seconds") is not None
+            else getattr(self, "_explicit_task_timeout_seconds", None)
+        )
+        eff_recovery = (
+            p.get("max_recovery_attempts")
+            if p.get("max_recovery_attempts") is not None
+            else getattr(self, "_explicit_max_recovery_attempts", None)
+        )
+        eff_gen_chars = (
+            p.get("max_generation_chars_per_turn")
+            if p.get("max_generation_chars_per_turn") is not None
+            else getattr(self, "_explicit_max_generation_chars", None)
+        )
+        cfg = self._active_config()
+        return resolve_execution_budget(
+            config=cfg,
+            budget_tier=eff_tier,
+            allow_complex_budget=eff_allow_complex,
+            authorize_extended_budget=eff_auth_ext,
+            max_orchestration_turns=eff_max_turns,
+            max_steps=eff_max_steps,
+            max_depth=eff_max_depth,
+            max_tool_calls=eff_max_tool_calls,
+            task_timeout_seconds=eff_timeout,
+            max_recovery_attempts=eff_recovery,
+            max_generation_chars_per_turn=eff_gen_chars,
+        )
+
     @property
     def max_steps(self) -> int:
-        return getattr(self, "_max_steps", 5)
+        return getattr(self, "_max_steps", 15)
 
     @max_steps.setter
     def max_steps(self, value: int) -> None:
         self._max_steps = value
-        # Ensure raising max_steps also expands max_depth (e.g. CLI/runners setting orch.max_steps = 8),
-        # while lowering max_steps below default keeps depth headroom for rejection/synthesis turns.
-        self._max_depth = max(getattr(self, "_max_depth", 5), value)
+        self._explicit_max_steps = value
+        # Sync max_depth cleanly:
+        # - For value >= 5 (e.g. orch.max_steps = 8), sync max_depth directly to value.
+        # - For value < 5 (e.g. orch.max_steps = 2), preserve minimal depth headroom (5)
+        #   so forced synthesis turns after tool cutoff can complete cleanly.
+        self._max_depth = value if value >= 5 else max(5, value)
 
     @property
     def max_depth(self) -> int:
-        return getattr(self, "_max_depth", getattr(self, "_max_steps", 5))
+        return getattr(self, "_max_depth", getattr(self, "_max_steps", 15))
 
     @max_depth.setter
     def max_depth(self, value: int) -> None:
         self._max_depth = value
+        self._explicit_max_depth = value
+
+    @property
+    def max_tool_calls(self) -> Optional[int]:
+        return getattr(self, "_explicit_max_tool_calls", None)
+
+    @max_tool_calls.setter
+    def max_tool_calls(self, value: Optional[int]) -> None:
+        self._explicit_max_tool_calls = value
+
+    @property
+    def task_timeout_seconds(self) -> Optional[float]:
+        return getattr(self, "_explicit_task_timeout_seconds", None)
+
+    @task_timeout_seconds.setter
+    def task_timeout_seconds(self, value: Optional[float]) -> None:
+        self._explicit_task_timeout_seconds = value
+
+    @staticmethod
+    def _normalize_effective_args_value(val: Any) -> Any:
+        """Normalize arguments to detect effectively identical retries (e.g. whitespace-only changes)."""
+        if isinstance(val, str):
+            return " ".join(val.strip().split())
+        if isinstance(val, dict):
+            return {
+                str(k): NativeOrchestrator._normalize_effective_args_value(v)
+                for k, v in sorted(val.items(), key=lambda kv: str(kv[0]))
+                if v is not None and v != ""
+            }
+        if isinstance(val, (list, tuple)):
+            return [NativeOrchestrator._normalize_effective_args_value(item) for item in val]
+        if isinstance(val, float) and val.is_integer():
+            return int(val)
+        return val
+
+    @classmethod
+    def _effective_args_key(cls, func_name: str, func_args: Any) -> Tuple[str, str]:
+        """Return a normalized (tool_name, canonical_effective_args) key for repeated-failure detection."""
+        norm = cls._normalize_effective_args_value(func_args if isinstance(func_args, dict) else {})
+        return (str(func_name or "").strip().lower(), json.dumps(norm, sort_keys=True, separators=(",", ":"), default=str))
+
+    @staticmethod
+    def _normalize_error_signature(func_name: str, error_type: str, error_text: str) -> Tuple[str, str, str]:
+        """Normalize an error into a stable signature for repeated-identical-error detection."""
+        clean = re.sub(r"\s+", " ", str(error_text or "").strip().lower())
+        clean = re.sub(r"\b[0-9a-f]{8,}\b", "<hex>", clean)
+        clean = re.sub(r"\b\d+(?:\.\d+)?\b", "<num>", clean)
+        return (
+            str(func_name or "").strip().lower(),
+            str(error_type or "ERROR").strip().upper(),
+            clean[:160],
+        )
+
+    @staticmethod
+    def _normalize_progress_intent(text: str) -> str:
+        """Extract a compact semantic progress digest from model prose (not raw whole-text equality)."""
+        if not text:
+            return ""
+        stripped = re.sub(r"<think>.*?</think>", " ", text, flags=re.DOTALL)
+        stripped = re.sub(r"[^a-z0-9\s]", " ", stripped.lower())
+        tokens = [tok for tok in stripped.split() if len(tok) > 2 and tok not in {"the", "and", "for", "with", "that", "this", "from", "will", "have", "are", "was", "were"}]
+        return " ".join(tokens[:24])
 
     def _active_config(self) -> Any:
         """Return session-scoped config if attached, otherwise global config."""
@@ -134,9 +271,12 @@ class NativeOrchestrator:
         ]
         return any(re.search(pat, t_lower) for pat in patterns)
 
-    @staticmethod
-    async def get_active_window() -> Optional[Dict[str, Any]]:
+    @classmethod
+    async def get_active_window(cls) -> Optional[Dict[str, Any]]:
         """Query hyprctl activewindow -j non-blockingly and return active window dictionary."""
+        sync_fn = getattr(cls.get_active_window_sync, "__func__", cls.get_active_window_sync)
+        if sync_fn is not _ORIG_GET_ACTIVE_WINDOW_SYNC:
+            return cls.get_active_window_sync()
         if not shutil.which("hyprctl"):
             return None
         try:
@@ -575,6 +715,15 @@ class NativeOrchestrator:
                     if alt_key in args:
                         args["path"] = args.pop(alt_key)
                         break
+
+        elif clean_name == "search_code":
+            if "query" not in args:
+                for alt_key in ("pattern", "text", "term", "search"):
+                    if alt_key in args:
+                        args["query"] = args.pop(alt_key)
+                        break
+            if "file_glob" not in args and "glob" in args:
+                args["file_glob"] = args.pop("glob")
 
         elif clean_name == "verify_outcome":
             if "check" not in args:
@@ -1293,6 +1442,8 @@ class NativeOrchestrator:
         wire_payload = dict(payload)
         pending_vision_b64 = wire_payload.pop("_pending_vision_b64", None)
         force_vision_image = bool(wire_payload.pop("_force_vision_image", False))
+        if not wire_payload.get("tools"):
+            wire_payload.pop("tools", None)
         wire_payload["stream"] = True
         wire_payload.setdefault("keep_alive", eff_keep_alive)
         if "temperature" in wire_payload and wire_payload["temperature"] is not None:
@@ -1666,6 +1817,8 @@ class NativeOrchestrator:
         eff_ledger._root_meta = {
             "cancelled": False,
             "timed_out": False,
+            "task_timed_out": False,
+            "reached_step_limit": False,
             "error": None,
             "connection_error": False,
             "provider_error": None,
@@ -1674,6 +1827,24 @@ class NativeOrchestrator:
             "model": payload.get("model"),
             "task_prompt": user_prompt,
         }
+        resolved_root_budget = self.resolve_budget(payload, max_depth_override=max_depth)
+        self.last_budget = resolved_root_budget
+        eff_ledger._active_execution_budget = resolved_root_budget
+        eff_ledger._task_started_monotonic = time.monotonic()
+        eff_ledger._recovery_state = {
+            "non_retryable_calls": set(),
+            "non_retryable_errors": {},
+            "failed_effective_keys": {},
+            "error_signatures": [],
+            "consecutive_error_sig": None,
+            "consecutive_error_count": 0,
+            "last_failed_tool": None,
+            "progress_signatures": [],
+            "no_progress_streak": 0,
+            "false_success_retries": 0,
+        }
+        if hasattr(eff_ledger, "set_budget_config"):
+            eff_ledger.set_budget_config(resolved_root_budget)
 
         raw_task_graph = payload.get("task_graph") or (
             eff_ledger.get_task_graph() if hasattr(eff_ledger, "get_task_graph") else None
@@ -1719,7 +1890,8 @@ class NativeOrchestrator:
             caller_ring=eff_caller_ring,
             task_local_scoped=bool(eff_task_local_scope),
             metadata={
-                "max_steps": getattr(self, "max_steps", 5),
+                "max_steps": getattr(self, "max_steps", 15),
+                "execution_budget": resolved_root_budget.to_dict(),
                 "has_acceptance_criteria": bool(acceptance_spec),
                 **active_tg_meta,
             },
@@ -1875,11 +2047,27 @@ class NativeOrchestrator:
                             or payload.get("cancelled", False)
                             or root_meta.get("cancelled")
                         ),
-                        was_timed_out=bool((root_meta.get("timed_out") and eff_ledger.has_unresolved_failures()) or isinstance(caught_exc, (TimeoutError, asyncio.TimeoutError))),
+                        was_timed_out=bool(
+                            root_meta.get("task_timed_out")
+                            or (root_meta.get("timed_out") and eff_ledger.has_unresolved_failures())
+                            or isinstance(caught_exc, (TimeoutError, asyncio.TimeoutError))
+                        ),
                         caught_exc=caught_exc,
                         provider_error=prov_err,
                         is_truncated=(getattr(self, "last_finish_reason", None) in ("length", "max_tokens") and not final_text.strip()),
+                        reached_step_limit=bool(
+                            root_meta.get("reached_step_limit")
+                            or getattr(eff_ledger, "stop_reason", None) in ("max_orchestration_turns_reached", "step_limit_reached", "tool_call_budget_exceeded")
+                        ),
                     )
+                    if was_cancelled or getattr(self, "_cancelled", False) or payload.get("cancelled", False) or root_meta.get("cancelled"):
+                        eff_ledger.set_stop_reason("cancelled")
+                    elif root_meta.get("task_timed_out"):
+                        eff_ledger.set_stop_reason("task_timeout")
+                    elif prov_err:
+                        eff_ledger.set_stop_reason("provider_error")
+                    elif not getattr(eff_ledger, "stop_reason", None):
+                        eff_ledger.set_stop_reason("completed")
                     final_status = res_outcome.execution_status
                     ver_status = res_outcome.verification_status
                     err_msg = res_outcome.error
@@ -1959,6 +2147,8 @@ class NativeOrchestrator:
                         "total_actions": total_acts,
                         "verified_targets": res_outcome.verified_targets,
                         "checkpoint_saved": not bool(root_meta.get("checkpoint_failed")),
+                        "stop_reason": getattr(eff_ledger, "stop_reason", None) or "completed",
+                        "budget_report": eff_ledger.get_budget_report() if hasattr(eff_ledger, "get_budget_report") else {},
                     }
                     if interruption_reason:
                         fin_meta["interruption_reason"] = interruption_reason
@@ -1998,7 +2188,6 @@ class NativeOrchestrator:
         max_replanning_attempts: Optional[int] = None,
         task_local_scope: Optional[Any] = None,
     ) -> AsyncGenerator[dict, None]:
-        eff_max_depth = max_depth if max_depth is not None else getattr(self, "max_depth", self.max_steps)
         eff_max_replanning = max_replanning_attempts if max_replanning_attempts is not None else getattr(self, "max_replanning_attempts", 1)
         eff_stream_provider = stream_provider or getattr(self, "stream_provider", None) or getattr(self, "model_provider", None)
         eff_tool_schemas = tool_schemas if tool_schemas is not None else getattr(self, "tool_schemas", None)
@@ -2043,6 +2232,41 @@ class NativeOrchestrator:
         if eff_ledger.total_actions() == 0 and messages:
             eff_ledger.hydrate_from_messages(messages)
 
+        eff_budget = getattr(eff_ledger, "_active_execution_budget", None)
+        if eff_budget is None:
+            eff_budget = self.resolve_budget(payload, max_depth_override=max_depth)
+            eff_ledger._active_execution_budget = eff_budget
+            self.last_budget = eff_budget
+        has_payload_turn_override = any(
+            payload.get(k) is not None
+            for k in ("budget_tier", "max_orchestration_turns", "max_steps", "allow_complex_budget", "authorize_extended_budget")
+        )
+        if max_depth is not None:
+            eff_max_depth = max_depth
+        elif has_payload_turn_override:
+            eff_max_depth = eff_budget.max_orchestration_turns
+        else:
+            eff_max_depth = getattr(self, "max_depth", eff_budget.max_orchestration_turns)
+        eff_step_limit = int(eff_budget.max_tool_calls)
+        task_started_at = float(getattr(eff_ledger, "_task_started_monotonic", None) or time.monotonic())
+        eff_ledger._task_started_monotonic = task_started_at
+        task_deadline = task_started_at + float(eff_budget.task_timeout_seconds)
+        recovery_state = getattr(eff_ledger, "_recovery_state", None)
+        if not isinstance(recovery_state, dict):
+            recovery_state = {
+                "non_retryable_calls": set(),
+                "non_retryable_errors": {},
+                "failed_effective_keys": {},
+                "error_signatures": [],
+                "consecutive_error_sig": None,
+                "consecutive_error_count": 0,
+                "last_failed_tool": None,
+                "progress_signatures": [],
+                "no_progress_streak": 0,
+                "false_success_retries": 0,
+            }
+            eff_ledger._recovery_state = recovery_state
+
         if pending_proposals is not None:
             curr_pending_proposals = list(pending_proposals)
         elif depth == 0 and not payload.get("_resumed_from_checkpoint"):
@@ -2057,13 +2281,44 @@ class NativeOrchestrator:
             if hasattr(eff_ledger, "_root_meta") and isinstance(eff_ledger._root_meta, dict):
                 eff_ledger._root_meta["cancelled"] = True
             if eff_ledger:
+                if hasattr(eff_ledger, "set_stop_reason"):
+                    eff_ledger.set_stop_reason("cancelled")
                 eff_ledger.discard_pending_proposals(reason="task_cancelled")
             curr_pending_proposals.clear()
             return
 
-        eff_step_limit = getattr(self, "max_steps", 5)
-        if depth >= eff_max_depth:
+        if hasattr(eff_ledger, "set_budget_config") and getattr(eff_ledger, "_budget_config", None) is None:
+            eff_ledger.set_budget_config(eff_budget)
+
+        # Enforce overall wall-clock task timeout before starting a new orchestration turn
+        remaining_task_s = task_deadline - time.monotonic()
+        if remaining_task_s <= 0.0:
+            if hasattr(eff_ledger, "_root_meta") and isinstance(eff_ledger._root_meta, dict):
+                eff_ledger._root_meta["timed_out"] = True
+                eff_ledger._root_meta["task_timed_out"] = True
+                eff_ledger._root_meta["error"] = f"Task execution timed out after {eff_budget.task_timeout_seconds}s"
             if eff_ledger:
+                if hasattr(eff_ledger, "set_stop_reason"):
+                    eff_ledger.set_stop_reason("task_timeout")
+                eff_ledger.discard_pending_proposals(reason="task_timeout")
+                if getattr(eff_ledger, "_central_ledger", None) and getattr(eff_ledger, "_execution_id", None):
+                    eff_ledger._central_ledger.record_event(
+                        eff_ledger._execution_id,
+                        LedgerEventType.PLANNING_DECISION,
+                        status="task_timeout",
+                        metadata={"depth": depth, "task_timeout_seconds": eff_budget.task_timeout_seconds},
+                        idempotency_key=f"{eff_ledger._execution_id}:plan:task_timeout:{depth}",
+                    )
+            curr_pending_proposals.clear()
+            yield {"choices": [{"delta": {"content": f"\n[Notice: Reached task timeout ({eff_budget.task_timeout_seconds}s).]\n"}}]}
+            return
+
+        if depth >= eff_max_depth:
+            if hasattr(eff_ledger, "_root_meta") and isinstance(eff_ledger._root_meta, dict):
+                eff_ledger._root_meta["reached_step_limit"] = True
+            if eff_ledger:
+                if hasattr(eff_ledger, "set_stop_reason"):
+                    eff_ledger.set_stop_reason("max_orchestration_turns_reached")
                 eff_ledger.discard_pending_proposals(reason="max_depth_reached")
                 if getattr(eff_ledger, "_central_ledger", None) and getattr(eff_ledger, "_execution_id", None):
                     from zelyr.engine.execution_ledger import LedgerEventType
@@ -2080,15 +2335,18 @@ class NativeOrchestrator:
             return
 
         if actual_step_count >= eff_step_limit:
+            tool_limit_reason = "tool_call_budget_exceeded" if getattr(eff_budget, "tool_calls_explicit", False) else "step_limit_reached"
             if eff_ledger:
-                eff_ledger.discard_pending_proposals(reason="step_limit_reached")
+                if hasattr(eff_ledger, "set_stop_reason"):
+                    eff_ledger.set_stop_reason(tool_limit_reason)
+                eff_ledger.discard_pending_proposals(reason=tool_limit_reason)
                 if getattr(eff_ledger, "_central_ledger", None) and getattr(eff_ledger, "_execution_id", None):
                     from zelyr.engine.execution_ledger import LedgerEventType
 
                     eff_ledger._central_ledger.record_event(
                         eff_ledger._execution_id,
                         LedgerEventType.PLANNING_DECISION,
-                        status="step_limit_reached",
+                        status=tool_limit_reason,
                         metadata={"actual_step_count": actual_step_count, "step_limit": eff_step_limit},
                         idempotency_key=f"{eff_ledger._execution_id}:plan:step_limit:{actual_step_count}",
                     )
@@ -2230,6 +2488,38 @@ class NativeOrchestrator:
                             system_prompt_content += mem_block
                 except Exception:
                     pass
+
+            # Multi-step task progress injection ([TASK PROGRESS]) keeps the root
+            # objective and unfinished milestones visible across turns.
+            try:
+                from zelyr.engine.task_progress import (
+                    TaskProgressTracker,
+                    format_task_progress_block,
+                )
+
+                payload_progress = payload.get("task_progress")
+                if payload_progress and hasattr(eff_ledger, "set_task_progress"):
+                    existing = getattr(eff_ledger, "_task_progress", None)
+                    if existing is None or not getattr(existing, "get_milestones", lambda: [])():
+                        eff_ledger.set_task_progress(
+                            TaskProgressTracker.from_dict(payload_progress)
+                        )
+                progress_tracker = (
+                    eff_ledger.get_task_progress()
+                    if hasattr(eff_ledger, "get_task_progress")
+                    else None
+                )
+                if progress_tracker is not None:
+                    if not getattr(progress_tracker, "objective", "") and user_prompt:
+                        try:
+                            progress_tracker.set_objective(user_prompt)
+                        except Exception:
+                            pass
+                    progress_block = format_task_progress_block(progress_tracker)
+                    if progress_block and progress_block not in system_prompt_content:
+                        system_prompt_content += f"\n\n{progress_block}"
+            except Exception:
+                pass
 
             system_prompt = {
                 "role": "system",
@@ -2423,7 +2713,7 @@ class NativeOrchestrator:
                 native_tools_only,
                 tier,
                 is_browser=browser_active,
-                include_tiers=({2, 3} if has_cross_surface else None),
+                include_tiers=({1, 2, 3} if has_cross_surface else None),
             )
             payload["tools"].extend(external_tools_only)
 
@@ -2433,6 +2723,14 @@ class NativeOrchestrator:
                     t for t in payload["tools"]
                     if (t.get("function", {}).get("name") or t.get("name")) != "interact_with_ui"
                 ]
+
+            # Surface priority & desktop safety: hide mouse/keyboard desktop tools unless explicitly requested
+            if user_query_for_intent and not has_cross_surface:
+                payload["tools"] = ActuatorArbiter.filter_tool_schemas_for_intent(
+                    payload["tools"],
+                    user_query_for_intent,
+                    acceptance_spec=getattr(self, "acceptance_criteria", None),
+                )
 
             payload["tools"] = [
                 t for t in payload["tools"]
@@ -2461,7 +2759,7 @@ class NativeOrchestrator:
                 from zelyr.tool_registry import ToolRegistry
                 registry_for_essential = ToolRegistry()
             all_registry_tools = registry_for_essential.get_schemas(compact=use_compact_schemas)
-            for essential in ("execute_command", "manage_workspace_file"):
+            for essential in ("execute_command", "manage_workspace_file", "manage_dev_server"):
                 if essential not in existing_tool_names:
                     found = False
                     for cand in all_registry_tools:
@@ -2506,7 +2804,7 @@ class NativeOrchestrator:
                 in {"interact_with_ui", "desktop_control", "capture_screen", "screen_capture", "manage_desktop_window"}
                 for f in unresolved_exec_failures
             )
-            foundational_tools = {"execute_command", "manage_workspace_file"}
+            foundational_tools = {"execute_command", "manage_workspace_file", "search_code"}
             permitted_recovery_tools = effective_allowed | foundational_tools
             if desktop_failure_seen:
                 permitted_recovery_tools |= desktop_recovery_tools
@@ -2584,8 +2882,19 @@ class NativeOrchestrator:
         if pending_vis_for_turn:
             stream_payload = dict(payload)
             stream_payload["_pending_vision_b64"] = pending_vis_for_turn
+        excessive_generation_hit = False
+        collected_char_count = 0
+        max_gen_chars = int(getattr(eff_budget, "max_generation_chars_per_turn", 65536))
         try:
-            async for data in self._stream_model_events(stream_payload, base_url, stream_provider=eff_stream_provider):
+            stream_iter = self._stream_model_events(stream_payload, base_url, stream_provider=eff_stream_provider).__aiter__()
+            while True:
+                rem_stream_s = task_deadline - time.monotonic()
+                if rem_stream_s <= 0.0:
+                    raise asyncio.TimeoutError(f"Task timeout ({eff_budget.task_timeout_seconds}s) exceeded during model generation")
+                try:
+                    data = await asyncio.wait_for(stream_iter.__anext__(), timeout=rem_stream_s)
+                except StopAsyncIteration:
+                    break
                 if "_api_error" in data:
                     if hasattr(eff_ledger, "_root_meta") and isinstance(eff_ledger._root_meta, dict):
                         eff_ledger._root_meta["provider_error"] = str(data["_api_error"])
@@ -2605,6 +2914,15 @@ class NativeOrchestrator:
                     self.last_finish_reason = stream_finish_reason
 
                 delta = data.get("choices", [{}])[0].get("delta", {})
+                if isinstance(delta.get("content"), str):
+                    collected_char_count += len(delta["content"])
+                if isinstance(delta.get("reasoning_content"), str):
+                    collected_char_count += len(delta["reasoning_content"])
+                elif isinstance(delta.get("reasoning"), str):
+                    collected_char_count += len(delta["reasoning"])
+                if collected_char_count > max_gen_chars:
+                    excessive_generation_hit = True
+                    break
 
                 if "reasoning_content" in delta or "reasoning" in delta:
                     r_content = delta.pop("reasoning_content", None) or delta.pop("reasoning", "")
@@ -2730,6 +3048,19 @@ class NativeOrchestrator:
                             open_think_buffered = False
                 else:
                     yield data
+        except (TimeoutError, asyncio.TimeoutError):
+            if hasattr(eff_ledger, "_root_meta") and isinstance(eff_ledger._root_meta, dict):
+                eff_ledger._root_meta["timed_out"] = True
+                eff_ledger._root_meta["task_timed_out"] = True
+                eff_ledger._root_meta["error"] = f"Task execution timed out after {eff_budget.task_timeout_seconds}s"
+            if eff_ledger:
+                if hasattr(eff_ledger, "set_stop_reason"):
+                    eff_ledger.set_stop_reason("task_timeout")
+                eff_ledger.discard_pending_proposals(reason="task_timeout")
+            curr_pending_proposals.clear()
+            eff_ledger._active_pending_queue = []
+            yield {"choices": [{"delta": {"content": f"\n[Notice: Reached task timeout ({eff_budget.task_timeout_seconds}s).]\n"}}]}
+            return
         except httpx.ConnectError as exc:
             if hasattr(eff_ledger, "_root_meta") and isinstance(eff_ledger._root_meta, dict):
                 eff_ledger._root_meta["connection_error"] = True
@@ -2749,6 +3080,15 @@ class NativeOrchestrator:
         finally:
             if hasattr(eff_ledger, "record_model_request"):
                 eff_ledger.record_model_request((time.monotonic() - _llm_t0) * 1000.0)
+
+        if excessive_generation_hit:
+            if eff_ledger:
+                if hasattr(eff_ledger, "set_stop_reason"):
+                    eff_ledger.set_stop_reason("excessive_generation")
+                eff_ledger.discard_pending_proposals(reason="excessive_generation")
+            curr_pending_proposals.clear()
+            yield {"choices": [{"delta": {"content": f"\n[Notice: Stopped turn after exceeding model generation limit ({max_gen_chars} chars).]\n"}}]}
+            return
 
         if is_reasoning:
             collected_assistant_text.append("</think>")
@@ -3152,15 +3492,48 @@ class NativeOrchestrator:
                 else []
             )
             claim_contradicted = False
-            if structured_for_gate:
+            if structured_for_gate and unresolved_exec_for_gate:
                 from zelyr.engine.observation_framing import ObservationFramingEngine
 
                 claim_check = ObservationFramingEngine.reconcile_model_claim(clean_text, structured_for_gate)
                 if not claim_check.get("consistent") and claim_check.get("claim_status") == "contradicted":
                     claim_contradicted = True
 
-            if (unresolved_exec_for_gate or claim_contradicted) and depth < min(4, eff_max_depth - 1):
+            # Meaningful progress tracking across text-only / recovery turns
+            progress_sig = (
+                eff_ledger.total_actions(),
+                len(eff_ledger.successful_actions()),
+                len(eff_ledger.failed_actions()),
+                self._normalize_progress_intent(clean_text),
+            )
+            prev_sigs = recovery_state.setdefault("progress_signatures", [])
+            if is_retry and prev_sigs and prev_sigs[-1][:3] == progress_sig[:3] and prev_sigs[-1][3] == progress_sig[3]:
+                recovery_state["no_progress_streak"] = int(recovery_state.get("no_progress_streak", 0)) + 1
+            elif is_retry and prev_sigs and prev_sigs[-1][:3] == progress_sig[:3] and not is_truthful_failure_report(clean_text):
+                recovery_state["no_progress_streak"] = int(recovery_state.get("no_progress_streak", 0)) + 1
+            else:
+                recovery_state["no_progress_streak"] = 0
+            prev_sigs.append(progress_sig)
+            no_progress_stalled = bool(
+                is_retry
+                and recovery_state.get("no_progress_streak", 0) >= 2
+                and not is_truthful_failure_report(clean_text)
+            )
+            if no_progress_stalled:
+                if hasattr(eff_ledger, "set_stop_reason"):
+                    eff_ledger.set_stop_reason("no_progress_loop")
+                unres_stall = eff_ledger.unresolved_failures()
+                if unres_stall:
+                    eff_ledger.mark_terminal(unres_stall[-1].call_id)
+
+            if (
+                (unresolved_exec_for_gate or claim_contradicted)
+                and depth < (eff_max_depth - 1)
+                and int(recovery_state.get("false_success_retries", 0)) < 2
+                and not no_progress_stalled
+            ):
                 if claim_contradicted or detect_false_success(clean_text, has_unresolved=True):
+                    recovery_state["false_success_retries"] = int(recovery_state.get("false_success_retries", 0)) + 1
                     if getattr(eff_ledger, "_central_ledger", None) and getattr(eff_ledger, "_execution_id", None):
                         from zelyr.engine.execution_ledger import VerificationStatus as _VS
 
@@ -3230,9 +3603,9 @@ class NativeOrchestrator:
             unresolved_exec = [r for r in unresolved if not getattr(r, "verification_failed", False)]
             last_failed = unresolved_exec[-1] if unresolved_exec else (unresolved[-1] if unresolved else None)
 
-            eff_step_limit = getattr(self, "max_steps", 5)
             if (
                 not disable_tools
+                and not no_progress_stalled
                 and actual_step_count < eff_step_limit
                 and is_recovery_turn
                 and depth < eff_max_depth - 1
@@ -3775,7 +4148,6 @@ class NativeOrchestrator:
                         tc["function"]["arguments"] = func_args
                         fingerprint = (func_name, self._canonicalize_tool_args(func_args))
 
-                eff_step_limit = getattr(self, "max_steps", 5)
                 current_user_prompt = self._extract_current_user_prompt(payload.get("messages"))
                 all_user_prompts = " ".join(
                     (m.get("content") if isinstance(m.get("content"), str) else "")
@@ -3792,9 +4164,44 @@ class NativeOrchestrator:
                     if guard_hit is not None:
                         rejection_reason, rejection_detail = guard_hit
 
+                eff_args_key = self._effective_args_key(func_name, func_args)
+                nr_calls = recovery_state.get("non_retryable_calls") or set()
+                nr_errors = recovery_state.get("non_retryable_errors") or {}
+                failed_eff_keys = recovery_state.get("failed_effective_keys") or {}
+                last_failed_info = recovery_state.get("last_failed_tool")
+
                 if rejection_reason is None and actual_step_count >= eff_step_limit:
-                    rejection_reason = "step_limit_reached"
-                    rejection_detail = f"Maximum execution step limit ({eff_step_limit}) reached for current turn. Explain the limitation and synthesize the answer."
+                    tool_limit_reason = (
+                        "tool_call_budget_exceeded"
+                        if getattr(eff_budget, "tool_calls_explicit", False)
+                        else "step_limit_reached"
+                    )
+                    rejection_reason = tool_limit_reason
+                    rejection_detail = (
+                        f"Maximum tool-call budget ({eff_step_limit}) reached for current execution. "
+                        "Explain the limitation and synthesize the answer."
+                        if tool_limit_reason == "tool_call_budget_exceeded"
+                        else f"Maximum execution step limit ({eff_step_limit}) reached for current turn. Explain the limitation and synthesize the answer."
+                    )
+                    if hasattr(eff_ledger, "set_stop_reason"):
+                        eff_ledger.set_stop_reason(tool_limit_reason)
+                    force_disable_next = True
+                elif rejection_reason is None and (
+                    eff_args_key in nr_calls
+                    or (
+                        str(func_name or "").strip().lower() in nr_errors
+                        and nr_errors[str(func_name or "").strip().lower()]
+                        in ("AUTHENTICATION_FAILED", "TOOL_UNAVAILABLE", "TOOL_NOT_FOUND", "AUTHORIZATION_DENIED")
+                    )
+                ):
+                    nr_et = nr_errors.get(str(func_name or "").strip().lower(), "NON_RETRYABLE_ERROR")
+                    rejection_reason = "non_retryable_error"
+                    rejection_detail = (
+                        f"Previous failure for '{func_name}' ({nr_et}) is non-retryable. "
+                        "Do not retry this blocked operation; report the limitation or use an authorized alternative."
+                    )
+                    if hasattr(eff_ledger, "set_stop_reason"):
+                        eff_ledger.set_stop_reason("non_retryable_error")
                     force_disable_next = True
                 elif rejection_reason is None and eff_cycle_detection:
                     is_explicit_repeat = self._is_explicit_repeat_requested(all_user_prompts)
@@ -3813,8 +4220,28 @@ class NativeOrchestrator:
 
                     # Check if action is an idempotent read/inspection check (allowed to re-observe after mutations)
                     func_lower = func_name.lower()
+                    _read_only_multi_actions = (
+                        "get_profile",
+                        "read",
+                        "get",
+                        "status",
+                        "inspect",
+                        "inspect_schema",
+                        "list",
+                    )
+
+                    def _is_multi_action_read_call(name: str, args: Any) -> bool:
+                        if not isinstance(args, dict):
+                            return False
+                        act = str(args.get("action") or "").strip().lower()
+                        if not act:
+                            return False
+                        return act in _read_only_multi_actions or act.startswith(
+                            ("get_", "read_", "list_", "inspect_", "check_")
+                        )
+
                     is_read_tool = (
-                        func_lower.startswith(("read_", "get_", "list_", "check_", "inspect_", "verify_", "stat_"))
+                        func_lower.startswith(("read_", "get_", "list_", "check_", "inspect_", "verify_", "stat_", "search_"))
                         or func_lower in (
                             "get_page_snapshot",
                             "list_tabs",
@@ -3823,6 +4250,7 @@ class NativeOrchestrator:
                             "list_dir",
                             "list_tree",
                             "read_state",
+                            "search_code",
                             "verify_outcome",
                             "capture_screen",
                             "screen_capture",
@@ -3831,6 +4259,7 @@ class NativeOrchestrator:
                             func_lower in ("desktop_control", "desktop_automation", "manage_desktop_window", "interact_with_browser", "browser_cdp")
                             and _is_inspection_action(func_name, func_args)
                         )
+                        or _is_multi_action_read_call(func_name, func_args)
                     )
                     # Stateful compositor focus/workspace switching may legitimately need to run again
                     # after focus drifts or an intervening desktop failure (e.g. FOCUS_LOST), though
@@ -3891,7 +4320,11 @@ class NativeOrchestrator:
                                 h_args = json.loads(h_canon) if isinstance(h_canon, str) and h_canon.startswith("{") else {}
                             except Exception:
                                 h_args = {}
-                            if not _is_inspection_action(h_name, h_args) and not is_diagnostic_test_command(h_name, h_args):
+                            if (
+                                not _is_inspection_action(h_name, h_args)
+                                and not _is_multi_action_read_call(h_name, h_args)
+                                and not is_diagnostic_test_command(h_name, h_args)
+                            ):
                                 last_mut_idx = idx_h
                         if last_mut_idx >= 0:
                             cycle_history = curr_tool_history[last_mut_idx + 1 :]
@@ -3957,7 +4390,7 @@ class NativeOrchestrator:
                         if last_dc_fail_idx >= 0:
                             cycle_history = curr_tool_history[last_dc_fail_idx + 1 :]
 
-                    if is_test_or_verify_cmd and last_mut_idx >= 0:
+                    if (is_test_or_verify_cmd or is_read_tool) and last_mut_idx >= 0:
                         has_prior_success = any(
                             p_fp == fingerprint and p_st == "success" for p_fp, p_st in cycle_history
                         )
@@ -4144,6 +4577,37 @@ class NativeOrchestrator:
                             )
                         else:
                             rejection_detail = "Identical tool call retry after immediate failure is blocked. Alter parameters or explain the limitation."
+                    elif (
+                        not is_explicit_repeat
+                        and eff_args_key in failed_eff_keys
+                        and last_failed_info is not None
+                        and last_failed_info.get("effective_args_key") == eff_args_key
+                    ):
+                        # Effectively identical failed retry (e.g. whitespace/formatting only changes)
+                        rejection_reason = "repeated_failure"
+                        rejection_detail = (
+                            f"Repeated call to '{func_name}' with effectively identical arguments after failure is blocked. "
+                            "Meaningfully change the failing arguments or inspect documentation/options before retrying."
+                        )
+                        if hasattr(eff_ledger, "set_stop_reason"):
+                            eff_ledger.set_stop_reason("repeated_failure_loop")
+                    elif (
+                        not is_read_tool
+                        and int(recovery_state.get("consecutive_error_count", 0)) >= 2
+                        and isinstance(recovery_state.get("consecutive_error_sig"), tuple)
+                        and recovery_state["consecutive_error_sig"][0] == str(func_name or "").strip().lower()
+                        and last_failed_info is not None
+                        and last_failed_info.get("tool") == str(func_name or "").strip().lower()
+                    ):
+                        # Consecutive identical error signature loop without intervening inspection/correction
+                        rejection_reason = "repeated_failure_loop"
+                        rejection_detail = (
+                            f"Tool '{func_name}' repeatedly returned the same error ({recovery_state['consecutive_error_sig'][1]}). "
+                            "Stopping this recovery path to avoid wasting budget; inspect help/options or report the limitation."
+                        )
+                        if hasattr(eff_ledger, "set_stop_reason"):
+                            eff_ledger.set_stop_reason("repeated_failure_loop")
+                        force_disable_next = True
                     elif (
                         sum(1 for prior_fp, _ in cycle_history if prior_fp == fingerprint) >= 2
                         or sum(1 for prior_fp, _ in curr_tool_history if prior_fp == fingerprint) >= 8
@@ -4509,8 +4973,16 @@ class NativeOrchestrator:
 
                 if rejection_reason is not None:
                     actual_step_count += 1
+                    if hasattr(eff_ledger, "record_tool_call"):
+                        eff_ledger.record_tool_call(rejected=True)
                     if actual_step_count >= eff_step_limit:
                         force_disable_next = True
+                        if hasattr(eff_ledger, "set_stop_reason") and not getattr(eff_ledger, "stop_reason", None):
+                            eff_ledger.set_stop_reason(
+                                "tool_call_budget_exceeded"
+                                if getattr(eff_budget, "tool_calls_explicit", False)
+                                else "step_limit_reached"
+                            )
                     synth_call_id = tool_call_id or f"call_synth_{uuid.uuid4().hex[:8]}"
                     err_payload = {
                         "tool": func_name,
@@ -4566,7 +5038,7 @@ class NativeOrchestrator:
                     )
                     tool_msg["evidence_level"] = rej_obs.evidence_level
                     tool_msg["execution_status"] = rej_obs.execution_status
-                    eff_ledger.record_dispatched(tool_call_id, emit_event=False)
+                    eff_ledger.record_rejected(tool_call_id, reason=rejection_detail)
                     eff_ledger.record_observation(
                         tool_call_id,
                         status="rejected",
@@ -4603,9 +5075,64 @@ class NativeOrchestrator:
                             gn.execution_status = TaskNodeStatus.RUNNING.value
                             gn.updated_at = time.time()
 
+                # Track recovery attempt when dispatching a corrected operation after an unresolved failure
+                if (
+                    last_failed_info is not None
+                    and last_failed_info.get("recoverable", True)
+                    and eff_ledger.has_unresolved_failures()
+                ):
+                    max_rec_budget = int(getattr(eff_budget, "max_recovery_attempts", 6))
+                    if int(getattr(eff_ledger, "total_recovery_attempts", 0)) >= max_rec_budget:
+                        actual_step_count += 1
+                        if hasattr(eff_ledger, "record_tool_call"):
+                            eff_ledger.record_tool_call(rejected=True)
+                        force_disable_next = True
+                        if hasattr(eff_ledger, "set_stop_reason"):
+                            eff_ledger.set_stop_reason("recovery_budget_exceeded")
+                        rec_err_payload = {
+                            "tool": func_name,
+                            "status": "rejected",
+                            "reason": "recovery_budget_exceeded",
+                            "detail": f"Maximum recovery attempts ({max_rec_budget}) reached for this task.",
+                            "error_type": "RECOVERY_BUDGET_EXCEEDED",
+                        }
+                        rec_synth = json.dumps(rec_err_payload)
+                        payload["messages"].append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tool_call_id or f"call_rec_{uuid.uuid4().hex[:8]}",
+                                "name": func_name,
+                                "content": rec_synth,
+                            }
+                        )
+                        eff_ledger.record_rejected(tool_call_id, reason=rec_err_payload["detail"])
+                        eff_ledger.record_observation(
+                            tool_call_id,
+                            status="rejected",
+                            output=rec_synth,
+                            error=f"[recovery_budget_exceeded] {rec_err_payload['detail']}",
+                            rejection_reason="recovery_budget_exceeded",
+                        )
+                        continue
+                    if hasattr(eff_ledger, "record_budget_recovery_attempt"):
+                        eff_ledger.record_budget_recovery_attempt(
+                            call_id=tool_call_id,
+                            tool_name=func_name,
+                            reason="corrective_retry",
+                            detail=f"Corrective call after prior '{last_failed_info.get('tool')}' failure",
+                        )
+
                 actual_step_count += 1
+                if hasattr(eff_ledger, "record_tool_call"):
+                    eff_ledger.record_tool_call(rejected=False)
                 if actual_step_count >= eff_step_limit:
                     force_disable_next = True
+                    if hasattr(eff_ledger, "set_stop_reason") and not getattr(eff_ledger, "stop_reason", None):
+                        eff_ledger.set_stop_reason(
+                            "tool_call_budget_exceeded"
+                            if getattr(eff_budget, "tool_calls_explicit", False)
+                            else "step_limit_reached"
+                        )
                 if getattr(eff_ledger, "_central_ledger", None) and getattr(eff_ledger, "_execution_id", None):
                     from zelyr.engine.execution_ledger import LedgerEventType
 
@@ -4621,8 +5148,28 @@ class NativeOrchestrator:
                     )
                 eff_ledger.record_validated(tool_call_id)
                 eff_ledger.record_dispatched(tool_call_id)
-                timeout = get_tier_timeout(func_name)
-                timeout_int = int(timeout)
+                timeout = float(get_tier_timeout(func_name))
+                if func_name in ("execute_command", "bash", "sh") and isinstance(func_args, dict) and func_args.get("timeout") is not None:
+                    try:
+                        req_to = float(func_args["timeout"])
+                        if not isinstance(func_args["timeout"], bool) and req_to > 0:
+                            timeout = max(0.1, min(req_to, 300.0))
+                    except (TypeError, ValueError):
+                        pass
+                rem_for_tool = task_deadline - time.monotonic()
+                if rem_for_tool <= 0.0:
+                    if hasattr(eff_ledger, "_root_meta") and isinstance(eff_ledger._root_meta, dict):
+                        eff_ledger._root_meta["timed_out"] = True
+                        eff_ledger._root_meta["task_timed_out"] = True
+                        eff_ledger._root_meta["error"] = f"Task execution timed out after {eff_budget.task_timeout_seconds}s"
+                    if hasattr(eff_ledger, "set_stop_reason"):
+                        eff_ledger.set_stop_reason("task_timeout")
+                    eff_ledger.discard_pending_proposals(reason="task_timeout")
+                    curr_pending_proposals.clear()
+                    yield {"choices": [{"delta": {"content": f"\n[Notice: Reached task timeout ({eff_budget.task_timeout_seconds}s).]\n"}}]}
+                    return
+                timeout = min(timeout, max(0.05, rem_for_tool))
+                timeout_int = max(1, int(timeout))
                 from contextlib import nullcontext
                 from zelyr.engine.execution_ledger import execution_scope
                 from zelyr.engine.execution_policy import authorized_policy_context
@@ -4833,24 +5380,52 @@ class NativeOrchestrator:
                     raise
                 except (TimeoutError, asyncio.TimeoutError):
                     was_timed_out = True
+                    task_deadline_exceeded = (task_deadline - time.monotonic()) <= 0.05
                     if hasattr(eff_ledger, "_root_meta") and isinstance(eff_ledger._root_meta, dict):
                         eff_ledger._root_meta["timed_out"] = True
-                        eff_ledger._root_meta["error"] = f"Tool execution timed out after {timeout_int}s"
+                        if task_deadline_exceeded:
+                            eff_ledger._root_meta["task_timed_out"] = True
+                            eff_ledger._root_meta["error"] = f"Task execution timed out after {eff_budget.task_timeout_seconds}s"
+                        else:
+                            eff_ledger._root_meta["error"] = f"Tool execution timed out after {timeout_int}s"
                     if hasattr(eff_ledger, "set_call_source_metadata"):
                         eff_ledger.set_call_source_metadata(tool_call_id, extra={"timed_out": True, "timeout_s": timeout_int})
                     raw_tool_payload = {
                         "success": False,
                         "status": "timed_out",
-                        "error": f"Tool execution timed out after {timeout_int}s. Try a faster Tier 1 command or verify active window.",
-                        "error_type": "COMMAND_TIMEOUT",
+                        "error": (
+                            f"Task execution timed out after {eff_budget.task_timeout_seconds}s during '{func_name}'."
+                            if task_deadline_exceeded
+                            else f"Tool execution timed out after {timeout_int}s. Try a faster Tier 1 command or verify active window."
+                        ),
+                        "error_type": "TASK_TIMEOUT" if task_deadline_exceeded else "COMMAND_TIMEOUT",
+                        "retryable": not task_deadline_exceeded,
                         "remedy_hint": "Try a faster Tier 1 command or verify active window.",
                         "allowed_actions": ["execute_command", "manage_desktop_window"],
                     }
                     res_str = json.dumps(raw_tool_payload)
+                    if task_deadline_exceeded:
+                        if hasattr(eff_ledger, "set_stop_reason"):
+                            eff_ledger.set_stop_reason("task_timeout")
+                        eff_ledger.record_observation(
+                            tool_call_id,
+                            status="timed_out",
+                            output="",
+                            error=raw_tool_payload["error"],
+                            exit_code=124,
+                            duration_ms=round((time.monotonic() - _tool_t0) * 1000.0, 3),
+                        )
+                        eff_ledger.discard_pending_proposals(reason="task_timeout")
+                        curr_pending_proposals.clear()
+                        yield {"choices": [{"delta": {"content": f"\n[Notice: Reached task timeout ({eff_budget.task_timeout_seconds}s).]\n"}}]}
+                        return
                 except Exception as e:
+                    from zelyr.engine.execution_ledger import _redact_sensitive_text as _redact_exc
+
+                    safe_exc_msg = _redact_exc(str(e)) or "Tool execution failed"
                     raw_tool_payload = {
                         "success": False,
-                        "error": str(e),
+                        "error": safe_exc_msg,
                         "status": "tool_execution_failed",
                         "remedy_hint": "Inspect error or try alternative action.",
                         "allowed_actions": [],
@@ -5192,12 +5767,57 @@ class NativeOrchestrator:
                 if structured_obs.remaining_uncertainty:
                     tool_msg["remaining_uncertainty"] = structured_obs.remaining_uncertainty
                 if is_failed:
+                    if hasattr(eff_ledger, "record_failed_tool_call"):
+                        eff_ledger.record_failed_tool_call()
+                    raw_retryable = (
+                        raw_tool_payload.get("retryable")
+                        if isinstance(raw_tool_payload, dict) and isinstance(raw_tool_payload.get("retryable"), bool)
+                        else structured_obs.structured_result.get("retryable")
+                    )
+                    so_rec_flag = bool((structured_obs.recovery_guidance or {}).get("is_recoverable", True))
+                    eff_is_recoverable = so_rec_flag and (raw_retryable is not False)
+                    tool_msg["retryable"] = eff_is_recoverable
                     if remedy_hint_out:
                         tool_msg["remedy_hint"] = remedy_hint_out
                     if allowed_actions_out:
                         tool_msg["allowed_actions"] = allowed_actions_out
                     if error_type_out:
                         tool_msg["error_type"] = error_type_out
+
+                    err_sig = self._normalize_error_signature(
+                        func_name,
+                        error_type_out or "ERROR",
+                        str(obs_dict.get("error") or structured_obs.structured_result.get("error") or ""),
+                    )
+                    recovery_state.setdefault("failed_effective_keys", {})[eff_args_key] = (
+                        int(recovery_state.get("failed_effective_keys", {}).get(eff_args_key, 0)) + 1
+                    )
+                    recovery_state.setdefault("error_signatures", []).append(err_sig)
+                    if recovery_state.get("consecutive_error_sig") == err_sig:
+                        recovery_state["consecutive_error_count"] = int(recovery_state.get("consecutive_error_count", 0)) + 1
+                    else:
+                        recovery_state["consecutive_error_sig"] = err_sig
+                        recovery_state["consecutive_error_count"] = 1
+                    recovery_state["last_failed_tool"] = {
+                        "tool": str(func_name or "").strip().lower(),
+                        "error_type": error_type_out or "ERROR",
+                        "call_id": tool_call_id,
+                        "effective_args_key": eff_args_key,
+                        "recoverable": eff_is_recoverable,
+                    }
+                    if not eff_is_recoverable:
+                        recovery_state.setdefault("non_retryable_calls", set()).add(eff_args_key)
+                        recovery_state.setdefault("non_retryable_errors", {})[str(func_name or "").strip().lower()] = (
+                            error_type_out or "NON_RETRYABLE_ERROR"
+                        )
+                    elif int(recovery_state.get("consecutive_error_count", 0)) >= 3:
+                        if hasattr(eff_ledger, "set_stop_reason"):
+                            eff_ledger.set_stop_reason("repeated_failure_loop")
+                        force_disable_next = True
+                else:
+                    recovery_state["consecutive_error_sig"] = None
+                    recovery_state["consecutive_error_count"] = 0
+                    recovery_state["last_failed_tool"] = None
                 payload["messages"].append(tool_msg)
                 curr_tool_history.append((fingerprint, "error" if is_failed else "success"))
 
@@ -5216,6 +5836,8 @@ class NativeOrchestrator:
                     duration_ms=_tool_duration_ms,
                     verification_duration_ms=_ver_duration_ms,
                 )
+                if is_failed and not tool_msg.get("retryable", True):
+                    eff_ledger.mark_terminal(tool_call_id)
                 cached_vis = getattr(eff_ledger, "_cached_desktop_vision_b64", None) if eff_ledger is not None else None
                 if not pending_vision_b64_extracted and cached_vis:
                     fn_low = (func_name or "").strip().lower()
@@ -5285,7 +5907,10 @@ class NativeOrchestrator:
                 if session_id:
                     try:
                         from zelyr.db.memory import add_message
-                        add_message(session_id, "tool", f"[{func_name}] {res_str}", db_path=eff_db_path)
+                        from zelyr.engine.execution_ledger import _redact_sensitive_text as _redact_mem
+
+                        safe_mem_res = _redact_mem(res_str) or ""
+                        add_message(session_id, "tool", f"[{func_name}] {safe_mem_res}", db_path=eff_db_path)
                     except Exception:
                         pass
 
@@ -5682,6 +6307,48 @@ class NativeOrchestrator:
 
             func_name = decision.tool_name
             func_args = dict(decision.normalized_arguments)
+
+            # Turn-level desktop-intent guard inside TaskGraph parallel workers (parity with ReAct loop)
+            graph_task_prompt = str(getattr(graph, "task_prompt", "") or getattr(graph, "goal", "") or "")
+            if graph_task_prompt and eff_task_local_scope is None:
+                from zelyr.agents.actuator_arbiter import ActuatorArbiter
+                desktop_guard_err = ActuatorArbiter.check_desktop_intent_guard(
+                    func_name,
+                    func_args,
+                    user_prompt=graph_task_prompt,
+                    acceptance_spec=getattr(graph, "acceptance_spec", None),
+                )
+                if desktop_guard_err is not None:
+                    rej_reason, rej_detail = desktop_guard_err
+                    err_payload = {
+                        "tool": func_name,
+                        "status": "rejected",
+                        "reason": rej_reason,
+                        "detail": rej_detail,
+                        "error_type": "AUTHORIZATION_DENIED",
+                    }
+                    structured_obs = ObservationFramingEngine.frame_structured(
+                        func_name,
+                        err_payload,
+                        requested_tool=func_name,
+                        requested_args=func_args,
+                        executed_args=func_args,
+                        dispatched=False,
+                        execution_id=eff_exec_id,
+                        correlation_id=call_id,
+                        external_source=ext_src,
+                    )
+                    turn_ledger.record_rejected(call_id, reason=rej_detail)
+                    turn_ledger.record_observation(
+                        call_id,
+                        status="rejected",
+                        output=json.dumps(err_payload),
+                        error=rej_detail,
+                        rejection_reason=rej_reason,
+                        structured_observation=structured_obs,
+                    )
+                    is_failed = True
+                    return {"node_id": node_id, "call_id": call_id, "status": "rejected", "error": rej_detail}
 
             # Unified Execution Policy evaluation right after runtime auth & normalization
             from zelyr.engine.execution_policy import (
@@ -7650,3 +8317,5 @@ class NativeOrchestrator:
             checkpoint=checkpoint,
         )
 
+
+_ORIG_GET_ACTIVE_WINDOW_SYNC = NativeOrchestrator.get_active_window_sync.__func__

@@ -386,6 +386,11 @@ async def _execute_headless_run(
     max_steps: Optional[int] = None,
     db_path: Optional[str] = None,
     verbose: bool = False,
+    budget_tier: Optional[str] = None,
+    allow_complex_budget: bool = False,
+    authorize_extended_budget: bool = False,
+    max_tool_calls: Optional[int] = None,
+    task_timeout_seconds: Optional[float] = None,
 ) -> int:
     """Execute a one-shot prompt headlessly via NativeOrchestrator."""
     import re
@@ -404,16 +409,33 @@ async def _execute_headless_run(
         return 1
 
     base_cfg = getattr(orchestrator, "config", None) or get_config()
-    active_model = model_override or getattr(base_cfg, "ollama_model", "qwen2.5-coder:7b")
+    if (
+        model_override is None
+        and bool(getattr(base_cfg, "auto_route_local_models", False))
+        and hasattr(base_cfg, "resolve_local_model")
+    ):
+        tier_hint = NativeOrchestrator.route_tier(clean_prompt)
+        active_model = base_cfg.resolve_local_model(tier_hint)
+    else:
+        active_model = model_override or getattr(base_cfg, "ollama_model", "qwen2.5-coder:7b")
 
     load_plugins()
     cli_ledger = None
     owns_cli_ledger = False
-    eff_max_steps = max_steps if max_steps is not None else (getattr(orchestrator, "max_steps", 5) if orchestrator is not None else 12)
     if orchestrator is not None:
         orch = orchestrator
         if max_steps is not None:
             orch.max_steps = max_steps
+        if max_tool_calls is not None:
+            orch.max_tool_calls = max_tool_calls
+        if task_timeout_seconds is not None:
+            orch.task_timeout_seconds = task_timeout_seconds
+        if budget_tier is not None:
+            orch._budget_tier = budget_tier
+        if allow_complex_budget:
+            orch._allow_complex_budget = True
+        if authorize_extended_budget:
+            orch._authorize_extended_budget = True
         if base_url_override and getattr(orch, "config", None) is None:
             run_cfg = ZelyrConfig.from_dict(base_cfg.to_dict()) if hasattr(base_cfg, "to_dict") else ZelyrConfig()
             run_cfg.ollama_base_url = base_cfg.get_effective_ollama_base_url(base_url_override) if hasattr(base_cfg, "get_effective_ollama_base_url") else base_url_override.rstrip("/")
@@ -427,7 +449,12 @@ async def _execute_headless_run(
         orch = NativeOrchestrator(
             config=run_cfg,
             central_ledger=cli_ledger,
-            max_steps=eff_max_steps,
+            max_steps=max_steps,
+            max_tool_calls=max_tool_calls,
+            task_timeout_seconds=task_timeout_seconds,
+            budget_tier=budget_tier,
+            allow_complex_budget=allow_complex_budget,
+            authorize_extended_budget=authorize_extended_budget,
         )
 
     if verify_spec is not None:
@@ -1139,6 +1166,7 @@ async def _execute_headless_run(
             return 2
 
         if output_json:
+            budget_rep = ledger.get_budget_report() if (ledger is not None and hasattr(ledger, "get_budget_report")) else {}
             payload_dict = {
                 "prompt": clean_prompt,
                 "model": active_model,
@@ -1146,6 +1174,8 @@ async def _execute_headless_run(
                 "tool_calls": tool_calls_emitted,
                 "root_execution_status": res_outcome.execution_status.value,
                 "root_verification_status": res_outcome.verification_status.value,
+                "stop_reason": budget_rep.get("stop_reason") or ("max_orchestration_turns_reached" if reached_step_limit else "completed"),
+                "budget_report": budget_rep,
             }
             if reached_step_limit:
                 payload_dict["step_limit_exceeded"] = True
@@ -1269,7 +1299,15 @@ async def _execute_planned_headless_run(
 
     load_plugins()
     base_cfg = getattr(orchestrator, "config", None) or get_config()
-    active_model = model_override or getattr(base_cfg, "ollama_model", "qwen2.5-coder:7b")
+    if (
+        model_override is None
+        and bool(getattr(base_cfg, "auto_route_local_models", False))
+        and hasattr(base_cfg, "resolve_local_model")
+    ):
+        tier_hint = NativeOrchestrator.route_tier(clean_prompt)
+        active_model = base_cfg.resolve_local_model(tier_hint)
+    else:
+        active_model = model_override or getattr(base_cfg, "ollama_model", "qwen2.5-coder:7b")
     ledger, owns_ledger = (
         (CentralExecutionLedger(db_path=db_path), True)
         if db_path
@@ -1423,6 +1461,11 @@ def cmd_run(args: argparse.Namespace) -> None:
             max_steps=getattr(args, "max_steps", None),
             db_path=getattr(args, "db_path", None),
             verbose=bool(getattr(args, "verbose", False)),
+            budget_tier=getattr(args, "budget_tier", None),
+            allow_complex_budget=bool(getattr(args, "allow_complex_budget", False)),
+            authorize_extended_budget=bool(getattr(args, "authorize_extended_budget", False)),
+            max_tool_calls=getattr(args, "max_tool_calls", None),
+            task_timeout_seconds=getattr(args, "task_timeout", None),
         )
     )
     if exit_code != 0:
@@ -1692,6 +1735,104 @@ def cmd_status(args: argparse.Namespace) -> None:
         _print("[green]  Daemon: ONLINE[/green] (ws://127.0.0.1:8000)")
     else:
         _print("[yellow]  Daemon: OFFLINE[/yellow]")
+
+
+def cmd_doctor(args: argparse.Namespace) -> None:
+    """Run read-only everyday readiness diagnostics for local CLI/REPL surfaces."""
+    import shutil
+    import socket
+
+    from zelyr.config import get_config
+
+    want_json = bool(getattr(args, "json", False))
+    cfg = get_config()
+    checks: List[Dict[str, Any]] = []
+
+    def _add(name: str, ok: bool, detail: str) -> None:
+        checks.append({"check": name, "success": bool(ok), "detail": detail})
+
+    _add("python", sys.version_info >= (3, 10), f"Python {sys.version.split()[0]}")
+
+    base_url = (
+        cfg.get_effective_ollama_base_url()
+        if hasattr(cfg, "get_effective_ollama_base_url")
+        else getattr(cfg, "ollama_base_url", "http://127.0.0.1:11434")
+    )
+    ollama_ok = False
+    ollama_detail = f"unreachable at {base_url}"
+    try:
+        import urllib.request
+
+        with urllib.request.urlopen(f"{base_url.rstrip('/')}/api/tags", timeout=1.5) as resp:
+            ollama_ok = int(getattr(resp, "status", 200)) == 200
+            ollama_detail = f"reachable at {base_url.rstrip('/')}"
+    except Exception as exc:
+        ollama_detail = f"unreachable at {base_url}: {exc}"
+    _add("ollama_endpoint", ollama_ok, ollama_detail)
+
+    db_parent = Path(getattr(cfg, "db_path", "zelyr.db")).expanduser().parent
+    db_ok = False
+    try:
+        db_parent.mkdir(parents=True, exist_ok=True)
+        db_ok = os.access(db_parent, os.W_OK)
+    except Exception:
+        db_ok = False
+    _add("ledger_directory", db_ok, str(db_parent.resolve(strict=False)))
+
+    bridge_ok = False
+    bridge_detail = "browser bridge unavailable"
+    try:
+        from zelyr.tools.browser_extension import get_bridge
+
+        bridge = get_bridge()
+        bridge_ok = bool(bridge.server is not None or bridge.is_connected())
+        bridge_detail = (
+            f"listening ws://{bridge.host}:{bridge.port} clients={bridge.client_count}"
+            if bridge.server is not None
+            else "not listening"
+        )
+    except Exception as exc:
+        bridge_detail = str(exc)
+    _add("browser_bridge", bridge_ok, bridge_detail)
+
+    _add("chromium", bool(shutil.which("chromium")), shutil.which("chromium") or "not installed")
+
+    from zelyr.tool_registry import ToolRegistry
+
+    try:
+        tool_count = len(ToolRegistry().get_schemas())
+        tools_ok = tool_count > 0
+        tools_detail = f"{tool_count} tools registered"
+    except Exception as exc:
+        tools_ok = False
+        tools_detail = str(exc)
+    _add("tool_registry", tools_ok, tools_detail)
+
+    passed = all(c["success"] for c in checks)
+    if want_json:
+        print(json.dumps({"ready": passed, "checks": checks}, indent=2))
+        return
+
+    from rich.table import Table
+    import rich.box
+
+    table = Table(
+        title="Zelyr Everyday Readiness",
+        box=rich.box.ROUNDED,
+        border_style="#3b4261",
+        header_style="#7dcfff bold",
+    )
+    table.add_column("Check", style="#a9b1d6 bold")
+    table.add_column("Status", justify="center")
+    table.add_column("Details", style="#c0caf5")
+    for c in checks:
+        badge = "[#9ece6a bold]PASS[/#9ece6a bold]" if c["success"] else "[#f7768e bold]FAIL[/#f7768e bold]"
+        table.add_row(c["check"], badge, c["detail"])
+    _console.print()
+    _console.print(table)
+    _console.print()
+    if not passed:
+        sys.exit(1)
 
 
 def cmd_env(args: argparse.Namespace) -> None:
@@ -2183,14 +2324,17 @@ def _print_execution_diagnostics(
 
 
 def cmd_browser(args: argparse.Namespace) -> None:
-    """Install or inspect Chromium Native Messaging host and browser bridge status."""
+    """Install, uninstall, inspect, or list tabs via Zelyr's Browser Native Messaging host."""
     from pathlib import Path
     from zelyr.tools.browser_native_host import (
-        get_native_host_status,
+        get_live_browser_status,
         install_native_messaging_host,
+        list_connected_browser_tabs,
+        uninstall_native_messaging_host,
     )
 
     sub = getattr(args, "browser_cmd", None)
+    browser_name = getattr(args, "browser", "chromium") or "chromium"
     user_data_dir = Path(args.user_data_dir) if getattr(args, "user_data_dir", None) else None
     output_json = bool(getattr(args, "json", False))
 
@@ -2198,32 +2342,89 @@ def cmd_browser(args: argparse.Namespace) -> None:
         allowed_hosts = None
         if getattr(args, "allowed_hosts", None):
             allowed_hosts = [h.strip() for h in str(args.allowed_hosts).split(",") if h.strip()]
-        res = install_native_messaging_host(
-            extension_id=getattr(args, "extension_id", None),
-            user_data_dir=user_data_dir,
-            allowed_hosts=allowed_hosts,
-        )
+        try:
+            res = install_native_messaging_host(
+                browser=browser_name,
+                extension_id=getattr(args, "extension_id", None),
+                user_data_dir=user_data_dir,
+                allowed_hosts=allowed_hosts,
+            )
+        except (ValueError, PermissionError, OSError) as exc:
+            if output_json:
+                print(json.dumps({"success": False, "error": str(exc)}, indent=2))
+            else:
+                sys.stderr.write(f"Error installing Native Messaging host: {exc}\n")
+            sys.exit(1)
         if output_json:
             print(json.dumps(res, indent=2))
         else:
-            print(f"Installed Native Messaging host '{res['host_name']}':")
+            print(f"Installed Native Messaging host '{res['host_name']}' ({res['browser']}):")
             print(f"  Extension Dir:   {res['extension_dir']}")
             print(f"  Extension ID:    {res['extension_id']}")
             print(f"  Allowed Origins: {', '.join(res['allowed_origins'])}")
-            print(f"  Manifest Path:   {res['manifest_path']}")
-            print(f"  Launcher Path:   {res['launcher_path']}")
+            print(f"  Manifest Path:   {res['manifest_path']} ({res['manifest_mode']})")
+            print(f"  Launcher Path:   {res['launcher_path']} ({res['launcher_mode']})")
         return
 
-    status = get_native_host_status(user_data_dir=user_data_dir)
+    if sub == "uninstall-host":
+        try:
+            res = uninstall_native_messaging_host(
+                browser=browser_name,
+                user_data_dir=user_data_dir,
+                remove_launcher=not bool(getattr(args, "keep_launcher", False)),
+            )
+        except (ValueError, PermissionError, OSError) as exc:
+            if output_json:
+                print(json.dumps({"success": False, "error": str(exc)}, indent=2))
+            else:
+                sys.stderr.write(f"Error uninstalling Native Messaging host: {exc}\n")
+            sys.exit(1)
+        if output_json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"Native Messaging host uninstall ({res['browser']}): {res['status']}")
+            print(f"  Manifest removed: {res['removed_manifest']} ({res['manifest_path']})")
+            print(f"  Launcher removed: {res['removed_launcher']} ({res['launcher_path']})")
+        return
+
+    if sub == "tabs":
+        res = asyncio.run(list_connected_browser_tabs())
+        if output_json:
+            print(json.dumps(res, indent=2))
+            if not res.get("success"):
+                sys.exit(1)
+            return
+        if not res.get("success"):
+            sys.stderr.write(f"Cannot list browser tabs: {res.get('error')}\n")
+            sys.exit(1)
+        tabs = res.get("tabs") or []
+        print(f"Open Browser Tabs ({len(tabs)} via {res.get('transport')}):")
+        for t in tabs:
+            marker = "*" if t.get("active") else " "
+            print(f"  {marker} [{t.get('id')}] {t.get('title') or '(untitled)'} — {t.get('url') or ''}")
+        return
+
+    status = asyncio.run(get_live_browser_status(browser=browser_name, user_data_dir=user_data_dir))
     if output_json:
         print(json.dumps(status, indent=2))
         return
-    print(f"Browser Native Host Status ({status['host_name']}):")
-    print(f"  Extension Dir:      {status['extension_dir']} (exists={status['extension_exists']})")
+    print(f"Browser Native Host Status ({status['host_name']} — {status['browser']}):")
+    print(f"  Extension Dir:      {status['extension_dir']} (installed={status['extension_exists']})")
     print(f"  Unpacked Ext ID:    {status['extension_id']}")
-    print(f"  Manifest Path:      {status['manifest_path']} (installed={status['manifest_installed']})")
+    print(f"  Host Manifest:      {status['manifest_path']} (state={status['install_state']})")
+    if status.get("validation_errors"):
+        for err in status["validation_errors"]:
+            print(f"    ! {err}")
     print(f"  Allowed Origins:    {status['allowed_origins'] or '(none)'}")
     print(f"  Native IPC Socket:  {status['socket_path']} (active={status['socket_present']})")
+    print(f"  Connection State:   {status['connection_state']}" + (
+        f" (transport={status['connected_transport']}, origin={status['connected_origin'] or 'unknown'}, ext={status['connected_extension_id'] or 'unknown'}, tabs={status['tabs_count']})"
+        if status["connection_state"] == "connected"
+        else ""
+    ))
+    if status["connection_state"] != "connected":
+        print(f"  Next Step:          {status['repair_hint']}")
+    print(f"  Uninstall:          {status['uninstall_hint']}")
 
 
 def cmd_diagnose(args: argparse.Namespace) -> None:
@@ -2540,6 +2741,18 @@ def _print_checkpoint_assessment(
                 f"auth={pa.authorization_status} dep={pa.dependency_status} depends_on=[{deps_str}] "
                 f"dispatched={pa.dispatch_attempted}{blk_str}"
             )
+    raw_progress = assessment.planning_state.get("task_progress") if isinstance(assessment.planning_state, dict) else None
+    if isinstance(raw_progress, dict) and raw_progress.get("milestones"):
+        from zelyr.engine.task_progress import TaskProgressTracker
+
+        try:
+            progress_tracker = TaskProgressTracker.from_dict(raw_progress)
+            print(f"Task Progress:       {progress_tracker.progress_line()}")
+            for idx, m in enumerate(progress_tracker.get_milestones(), 1):
+                evid = f" -- {m.evidence}" if m.evidence else ""
+                print(f"  {idx}. [{m.status}] {m.title}{evid}")
+        except Exception:
+            pass
     if assessment.task_graph is not None:
         _print_task_graph_view(assessment)
     if assessment.blocking_reasons:
@@ -3209,9 +3422,42 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_run.add_argument(
         "--max-steps",
+        "--max-turns",
+        dest="max_steps",
         type=int,
-        default=12,
-        help="Maximum autonomous ReAct steps for headless execution (default: 12)",
+        default=None,
+        help="Maximum autonomous ReAct orchestration turns (default: 15 normal / 30 complex / 50 extended)",
+    )
+    p_run.add_argument(
+        "--budget-tier",
+        type=str,
+        choices=["normal", "complex", "extended"],
+        default=None,
+        help="Execution budget tier: normal (15 turns), complex (30 turns), or extended (50 turns, requires authorization)",
+    )
+    p_run.add_argument(
+        "--allow-complex-budget",
+        action="store_true",
+        default=False,
+        help="Authorize complex-task execution budget (up to 30 orchestration turns)",
+    )
+    p_run.add_argument(
+        "--authorize-extended-budget",
+        action="store_true",
+        default=False,
+        help="Explicitly authorize extended execution budget (up to 50 orchestration turns)",
+    )
+    p_run.add_argument(
+        "--max-tool-calls",
+        type=int,
+        default=None,
+        help="Separately configurable maximum tool calls for this task",
+    )
+    p_run.add_argument(
+        "--task-timeout",
+        type=float,
+        default=None,
+        help="Separately configurable wall-clock task timeout in seconds (default: 300)",
     )
     p_run.add_argument(
         "--verbose",
@@ -3274,6 +3520,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Skip live endpoint probes when inspecting manifest",
     )
+
+    p_doctor = sub.add_parser(
+        "doctor",
+        help="Run read-only everyday readiness diagnostics for CLI/REPL surfaces",
+    )
+    p_doctor.add_argument("--json", action="store_true", default=False, help="Output structured JSON diagnostics")
 
     p_env = sub.add_parser(
         "env",
@@ -3648,15 +3900,26 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     browser_sub = p_browser.add_subparsers(dest="browser_cmd")
 
-    p_br_install = browser_sub.add_parser("install-host", help="Install user-scoped Chromium NativeMessagingHosts manifest")
-    p_br_install.add_argument("--extension-id", type=str, default=None, help="Override Chromium extension ID")
-    p_br_install.add_argument("--user-data-dir", type=str, default=None, help="Target custom Chromium user-data-dir")
+    p_br_install = browser_sub.add_parser("install-host", help="Install user-scoped Chromium-family NativeMessagingHosts manifest")
+    p_br_install.add_argument("--browser", type=str, default="chromium", help="Target browser: chromium, chrome, brave, vivaldi, edge")
+    p_br_install.add_argument("--extension-id", type=str, default=None, help="Override Chromium extension ID (32-char a-p)")
+    p_br_install.add_argument("--user-data-dir", type=str, default=None, help="Target custom browser user-data-dir")
     p_br_install.add_argument("--allowed-hosts", type=str, default=None, help="Comma-separated host allowlist for native bridge")
     p_br_install.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
 
-    p_br_status = browser_sub.add_parser("status", help="Inspect browser extension and Native Messaging host status")
-    p_br_status.add_argument("--user-data-dir", type=str, default=None, help="Inspect custom Chromium user-data-dir")
+    p_br_uninstall = browser_sub.add_parser("uninstall-host", help="Remove only Zelyr-owned NativeMessagingHosts files")
+    p_br_uninstall.add_argument("--browser", type=str, default="chromium", help="Target browser: chromium, chrome, brave, vivaldi, edge")
+    p_br_uninstall.add_argument("--user-data-dir", type=str, default=None, help="Target custom browser user-data-dir")
+    p_br_uninstall.add_argument("--keep-launcher", action="store_true", default=False, help="Keep shared launcher script")
+    p_br_uninstall.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+
+    p_br_status = browser_sub.add_parser("status", help="Inspect browser extension, host installation, and live connection status")
+    p_br_status.add_argument("--browser", type=str, default="chromium", help="Target browser: chromium, chrome, brave, vivaldi, edge")
+    p_br_status.add_argument("--user-data-dir", type=str, default=None, help="Inspect custom browser user-data-dir")
     p_br_status.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+
+    p_br_tabs = browser_sub.add_parser("tabs", help="List open tabs from the connected browser extension")
+    p_br_tabs.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
 
     return parser
 
@@ -3686,6 +3949,7 @@ def main() -> None:
         "run":      cmd_run,
         "send":     cmd_send,
         "status":   cmd_status,
+        "doctor":   cmd_doctor,
         "env":      cmd_env,
         "manifest": cmd_env,
         "executions": cmd_executions,
