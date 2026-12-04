@@ -16,6 +16,8 @@ _NON_RECOVERABLE_ERROR_TYPES = frozenset(
     {
         "TOOL_NOT_FOUND",
         "AUTHORIZATION_DENIED",
+        "PERMISSION_DENIED",
+        "AUTHENTICATION_FAILED",
         "CANCELLED",
         "TOOL_UNAVAILABLE",
         "BACKEND_UNAVAILABLE",
@@ -29,15 +31,25 @@ def _redact_secrets(text: str) -> str:
     """Scrub common credentials/tokens before surfacing error diagnostics."""
     if not text:
         return ""
-    scrubbed = re.sub(r"(?i)(https?://)([^:/@\s]+):([^/@\s]+)@", r"\1\2:[REDACTED]@", text)
-    scrubbed = re.sub(r"(?i)\b(bearer\s+)[a-z0-9._\-+=]+", r"\1[REDACTED]", scrubbed)
-    scrubbed = re.sub(r"\bsk-[A-Za-z0-9_\-]{8,}", "[REDACTED]", scrubbed)
-    scrubbed = re.sub(
-        r"(?i)\b(api[_-]?key|token|secret|password)\s*([=:])\s*['\"]?([^\s,'\"&;]+)['\"]?",
-        r"\1\2[REDACTED]",
-        scrubbed,
-    )
-    return scrubbed
+    try:
+        from zelyr.engine.execution_ledger import _redact_sensitive_text
+
+        return _redact_sensitive_text(text) or ""
+    except Exception:
+        scrubbed = re.sub(r"(?i)(https?://)([^:/@\s]+):([^/@\s]+)@", r"\1\2:[REDACTED]@", text)
+        scrubbed = re.sub(r"(?i)\b(bearer\s+)[a-z0-9._\-+=]+", r"\1[REDACTED]", scrubbed)
+        scrubbed = re.sub(r"\bsk-[A-Za-z0-9_\-]{8,}", "[REDACTED]", scrubbed)
+        scrubbed = re.sub(
+            r"(?i)\b(api[_-]?key|token|secret|password|passwd|passphrase|psk)\s*([=:])\s*(?:'[^']*'|\"[^\"]*\"|[^\s,'\"&;]+)",
+            r"\1\2[REDACTED]",
+            scrubbed,
+        )
+        scrubbed = re.sub(
+            r"(?i)(--?(?:password|passwd|passphrase|psk|secret|api[-_]?key|token)\s+)(?:'[^']*'|\"[^\"]*\"|[^\s;&|]+)",
+            r"\1[REDACTED]",
+            scrubbed,
+        )
+        return scrubbed
 
 
 def _extract_structured_envelope(
@@ -369,6 +381,70 @@ def classify_tool_error(
             summary="Permission denied on target resource",
             remedy_hint="Permission denied on target resource. Inspect permissions using 'ls -la'. Do NOT invoke interactive sudo.",
             allowed_actions=["execute_command", "manage_workspace_file"],
+        )
+
+    # 12b. Authentication / credential failures (non-recoverable via blind secret retries)
+    if (
+        structured_type in ("AUTHENTICATION_FAILED", "INVALID_CREDENTIALS", "SECRETS_REQUIRED")
+        or "authentication failed" in combined
+        or "secrets were required, but not provided" in combined
+        or "invalid password" in combined
+        or "wrong password" in combined
+        or "bad password" in combined
+        or "incorrect password" in combined
+        or "802.1x authentication failed" in combined
+    ):
+        return ErrorClassification(
+            error_type="AUTHENTICATION_FAILED",
+            summary="Authentication failed or required credentials were rejected",
+            remedy_hint=(
+                "Authentication failed. Do NOT repeatedly retry, guess, or echo passwords in commands or diagnostics. "
+                "Inform the user and request secure credential verification or interactive prompting."
+            ),
+            allowed_actions=[],
+        )
+
+    # 12c. Invalid configuration property / setting name (recoverable by inspecting valid properties)
+    if (
+        structured_type in ("INVALID_PROPERTY", "UNKNOWN_PROPERTY", "INVALID_SETTING")
+        or "invalid property" in combined
+        or "unknown property" in combined
+        or "no such property" in combined
+        or "invalid setting" in combined
+        or "unknown setting" in combined
+        or ("property" in combined and any(k in combined for k in ("not valid", "not supported", "unrecognized")))
+    ):
+        return ErrorClassification(
+            error_type="INVALID_PROPERTY",
+            summary="Tool or command rejected an invalid configuration property",
+            remedy_hint=(
+                "An invalid property or setting name was used. Inspect the error details or available properties/schema, "
+                "select a valid property name, and retry with corrected parameters."
+            ),
+            allowed_actions=[tool_name] if tool_name else ["execute_command"],
+        )
+
+    # 12d. Invalid command-line option / argument syntax (recoverable by inspecting help/usage)
+    if (
+        structured_type in ("INVALID_ARGUMENTS", "INVALID_ARGUMENT", "INVALID_OPTION", "USAGE_ERROR")
+        or "invalid argument" in combined
+        or "invalid option" in combined
+        or "unknown option" in combined
+        or "unrecognized option" in combined
+        or "unrecognized arguments" in combined
+        or "missing required argument" in combined
+        or "argument error" in combined
+        or "bad option" in combined
+        or ("usage:" in combined and exit_code not in (None, 0))
+    ):
+        return ErrorClassification(
+            error_type="INVALID_ARGUMENTS",
+            summary="Tool or command rejected invalid arguments or syntax",
+            remedy_hint=(
+                "Command or tool arguments were rejected. Inspect the returned error or command usage/help, "
+                "meaningfully correct the syntax or arguments, and retry."
+            ),
+            allowed_actions=[tool_name] if tool_name else ["execute_command"],
         )
 
     # 13. Port in use
