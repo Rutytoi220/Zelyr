@@ -15,12 +15,13 @@ from typing import TYPE_CHECKING
 from PySide6.QtCore import Qt, QSize, Slot, QTimer, Signal
 from PySide6.QtGui import QAction, QFont, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import QButtonGroup, QDockWidget, QFrame, QHBoxLayout, QLabel, QMainWindow, QPushButton, QScrollArea, QSizePolicy, QStatusBar, QTextEdit, QToolBar, QToolButton, QVBoxLayout, QWidget, QSystemTrayIcon, QMenu, QApplication, QSplitter, QFileDialog, QDialog
-from zelyr.config import get_config, AuthMode
+from zelyr.config import get_config, AuthMode, mask_secret, normalize_ollama_url
 from zelyr.core.shortcuts import SHORTCUTS
 from zelyr.gui.styles.theme_manager import get_theme_manager
 from zelyr.gui.widgets.swarm_pill import SwarmPill
 from zelyr.gui.widgets.settings_dialog import SettingsDialog
 from zelyr.gui.widgets.hub_dialog import ZelyrHubDialog
+from zelyr.gui.widgets.skills_memory_drawer import SkillsMemoryDrawer
 from zelyr.gui.windows.project_dialog import ProjectDialog
 if TYPE_CHECKING:
     from zelyr.gui.bridge import ZelyrBridge
@@ -97,6 +98,42 @@ class SettingsDrawer(QFrame):
         self.theme_combo.currentTextChanged.connect(
             lambda text: get_theme_manager().apply_theme(QApplication.instance(), text)
         )
+
+        # ── Connections & API Keys ─────────────────────────────────────── #
+        conn_label = QLabel("Connections & API Keys")
+        conn_label.setProperty("status", "muted")
+        layout.addWidget(conn_label)
+
+        self.ollama_host_input = QLineEdit()
+        self.ollama_host_input.setPlaceholderText("192.168.1.50 or http://gpu-rig:11434")
+        self.ollama_host_input.setText(get_config().get_effective_ollama_base_url())
+        layout.addWidget(self.ollama_host_input)
+        self.ollama_connect_btn = QPushButton("Test & Save Ollama Host")
+        self.ollama_connect_btn.clicked.connect(self._apply_ollama_host)
+        layout.addWidget(self.ollama_connect_btn)
+        self.connection_status = QLabel("")
+        self.connection_status.setProperty("status", "muted")
+        layout.addWidget(self.connection_status)
+
+        self.provider_combo = QComboBox()
+        self.provider_combo.addItems(["ollama", "openrouter", "openai", "anthropic", "custom"])
+        self.provider_combo.setCurrentText(getattr(get_config(), "provider", "ollama"))
+        layout.addWidget(self.provider_combo)
+        self.provider_base_input = QLineEdit()
+        self.provider_base_input.setPlaceholderText("Optional provider base URL")
+        self.provider_base_input.setText(getattr(get_config(), "provider_base_url", ""))
+        layout.addWidget(self.provider_base_input)
+        self.api_key_input = QLineEdit()
+        self.api_key_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.api_key_input.setPlaceholderText("API key (stored chmod 0600)")
+        layout.addWidget(self.api_key_input)
+        self.provider_save_btn = QPushButton("Save Provider & Key")
+        self.provider_save_btn.clicked.connect(self._save_provider_key)
+        layout.addWidget(self.provider_save_btn)
+        self.provider_status = QLabel("")
+        self.provider_status.setProperty("status", "muted")
+        layout.addWidget(self.provider_status)
+        self._refresh_provider_status()
 
         # ── Swarm Nodes ────────────────────────────────────────────────── #
         node_label = QLabel("\U0001f310 Swarm Nodes")
@@ -213,6 +250,58 @@ class SettingsDrawer(QFrame):
         finally:
             self.model_combo.blockSignals(False)
 
+    def _refresh_provider_status(self) -> None:
+        cfg = get_config()
+        key = (getattr(cfg, "api_keys", {}) or {}).get(getattr(cfg, "provider", "ollama"), "")
+        self.provider_status.setText(
+            f"provider={getattr(cfg, 'provider', 'ollama')} · key={mask_secret(key)}"
+        )
+
+    def _apply_ollama_host(self) -> None:
+        import httpx
+
+        target = normalize_ollama_url(self.ollama_host_input.text())
+        try:
+            with httpx.Client(timeout=3.0) as client:
+                resp = client.get(f"{target}/api/tags")
+            if resp.status_code != 200:
+                self.connection_status.setText(f"✗ HTTP {resp.status_code} from {target}")
+                return
+            models = [m.get("name") for m in resp.json().get("models", []) if m.get("name")]
+        except Exception as exc:
+            self.connection_status.setText(f"✗ Could not reach {target}: {exc}")
+            return
+        cfg = get_config()
+        cfg.ollama_base_url = target
+        cfg.save()
+        self.connection_status.setText(f"✓ {target} · {len(models)} models")
+        parent = self.parent()
+        if hasattr(parent, "_refresh_endpoint_badge"):
+            parent._refresh_endpoint_badge()
+
+    def _save_provider_key(self) -> None:
+        cfg = get_config()
+        provider = self.provider_combo.currentText().lower()
+        cfg.provider = provider
+        cfg.provider_base_url = self.provider_base_input.text().strip()
+        key = self.api_key_input.text().strip()
+        if key:
+            cfg.api_keys[provider] = key
+            env_map = {
+                "openrouter": "OPENROUTER_API_KEY",
+                "openai": "OPENAI_API_KEY",
+                "anthropic": "ANTHROPIC_API_KEY",
+                "custom": "ZELYR_CUSTOM_API_KEY",
+            }
+            if provider in env_map:
+                os.environ[env_map[provider]] = key
+        cfg.save()
+        self.api_key_input.clear()
+        self._refresh_provider_status()
+        parent = self.parent()
+        if hasattr(parent, "_refresh_endpoint_badge"):
+            parent._refresh_endpoint_badge()
+
     def _on_connect_clicked(self):
         if self._connected:
             self.disconnect_requested.emit()
@@ -286,58 +375,74 @@ class MainWindow(QMainWindow):
         self._theme_manager = get_theme_manager()
 
         from zelyr.memory.projects import ProjectManager
+        from zelyr.memory.sessions import SessionManager
+
         self._project_manager = ProjectManager()
         self._current_project_id = "general"
         self._current_chat_id = None
-        # Ensure the default project directory exists on first run
         if not any(p["id"] == "general" for p in self._project_manager.get_projects()):
             self._project_manager.create_project(
                 title="General",
                 context_text="",
                 project_id="general"
             )
+        self._session_mgr = SessionManager()
+        sessions = self._session_mgr.list_sessions(limit=100)
+        self._current_session_id = sessions[0]["session_id"] if sessions else self._session_mgr.create_session(
+            title="New Conversation",
+            model_name=getattr(get_config(), "ollama_model", ""),
+        )
 
         from zelyr.gui.widgets.modern_chat import ModernChatDisplay
         from zelyr.gui.widgets.modern_sidebar import ModernSidebar
 
         central_widget = QWidget()
-        
+        central_widget.setObjectName("mainCanvas")
         main_layout = QHBoxLayout(central_widget)
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
-        
+
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
-        
+        self.splitter.setObjectName("workspaceSplitter")
+
         self.sidebar = ModernSidebar(self)
         self.sidebar.new_chat_requested.connect(self._on_new_chat)
-        self.sidebar.new_project_requested.connect(self._on_new_project_requested)
-        self.sidebar.conversation_selected.connect(self._on_conversation_selected)
+        self.sidebar.session_selected.connect(self._on_session_selected)
+        self.sidebar.rename_requested.connect(self._rename_session)
+        self.sidebar.delete_requested.connect(self._delete_session)
+        self.sidebar.skills_memory_requested.connect(self._show_skills_memory)
+        self.sidebar.settings_requested.connect(self._show_settings)
+        self.sidebar.collapse_requested.connect(self._toggle_sidebar)
         self.sidebar.mode_changed.connect(self._on_mode_changed)
-        self.sidebar.settings_btn.clicked.connect(self._show_settings)
-        self.sidebar.hub_btn.clicked.connect(self._show_hub)
+        self.sidebar.set_runtime_status("● Local Mode", True)
         self.splitter.addWidget(self.sidebar)
 
+        workspace = QWidget()
+        workspace.setObjectName("workspacePane")
+        workspace_layout = QVBoxLayout(workspace)
+        workspace_layout.setContentsMargins(0, 0, 0, 0)
+        workspace_layout.setSpacing(0)
+        self.workspace_bar = self._build_workspace_bar()
+        workspace_layout.addWidget(self.workspace_bar)
         self._chat_display = ModernChatDisplay(self)
+        self._chat_display.starter_prompt.connect(self._on_starter_prompt)
+        self._chat_display.stop_requested.connect(self._stop_generation)
+        self._chat_display.policy_decision.connect(self._on_policy_decision)
         self._chat_display.input_bar.attach_btn.clicked.connect(self._on_attach_file)
-        self.splitter.addWidget(self._chat_display)
-        
+        workspace_layout.addWidget(self._chat_display, 1)
+        self.splitter.addWidget(workspace)
         self.splitter.setCollapsible(0, False)
         self.splitter.setCollapsible(1, False)
-        self.splitter.setHandleWidth(4)
-        self.splitter.setSizes([280, 800])
-
-        
+        self.splitter.setHandleWidth(1)
+        self.splitter.setSizes([260, 940])
         main_layout.addWidget(self.splitter, 1)
-        
-        from zelyr.gui.widgets.health_radar import HealthRadarWidget
-        self.health_radar = HealthRadarWidget(self)
-        self.health_radar.setFixedWidth(280)
-        self.health_radar.hide()
-        main_layout.addWidget(self.health_radar)
-        
+
         self.settings_drawer = SettingsDrawer(self)
-        main_layout.addWidget(self.settings_drawer)
-        self._chat_display.settings_btn.clicked.connect(self.settings_drawer.toggle)
+        self.settings_drawer.hide()
+        from zelyr.gui.widgets.health_radar import HealthRadarWidget
+
+        self.health_radar = HealthRadarWidget(self)
+        self.health_radar.hide()
         
         # Radar sidebar button has been removed per design spec (v11.2 purge).
         # The radar_btn stub is kept so any residual references don't raise AttributeError.
@@ -378,16 +483,218 @@ class MainWindow(QMainWindow):
         # (geometry test bubbles removed — watermark shows cleanly on startup)
         
         # Init startup status
-        self._startup_status = QLabel("⏳ Background services starting...")
-        self._startup_status.setProperty("status", "warning"); self._startup_status
+        self._startup_status = QLabel("● Local Mode")
+        self._startup_status.setObjectName("runtimeStatus")
         self.statusBar().addWidget(self._startup_status)
 
         self._apply_theme()
         self._theme_manager.theme_changed.connect(self._apply_theme)
+        self._refresh_sidebar()
+
+    def _build_workspace_bar(self) -> QFrame:
+        bar = QFrame()
+        bar.setObjectName("workspaceBar")
+        bar.setFixedHeight(52)
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(18, 0, 18, 0)
+        layout.setSpacing(10)
+
+        self.title_edit = QLineEdit()
+        self.title_edit.setObjectName("conversationTitleEdit")
+        self.title_edit.setMinimumWidth(180)
+        self.title_edit.setMaximumWidth(360)
+        self.title_edit.editingFinished.connect(self._rename_active_from_title)
+        layout.addWidget(self.title_edit)
+
+        self.model_combo = QComboBox()
+        self.model_combo.setObjectName("workspaceModelCombo")
+        self.model_combo.setMinimumWidth(160)
+        cfg = get_config()
+        model_names = [cfg.ollama_model] + [m for m in getattr(cfg, "model_usage_counts", {}) if m != cfg.ollama_model]
+        for name in dict.fromkeys(model_names):
+            if name:
+                self.model_combo.addItem(str(name))
+        self.model_combo.setCurrentText(str(cfg.ollama_model))
+        self.model_combo.currentTextChanged.connect(self._on_model_changed)
+        layout.addWidget(self.model_combo)
+
+        self.context_combo = QComboBox()
+        self.context_combo.setObjectName("workspaceContextCombo")
+        self.context_combo.addItems(["32k", "64k", "128k"])
+        current_ctx = getattr(cfg, "ollama_num_ctx", 32768) or 32768
+        self.context_combo.setCurrentText("32k" if current_ctx <= 32768 else "64k" if current_ctx <= 65536 else "128k")
+        self.context_combo.currentTextChanged.connect(self._on_context_changed)
+        layout.addWidget(self.context_combo)
+
+        self.endpoint_badge = QLabel("")
+        self.endpoint_badge.setObjectName("endpointBadge")
+        layout.addWidget(self.endpoint_badge)
+
+        layout.addStretch()
+
+        policy_frame = QFrame()
+        policy_frame.setObjectName("policySwitcher")
+        policy_layout = QHBoxLayout(policy_frame)
+        policy_layout.setContentsMargins(3, 3, 3, 3)
+        policy_layout.setSpacing(2)
+        self.policy_group = QButtonGroup(self)
+        self.policy_group.setExclusive(True)
+        current_policy = str(getattr(cfg, "execution_policy_mode", "conservative") or "conservative").lower()
+        for label, value in (("Conservative", "conservative"), ("Balanced", "balanced"), ("Autopilot", "autopilot")):
+            btn = QPushButton(label)
+            btn.setObjectName("policySegmentBtn")
+            btn.setCheckable(True)
+            btn.setProperty("mode", value)
+            btn.setChecked(value == current_policy)
+            btn.clicked.connect(lambda _checked, v=value: self._set_policy_mode(v))
+            self.policy_group.addButton(btn)
+            policy_layout.addWidget(btn)
+        layout.addWidget(policy_frame)
+
+        self.thinking_toggle = QPushButton()
+        self.thinking_toggle.setObjectName("thinkingToggleBtn")
+        self.thinking_toggle.setCheckable(True)
+        self.thinking_toggle.setChecked(bool(getattr(cfg, "show_thinking", True)))
+        self.thinking_toggle.clicked.connect(self._on_thinking_toggled)
+        self._refresh_thinking_toggle()
+        layout.addWidget(self.thinking_toggle)
+
+        self._skills_memory_drawer = SkillsMemoryDrawer(self)
+        self._skills_memory_drawer.hide()
+        self._skills_memory_drawer.setParent(self)
+        self._refresh_endpoint_badge()
+        return bar
+
+    def _refresh_endpoint_badge(self) -> None:
+        if not hasattr(self, "endpoint_badge"):
+            return
+        cfg = get_config()
+        url = cfg.get_effective_ollama_base_url().rstrip("/")
+        if "127.0.0.1:11434" in url or "localhost:11434" in url:
+            self.endpoint_badge.setText("")
+            return
+        self.endpoint_badge.setText(f"@ {url.replace('http://', '').replace('https://', '')}")
+
+    def _refresh_thinking_toggle(self) -> None:
+        enabled = self.thinking_toggle.isChecked()
+        self.thinking_toggle.setText("Thinking: On" if enabled else "Thinking: Off")
+        self.thinking_toggle.setProperty("active", "true" if enabled else "false")
+        self.thinking_toggle.style().unpolish(self.thinking_toggle)
+        self.thinking_toggle.style().polish(self.thinking_toggle)
+
+    def _on_thinking_toggled(self) -> None:
+        cfg = get_config()
+        cfg.show_thinking = self.thinking_toggle.isChecked()
+        try:
+            cfg.save()
+        except Exception:
+            pass
+        self._refresh_thinking_toggle()
+
+    def _set_policy_mode(self, mode: str) -> None:
+        cfg = get_config()
+        cfg.execution_policy_mode = mode
+        if mode == "autopilot":
+            cfg.auth_mode = AuthMode.AUTOPILOT
+        elif mode == "conservative":
+            cfg.auth_mode = AuthMode.STRICT
+        else:
+            cfg.auth_mode = AuthMode.BASIC
+        try:
+            cfg.save()
+        except Exception:
+            pass
+        if self._bridge and hasattr(self._bridge, "set_auth_mode"):
+            try:
+                self._bridge.set_auth_mode(mode)
+            except Exception:
+                pass
+
+    def _on_context_changed(self, text: str) -> None:
+        sizes = {"32k": 32768, "64k": 65536, "128k": 131072}
+        cfg = get_config()
+        cfg.ollama_num_ctx = sizes.get(text, 32768)
+        try:
+            cfg.save()
+        except Exception:
+            pass
+
+    def _toggle_sidebar(self) -> None:
+        new_width = 0 if self.sidebar.width() > 0 else 260
+        self.sidebar.setFixedWidth(new_width)
+
+    def _show_skills_memory(self) -> None:
+        drawer = getattr(self, "_skills_memory_drawer", None)
+        if drawer is None:
+            drawer = SkillsMemoryDrawer(self)
+            self._skills_memory_drawer = drawer
+        if drawer.maximumWidth() <= 0:
+            self._chat_display.layout().addWidget(drawer)
+            drawer.show()
+            drawer.open_drawer()
+        else:
+            drawer.close_drawer()
+
+    def _rename_active_from_title(self) -> None:
+        title = self.title_edit.text().strip()
+        if title and getattr(self, "_current_session_id", None):
+            self._session_mgr.rename_session(self._current_session_id, title)
+            self._refresh_sidebar()
+
+    def _on_session_selected(self, session_id: str) -> None:
+        if not session_id or session_id == getattr(self, "_current_session_id", None):
+            return
+        self._current_session_id = session_id
+        self._load_session(session_id)
+
+    def _load_session(self, session_id: str) -> None:
+        record = self._session_mgr.get_session(session_id) or {}
+        self.title_edit.setText(str(record.get("title") or "New Conversation"))
+        self._chat_display.clear_messages()
+        messages = self._session_mgr.get_messages(session_id) or []
+        for message in messages:
+            role = message.get("role", "user")
+            content = message.get("content", "")
+            if role in {"user", "assistant", "system", "tool"}:
+                self._chat_display.add_bubble(role, content)
+        self.sidebar.set_active_session(session_id)
+
+    def _rename_session(self, session_id: str, title: str) -> None:
+        self._session_mgr.rename_session(session_id, title)
+        if session_id == self._current_session_id:
+            self.title_edit.setText(title)
+        self._refresh_sidebar()
+
+    def _delete_session(self, session_id: str) -> None:
+        self._session_mgr.delete_session(session_id)
+        if session_id == self._current_session_id:
+            self._on_new_chat()
+        else:
+            self._refresh_sidebar()
+
+    def _on_starter_prompt(self, prompt: str) -> None:
+        self._input.setPlainText(prompt)
+        self._on_send()
+
+    def _stop_generation(self) -> None:
+        self._chat_display.cancel_active_worker()
+        if self._streaming_bubble is not None:
+            self._streaming_bubble.set_text("│ stopped")
+            self._streaming_bubble = None
+        self._streaming_text = ""
+        self._chat_display.set_streaming(False)
+
+    def _on_policy_decision(self, decision: str) -> None:
+        self._last_policy_decision = decision
+        if decision == "deny":
+            self._chat_display.add_bubble("tool", "Policy action denied.")
+        else:
+            label = "Allow for session" if decision == "allow_session" else "Allow once"
+            self._chat_display.add_bubble("tool", f"Policy approved: {label}.")
 
     def _apply_theme(self):
         t = self._theme_manager.theme
-                
+
     def _show_settings(self):
         dialog = SettingsDialog(self)
         if dialog.exec():
@@ -419,12 +726,13 @@ class MainWindow(QMainWindow):
                 logger.error("Failed to read file: %s", e)
 
     def _refresh_sidebar(self) -> None:
-        projects = self._project_manager.get_projects()
-        data = []
-        for p in projects:
-            chats = self._project_manager.get_conversations(p["id"])
-            data.append({"project": p, "chats": chats})
-        self.sidebar.populate_projects(data)
+        sessions = self._session_mgr.list_sessions(limit=100)
+        self.sidebar.populate_sessions(sessions, getattr(self, "_current_session_id", ""))
+        if getattr(self, "_current_session_id", None):
+            record = self._session_mgr.get_session(self._current_session_id) or {}
+            title = str(record.get("title") or "New Conversation")
+            if hasattr(self, "title_edit"):
+                self.title_edit.setText(title)
 
     def _on_new_project_requested(self) -> None:
         try:
@@ -439,41 +747,19 @@ class MainWindow(QMainWindow):
         self._refresh_sidebar()
 
     def _on_conversation_selected(self, project_id: str, chat_id: str) -> None:
-        self._current_project_id = project_id
-        self._current_chat_id = chat_id
-        chat_data = self._project_manager.load_conversation(project_id, chat_id)
-        
-        from zelyr.gui.widgets.modern_chat import ModernChatBubble
-        for i in reversed(range(self._chat_display.chat_layout.count())):
-            item = self._chat_display.chat_layout.itemAt(i)
-            if item.widget() and isinstance(item.widget(), ModernChatBubble):
-                item.widget().deleteLater()
-                
-        if chat_data:
-            if hasattr(self._chat_display, 'watermark'):
-                self._chat_display.watermark.hide()
-            messages = chat_data.get("messages", [])
-            for msg in messages:
-                self._chat_display.add_bubble(msg.get("role", "user"), msg.get("content", ""))
-        else:
-            if hasattr(self._chat_display, 'watermark'):
-                self._chat_display.watermark.show()
-            # Watermark QLabel handles the empty-state display — no phantom bubble.
+        if chat_id:
+            self._on_session_selected(chat_id)
 
     def _on_new_chat(self) -> None:
-        # Just clear the UI, don't create an empty chat file yet
+        self._current_session_id = self._session_mgr.create_session(
+            title="New Conversation",
+            model_name=getattr(get_config(), "ollama_model", ""),
+        )
         self._current_chat_id = None
+        self._chat_display.clear_messages()
+        self.title_edit.setText("New Conversation")
+        self.sidebar.set_active_session(self._current_session_id)
         self._refresh_sidebar()
-        
-        from zelyr.gui.widgets.modern_chat import ModernChatBubble
-        for i in reversed(range(self._chat_display.chat_layout.count())):
-            item = self._chat_display.chat_layout.itemAt(i)
-            if item.widget() and isinstance(item.widget(), ModernChatBubble):
-                item.widget().deleteLater()
-        
-        if hasattr(self._chat_display, 'watermark'):
-            self._chat_display.watermark.show()
-        # Do NOT add_bubble here — the watermark QLabel IS the empty-state decoration.
 
     def _on_mode_changed(self, mode: str) -> None:
         if self._bridge and hasattr(self._bridge, 'set_auth_mode'):
@@ -860,19 +1146,19 @@ class MainWindow(QMainWindow):
         pass
 
     def _on_request_gui_auth(self, tool_name: str, arguments: str, ctx: dict) -> None:
-        from PySide6.QtWidgets import QMessageBox
-        msg = QMessageBox(self)
-        msg.setWindowTitle('[SECURITY APPROVAL REQUIRED]')
-        msg.setText(f'Zelyr requests permission to execute an external action:\\n\\nTool: {tool_name}\\nCommand / Args: {arguments}')
-        msg.setIcon(QMessageBox.Icon.Warning)
-        allow_btn = msg.addButton('Allow Execution', QMessageBox.ButtonRole.AcceptRole)
-        allow_btn.setProperty("status", "success")
-        deny_btn = msg.addButton('Deny Action', QMessageBox.ButtonRole.RejectRole)
-        deny_btn.setProperty("status", "danger")
-        
-        msg.exec()
-        ctx['result']['granted'] = msg.clickedButton() == allow_btn
-        ctx['event'].set()
+        card = self._chat_display.add_policy_approval(tool_name, str(arguments))
+
+        def _finish(decision: str) -> None:
+            ctx['result']['granted'] = decision != 'deny'
+            ctx['result']['decision'] = decision
+            try:
+                ctx['event'].set()
+            except Exception:
+                pass
+
+        card.allow_once.connect(lambda: _finish('allow_once'))
+        card.allow_session.connect(lambda: _finish('allow_session'))
+        card.deny.connect(lambda: _finish('deny'))
 
     def _on_submit_background_task(self, prompt: str) -> None:
         self._chat_display.add_bubble('user', f'[SYSTEM/BACKGROUND] {prompt}')
@@ -883,6 +1169,8 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _on_send(self) -> None:
+        from zelyr.config import get_config
+
         text = self._input.toPlainText().strip()
         attachment_path = getattr(self._chat_display, '_current_attachment_path', None)
         
@@ -919,18 +1207,22 @@ class MainWindow(QMainWindow):
         
         self._chat_display.add_bubble('user', display_text.strip())
         self._streaming_text = ''
-        self._streaming_bubble = self._chat_display.add_bubble('assistant', '⏳ Routing to Swarm Node…' if self._swarm.is_connected else '')
+        self._chat_display.set_streaming(True)
+        self._chat_display.add_thinking_card()
+        self._streaming_bubble = self._chat_display.add_bubble('assistant', '')
         self._active_swarm_pill = None
 
-        # Ensure we have a conversation file created before saving
-        if hasattr(self, '_project_manager'):
-            if not self._current_chat_id:
-                self._current_chat_id = self._project_manager.create_conversation(self._current_project_id, "New Chat")
-            self._project_manager.append_message(self._current_project_id, self._current_chat_id, {
-                'role': 'user',
-                'content': display_text.strip()
-            })
-            self._refresh_sidebar()
+        if not getattr(self, "_current_session_id", None):
+            self._current_session_id = self._session_mgr.create_session(
+                title="New Conversation",
+                model_name=getattr(get_config(), "ollama_model", ""),
+            )
+        record = self._session_mgr.get_session(self._current_session_id) or {}
+        if str(record.get("title") or "") in {"", "New Conversation"}:
+            title = display_text.strip().splitlines()[0][:42] or "New Conversation"
+            self._session_mgr.rename_session(self._current_session_id, title)
+        self._session_mgr.append_message(self._current_session_id, "user", display_text.strip())
+        self._refresh_sidebar()
 
         # Route: FastAPI Bridge, Remote Server Engine, Swarm Node, or Local Engine
         from zelyr.config import get_config
@@ -1162,20 +1454,16 @@ class MainWindow(QMainWindow):
     @Slot(str)
     def _on_token(self, token: str) -> None:
         if self._streaming_bubble:
+            if not self._streaming_text:
+                self._chat_display.finish_thinking()
             self._streaming_text += token
-            # Do NOT html.escape here — _basic_markdown in the bubble already handles escaping
             self._streaming_bubble.set_text(self._streaming_text)
             self._chat_display._scroll_to_bottom()
 
     @Slot(str, str)
     def _on_tool_status(self, tool_id: str, status: str) -> None:
-        pill_text = f"<i>[Zelyr is executing: {tool_id}...]</i><br><b>Status:</b> {status}"
-        if self._streaming_bubble:
-            self._streaming_text = pill_text
-            self._streaming_bubble.set_text(self._streaming_text)
-        else:
-            self._streaming_text = pill_text
-            self._streaming_bubble = self._chat_display.add_bubble('assistant', self._streaming_text)
+        self._chat_display.finish_thinking()
+        self._chat_display.add_tool_strip(tool_id, "", "running" if "Running" in status else "success")
         self._chat_display._scroll_to_bottom()
 
     @Slot(dict)
@@ -1220,15 +1508,13 @@ class MainWindow(QMainWindow):
         self._streaming_bubble = None
         self._streaming_text = ''
         if hasattr(self, '_chat_display'):
+            self._chat_display.finish_thinking()
+            self._chat_display.set_streaming(False)
             self._chat_display.clear_status()
             self._chat_display._scroll_to_bottom()
-        
-        # Save to JSON backend
-        if hasattr(self, '_project_manager') and self._current_chat_id:
-            self._project_manager.append_message(self._current_project_id, self._current_chat_id, {
-                "role": "assistant",
-                "content": text
-            })
+
+        if getattr(self, "_current_session_id", None) and text:
+            self._session_mgr.append_message(self._current_session_id, "assistant", text)
             self._refresh_sidebar()
             
         if hasattr(self, '_tts') and self._tts:
@@ -1241,6 +1527,8 @@ class MainWindow(QMainWindow):
             self._streaming_bubble.deleteLater()
             self._streaming_bubble = None
             self._streaming_text = ''
+        self._chat_display.finish_thinking()
+        self._chat_display.set_streaming(False)
         self._chat_display.add_bubble('tool', f'⚠️ {message}')
         self._chat_display._scroll_to_bottom()
 

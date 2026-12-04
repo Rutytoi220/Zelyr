@@ -17,6 +17,7 @@ import subprocess
 import sys
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -26,6 +27,7 @@ from prompt_toolkit.application.current import get_app
 from prompt_toolkit.filters import Condition
 from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout.containers import (
     ConditionalContainer,
     Float,
@@ -43,11 +45,15 @@ import re
 from prompt_toolkit.layout.margins import Margin, ScrollbarMargin
 from prompt_toolkit.lexers import Lexer
 from prompt_toolkit.completion import Completer, Completion
+from prompt_toolkit.history import FileHistory
+from zelyr.compat import config_dir
 from zelyr.config import (
     DEFAULT_NUM_CTX,
     format_num_ctx,
     format_num_ctx_short,
     get_config,
+    mask_secret,
+    normalize_ollama_url,
     parse_num_ctx_value,
 )
 
@@ -131,14 +137,105 @@ def _compact_args(arguments: Any, max_chars: int = 64) -> str:
     return raw
 
 
+def probe_ollama_server(base_url: str, timeout: float = 3.0) -> tuple[bool, list[str]]:
+    """Probe an Ollama endpoint and return ``(reachable, model_names)``."""
+    try:
+        resp = httpx.get(f"{base_url.rstrip('/')}/api/tags", timeout=timeout)
+        if resp.status_code != 200:
+            return False, []
+        payload = resp.json()
+        return True, [str(item.get("name")) for item in payload.get("models", []) if item.get("name")]
+    except Exception:
+        return False, []
+
+
+def endpoint_badge(base_url: str, model: str = "") -> str:
+    """Render a compact non-local host badge for the top/sub-bar."""
+    url = str(base_url or "").rstrip("/")
+    host = re.sub(r"^https?://", "", url)
+    if host in {"127.0.0.1:11434", "localhost:11434"}:
+        return ""
+    return f"{model} @ {host}".strip()
+
+
+def update_auto_scroll(current_scroll: int, max_scroll: int) -> bool:
+    """Update and return whether streaming should follow the bottom."""
+    global AUTO_SCROLL
+    AUTO_SCROLL = int(current_scroll) >= int(max_scroll)
+    return AUTO_SCROLL
+
+
+def copy_text_to_clipboard(text: str) -> str:
+    """Copy text using Wayland/X11 tools, then fall back to OSC 52."""
+    payload = str(text or "")
+    if not payload:
+        return "empty"
+    for command in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]):
+        if shutil.which(command[0]):
+            try:
+                proc = subprocess.run(command, input=payload, text=True, timeout=3)
+                if proc.returncode == 0:
+                    return command[0]
+            except Exception:
+                continue
+    import base64
+
+    b64 = base64.b64encode(payload.encode("utf-8")).decode("ascii")
+    try:
+        sys.stdout.write(f"\033]52;c;{b64}\a")
+        sys.stdout.flush()
+        return "osc52"
+    except Exception:
+        return "failed"
+
+
 def format_you_turn(text: str) -> str:
     """Render a website-style user turn: ``you ›``."""
     return f"\n  you ›  {str(text or '').strip()}\n"
 
 
 def format_zelyr_turn(text: str) -> str:
-    """Render a website-style assistant turn: ``zelyr. ›``."""
-    return f"\n  zelyr. ›  {str(text or '').strip()}\n"
+    """Render a website-style assistant turn: ``Zelyr. ›``."""
+    return f"\n  Zelyr. ›  {str(text or '').strip()}\n"
+
+
+def format_thought_duration(seconds: float) -> str:
+    """Format a thinking duration compactly: ``0.8s`` below 10s, else ``12s``."""
+    duration = max(0.0, float(seconds or 0.0))
+    if duration < 10:
+        return f"{duration:.1f}s"
+    return f"{int(round(duration))}s"
+
+
+def estimate_thinking_tokens(text: str) -> int:
+    """Estimate reasoning tokens when the backend does not report a count."""
+    return max(1, round(len(str(text or "")) / 4))
+
+
+def render_thinking_block(
+    thinking_text: str,
+    duration_seconds: float,
+    tokens: Optional[int] = None,
+    *,
+    expanded: bool,
+    streaming: bool = False,
+) -> str:
+    """Render a thinking block with no marker/text bleed and no horizontal rules."""
+    token_count = int(tokens) if tokens and int(tokens) > 0 else estimate_thinking_tokens(thinking_text)
+    duration = format_thought_duration(duration_seconds)
+    if streaming:
+        lines = [f"\n  │ Thinking... {duration}\n"]
+        if expanded and str(thinking_text or "").strip():
+            for line in str(thinking_text).rstrip().splitlines() or [""]:
+                lines.append(f"  │ {line}\n")
+        return "".join(lines)
+
+    marker = "▾" if expanded else "▸"
+    lines = [f"\n  {marker} Thought for {duration}, {token_count} tokens\n"]
+    if expanded and str(thinking_text or "").strip():
+        for line in str(thinking_text).rstrip().splitlines() or [""]:
+            lines.append(f"  │ {line}\n")
+    return "".join(lines)
 
 
 def format_tool_strip(
@@ -252,12 +349,12 @@ class CognitiveLexer(Lexer):
                 fragments.append(("class:text", stripped[len("you ›"):]))
                 line_styles.append(fragments)
                 continue
-            if stripped.startswith("zelyr. ›"):
+            if stripped.startswith("Zelyr. ›"):
                 fragments.append(("", leading))
-                fragments.append(("class:assistant_name", "zelyr"))
+                fragments.append(("class:assistant_name", "Zelyr"))
                 fragments.append(("class:assistant_dot", "."))
                 fragments.append(("class:assistant_name", " ›"))
-                fragments.append(("class:content", stripped[len("zelyr. ›"):]))
+                fragments.append(("class:content", stripped[len("Zelyr. ›"):]))
                 line_styles.append(fragments)
                 continue
             if stripped.startswith("Zelyr."):
@@ -265,6 +362,11 @@ class CognitiveLexer(Lexer):
                 fragments.append(("class:hero_text", "Zelyr"))
                 fragments.append(("class:hero_dot", "."))
                 fragments.append(("class:text", stripped[len("Zelyr."):]))
+                line_styles.append(fragments)
+                continue
+            if stripped.startswith(("│ Thinking", "│ ", "▾ Thought", "▸ Thought")):
+                fragments.append(("", leading))
+                fragments.append(("class:thinking", stripped))
                 line_styles.append(fragments)
                 continue
             if stripped.startswith("Your AI."):
@@ -344,10 +446,23 @@ filtered_model_list: list[str] = []
 model_index: int = 0
 
 CURRENT_SESSION_ID: str = ""
+CURRENT_SESSION_TITLE: str = "New Conversation"
 THINKING_EXPANDED: bool = False
+THINKING_ENABLED: bool = True
 THOUGHT_START: float = 0.0
 ACTIVE_PROGRESS: Any = None
 CURRENT_NUM_CTX: Optional[int] = None
+THINKING_BLOCKS: list[dict[str, Any]] = []
+RESPONSE_HISTORY: list[str] = []
+PROMPT_HISTORY_STRINGS: list[str] = []
+PROMPT_HISTORY_INDEX: int = 0
+AUTO_SCROLL: bool = True
+MOUSE_CAPTURE: bool = True
+CONVERSATIONS: list[dict[str, Any]] = []
+CONVERSATION_INDEX: int = 0
+CONVERSATION_FILTER: str = ""
+CONVERSATION_RENAMING: bool = False
+COMMAND_FILTER: str = ""
 
 
 def get_display_num_ctx() -> int:
@@ -367,6 +482,11 @@ if not TOOL_STATE_MAP:
 COMMAND_REGISTRY: dict[str, str] = {
     "/model": "Switch model",
     "/context": "Show or set context size",
+    "/ollama": "Show or set the Ollama server (local or remote PC)",
+    "/host": "Alias for /ollama",
+    "/provider": "Set cloud provider (ollama/openrouter/openai/anthropic/custom)",
+    "/key": "Store an API key for a cloud provider",
+    "/mouse": "Toggle terminal mouse capture for native drag selection",
     "/skills": "List installed PC skill playbooks",
     "/status": "Live runtime status",
     "/progress": "Multi-step plan progress",
@@ -374,10 +494,17 @@ COMMAND_REGISTRY: dict[str, str] = {
     "/undo": "Rollback last file edit",
     "/doctor": "Run readiness diagnostics",
     "/clear": "Clear the screen",
-    "/resume": "Reload session history",
+    "/stop": "Stop the active model/tool turn",
+    "/resume": "Reload or switch conversation history",
     "/help": "List commands",
     "/exit": "Quit Zelyr",
-    "/new": "Start a new conversation session",
+    "/conversations": "Browse, switch, rename, or delete saved conversations",
+    "/sessions": "Alias for /conversations",
+    "/new": "Save current conversation and start a new one",
+    "/save": "Save current conversation and optionally set its title",
+    "/rename": "Rename the active conversation",
+    "/switch": "Load a conversation by ID prefix or title",
+    "/delete": "Delete a saved conversation",
     "/session": "Switch or create a session (Usage: /session <name>)",
     "/quit": "Exit Zelyr TUI",
     "/cwd": "Print the current working directory",
@@ -394,6 +521,9 @@ SLASH_PALETTE: tuple[tuple[str, str], ...] = tuple(
     for cmd in (
         "/model",
         "/context",
+        "/ollama",
+        "/provider",
+        "/key",
         "/skills",
         "/status",
         "/progress",
@@ -402,9 +532,25 @@ SLASH_PALETTE: tuple[tuple[str, str], ...] = tuple(
         "/doctor",
         "/clear",
         "/resume",
+        "/conversations",
+        "/new",
         "/help",
         "/exit",
     )
+)
+
+SHORTCUT_REGISTRY: tuple[tuple[str, str], ...] = (
+    ("Enter", "Send message"),
+    ("Alt+Enter / Ctrl+J", "Insert a newline in the composer"),
+    ("Ctrl+O", "Collapse or expand thinking blocks"),
+    ("Ctrl+T", "Toggle thinking mode on/off"),
+    ("Ctrl+N", "Start a new conversation"),
+    ("Ctrl+H / Ctrl+G", "Open saved conversations"),
+    ("Ctrl+M", "Open model picker"),
+    ("Ctrl+P / ?", "Open command & keyboard shortcut palette"),
+    ("Ctrl+L", "Clear viewport / redraw"),
+    ("Esc", "Dismiss modal or cancel generation"),
+    ("Ctrl+C", "Cancel generation, or exit when idle"),
 )
 
 AGENT_REGISTRY: dict[str, str] = {
@@ -568,6 +714,23 @@ def render_model_modal_content() -> FormattedText:
     
     return FormattedText(lines)
 
+def _relative_timestamp(value: Any) -> str:
+    try:
+        dt = datetime.fromisoformat(str(value))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = max(0, int(time.time() - dt.timestamp()))
+    except Exception:
+        return "recently"
+    if delta < 60:
+        return "just now"
+    if delta < 3600:
+        return f"{delta // 60}m ago"
+    if delta < 86400:
+        return f"{delta // 3600}h ago"
+    return f"{delta // 86400}d ago"
+
+
 def get_modal_title() -> str:
     """Return the title for the active modal."""
     if active_modal == "model":
@@ -577,7 +740,9 @@ def get_modal_title() -> str:
     if active_modal == "agents":
         return "Agents"
     if active_modal == "commands":
-        return "Commands"
+        return "Commands & Keyboard Shortcuts"
+    if active_modal == "conversations":
+        return "Conversations"
     if active_modal == "trace":
         return "Zelyr Debug Trace"
     return "Dialog"
@@ -596,11 +761,52 @@ def get_modal_content() -> Any:
         lines.append("\n  [Press Esc or Tab to close]")
         return FormattedText([("class:modal-text", "".join(lines))])
     elif active_modal == "commands":
-        lines = ["\n ⬡ Available Commands:\n\n"]
+        query = COMMAND_FILTER.strip().lower()
+        lines = ["\n ⬡ Commands & Keyboard Shortcuts\n\n"]
         for cmd, desc in COMMAND_REGISTRY.items():
-            lines.append(f"  {cmd:<10} - {desc}\n")
-        lines.append("\n  [Press Esc or Ctrl+P to close]")
+            if query and query not in cmd.lower() and query not in desc.lower():
+                continue
+            lines.append(f"  {cmd:<16} {desc}\n")
+        lines.append("\n  ⌨ Keyboard Shortcuts\n")
+        for keys, desc in SHORTCUT_REGISTRY:
+            if query and query not in keys.lower() and query not in desc.lower():
+                continue
+            lines.append(f"  {keys:<22} {desc}\n")
+        lines.append("\n  [Type to search · Esc or Ctrl+P to close]")
         return FormattedText([("class:modal-text", "".join(lines))])
+    elif active_modal == "conversations":
+        query = CONVERSATION_FILTER.strip().lower()
+        filtered = [
+            item for item in CONVERSATIONS
+            if not query
+            or query in str(item.get("title") or "").lower()
+            or query in str(item.get("id") or "").lower()
+        ]
+        lines = ["\n ⬡ Saved Conversations\n\n"]
+        if not filtered:
+            lines.append("  No saved conversations match this search.\n")
+        for i, item in enumerate(filtered[:14]):
+            sid = str(item.get("id") or "")
+            title = str(item.get("title") or "New Conversation")
+            count = int(item.get("message_count") or 0)
+            stamp = _relative_timestamp(item.get("updated_at") or item.get("created_at"))
+            project = ""
+            try:
+                raw = item.get("project_state")
+                if raw:
+                    from zelyr.engine.task_progress import TaskProgressTracker
+
+                    tracker = TaskProgressTracker.from_dict(json.loads(raw) if isinstance(raw, str) else raw)
+                    if tracker.get_milestones():
+                        project = f" · {tracker.progress_line()}"
+            except Exception:
+                project = ""
+            active = "▶" if sid == CURRENT_SESSION_ID else " "
+            prefix = "  ▶ " if i == CONVERSATION_INDEX else f"  {active}  "
+            style = "class:input-field" if i == CONVERSATION_INDEX else "class:modal-text"
+            lines.append((style, f"{prefix}{title[:42]}  ({sid[:16]})  {count} msgs · {stamp}{project}\n"))
+        lines.append(("class:reasoning", "\n  ↑/↓ select · Enter load · n new · r rename · d delete · Esc close\n"))
+        return FormattedText(lines)
     elif active_modal == "trace":
         pass # Now handled by trace_field
     return FormattedText([("", "")])
@@ -612,7 +818,8 @@ def get_modal_content() -> Any:
 
 def create_tui_app() -> Application[None]:
     """Construct and return the full-screen prompt_toolkit Application."""
-    global effort_index
+    global effort_index, THINKING_BLOCKS
+    THINKING_BLOCKS.clear()
 
     # Initialize effort_index from CURRENT_EFFORT / CURRENT_COGNITIVE_MODE
     for i, t in enumerate(EFFORT_TIERS):
@@ -661,7 +868,9 @@ def create_tui_app() -> Application[None]:
         except Exception:
             cols = 80
         available = max(0, cols - 1)
-        session_short = (CURRENT_SESSION_ID or "session")[:20]
+        session_short = CURRENT_SESSION_ID or "session"
+        session_display = f"({session_short})"
+        title = (CURRENT_SESSION_TITLE or "New Conversation").strip()
         model = str(getattr(cfg, "ollama_model", "unknown"))
         ctx_k = format_num_ctx_short(get_display_num_ctx())
         thinking_on = bool(THINKING_EXPANDED or bool(getattr(cfg, "show_thinking", True)))
@@ -679,13 +888,18 @@ def create_tui_app() -> Application[None]:
         def _width(frags: list[tuple[str, str]]) -> int:
             return sum(len(text) for _, text in frags)
 
-        left: list[tuple[str, str]] = [
-            ("class:brand", "  Z"),
-            ("class:brand_dot", "."),
-            ("class:brand", " zelyr"),
-            ("class:muted", "  "),
-            ("class:text", session_short),
-        ]
+        def _left_for(title_text: str, sid: str) -> list[tuple[str, str]]:
+            return [
+                ("class:brand", "  Z"),
+                ("class:brand_dot", "."),
+                ("class:brand", " Zelyr"),
+                ("class:muted", " · "),
+                ("class:text", title_text),
+                ("class:muted", " "),
+                ("class:text", f"({sid})"),
+            ]
+
+        left = _left_for(title, session_short)
         milestone = [("class:muted", "  ·  "), ("class:accent", progress)] if progress else []
         right: list[tuple[str, str]] = [
             ("class:text", model),
@@ -694,12 +908,17 @@ def create_tui_app() -> Application[None]:
         ]
         thinking = [("class:muted", " · "), ("class:accent", "thinking")] if thinking_on else []
 
+        # Gracefully truncate title first, then session, then right-hand metadata.
+        while _width(left) + _width(milestone) + 1 + _width(right) + _width(thinking) > available and len(title) > 12:
+            title = title[:-2].rstrip() + "…"
+            left = _left_for(title, session_short)
         if _width(left) + _width(milestone) + 1 + _width(right) + _width(thinking) > available:
             milestone = []
         if _width(left) + _width(milestone) + 1 + _width(right) + _width(thinking) > available:
             thinking = []
-        if _width(left) + _width(milestone) + 1 + _width(right) > available and len(session_short) > 16:
-            left[-1] = ("class:text", session_short[:16])
+        if _width(left) + _width(milestone) + 1 + _width(right) > available:
+            session_short = session_short[:18]
+            left = _left_for(title, session_short)
         if _width(left) + _width(milestone) + 1 + _width(right) > available:
             right = [("class:text", ctx_k)]
 
@@ -719,13 +938,18 @@ def create_tui_app() -> Application[None]:
         style="class:header",
     )
 
-    global CURRENT_SESSION_ID
+    global CURRENT_SESSION_ID, CURRENT_SESSION_TITLE, ACTIVE_PROGRESS
     from zelyr.db.memory import (
-        get_latest_session_id,
-        get_session_messages,
+        conversation_title_from_prompt,
         create_session,
+        delete_session,
+        get_all_sessions,
+        get_latest_session_id,
+        get_session,
+        get_session_messages,
+        set_session_project_state,
+        update_session_title,
     )
-    import uuid
 
     if not CURRENT_SESSION_ID:
         latest = get_latest_session_id()
@@ -733,7 +957,13 @@ def create_tui_app() -> Application[None]:
             CURRENT_SESSION_ID = latest
         else:
             CURRENT_SESSION_ID = f"session_{uuid.uuid4().hex[:12]}"
-            create_session(CURRENT_SESSION_ID, title="Default Session")
+            create_session(CURRENT_SESSION_ID, title="New Conversation")
+    session_record = get_session(CURRENT_SESSION_ID)
+    CURRENT_SESSION_TITLE = (
+        str(session_record.get("title") or "New Conversation")
+        if session_record
+        else "New Conversation"
+    )
 
     historical = get_session_messages(CURRENT_SESSION_ID)
     EMPTY_STATE_TEXT = ""
@@ -780,8 +1010,131 @@ def create_tui_app() -> Application[None]:
     chat_history.window.left_margins = [PaddingMargin(1)]
     chat_history.buffer.cursor_position = len(initial_chat_text)
 
+    def _parse_project_state(raw: Any) -> Any:
+        if not raw:
+            return None
+        try:
+            from zelyr.engine.task_progress import TaskProgressTracker
+
+            payload = json.loads(raw) if isinstance(raw, str) else raw
+            return TaskProgressTracker.from_dict(payload)
+        except Exception:
+            return None
+
+    def _render_history_for(session_id: str) -> str:
+        messages = get_session_messages(session_id)
+        record = get_session(session_id)
+        title = (record or {}).get("title") or "New Conversation"
+        lines = [f"[Conversation: {title} · {session_id} · {len(messages)} messages]\n"]
+        for msg in messages:
+            role = msg.get("role")
+            content = msg.get("content", "")
+            if role == "user":
+                lines.append(format_you_turn(content))
+            elif role == "assistant":
+                lines.append(format_zelyr_turn(content))
+                for tc in msg.get("tool_calls") or []:
+                    try:
+                        fname = tc.get("function", {}).get("name") or tc.get("name") or ""
+                        if fname:
+                            lines.append(format_tool_strip(str(fname), {}, status="success") + "\n")
+                    except Exception:
+                        continue
+            elif role == "system":
+                lines.append(f"\n  │ system  {content}\n")
+        tracker = _parse_project_state((record or {}).get("project_state"))
+        if tracker is not None and tracker.get_milestones():
+            lines.append(f"\n  │ project  {tracker.progress_line()}\n")
+        return "".join(lines) + "\n"
+
+    def _save_project_state() -> None:
+        tracker = ACTIVE_PROGRESS
+        if tracker is None:
+            orch_obj = state.get("orchestrator")
+            ledger_obj = getattr(orch_obj, "current_ledger", None) if orch_obj is not None else None
+            if ledger_obj is not None and hasattr(ledger_obj, "get_task_progress"):
+                try:
+                    tracker = ledger_obj.get_task_progress()
+                except Exception:
+                    tracker = None
+        if tracker is not None and hasattr(tracker, "to_dict"):
+            try:
+                set_session_project_state(CURRENT_SESSION_ID, tracker.to_dict())
+            except Exception:
+                pass
+
+    def _refresh_conversations() -> None:
+        global CONVERSATIONS
+        try:
+            CONVERSATIONS = get_all_sessions()
+        except Exception:
+            CONVERSATIONS = []
+
+    def _resolve_conversation(query: str) -> Optional[dict[str, Any]]:
+        needle = str(query or "").strip().lower()
+        if not needle:
+            return None
+        _refresh_conversations()
+        for item in CONVERSATIONS:
+            sid = str(item.get("id") or "")
+            if sid.lower() == needle or sid.lower().startswith(needle):
+                return item
+        for item in CONVERSATIONS:
+            if str(item.get("title") or "").lower() == needle:
+                return item
+        for item in CONVERSATIONS:
+            if needle in str(item.get("title") or "").lower():
+                return item
+        return None
+
+    def _load_conversation(session_id: str) -> bool:
+        global CURRENT_SESSION_ID, CURRENT_SESSION_TITLE, ACTIVE_PROGRESS
+        record = get_session(session_id)
+        if record is None:
+            return False
+        CURRENT_SESSION_ID = session_id
+        CURRENT_SESSION_TITLE = str(record.get("title") or "New Conversation")
+        ACTIVE_PROGRESS = _parse_project_state(record.get("project_state"))
+        chat_history.text = _render_history_for(session_id)
+        chat_history.buffer.cursor_position = len(chat_history.text)
+        try:
+            for msg in get_session_messages(session_id):
+                if msg.get("role") == "user" and msg.get("content"):
+                    prompt_history.append_string(str(msg["content"]))
+                    PROMPT_HISTORY_STRINGS.append(str(msg["content"]))
+        except Exception:
+            pass
+        return True
+
+    def _start_new_conversation(title: Optional[str] = None) -> None:
+        global CURRENT_SESSION_ID, CURRENT_SESSION_TITLE, ACTIVE_PROGRESS
+        _save_project_state()
+        CURRENT_SESSION_ID = f"session_{uuid.uuid4().hex[:12]}"
+        CURRENT_SESSION_TITLE = (title or "New Conversation").strip() or "New Conversation"
+        create_session(CURRENT_SESSION_ID, title=CURRENT_SESSION_TITLE)
+        ACTIVE_PROGRESS = None
+        chat_history.text = (
+            f"[Started new conversation: {CURRENT_SESSION_TITLE} · {CURRENT_SESSION_ID}]\n"
+        )
+        chat_history.buffer.cursor_position = len(chat_history.text)
+
+    def _ensure_autotitle(prompt: str) -> None:
+        global CURRENT_SESSION_TITLE
+        record = get_session(CURRENT_SESSION_ID)
+        current_title = str((record or {}).get("title") or "").strip()
+        if current_title and current_title not in {"New Session", "New Conversation", "Default Session"}:
+            CURRENT_SESSION_TITLE = current_title
+            return
+        CURRENT_SESSION_TITLE = conversation_title_from_prompt(prompt)
+        update_session_title(CURRENT_SESSION_ID, CURRENT_SESSION_TITLE)
+
     # Forward declaration for background sender
-    state: dict[str, Any] = {"orchestrator": None, "session_allowed": set()}
+    state: dict[str, Any] = {
+        "orchestrator": None,
+        "session_allowed": set(),
+        "generating": False,
+        "task": None,
+    }
 
     def _tui_confirm_policy(pol_d: Any) -> bool:
         """Inline confirmation prompt for ExecutionPolicyEngine REQUIRE_CONFIRMATION."""
@@ -812,7 +1165,9 @@ def create_tui_app() -> Application[None]:
         execution_trace.clear()
         full_response = ""
         current_tool_status = ""
-        IN_THOUGHT = False
+        active_thinking_index: Optional[int] = None
+        reported_reasoning_tokens = 0
+        state["generating"] = True
         app.invalidate()
         
         is_loading = True
@@ -870,10 +1225,79 @@ def create_tui_app() -> Application[None]:
                     if pending_text:
                         chat_history.text += pending_text
                         pending_text = ""
-                    chat_history.buffer.cursor_position = len(chat_history.text)
+                    if AUTO_SCROLL:
+                        chat_history.buffer.cursor_position = len(chat_history.text)
                     app.invalidate()
                     last_invalidate_time = now
                     await asyncio.sleep(0.01)
+
+            def _rendered_thinking(block: dict[str, Any], streaming: bool) -> str:
+                elapsed = (
+                    time.monotonic() - float(block.get("started_at") or time.monotonic())
+                    if streaming
+                    else float(block.get("duration") or 0.0)
+                )
+                return render_thinking_block(
+                    block.get("text", ""),
+                    elapsed,
+                    block.get("tokens") or estimate_thinking_tokens(block.get("text", "")),
+                    expanded=bool(THINKING_EXPANDED),
+                    streaming=streaming,
+                )
+
+            def _update_thinking_block(block: dict[str, Any], *, streaming: bool) -> None:
+                rendered = _rendered_thinking(block, streaming)
+                start = int(block["start"])
+                end = int(block["end"])
+                current = chat_history.text
+                if end > len(current):
+                    end = len(current)
+                chat_history.text = current[:start] + rendered + current[end:]
+                block["end"] = start + len(rendered)
+                chat_history.buffer.cursor_position = len(chat_history.text)
+
+            def _start_thinking_block(source: str = "reasoning") -> int:
+                nonlocal active_thinking_index, reported_reasoning_tokens
+                block = {
+                    "start": len(chat_history.text),
+                    "end": len(chat_history.text),
+                    "text": "",
+                    "started_at": time.monotonic(),
+                    "duration": 0.0,
+                    "tokens": 0,
+                    "expanded": bool(THINKING_EXPANDED),
+                    "streaming": True,
+                    "source": source,
+                }
+                THINKING_BLOCKS.append(block)
+                active_thinking_index = len(THINKING_BLOCKS) - 1
+                reported_reasoning_tokens = 0
+                _update_thinking_block(block, streaming=True)
+                return active_thinking_index
+
+            def _append_thinking(text: str) -> None:
+                nonlocal active_thinking_index
+                if not text:
+                    return
+                if active_thinking_index is None:
+                    _start_thinking_block("stream")
+                block = THINKING_BLOCKS[active_thinking_index]
+                block["text"] = str(block.get("text") or "") + text
+                block["tokens"] = reported_reasoning_tokens or estimate_thinking_tokens(block["text"])
+                _update_thinking_block(block, streaming=True)
+
+            def _finish_thinking() -> None:
+                nonlocal active_thinking_index
+                if active_thinking_index is None:
+                    return
+                block = THINKING_BLOCKS[active_thinking_index]
+                block["duration"] = max(0.0, time.monotonic() - float(block.get("started_at") or time.monotonic()))
+                block["tokens"] = reported_reasoning_tokens or estimate_thinking_tokens(block.get("text", ""))
+                block["expanded"] = bool(THINKING_EXPANDED)
+                block["streaming"] = False
+                _update_thinking_block(block, streaming=False)
+                active_thinking_index = None
+                app.invalidate()
 
             async for chunk in orchestrator.generate_stream(payload):
                 delta = chunk.get("choices", [{}])[0].get("delta", {}) if isinstance(chunk, dict) and "choices" in chunk else chunk
@@ -881,6 +1305,7 @@ def create_tui_app() -> Application[None]:
                     continue
 
                 if delta.get("tool_calls"):
+                    _finish_thinking()
                     await flush_ui(force=True)
                     if is_loading:
                         is_loading = False
@@ -910,21 +1335,28 @@ def create_tui_app() -> Application[None]:
                             if tc["function"].get("arguments"):
                                 execution_trace[idx]["arguments"] += tc["function"]["arguments"]
                             
-                if "reasoning" in delta and delta["reasoning"]:
+                usage = chunk.get("usage") if isinstance(chunk, dict) else None
+                if isinstance(usage, dict):
+                    details = usage.get("completion_tokens_details") or usage.get("output_tokens_details") or {}
+                    reported = (
+                        details.get("reasoning_tokens")
+                        if isinstance(details, dict)
+                        else None
+                    ) or usage.get("reasoning_tokens")
+                    if reported:
+                        try:
+                            reported_reasoning_tokens = max(reported_reasoning_tokens, int(reported))
+                        except Exception:
+                            pass
+
+                reasoning_text = delta.get("reasoning_content") or delta.get("reasoning")
+                if reasoning_text:
                     if is_loading:
                         is_loading = False
                         spinner_task.cancel()
                         clean_spinner()
-                    if not IN_THOUGHT:
-                        IN_THOUGHT = True
-                        global THOUGHT_START
-                        THOUGHT_START = time.monotonic()
-                        pending_text += "\u200b  │ think  "
-                    
-                    r_text = delta["reasoning"]
-                    full_response += r_text
-                    if THINKING_EXPANDED:
-                        pending_text += r_text
+                    full_response += str(reasoning_text)
+                    _append_thinking(str(reasoning_text))
                     token_counter += 1
                     await flush_ui(force=False)
 
@@ -933,13 +1365,6 @@ def create_tui_app() -> Application[None]:
                         is_loading = False
                         spinner_task.cancel()
                         clean_spinner()
-                    
-                    if IN_THOUGHT and "reasoning" not in delta and "<think>" not in delta["content"]:
-                        IN_THOUGHT = False
-                        elapsed = time.monotonic() - THOUGHT_START if THOUGHT_START else 0.0
-                        pending_text += f" ({elapsed:.2f}s)\u200c\n\n───\n\n"
-                        await flush_ui(force=True)
-                        
                     current_tool_status = ""
                     raw_chunk = delta["content"]
                     text_chunk = tag_filter.filter(raw_chunk)
@@ -947,29 +1372,69 @@ def create_tui_app() -> Application[None]:
                         continue
 
                     full_response += text_chunk
-                    
-                    if "<think>" in text_chunk:
-                        IN_THOUGHT = True
-                        text_chunk = text_chunk.replace("<think>", "\u200b")
-                    if "</think>" in text_chunk:
-                        IN_THOUGHT = False
-                        text_chunk = text_chunk.replace("</think>", "\u200c\n\n───\n\n")
-                        
-                    pending_text += text_chunk
-                    token_counter += 1
-                    await flush_ui(force=False)
+
+                    # Handle inline reasoning tags without leaking their first
+                    # word into the rendered header.
+                    open_tag = "<\u200bthink>"
+                    close_tag = "<\u200b/think>"
+                    if open_tag in text_chunk:
+                        before, _, after = text_chunk.partition(open_tag)
+                        if before:
+                            _finish_thinking()
+                            pending_text += before
+                        _start_thinking_block("tag")
+                        text_chunk = after
+                    if close_tag in text_chunk:
+                        thought_part, _, after = text_chunk.partition(close_tag)
+                        if thought_part:
+                            _append_thinking(thought_part)
+                        _finish_thinking()
+                        text_chunk = after
+
+                    if (
+                        active_thinking_index is not None
+                        and THINKING_BLOCKS[active_thinking_index].get("source") == "tag"
+                        and close_tag not in raw_chunk
+                    ):
+                        # Inline-tag reasoning stays inside the thinking block
+                        # until its close tag arrives.
+                        if text_chunk:
+                            _append_thinking(text_chunk)
+                        token_counter += 1
+                        await flush_ui(force=False)
+                        continue
+
+                    if active_thinking_index is not None:
+                        _finish_thinking()
+
+                    if text_chunk:
+                        pending_text += text_chunk
+                        token_counter += 1
+                        await flush_ui(force=False)
 
             remaining_text = tag_filter.flush()
             if remaining_text:
                 full_response += remaining_text
-                if "<think>" in remaining_text:
-                    IN_THOUGHT = True
-                    remaining_text = remaining_text.replace("<think>", "\u200b")
-                if "</think>" in remaining_text:
-                    IN_THOUGHT = False
-                    remaining_text = remaining_text.replace("</think>", "\u200c\n\n───\n\n")
-                pending_text += remaining_text
+                open_tag = "<​think>"
+                close_tag = "<​/think>"
+                if open_tag in remaining_text:
+                    before, _, remaining_text = remaining_text.partition(open_tag)
+                    if before:
+                        _finish_thinking()
+                        pending_text += before
+                    _start_thinking_block("tag")
+                if close_tag in remaining_text:
+                    thought_part, _, remaining_text = remaining_text.partition(close_tag)
+                    if thought_part:
+                        _append_thinking(thought_part)
+                    _finish_thinking()
+                if remaining_text:
+                    if active_thinking_index is not None:
+                        _append_thinking(remaining_text)
+                    else:
+                        pending_text += remaining_text
 
+            _finish_thinking()
             await flush_ui(force=True)
 
             if execution_trace:
@@ -978,6 +1443,8 @@ def create_tui_app() -> Application[None]:
                 app.invalidate()
 
             last_ai_response = strip_xml_tags(full_response)
+            if last_ai_response:
+                RESPONSE_HISTORY.append(last_ai_response)
             
             tool_calls_for_db = []
             for t in execution_trace:
@@ -998,6 +1465,8 @@ def create_tui_app() -> Application[None]:
                 if current is not None and hasattr(current, "get_task_progress"):
                     global ACTIVE_PROGRESS
                     ACTIVE_PROGRESS = current.get_task_progress()
+                if ACTIVE_PROGRESS is not None and hasattr(ACTIVE_PROGRESS, "to_dict"):
+                    set_session_project_state(CURRENT_SESSION_ID, ACTIVE_PROGRESS.to_dict())
             except Exception:
                 pass
 
@@ -1020,15 +1489,23 @@ def create_tui_app() -> Application[None]:
                 spinner_task.cancel()
             clean_spinner()
             current_tool_status = ""
+            state["generating"] = False
+            state["task"] = None
             app.invalidate()
 
     # 3. TextArea (Input field for user prompt)
     def handle_accept(buff: Any) -> bool:
-        global CURRENT_SESSION_ID, CURRENT_NUM_CTX, last_ai_response, CURRENT_EFFORT, CURRENT_COGNITIVE_MODE, active_modal, effort_index, MODAL_VISIBLE
+        global CURRENT_SESSION_ID, CURRENT_SESSION_TITLE, CURRENT_NUM_CTX, last_ai_response, CURRENT_EFFORT, CURRENT_COGNITIVE_MODE, active_modal, effort_index, MODAL_VISIBLE, CONVERSATION_INDEX
         text = buff.text.strip()
-        buff.text = ""
         if not text:
             return False
+        try:
+            buff.append_to_history()
+            PROMPT_HISTORY_STRINGS.append(text)
+            PROMPT_HISTORY_INDEX = len(PROMPT_HISTORY_STRINGS)
+        except Exception:
+            pass
+        buff.text = ""
 
         if text.startswith("/"):
             parts = text.split()
@@ -1039,10 +1516,61 @@ def create_tui_app() -> Application[None]:
             if cmd == "/clear":
                 chat_history.text = ""
                 return False
+            if cmd == "/stop":
+                if not _cancel_active_generation():
+                    chat_history.text += "\n  │ no active generation\n"
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                get_app().invalidate()
+                return False
+            if cmd in ("/conversations", "/sessions"):
+                _refresh_conversations()
+                CONVERSATION_INDEX = 0
+                active_modal = "conversations"
+                MODAL_VISIBLE = True
+                input_field.read_only = True
+                modal_search_field.text = ""
+                get_app().layout.focus(modal_search_field)
+                get_app().invalidate()
+                return False
             if cmd == "/new":
-                CURRENT_SESSION_ID = f"session_{uuid.uuid4().hex[:12]}"
-                create_session(CURRENT_SESSION_ID, title="New Session")
-                chat_history.text = f"[Started new session {CURRENT_SESSION_ID[:8]}]\n"
+                _start_new_conversation(" ".join(parts[1:]).strip() or None)
+                get_app().invalidate()
+                return False
+            if cmd in ("/save", "/rename"):
+                title = " ".join(parts[1:]).strip()
+                _save_project_state()
+                if title:
+                    update_session_title(CURRENT_SESSION_ID, title)
+                    CURRENT_SESSION_TITLE = title
+                    chat_history.text += f"\n[Conversation] Saved and titled '{title}'.\n"
+                else:
+                    chat_history.text += f"\n[Conversation] Saved '{CURRENT_SESSION_TITLE}'.\n"
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                get_app().invalidate()
+                return False
+            if cmd in ("/switch", "/resume") and len(parts) > 1:
+                target = _resolve_conversation(" ".join(parts[1:]).strip())
+                if target is None:
+                    chat_history.text += "\n[Conversation] No matching conversation found.\n"
+                elif _load_conversation(str(target.get("id"))):
+                    chat_history.text = f"[Conversation] Loaded '{CURRENT_SESSION_TITLE}'.\n" + chat_history.text
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                get_app().invalidate()
+                return False
+            if cmd == "/delete":
+                if len(parts) < 2:
+                    chat_history.text += "\n[Conversation] Usage: /delete <id_or_title>\n"
+                else:
+                    target = _resolve_conversation(" ".join(parts[1:]).strip())
+                    if target is None:
+                        chat_history.text += "\n[Conversation] No matching conversation found.\n"
+                    else:
+                        target_id = str(target.get("id"))
+                        delete_session(target_id)
+                        if target_id == CURRENT_SESSION_ID:
+                            _start_new_conversation()
+                        else:
+                            chat_history.text += f"\n[Conversation] Deleted '{target.get('title')}'.\n"
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 get_app().invalidate()
                 return False
@@ -1154,6 +1682,7 @@ def create_tui_app() -> Application[None]:
                     f"  model={getattr(cfg, 'ollama_model', 'unknown')}  "
                     f"policy={getattr(cfg, 'execution_policy_mode', None) or 'conservative'}  "
                     f"thinking={'On' if THINKING_EXPANDED else 'Off'}\n"
+                    f"  ollama={cfg.get_effective_ollama_base_url()}  provider={getattr(cfg, 'provider', 'ollama')}\n"
                     f"  session={CURRENT_SESSION_ID[:10]}  cwd={Path.cwd()}\n"
                     f"  daemons={num_daemons}  cron={cron_count if cron_ok else 'unavailable'}\n"
                     f"  {progress_line}\n"
@@ -1245,28 +1774,135 @@ def create_tui_app() -> Application[None]:
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 return False
             if cmd == "/copy":
-                if not last_ai_response:
-                    chat_history.text += "\n[Copy] No response to copy.\n"
-                    chat_history.buffer.cursor_position = len(chat_history.text)
+                target = ""
+                if len(parts) > 1:
+                    try:
+                        idx = int(parts[1])
+                        target = RESPONSE_HISTORY[-idx] if 0 < idx <= len(RESPONSE_HISTORY) else ""
+                    except Exception:
+                        target = ""
                 else:
-                    async def _async_copy():
-                        try:
-                            proc = await asyncio.create_subprocess_exec(
-                                "wl-copy",
-                                stdin=asyncio.subprocess.PIPE,
-                                stdout=asyncio.subprocess.DEVNULL,
-                                stderr=asyncio.subprocess.DEVNULL,
-                            )
-                            await asyncio.wait_for(proc.communicate(last_ai_response.encode("utf-8")), timeout=3.0)
-                            chat_history.text += "\n[Copy] ✓ Copied last response to clipboard.\n"
-                        except Exception as e:
-                            chat_history.text += f"\n[Copy] Failed: {e}\n"
-                        chat_history.buffer.cursor_position = len(chat_history.text)
-                        get_app().invalidate()
-                    get_app().create_background_task(_async_copy())
+                    target = RESPONSE_HISTORY[-1] if RESPONSE_HISTORY else last_ai_response
+                if not target:
+                    chat_history.text += "\n[Copy] No response to copy.\n"
+                else:
+                    method = copy_text_to_clipboard(target)
+                    chat_history.text += f"\n[Copy] ✓ Copied response via {method}.\n"
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                get_app().invalidate()
                 return False
-            
-            if text == "/model" or cmd == "/model":
+            if cmd in ("/ollama", "/host"):
+                cfg = get_config()
+                if len(parts) > 1:
+                    target_url = normalize_ollama_url(" ".join(parts[1:]))
+                    reachable, models = probe_ollama_server(target_url)
+                    if not reachable:
+                        chat_history.text += f"\n[Ollama] ✗ Could not reach {target_url} within 3s.\n"
+                    else:
+                        cfg.ollama_base_url = target_url
+                        cfg.save()
+                        orchestrator = state.get("orchestrator")
+                        if orchestrator is not None:
+                            try:
+                                orchestrator.ollama_base_url = target_url
+                            except Exception:
+                                pass
+                        chat_history.text += (
+                            f"\n[Ollama] ✓ Active host: {target_url}\n"
+                            f"  Models discovered: {len(models)}"
+                            + (f" ({', '.join(models[:6])})" if models else "")
+                            + "\n"
+                        )
+                else:
+                    current = cfg.get_effective_ollama_base_url()
+                    reachable, models = probe_ollama_server(current)
+                    chat_history.text += (
+                        f"\n[Ollama] host={current} status={'ready' if reachable else 'unreachable'}\n"
+                        f"  models={len(models)} provider={getattr(cfg, 'provider', 'ollama')}\n"
+                    )
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                get_app().invalidate()
+                return False
+            if cmd == "/provider":
+                cfg = get_config()
+                if len(parts) > 1:
+                    provider = parts[1].lower()
+                    if provider not in {"ollama", "openrouter", "openai", "anthropic", "custom"}:
+                        chat_history.text += "\n[Provider] Use ollama|openrouter|openai|anthropic|custom.\n"
+                    else:
+                        cfg.provider = provider
+                        if len(parts) > 2:
+                            cfg.provider_base_url = " ".join(parts[2:]).strip()
+                        cfg.save()
+                        chat_history.text += (
+                            f"\n[Provider] ✓ {provider}"
+                            + (f" @ {cfg.provider_base_url}" if cfg.provider_base_url else "")
+                            + "\n"
+                        )
+                else:
+                    cfg = get_config()
+                    key = (cfg.api_keys or {}).get(getattr(cfg, "provider", "ollama"), "")
+                    chat_history.text += (
+                        f"\n[Provider] {getattr(cfg, 'provider', 'ollama')}"
+                        + (f" @ {cfg.provider_base_url}" if cfg.provider_base_url else "")
+                        + f"  key={mask_secret(key)}\n"
+                    )
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                get_app().invalidate()
+                return False
+            if cmd == "/key":
+                if len(parts) < 3:
+                    chat_history.text += "\n[Key] Usage: /key <provider> <api_key>\n"
+                else:
+                    provider = parts[1].lower()
+                    key = " ".join(parts[2:]).strip()
+                    cfg = get_config()
+                    cfg.api_keys[provider] = key
+                    env_map = {
+                        "openrouter": "OPENROUTER_API_KEY",
+                        "openai": "OPENAI_API_KEY",
+                        "anthropic": "ANTHROPIC_API_KEY",
+                        "custom": "ZELYR_CUSTOM_API_KEY",
+                    }
+                    if provider in env_map:
+                        os.environ[env_map[provider]] = key
+                    cfg.save()
+                    chat_history.text += f"\n[Key] ✓ {provider} key saved: {mask_secret(key)}\n"
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                get_app().invalidate()
+                return False
+            if cmd == "/mouse":
+                global MOUSE_CAPTURE
+                MOUSE_CAPTURE = not MOUSE_CAPTURE
+                app = get_app()
+                try:
+                    app.mouse_support = MOUSE_CAPTURE
+                except Exception:
+                    pass
+                chat_history.text += (
+                    f"\n[Mouse] Terminal mouse capture {'on' if MOUSE_CAPTURE else 'off (native selection)'}.\n"
+                )
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                app.invalidate()
+                return False
+            if cmd == "/model":
+                if len(parts) > 1:
+                    cfg = get_config()
+                    model_id = " ".join(parts[1:]).strip()
+                    cfg.ollama_model = model_id
+                    if model_id.lower().startswith(("openrouter/", "openai/", "anthropic/", "custom/")):
+                        cfg.provider = model_id.split("/", 1)[0].lower()
+                    cfg.save()
+                    orchestrator = state.get("orchestrator")
+                    if orchestrator is not None:
+                        try:
+                            orchestrator.model = model_id
+                        except Exception:
+                            pass
+                    chat_history.text += f"\n[Model] ✓ {model_id}\n"
+                    chat_history.buffer.cursor_position = len(chat_history.text)
+                    get_app().invalidate()
+                    return False
                 MODAL_VISIBLE = True
                 active_modal = "model"
                 input_field.text = ""
@@ -1315,15 +1951,33 @@ def create_tui_app() -> Application[None]:
             chat_history.buffer.cursor_position = len(chat_history.text)
             return False
 
+        global AUTO_SCROLL
+        AUTO_SCROLL = True
         if chat_history.text == EMPTY_STATE_TEXT:
             chat_history.text = ""
-        chat_history.text += format_you_turn(text) + "\n  zelyr. ›  "
+        _ensure_autotitle(text)
+        chat_history.text += format_you_turn(text) + "\n  Zelyr. ›  "
         chat_history.buffer.cursor_position = len(chat_history.text)
         from zelyr.db.memory import add_message
         add_message(CURRENT_SESSION_ID, "user", text)
         app = get_app()
-        app.create_background_task(send_to_backend(text, app))
+        state["generating"] = True
+        state["task"] = app.create_background_task(send_to_backend(text, app))
         return False
+
+    history_path = config_dir() / "prompt_history.txt"
+    history_path.parent.mkdir(parents=True, exist_ok=True)
+    prompt_history = FileHistory(str(history_path))
+    try:
+        prompt_history.load()
+    except Exception:
+        pass
+    global PROMPT_HISTORY_STRINGS, PROMPT_HISTORY_INDEX
+    try:
+        PROMPT_HISTORY_STRINGS = list(prompt_history.get_strings())
+    except Exception:
+        PROMPT_HISTORY_STRINGS = []
+    PROMPT_HISTORY_INDEX = len(PROMPT_HISTORY_STRINGS)
 
     input_field = TextArea(
         height=1,
@@ -1335,6 +1989,7 @@ def create_tui_app() -> Application[None]:
         complete_while_typing=True,
         style="class:input-field",
     )
+    input_field.buffer.history = prompt_history
 
     # 4. Window (Footer/Status bar)
     def get_footer_text() -> FormattedText:
@@ -1387,10 +2042,16 @@ def create_tui_app() -> Application[None]:
 
 
     def handle_modal_search_change(buff):
-        global filtered_model_list, model_index
+        global filtered_model_list, model_index, COMMAND_FILTER, CONVERSATION_FILTER, CONVERSATION_INDEX
         query = buff.text.lower()
-        filtered_model_list = [m for m in model_list if query in m.lower()]
-        model_index = max(0, min(model_index, len(filtered_model_list) - 1))
+        if active_modal == "model":
+            filtered_model_list = [m for m in model_list if query in m.lower()]
+            model_index = max(0, min(model_index, len(filtered_model_list) - 1))
+        elif active_modal == "commands":
+            COMMAND_FILTER = query
+        elif active_modal == "conversations":
+            CONVERSATION_FILTER = query
+            CONVERSATION_INDEX = 0
         get_app().invalidate()
 
     modal_search_field = TextArea(
@@ -1406,14 +2067,27 @@ def create_tui_app() -> Application[None]:
     modal_kb = KeyBindings()
     @modal_kb.add("up")
     def _model_up(event: Any) -> None:
-        global model_index
-        model_index = max(0, model_index - 1)
+        global model_index, CONVERSATION_INDEX
+        if active_modal == "conversations":
+            CONVERSATION_INDEX = max(0, CONVERSATION_INDEX - 1)
+        else:
+            model_index = max(0, model_index - 1)
         event.app.invalidate()
         
     @modal_kb.add("down")
     def _model_down(event: Any) -> None:
-        global model_index
-        model_index = min(len(filtered_model_list) - 1, model_index + 1)
+        global model_index, CONVERSATION_INDEX
+        if active_modal == "conversations":
+            query = CONVERSATION_FILTER.strip().lower()
+            visible = [
+                item for item in CONVERSATIONS
+                if not query
+                or query in str(item.get("title") or "").lower()
+                or query in str(item.get("id") or "").lower()
+            ]
+            CONVERSATION_INDEX = min(max(0, len(visible) - 1), CONVERSATION_INDEX + 1)
+        else:
+            model_index = min(len(filtered_model_list) - 1, model_index + 1)
         event.app.invalidate()
         
     @modal_kb.add("left")
@@ -1430,7 +2104,44 @@ def create_tui_app() -> Application[None]:
         
     @modal_kb.add("enter")
     def _model_confirm(event: Any) -> None:
-        global CURRENT_EFFORT, CURRENT_COGNITIVE_MODE, MODAL_VISIBLE, active_modal
+        global CURRENT_EFFORT, CURRENT_COGNITIVE_MODE, MODAL_VISIBLE, active_modal, CONVERSATION_INDEX, CONVERSATION_RENAMING, CURRENT_SESSION_TITLE
+        if active_modal == "conversations":
+            query = CONVERSATION_FILTER.strip().lower()
+            visible = [
+                item for item in CONVERSATIONS
+                if not query
+                or query in str(item.get("title") or "").lower()
+                or query in str(item.get("id") or "").lower()
+            ]
+            if visible:
+                target = visible[min(CONVERSATION_INDEX, len(visible) - 1)]
+                if CONVERSATION_RENAMING:
+                    new_title = modal_search_field.text.strip()
+                    if new_title:
+                        update_session_title(str(target.get("id")), new_title)
+                        if str(target.get("id")) == CURRENT_SESSION_ID:
+                            CURRENT_SESSION_TITLE = new_title
+                        _refresh_conversations()
+                    CONVERSATION_RENAMING = False
+                    modal_search_field.text = ""
+                    event.app.invalidate()
+                    return
+                _load_conversation(str(target.get("id")))
+            MODAL_VISIBLE = False
+            active_modal = None
+            modal_search_field.text = ""
+            input_field.read_only = False
+            event.app.layout.focus(input_field)
+            event.app.invalidate()
+            return
+        if active_modal == "commands":
+            MODAL_VISIBLE = False
+            active_modal = None
+            modal_search_field.text = ""
+            input_field.read_only = False
+            event.app.layout.focus(input_field)
+            event.app.invalidate()
+            return
         if filtered_model_list and model_index < len(filtered_model_list):
             selected_model = filtered_model_list[model_index]
             config = get_config()
@@ -1457,14 +2168,61 @@ def create_tui_app() -> Application[None]:
         event.app.layout.focus(input_field)
         event.app.invalidate()
 
+    @modal_kb.add("n", filter=Condition(lambda: not modal_search_field.text and not CONVERSATION_RENAMING))
+    def _conversation_new(event: Any) -> None:
+        global MODAL_VISIBLE, active_modal, CONVERSATION_RENAMING
+        if active_modal != "conversations":
+            return
+        _start_new_conversation()
+        CONVERSATION_RENAMING = False
+        _refresh_conversations()
+        MODAL_VISIBLE = False
+        active_modal = None
+        modal_search_field.text = ""
+        input_field.read_only = False
+        event.app.layout.focus(input_field)
+        event.app.invalidate()
+
+    @modal_kb.add("r", filter=Condition(lambda: not modal_search_field.text and not CONVERSATION_RENAMING))
+    def _conversation_rename(event: Any) -> None:
+        global CONVERSATION_RENAMING
+        if active_modal != "conversations":
+            return
+        CONVERSATION_RENAMING = True
+        modal_search_field.prompt = "  Rename: "
+        modal_search_field.text = ""
+        event.app.layout.focus(modal_search_field)
+        event.app.invalidate()
+
+    @modal_kb.add("d", filter=Condition(lambda: not modal_search_field.text and not CONVERSATION_RENAMING))
+    def _conversation_delete(event: Any) -> None:
+        global CONVERSATION_INDEX
+        if active_modal != "conversations":
+            return
+        query = CONVERSATION_FILTER.strip().lower()
+        visible = [
+            item for item in CONVERSATIONS
+            if not query
+            or query in str(item.get("title") or "").lower()
+            or query in str(item.get("id") or "").lower()
+        ]
+        if visible:
+            target = visible[min(CONVERSATION_INDEX, len(visible) - 1)]
+            delete_session(str(target.get("id")))
+            if str(target.get("id")) == CURRENT_SESSION_ID:
+                _start_new_conversation()
+            CONVERSATION_INDEX = max(0, CONVERSATION_INDEX - 1)
+            _refresh_conversations()
+        event.app.invalidate()
+
     @modal_kb.add("escape", eager=True)
     def _model_escape(event: Any) -> None:
         global MODAL_VISIBLE, active_modal
         MODAL_VISIBLE = False
         active_modal = None
         modal_search_field.text = ""
+        modal_search_field.prompt = "  Search: "
         input_field.read_only = False
-        input_field.text = ""
         event.app.layout.focus(input_field)
         event.app.invalidate()
 
@@ -1488,7 +2246,10 @@ def create_tui_app() -> Application[None]:
 
     modal_frame = Frame(
         body=HSplit([
-            ConditionalContainer(modal_search_field, filter=Condition(lambda: active_modal == "model")),
+            ConditionalContainer(
+                modal_search_field,
+                filter=Condition(lambda: active_modal in ("model", "commands", "conversations")),
+            ),
             ConditionalContainer(Window(content=FormattedTextControl(get_modal_content)), filter=Condition(lambda: active_modal != "trace")),
             ConditionalContainer(trace_field, filter=Condition(lambda: active_modal == "trace"))
         ]),
@@ -1576,10 +2337,22 @@ def create_tui_app() -> Application[None]:
         model = str(getattr(cfg, "ollama_model", "unknown"))
         thinking = "on" if (THINKING_EXPANDED or bool(getattr(cfg, "show_thinking", True))) else "off"
         ctx_k = format_num_ctx_short(get_display_num_ctx())
-        left = f"{model} · {ctx_k} · thinking: {thinking}"
-        right = "enter send"
+        badge = endpoint_badge(cfg.get_effective_ollama_base_url(), model)
+        left = f"{badge + ' · ' if badge else ''}{model} · {ctx_k} · thinking: {thinking}"
+        if state.get("generating"):
+            right = "esc / ctrl+c stop"
+        elif cols >= 110:
+            right = "ctrl+p shortcuts · ctrl+h conversations · ctrl+o thinking"
+        elif cols >= 78:
+            right = "ctrl+p · ctrl+h · ctrl+o"
+        elif cols >= 58:
+            right = "ctrl+p shortcuts"
+        elif cols >= 44:
+            right = "enter send · ctrl+p"
+        else:
+            right = "ctrl+p"
         line = f" {left}"
-        if cols >= 72:
+        if cols >= 64:
             line += " " * max(1, cols - len(line) - len(right) - 2) + right
         if len(line) > cols - 1:
             line = line[: max(0, cols - 2)].rstrip() + "…"
@@ -1657,14 +2430,162 @@ def create_tui_app() -> Application[None]:
         ],
     )
 
+    def _history_up_allowed() -> bool:
+        try:
+            return (
+                input_field.buffer.complete_state is None
+                and input_field.buffer.document.cursor_position_row == 0
+            )
+        except Exception:
+            return False
+
+    def _history_down_allowed() -> bool:
+        try:
+            doc = input_field.buffer.document
+            return (
+                input_field.buffer.complete_state is None
+                and doc.cursor_position_row >= doc.line_count - 1
+            )
+        except Exception:
+            return False
+
+    def _scroll_chat(delta: int) -> None:
+        global AUTO_SCROLL
+        info = chat_history.window.render_info
+        if not info:
+            return
+        current = chat_history.window.vertical_scroll or 0
+        max_scroll = max(0, info.content_height - info.window_height)
+        target = max(0, min(max_scroll, current + delta))
+        chat_history.window.vertical_scroll = target
+        update_auto_scroll(target, max_scroll)
+        if AUTO_SCROLL:
+            chat_history.buffer.cursor_position = len(chat_history.text)
+
     # -----------------------------------------------------------------------
     # Keybindings
     # -----------------------------------------------------------------------
     kb = KeyBindings()
 
+    @kb.add("up", filter=Condition(_history_up_allowed))
+    def _history_up_key(event: Any) -> None:
+        global PROMPT_HISTORY_INDEX
+        if not PROMPT_HISTORY_STRINGS:
+            return
+        PROMPT_HISTORY_INDEX = max(0, min(PROMPT_HISTORY_INDEX, len(PROMPT_HISTORY_STRINGS)) - 1)
+        input_field.text = PROMPT_HISTORY_STRINGS[PROMPT_HISTORY_INDEX]
+        input_field.buffer.cursor_position = len(input_field.text)
+        event.app.invalidate()
+
+    @kb.add("down", filter=Condition(_history_down_allowed))
+    def _history_down_key(event: Any) -> None:
+        global PROMPT_HISTORY_INDEX
+        if not PROMPT_HISTORY_STRINGS:
+            return
+        if PROMPT_HISTORY_INDEX < len(PROMPT_HISTORY_STRINGS) - 1:
+            PROMPT_HISTORY_INDEX += 1
+            input_field.text = PROMPT_HISTORY_STRINGS[PROMPT_HISTORY_INDEX]
+        else:
+            PROMPT_HISTORY_INDEX = len(PROMPT_HISTORY_STRINGS)
+            input_field.text = ""
+        input_field.buffer.cursor_position = len(input_field.text)
+        event.app.invalidate()
+
+    @kb.add("c-y")
+    def _copy_last_response_key(event: Any) -> None:
+        target = RESPONSE_HISTORY[-1] if RESPONSE_HISTORY else last_ai_response
+        method = copy_text_to_clipboard(target) if target else "empty"
+        chat_history.text += f"\n[Copy] {'✓ Copied via ' + method if target else 'No response to copy.'}\n"
+        if AUTO_SCROLL:
+            chat_history.buffer.cursor_position = len(chat_history.text)
+        event.app.invalidate()
+
+    @kb.add("f2")
+    def _toggle_mouse_key(event: Any) -> None:
+        global MOUSE_CAPTURE
+        MOUSE_CAPTURE = not MOUSE_CAPTURE
+        try:
+            event.app.mouse_support = MOUSE_CAPTURE
+        except Exception:
+            pass
+        chat_history.text += (
+            f"\n[Mouse] Terminal mouse capture {'on' if MOUSE_CAPTURE else 'off (native selection)'}.\n"
+        )
+        event.app.invalidate()
+
+    @kb.add(Keys.ScrollUp)
+    def _scroll_up_mouse_key(event: Any) -> None:
+        _scroll_chat(-4)
+        event.app.invalidate()
+
+    @kb.add(Keys.ScrollDown)
+    def _scroll_down_mouse_key(event: Any) -> None:
+        _scroll_chat(4)
+        event.app.invalidate()
+
+    @kb.add("escape", "up")
+    def _scroll_up_alt_key(event: Any) -> None:
+        _scroll_chat(-10)
+        event.app.invalidate()
+
+    @kb.add("escape", "down")
+    def _scroll_down_alt_key(event: Any) -> None:
+        _scroll_chat(10)
+        event.app.invalidate()
+
+    def _cancel_active_generation(reason: str = "│ generation stopped") -> bool:
+        if not state.get("generating"):
+            return False
+        task = state.get("task")
+        if task is not None:
+            try:
+                task.cancel()
+            except Exception:
+                pass
+        state["generating"] = False
+        state["task"] = None
+        for block in reversed(THINKING_BLOCKS):
+            if not block.get("streaming"):
+                continue
+            block["duration"] = max(
+                0.0,
+                time.monotonic() - float(block.get("started_at") or time.monotonic()),
+            )
+            block["streaming"] = False
+            rendered = render_thinking_block(
+                block.get("text", ""),
+                block["duration"],
+                block.get("tokens") or estimate_thinking_tokens(block.get("text", "")),
+                expanded=bool(THINKING_EXPANDED),
+                streaming=False,
+            )
+            start = int(block.get("start") or 0)
+            end = int(block.get("end") or 0)
+            current = chat_history.text
+            if end > len(current):
+                end = len(current)
+            chat_history.text = current[:start] + rendered + current[end:]
+            block["end"] = start + len(rendered)
+        chat_history.text = chat_history.text.rstrip() + f"\n  {reason}\n"
+        chat_history.buffer.cursor_position = len(chat_history.text)
+        input_field.read_only = False
+        try:
+            get_app().layout.focus(input_field)
+        except Exception:
+            pass
+        return True
+
     @kb.add("c-c")
-    def _exit_key(event: Any) -> None:
+    def _interrupt_key(event: Any) -> None:
+        if _cancel_active_generation():
+            event.app.invalidate()
+            return
         event.app.exit()
+
+    @kb.add("c-d")
+    def _eof_exit_key(event: Any) -> None:
+        if not _cancel_active_generation():
+            event.app.exit()
 
     @kb.add("tab")
     def _agents_key(event: Any) -> None:
@@ -1677,19 +2598,60 @@ def create_tui_app() -> Application[None]:
 
     @kb.add("c-p")
     def _commands_key(event: Any) -> None:
-        global active_modal, MODAL_VISIBLE
-        active_modal = None if active_modal == "commands" else "commands"
-        MODAL_VISIBLE = active_modal is not None
-        if not MODAL_VISIBLE:
+        global active_modal, MODAL_VISIBLE, COMMAND_FILTER
+        if active_modal == "commands":
+            active_modal = None
+            MODAL_VISIBLE = False
+            modal_search_field.text = ""
+            modal_search_field.prompt = "  Search: "
             event.app.layout.focus(input_field)
+        else:
+            COMMAND_FILTER = ""
+            active_modal = "commands"
+            MODAL_VISIBLE = True
+            input_field.read_only = True
+            modal_search_field.text = ""
+            modal_search_field.prompt = "  Search: "
+            event.app.layout.focus(modal_search_field)
+        event.app.invalidate()
+
+    @kb.add("?")
+    def _shortcut_palette_key(event: Any) -> None:
+        global active_modal, MODAL_VISIBLE, COMMAND_FILTER
+        if input_field.text:
+            input_field.buffer.insert_text("?")
+            return
+        COMMAND_FILTER = ""
+        active_modal = "commands"
+        MODAL_VISIBLE = True
+        input_field.read_only = True
+        modal_search_field.text = ""
+        modal_search_field.prompt = "  Search: "
+        event.app.layout.focus(modal_search_field)
         event.app.invalidate()
 
     @kb.add("c-o")
     def _trace_key(event: Any) -> None:
-        expanded = toggle_thinking_display()
-        chat_history.text += (
-            f"\n[Thinking] Display {'expanded' if expanded else 'collapsed'}.\n"
-        )
+        toggle_thinking_display()
+        for block in reversed(THINKING_BLOCKS):
+            rendered = render_thinking_block(
+                block.get("text", ""),
+                (
+                    time.monotonic() - float(block.get("started_at") or time.monotonic())
+                    if block.get("streaming")
+                    else float(block.get("duration") or 0.0)
+                ),
+                block.get("tokens") or estimate_thinking_tokens(block.get("text", "")),
+                expanded=bool(THINKING_EXPANDED),
+                streaming=bool(block.get("streaming")),
+            )
+            start = int(block.get("start") or 0)
+            end = int(block.get("end") or 0)
+            current = chat_history.text
+            if end > len(current):
+                end = len(current)
+            chat_history.text = current[:start] + rendered + current[end:]
+            block["end"] = start + len(rendered)
         chat_history.buffer.cursor_position = len(chat_history.text)
         event.app.invalidate()
 
@@ -1702,12 +2664,74 @@ def create_tui_app() -> Application[None]:
         event.app.invalidate()
 
     @kb.add("c-t")
-    def _mode_key(event: Any) -> None:
-        global CURRENT_COGNITIVE_MODE
-        modes = ["Standard", "Overthinking [BETA]", "ADHD [BETA]"]
-        idx = modes.index(CURRENT_COGNITIVE_MODE) if CURRENT_COGNITIVE_MODE in modes else 0
-        CURRENT_COGNITIVE_MODE = modes[(idx + 1) % len(modes)]
+    def _thinking_mode_key(event: Any) -> None:
+        global THINKING_ENABLED
+        THINKING_ENABLED = not THINKING_ENABLED
         event.app.invalidate()
+
+    @kb.add("c-n")
+    def _new_conversation_key(event: Any) -> None:
+        _start_new_conversation()
+        event.app.layout.focus(input_field)
+        event.app.invalidate()
+
+    @kb.add("c-h")
+    def _conversations_key(event: Any) -> None:
+        global active_modal, MODAL_VISIBLE, CONVERSATION_INDEX, CONVERSATION_RENAMING
+        _refresh_conversations()
+        CONVERSATION_INDEX = 0
+        CONVERSATION_RENAMING = False
+        active_modal = "conversations"
+        MODAL_VISIBLE = True
+        input_field.read_only = True
+        modal_search_field.text = ""
+        modal_search_field.prompt = "  Search: "
+        event.app.layout.focus(modal_search_field)
+        event.app.invalidate()
+
+    @kb.add("c-g")
+    def _conversations_key_alt(event: Any) -> None:
+        _conversations_key(event)
+
+    @kb.add("c-l")
+    def _clear_view_key(event: Any) -> None:
+        chat_history.text = ""
+        chat_history.buffer.cursor_position = 0
+        event.app.invalidate()
+
+    # Enter and Ctrl+M are the same terminal key. Route text submission
+    # explicitly; only an empty composer opens the model picker.
+    @kb.add("c-m")
+    def _enter_or_model_key(event: Any) -> None:
+        global active_modal, MODAL_VISIBLE
+        if input_field.text.strip():
+            handle_accept(input_field.buffer)
+            event.app.invalidate()
+            return
+        active_modal = "model"
+        MODAL_VISIBLE = True
+        input_field.read_only = True
+        modal_search_field.text = ""
+        modal_search_field.prompt = "  Search: "
+        event.app.layout.focus(modal_search_field)
+        event.app.create_background_task(fetch_local_models())
+        event.app.invalidate()
+
+    @kb.add("c-j")
+    def _newline_key(event: Any) -> None:
+        input_field.buffer.insert_text("\n")
+        event.app.invalidate()
+
+    @kb.add("escape", "enter")
+    def _alt_enter_key(event: Any) -> None:
+        input_field.buffer.insert_text("\n")
+        event.app.invalidate()
+
+    @kb.add("escape", filter=~is_modal_open, eager=True)
+    def _cancel_generation_key(event: Any) -> None:
+        if _cancel_active_generation():
+            event.app.invalidate()
+
     @kb.add("c-e")
     def _effort_key(event: Any) -> None:
         global MODAL_VISIBLE, active_modal
@@ -1723,8 +2747,8 @@ def create_tui_app() -> Application[None]:
         MODAL_VISIBLE = False
         active_modal = None
         modal_search_field.text = ""
+        modal_search_field.prompt = "  Search: "
         input_field.read_only = False
-        input_field.text = ""
         event.app.layout.focus(input_field)
         event.app.invalidate()
 
@@ -1765,35 +2789,16 @@ def create_tui_app() -> Application[None]:
     def _page_up_key(event: Any) -> None:
         if active_modal == "trace":
             trace_field.buffer.cursor_up(count=10)
-            event.app.invalidate()
-            return
-        info = chat_history.window.render_info
-        if info:
-            current_scroll = chat_history.window.vertical_scroll or 0
-            target_scroll = max(0, current_scroll - 10)
-            chat_history.window.vertical_scroll = target_scroll
-            target_row = max(0, min(chat_history.buffer.document.cursor_position_row - 10, target_scroll))
-            chat_history.buffer.cursor_position = chat_history.buffer.document.translate_row_col_to_index(target_row, 0)
         else:
-            chat_history.buffer.cursor_up(count=10)
+            _scroll_chat(-10)
         event.app.invalidate()
 
     @kb.add("pagedown")
     def _page_down_key(event: Any) -> None:
         if active_modal == "trace":
             trace_field.buffer.cursor_down(count=10)
-            event.app.invalidate()
-            return
-        info = chat_history.window.render_info
-        if info:
-            current_scroll = chat_history.window.vertical_scroll or 0
-            max_scroll = max(0, info.content_height - info.window_height)
-            target_scroll = min(max_scroll, current_scroll + 10)
-            chat_history.window.vertical_scroll = target_scroll
-            target_row = min(chat_history.buffer.document.line_count - 1, target_scroll + info.window_height - 1)
-            chat_history.buffer.cursor_position = chat_history.buffer.document.translate_row_col_to_index(target_row, 0)
         else:
-            chat_history.buffer.cursor_down(count=10)
+            _scroll_chat(10)
         event.app.invalidate()
 
     # -----------------------------------------------------------------------
@@ -1824,6 +2829,7 @@ def create_tui_app() -> Application[None]:
         "assistant_name": "#e6e6f0 bold",
         "assistant_dot": "#a78bfa bold",
         "tree": "#9a9ab2",
+        "thinking": "#6c7089 italic",
         "chat-history": "bg:#11121a #d4d4dc",
         "input-field": "bg:#191a26 #e6e6f0 bold",
         "footer": "bg:#11121a #9a9ab2",
@@ -1881,9 +2887,19 @@ def create_tui_app() -> Application[None]:
             
             await ask_human_done_event.wait()
             
-    app.create_background_task(listen_to_bus())
-    app.create_background_task(process_interrupts())
-    app.create_background_task(poll_compute_node(app))
+    def _start_background(coro: Any) -> None:
+        try:
+            app.create_background_task(coro)
+        except RuntimeError:
+            # Synchronous test/tooling construction has no running event loop.
+            try:
+                coro.close()
+            except Exception:
+                pass
+
+    _start_background(listen_to_bus())
+    _start_background(process_interrupts())
+    _start_background(poll_compute_node(app))
 
     return app
 

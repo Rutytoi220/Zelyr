@@ -24,7 +24,8 @@ QLineEdit, QTextEdit, QPlainTextEdit, QComboBox {
     color: @text_main@;
     border: 1px solid @borders@;
     border-radius: @radius_pill@;
-    padding: 8px 12px;
+    padding: 6px 10px;
+    min-height: 36px;
 }
 
 QComboBox::drop-down {
@@ -894,26 +895,40 @@ QPushButton#security_heal {
     border: 1px solid @accent@;
 }
 
-PersonaCard, ThemeCard {
-    background-color: @bg_deep@;
-    border-radius: @radius_lg@;
-    border: 2px solid transparent;
+PersonaCard, ThemeCard, QFrame[class="Card"] {
+    background-color: #191a26;
+    border-radius: 10px;
+    border: 1px solid #33364d;
+    padding: 14px;
 }
 
-PersonaCard:hover, ThemeCard:hover {
+PersonaCard:hover, ThemeCard:hover, QFrame[class="Card"]:hover {
     background-color: @bg_surface@;
+    border: 1px solid @accent@;
 }
 
-PersonaCard[selected="true"], ThemeCard[selected="true"] {
+PersonaCard[selected="true"], ThemeCard[selected="true"], QFrame[class="Card"][selected="true"] {
     border: 2px solid @accent@;
 }
 
-#oobe_combo, #oobe_text_edit {
+#oobe_card_title {
+    color: @text_main@;
+    font-size: 15px;
+    font-weight: 700;
+}
+
+#oobe_card_subtitle {
+    color: @text_muted@;
+    font-size: 12px;
+}
+
+QComboBox#oobe_combo, #oobe_text_edit, QLineEdit#oobe_text_input {
     background-color: @bg_base@;
     color: @text_main@;
     border: 1px solid @borders@;
     border-radius: @radius_pill@;
-    padding: 8px;
+    padding: 6px 10px;
+    min-height: 36px;
 }
 
 #oobe_check_box {
@@ -963,4 +978,300 @@ QPushButton#settings_btn:hover {
 QPushButton#settings_btn:pressed {
     background-color: @primary@;
     color: @bg_base@;
+}
+
+/* =========================================================================
+   zelyr.org Desktop Redesign
+   ========================================================================= */
+#mainCanvas, #workspacePane, QMainWindow {
+    background: #0d0e14;
+}
+#modernSidebar {
+    background: #13141f;
+    border-right: 1px solid #26283b;
+}
+#sidebarBrandZ, #sidebarBrandName {
+    color: #f4f4f6;
+    font-size: 18px;
+    font-weight: 800;
+}
+#sidebarBrandDot {
+    color: #a78bfa;
+    font-size: 18px;
+    font-weight: 800;
+}
+#sidebarCollapseBtn, #drawerCloseBtn {
+    background: transparent;
+    border: 1px solid #26283b;
+    color: #9898b0;
+    border-radius: 8px;
+}
+#newChatBtn {
+    background: #a78bfa;
+    color: #0d0e14;
+    border: 1px solid #a78bfa;
+    border-radius: 10px;
+    padding: 10px 14px;
+    font-weight: 700;
+}
+#conversationSearch, #workspaceModelCombo, #workspaceContextCombo, #conversationTitleEdit {
+    background: #181926;
+    color: #f4f4f6;
+    border: 1px solid #26283b;
+    border-radius: 10px;
+    padding: 6px 10px;
+    min-height: 34px;
+}
+#conversationList {
+    background: transparent;
+    border: none;
+    color: #d7d7e2;
+}
+#conversationList::item {
+    background: transparent;
+    border-left: 3px solid transparent;
+    border-radius: 8px;
+    padding: 8px 9px;
+    margin: 1px 0;
+}
+#conversationList::item:hover {
+    background: #232536;
+}
+#conversationList::item:selected {
+    background: #232536;
+    border-left: 3px solid #a78bfa;
+    color: #f4f4f6;
+}
+#sidebarFooter {
+    border-top: 1px solid #26283b;
+}
+#sidebarFooterBtn {
+    text-align: left;
+    background: transparent;
+    border: 1px solid transparent;
+    color: #9898b0;
+    padding: 8px 10px;
+    border-radius: 8px;
+}
+#sidebarFooterBtn:hover {
+    background: #232536;
+    color: #f4f4f6;
+    border: 1px solid #26283b;
+}
+#runtimeStatus {
+    color: #9898b0;
+    font-size: 11px;
+    padding: 4px 6px;
+}
+#runtimeStatus[ready="true"] {
+    color: #34d399;
+}
+#workspaceBar {
+    background: #13141f;
+    border-bottom: 1px solid #26283b;
+}
+#policySwitcher {
+    background: #181926;
+    border: 1px solid #26283b;
+    border-radius: 10px;
+}
+#policySegmentBtn {
+    background: transparent;
+    border: none;
+    border-radius: 7px;
+    color: #9898b0;
+    padding: 6px 10px;
+    font-size: 12px;
+}
+#policySegmentBtn:checked {
+    background: #232536;
+    color: #a78bfa;
+    font-weight: 700;
+}
+#thinkingToggleBtn {
+    background: #181926;
+    border: 1px solid #26283b;
+    border-radius: 10px;
+    color: #9898b0;
+    padding: 6px 12px;
+    font-size: 12px;
+}
+#thinkingToggleBtn[active="true"] {
+    border: 1px solid #a78bfa;
+    color: #a78bfa;
+}
+#welcomePage, #chatScrollWidget, #chatScrollArea {
+    background: #0d0e14;
+    border: none;
+}
+#welcomePill {
+    color: #a78bfa;
+    background: #181926;
+    border: 1px solid #26283b;
+    border-radius: 12px;
+    padding: 5px 12px;
+    font-size: 11px;
+}
+#welcomeHero {
+    color: #f4f4f6;
+    font-size: 32px;
+    font-weight: 800;
+}
+#welcomeTagline {
+    color: #9898b0;
+    font-size: 14px;
+}
+#starterCard {
+    background: #181926;
+    border: 1px solid #26283b;
+    border-radius: 10px;
+    min-height: 72px;
+}
+#starterCard:hover {
+    border: 1px solid #a78bfa;
+    background: #1b1d2c;
+}
+#starterTitle {
+    color: #f4f4f6;
+    font-weight: 700;
+    font-size: 13px;
+}
+#starterDesc {
+    color: #9898b0;
+    font-size: 11px;
+}
+#chatBubble {
+    background: #181926;
+    border: 1px solid #26283b;
+    border-radius: 12px;
+}
+#chatBubble[role="user"] {
+    background: #1b1d2c;
+    border: 1px solid #2c2f47;
+}
+#chatBubble[role="assistant"] {
+    background: #141520;
+}
+#bubbleText {
+    background: transparent;
+    border: none;
+    color: #f4f4f6;
+}
+#assistantTurnLabel {
+    color: #a78bfa;
+    font-weight: 700;
+}
+#bubbleCopyBtn {
+    background: transparent;
+    border: 1px solid #26283b;
+    color: #9898b0;
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: 10px;
+}
+#thinkingCard {
+    background: #141520;
+    border: 1px solid #26283b;
+    border-radius: 10px;
+}
+#thinkingHeader {
+    text-align: left;
+    background: transparent;
+    border: none;
+    color: #7c809b;
+    font-size: 12px;
+    font-weight: 600;
+}
+#thinkingBody {
+    color: #7c809b;
+    font-size: 12px;
+}
+#toolStrip {
+    background: #141520;
+    border: 1px solid #26283b;
+    border-radius: 8px;
+}
+#toolStripLabel, #toolStripOutput {
+    color: #9898b0;
+    font-size: 11px;
+}
+#policyApprovalCard {
+    background: #1f1a14;
+    border: 1px solid #f59e0b;
+    border-radius: 10px;
+}
+#policyApprovalTitle {
+    color: #fbbf24;
+    font-weight: 700;
+}
+#policyApprovalDetail {
+    color: #d7d7e2;
+    font-size: 11px;
+}
+#policyAllowBtn {
+    background: #a78bfa;
+    color: #0d0e14;
+    border: none;
+    border-radius: 7px;
+    padding: 5px 10px;
+    font-weight: 700;
+}
+#policyDenyBtn {
+    background: transparent;
+    color: #f87171;
+    border: 1px solid #f87171;
+    border-radius: 7px;
+    padding: 5px 10px;
+}
+#composerCard {
+    background: #181926;
+    border: 1px solid #2c2f47;
+    border-radius: 14px;
+}
+#composerSendBtn {
+    background: #a78bfa;
+    color: #0d0e14;
+    border: none;
+    border-radius: 10px;
+    font-size: 17px;
+    font-weight: 800;
+}
+#composerSendBtn[streaming="true"] {
+    background: #f87171;
+    color: #0d0e14;
+}
+#composerIconBtn {
+    background: transparent;
+    border: none;
+    color: #9898b0;
+}
+#skillsMemoryDrawer {
+    background: #13141f;
+    border-left: 1px solid #26283b;
+}
+#drawerTitle {
+    color: #f4f4f6;
+    font-size: 16px;
+    font-weight: 700;
+}
+#memoryEditor, #skillView {
+    background: #0d0e14;
+    color: #f4f4f6;
+    border: 1px solid #26283b;
+    border-radius: 8px;
+    padding: 8px;
+}
+#skillList {
+    background: #0d0e14;
+    color: #f4f4f6;
+    border: 1px solid #26283b;
+    border-radius: 8px;
+}
+#drawerPrimaryBtn {
+    background: #a78bfa;
+    color: #0d0e14;
+    border: none;
+    border-radius: 8px;
+    padding: 8px 12px;
+    font-weight: 700;
 }

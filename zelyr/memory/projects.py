@@ -1,4 +1,4 @@
-from zelyr.compat import data_dir
+from zelyr.config import get_data_dir
 import os
 import json
 import uuid
@@ -12,12 +12,10 @@ logger = logging.getLogger(__name__)
 
 class ProjectManager:
     """Manages Projects and Conversations stored as JSON files on the local filesystem."""
-    
+
     def __init__(self, data_dir: Optional[str] = None):
-        if data_dir is None:
-            self.base_dir = data_dir() / "projects"
-        else:
-            self.base_dir = Path(data_dir)
+        base = Path(data_dir) if data_dir is not None else get_data_dir()
+        self.base_dir = base / "projects"
         self.base_dir.mkdir(parents=True, exist_ok=True)
 
     def create_project(self, title: str, context_text: str = "", attached_files: List[str] = None, project_id: Optional[str] = None) -> str:

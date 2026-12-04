@@ -37,9 +37,19 @@ import rich.box
 
 import zelyr.agents.native_orchestrator as nat_orch
 from zelyr.agents.native_orchestrator import NativeOrchestrator
-from zelyr.config import format_num_ctx, get_config, parse_num_ctx_value
+from zelyr.config import format_num_ctx, get_config, mask_secret, normalize_ollama_url, parse_num_ctx_value
 from zelyr.core.plugins import get_tool_schemas, load_plugins
-from zelyr.db.memory import add_message, create_session, get_session_messages
+from zelyr.db.memory import (
+    add_message,
+    conversation_title_from_prompt,
+    create_session,
+    delete_session,
+    get_all_sessions,
+    get_session,
+    get_session_messages,
+    set_session_project_state,
+    update_session_title,
+)
 
 # ---------------------------------------------------------------------------
 # Slash Command Registry & Autocompletion
@@ -49,9 +59,20 @@ COMMANDS = {
     "/help": "Show this command reference and usage guide",
     "/model": "Switch the active language or vision model",
     "/context": "Show or set the active context size (/context <tokens|16k|32k|64k|128k>)",
+    "/ollama": "Show or set the Ollama server (local or remote PC)",
+    "/host": "Alias for /ollama",
+    "/provider": "Set cloud provider and optional base URL",
+    "/key": "Store an API key for a cloud provider",
     "/skills": "List installed PC skill playbooks or show one (/skills <name>)",
     "/session": "Display session stats or switch/create conversation sessions",
-    "/resume": "Reload and resume the previous session history",
+    "/conversations": "List, switch, rename, or delete saved conversations",
+    "/sessions": "Alias for /conversations",
+    "/new": "Save the current conversation and start a new one",
+    "/save": "Save current conversation and optionally set its title",
+    "/rename": "Rename the active conversation",
+    "/switch": "Load a conversation by ID prefix or title",
+    "/delete": "Delete a saved conversation",
+    "/resume": "Reload or switch a saved conversation history",
     "/progress": "Show current multi-step milestone progress and resume cursor",
     "/clear": "Clear the screen and reset the conversation context window",
     "/effort": "Adjust reasoning effort tier (low -> adhd)",
@@ -71,14 +92,40 @@ COMMANDS = {
 
 slash_completer = WordCompleter(
     list(COMMANDS.keys())
-    + ["/memory list", "/memory add", "/thought toggle", "/session new", "/policy show", "/policy explain", "/policy history"],
+    + [
+        "/memory list",
+        "/memory add",
+        "/thought toggle",
+        "/session new",
+        "/conversations",
+        "/ollama",
+        "/provider",
+        "/key",
+        "/new",
+        "/save",
+        "/rename",
+        "/switch",
+        "/delete",
+        "/policy show",
+        "/policy explain",
+        "/policy history",
+    ],
     meta_dict={
         **COMMANDS,
         "/thought toggle": "Toggle reasoning visibility (Expanded <-> Collapsed)",
         "/memory list": "Display all stored semantic memories",
         "/memory add": "Store a permanent fact in semantic memory",
         "/session new": "Start a fresh conversation session",
-        "/policy show": "Show effective execution policy settings",
+        "/conversations": "List and switch saved conversations",
+        "/ollama": "Show or set the Ollama server host",
+        "/provider": "Set cloud provider and optional endpoint",
+        "/key": "Store a masked API key",
+        "/new": "Save current work and start a new conversation",
+        "/save": "Save current conversation and optionally set a title",
+        "/rename": "Rename the active conversation",
+        "/switch": "Load a conversation by ID prefix or title",
+        "/delete": "Delete a saved conversation",
+        "/policy show": "Show effective policy settings",
         "/policy explain": "Preview policy decision for a tool without executing",
         "/policy history": "List recent redacted authorization decisions from ledger",
         "/doctor": "Run diagnostic health checks across all 6 subsystems",
@@ -457,6 +504,60 @@ class InlineRepl:
             console.print(f"  [#e0af68]{cmd:<16}[/#e0af68] [label]{desc}[/label]")
         console.print()
 
+    def _ensure_conversation_title(self, prompt: str) -> str:
+        record = get_session(self.session_id)
+        current = str((record or {}).get("title") or "").strip()
+        if current and current not in {"New Session", "New Conversation", "Default Session", "CLI Session"}:
+            return current
+        title = conversation_title_from_prompt(prompt)
+        update_session_title(self.session_id, title)
+        return title
+
+    @staticmethod
+    def _resolve_conversation(query: str) -> Optional[dict[str, Any]]:
+        needle = str(query or "").strip().lower()
+        if not needle:
+            return None
+        conversations = get_all_sessions()
+        for item in conversations:
+            sid = str(item.get("id") or "")
+            if sid.lower() == needle or sid.lower().startswith(needle):
+                return item
+        for item in conversations:
+            if str(item.get("title") or "").lower() == needle:
+                return item
+        for item in conversations:
+            if needle in str(item.get("title") or "").lower():
+                return item
+        return None
+
+    def _save_project_state(self) -> None:
+        ledger_obj = getattr(getattr(self, "orchestrator", None), "current_ledger", None)
+        tracker = (
+            ledger_obj.get_task_progress()
+            if ledger_obj is not None and hasattr(ledger_obj, "get_task_progress")
+            else getattr(self, "_last_project_progress", None)
+        )
+        if tracker is not None and hasattr(tracker, "to_dict"):
+            try:
+                set_session_project_state(self.session_id, tracker.to_dict())
+            except Exception:
+                pass
+
+    def _switch_conversation(self, session_id: str) -> bool:
+        record = get_session(session_id)
+        if record is None:
+            return False
+        self._save_project_state()
+        self.session_id = session_id
+        if not self.session_mgr.get_session(session_id):
+            self.session_mgr.create_session(
+                session_id,
+                title=str(record.get("title") or "Conversation"),
+                model_name=getattr(self.config, "ollama_model", "qwen2.5-coder:7b"),
+            )
+        return True
+
     def handle_command(self, cmd_text: str) -> bool:
         """Handles slash commands. Returns True if handled, False otherwise."""
         parts = cmd_text.strip().split()
@@ -537,6 +638,103 @@ class InlineRepl:
                     table.add_row(skill.name, skill.description)
                 console.print(table)
                 console.print("[dim]Use /skills <name> or load_skill(name) for the full recipe.[/dim]\n")
+            return True
+
+        elif cmd in ("/conversations", "/sessions"):
+            conversations = get_all_sessions()
+            if not conversations:
+                console.print("[dim]No saved conversations yet.[/dim]\n")
+                return True
+            table = Table(title="Saved Conversations", box=rich.box.SIMPLE)
+            table.add_column("  ", style="#a78bfa")
+            table.add_column("Title", style="#e6e6f0")
+            table.add_column("Session", style="#7dcfff")
+            table.add_column("Msgs", justify="right")
+            table.add_column("Updated", style="dim")
+            table.add_column("Project", style="#9a9ab2")
+            for item in conversations:
+                sid = str(item.get("id") or "")
+                project = ""
+                if item.get("project_state"):
+                    try:
+                        from zelyr.engine.task_progress import TaskProgressTracker
+
+                        tracker = TaskProgressTracker.from_dict(json.loads(item["project_state"]))
+                        project = tracker.progress_line() if tracker.get_milestones() else ""
+                    except Exception:
+                        project = ""
+                marker = "▶" if sid == self.session_id else " "
+                table.add_row(
+                    marker,
+                    str(item.get("title") or "New Conversation")[:42],
+                    sid[:16],
+                    str(item.get("message_count") or 0),
+                    str(item.get("updated_at") or item.get("created_at") or "")[:19],
+                    project[:32],
+                )
+            console.print(table)
+            console.print("[dim]Use /switch <id_or_title>, /rename <title>, /new, or /delete <id_or_title>.[/dim]\n")
+            return True
+
+        elif cmd == "/new":
+            self._save_project_state()
+            title = " ".join(parts[1:]).strip() or "New Conversation"
+            self.session_id = self.session_mgr.create_session(
+                title=title,
+                model_name=getattr(self.config, "ollama_model", "qwen2.5-coder:7b"),
+            )
+            create_session(self.session_id, title=title)
+            console.print(f"[success]✓ Started new conversation '{title}' ({self.session_id[:8]}).[/success]\n")
+            return True
+
+        elif cmd in ("/save", "/rename"):
+            title = " ".join(parts[1:]).strip()
+            self._save_project_state()
+            if title:
+                update_session_title(self.session_id, title)
+                try:
+                    self.session_mgr.rename_session(self.session_id, title)
+                except Exception:
+                    pass
+                console.print(f"[success]✓ Saved conversation as '{title}'.[/success]\n")
+            else:
+                console.print(f"[success]✓ Saved conversation '{self.session_id[:8]}'.[/success]\n")
+            return True
+
+        elif cmd in ("/switch", "/resume") and len(parts) > 1:
+            target = self._resolve_conversation(" ".join(parts[1:]).strip())
+            if target is None:
+                console.print("[dim]No matching conversation found.[/dim]\n")
+                return True
+            if not self._switch_conversation(str(target.get("id"))):
+                console.print("[dim]Could not load that conversation.[/dim]\n")
+                return True
+            console.print(
+                f"[success]✓ Switched to '{target.get('title')}' ({self.session_id[:8]}).[/success]\n"
+            )
+            return self.handle_command("/resume")
+
+        elif cmd == "/delete":
+            if len(parts) < 2:
+                console.print("[label]Usage:[/label] /delete <id_or_title>\n")
+                return True
+            target = self._resolve_conversation(" ".join(parts[1:]).strip())
+            if target is None:
+                console.print("[dim]No matching conversation found.[/dim]\n")
+                return True
+            target_id = str(target.get("id"))
+            delete_session(target_id)
+            try:
+                self.session_mgr.delete_session(target_id)
+            except Exception:
+                pass
+            if target_id == self.session_id:
+                self.session_id = self.session_mgr.create_session(
+                    title="New Conversation",
+                    model_name=getattr(self.config, "ollama_model", "qwen2.5-coder:7b"),
+                )
+                create_session(self.session_id, title="New Conversation")
+            console.print(f"[success]✓ Deleted '{target.get('title')}'.[/success]\n")
             return True
 
         elif cmd == "/session":
@@ -628,6 +826,88 @@ class InlineRepl:
                     console.print(f"\n[title]Task progress:[/title] [value]{tracker_obj.progress_line()}[/value]")
                     console.print(tracker_obj.format_prompt_block() + "\n")
             console.print()
+            return True
+
+        elif cmd in ("/ollama", "/host"):
+            import httpx
+
+            if len(parts) > 1:
+                target = normalize_ollama_url(" ".join(parts[1:]))
+                try:
+                    with httpx.Client(timeout=3.0) as client:
+                        resp = client.get(f"{target}/api/tags")
+                    if resp.status_code != 200:
+                        console.print(f"[error]✗ {target} returned HTTP {resp.status_code}.[/error]\n")
+                        return True
+                    models = [m.get("name") for m in resp.json().get("models", []) if m.get("name")]
+                except Exception as exc:
+                    console.print(f"[error]✗ Could not reach {target}: {exc}[/error]\n")
+                    return True
+                self.config.ollama_base_url = target
+                self.config.save()
+                try:
+                    self.orchestrator.ollama_base_url = target
+                except Exception:
+                    pass
+                console.print(
+                    f"[success]✓ Ollama host set to {target}[/success] "
+                    f"[dim]({len(models)} models)[/dim]\n"
+                )
+                return True
+            current = self.config.get_effective_ollama_base_url()
+            try:
+                import httpx
+
+                with httpx.Client(timeout=3.0) as client:
+                    resp = client.get(f"{current}/api/tags")
+                models = [m.get("name") for m in resp.json().get("models", [])] if resp.status_code == 200 else []
+                status = "ready" if resp.status_code == 200 else f"HTTP {resp.status_code}"
+            except Exception:
+                models = []
+                status = "unreachable"
+            console.print(
+                f"[label]Ollama host:[/label] [value]{current}[/value]  "
+                f"[label]status:[/label] {status}  [label]models:[/label] {len(models)}\n"
+            )
+            return True
+
+        elif cmd == "/provider":
+            if len(parts) > 1:
+                provider = parts[1].lower()
+                if provider not in {"ollama", "openrouter", "openai", "anthropic", "custom"}:
+                    console.print("[error]Use ollama|openrouter|openai|anthropic|custom.[/error]\n")
+                    return True
+                self.config.provider = provider
+                if len(parts) > 2:
+                    self.config.provider_base_url = " ".join(parts[2:]).strip()
+                self.config.save()
+                console.print(f"[success]✓ Provider set to {provider}.[/success]\n")
+            else:
+                key = (self.config.api_keys or {}).get(getattr(self.config, "provider", "ollama"), "")
+                console.print(
+                    f"[label]Provider:[/label] [value]{getattr(self.config, 'provider', 'ollama')}[/value]  "
+                    f"[label]base:[/label] {self.config.provider_base_url or '(default)'}  "
+                    f"[label]key:[/label] {mask_secret(key)}\n"
+                )
+            return True
+
+        elif cmd == "/key":
+            if len(parts) < 3:
+                console.print("[label]Usage:[/label] /key <provider> <api_key>\n")
+                return True
+            provider = parts[1].lower()
+            key = " ".join(parts[2:]).strip()
+            self.config.api_keys[provider] = key
+            env_map = {
+                "openrouter": "OPENROUTER_API_KEY",
+                "openai": "OPENAI_API_KEY",
+                "anthropic": "ANTHROPIC_API_KEY",
+                "custom": "ZELYR_CUSTOM_API_KEY",
+            }
+            if provider in env_map:
+                os.environ[env_map[provider]] = key
+            self.config.save()
+            console.print(f"[success]✓ {provider} key saved:[/success] [dim]{mask_secret(key)}[/dim]\n")
             return True
 
         elif cmd == "/model":
@@ -1444,6 +1724,11 @@ class InlineRepl:
         ensure_ollama_running(self.config.ollama_base_url)
 
         # 1. Commit user message to SessionManager and DB
+        title = self._ensure_conversation_title(user_prompt)
+        try:
+            self.session_mgr.rename_session(self.session_id, title)
+        except Exception:
+            pass
         self.session_mgr.append_message(self.session_id, "user", user_prompt)
         add_message(self.session_id, "user", user_prompt)
 
@@ -1925,7 +2210,13 @@ class InlineRepl:
                 final_text,
                 tool_calls=tool_calls_emitted if tool_calls_emitted else None,
             )
-            add_message(self.session_id, "assistant", final_text)
+            add_message(
+                self.session_id,
+                "assistant",
+                final_text,
+                tool_calls_emitted if tool_calls_emitted else None,
+            )
+        self._save_project_state()
 
         # 7. Display concise post-turn execution budget & verification telemetry when tools ran or budget stopped turn
         b_rep = self.get_budget_status()

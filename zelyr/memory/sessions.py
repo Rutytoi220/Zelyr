@@ -189,6 +189,18 @@ class SessionManager:
             )
         return cursor.rowcount > 0
 
+    def rename_session(self, session_id: str, title: str) -> bool:
+        """Set a human-readable conversation/project title."""
+        clean = " ".join(str(title or "").split()).strip()
+        if not clean:
+            return False
+        with self._get_conn() as conn:
+            cursor = conn.execute(
+                "UPDATE sessions SET title = ?, updated_at = ? WHERE session_id = ?",
+                (clean[:120], time.time(), session_id),
+            )
+        return cursor.rowcount > 0
+
     def list_sessions(self, limit: int = 50) -> List[Dict[str, Any]]:
         """Return a list of recent sessions ordered by latest activity."""
         with self._get_conn() as conn:

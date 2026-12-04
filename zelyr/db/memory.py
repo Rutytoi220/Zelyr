@@ -8,6 +8,7 @@ key versioning, category segmentation, and full-text search.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import sqlite3
@@ -107,7 +108,10 @@ def init_db(db_path: Optional[str] = None) -> None:
             CREATE TABLE IF NOT EXISTS sessions (
                 id TEXT PRIMARY KEY,
                 title TEXT,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                project_state TEXT,
+                metadata TEXT
             );
         """)
         conn.execute("""
@@ -116,6 +120,7 @@ def init_db(db_path: Optional[str] = None) -> None:
                 session_id TEXT,
                 role TEXT,
                 content TEXT,
+                tool_calls TEXT,
                 timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
             );
@@ -123,6 +128,18 @@ def init_db(db_path: Optional[str] = None) -> None:
         conn.execute("""
             CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(content, session_id UNINDEXED, role UNINDEXED);
         """)
+        # Backwards-compatible migrations for older conversation databases.
+        session_cols = {row["name"] for row in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+        for column, definition in (
+            ("updated_at", "TIMESTAMP"),
+            ("project_state", "TEXT"),
+            ("metadata", "TEXT"),
+        ):
+            if column not in session_cols:
+                conn.execute(f"ALTER TABLE sessions ADD COLUMN {column} {definition}")
+        message_cols = {row["name"] for row in conn.execute("PRAGMA table_info(messages)").fetchall()}
+        if "tool_calls" not in message_cols:
+            conn.execute("ALTER TABLE messages ADD COLUMN tool_calls TEXT")
 
         # Migration check for existing memories table
         cursor = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='memories'")
@@ -744,6 +761,18 @@ class MemoryStore:
 # Existing Chat Session History Functions (Preserved for 100% Backwards Compatibility)
 # ---------------------------------------------------------------------------
 
+def conversation_title_from_prompt(prompt: str, max_len: int = 42) -> str:
+    """Derive a concise, human-readable conversation title from the first prompt."""
+    cleaned = re.sub(r"\s+", " ", str(prompt or "")).strip()
+    cleaned = re.sub(r"^[/#>\-\s]+", "", cleaned)
+    if not cleaned:
+        return "New Conversation"
+    if len(cleaned) <= max_len:
+        return cleaned
+    cut = cleaned[:max_len].rsplit(" ", 1)[0].strip()
+    return (cut or cleaned[:max_len]).rstrip(" ,.;:-") + "…"
+
+
 def create_session(
     session_id: str,
     title: str = "New Session",
@@ -756,42 +785,68 @@ def create_session(
             now = datetime.now(timezone.utc).isoformat()
             conn.execute(
                 """
-                INSERT OR IGNORE INTO sessions (id, title, created_at)
-                VALUES (?, ?, ?)
+                INSERT OR IGNORE INTO sessions (id, title, created_at, updated_at)
+                VALUES (?, ?, ?, ?)
                 """,
-                (session_id, title, now),
+                (session_id, title, now, now),
             )
 
 
 def get_latest_session_id(db_path: Optional[str] = None) -> Optional[str]:
-    """Retrieve the most recently created session ID."""
+    """Retrieve the most recently active session ID."""
     init_db(db_path)
     with get_connection(db_path) as conn:
         cursor = conn.execute(
-            "SELECT id FROM sessions ORDER BY created_at DESC, rowid DESC LIMIT 1"
+            "SELECT id FROM sessions ORDER BY COALESCE(updated_at, created_at) DESC, rowid DESC LIMIT 1"
         )
         row = cursor.fetchone()
         return row["id"] if row else None
+
+
+def get_session(session_id: str, db_path: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Return a single session record with message count and project metadata."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT s.id, s.title, s.created_at, s.updated_at, s.project_state, s.metadata,
+                   (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id) AS message_count
+            FROM sessions s WHERE s.id = ?
+            """,
+            (session_id,),
+        ).fetchone()
+        return dict(row) if row else None
 
 
 def add_message(
     session_id: str,
     role: str,
     content: str,
+    tool_calls: Optional[Any] = None,
     db_path: Optional[str] = None,
 ) -> None:
-    """Add a message entry to the session history."""
+    """Add a message entry to the session history and touch session activity."""
     init_db(db_path)
     create_session(session_id, db_path=db_path)
+    tool_calls_json = None
+    if tool_calls is not None:
+        try:
+            tool_calls_json = json.dumps(tool_calls)
+        except Exception:
+            tool_calls_json = None
     with get_connection(db_path) as conn:
         with managed_transaction(conn):
             now = datetime.now(timezone.utc).isoformat()
             conn.execute(
                 """
-                INSERT INTO messages (session_id, role, content, timestamp)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO messages (session_id, role, content, tool_calls, timestamp)
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                (session_id, role, content, now),
+                (session_id, role, content, tool_calls_json, now),
+            )
+            conn.execute(
+                "UPDATE sessions SET updated_at = ? WHERE id = ?",
+                (now, session_id),
             )
             conn.execute(
                 """
@@ -811,22 +866,86 @@ def get_session_messages(
     with get_connection(db_path) as conn:
         cursor = conn.execute(
             """
-            SELECT id, session_id, role, content, timestamp
+            SELECT id, session_id, role, content, tool_calls, timestamp
             FROM messages
             WHERE session_id = ?
             ORDER BY id ASC
             """,
             (session_id,),
         )
-        return [dict(row) for row in cursor.fetchall()]
+        rows = []
+        for row in cursor.fetchall():
+            item = dict(row)
+            if item.get("tool_calls"):
+                try:
+                    item["tool_calls"] = json.loads(item["tool_calls"])
+                except Exception:
+                    pass
+            rows.append(item)
+        return rows
+
+
+def update_session_title(
+    session_id: str,
+    title: str,
+    db_path: Optional[str] = None,
+) -> bool:
+    """Persist a human-readable conversation/project title."""
+    init_db(db_path)
+    clean = re.sub(r"\s+", " ", str(title or "")).strip()
+    if not clean:
+        return False
+    with get_connection(db_path) as conn:
+        with managed_transaction(conn):
+            cur = conn.execute(
+                "UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?",
+                (clean[:120], datetime.now(timezone.utc).isoformat(), session_id),
+            )
+            return cur.rowcount > 0
+
+
+def set_session_project_state(
+    session_id: str,
+    project_state: Optional[Dict[str, Any]],
+    db_path: Optional[str] = None,
+) -> bool:
+    """Persist the active TaskProgressTracker/checkpoint state for a conversation."""
+    init_db(db_path)
+    payload = json.dumps(project_state) if project_state else None
+    with get_connection(db_path) as conn:
+        with managed_transaction(conn):
+            cur = conn.execute(
+                "UPDATE sessions SET project_state = ?, updated_at = ? WHERE id = ?",
+                (payload, datetime.now(timezone.utc).isoformat(), session_id),
+            )
+            return cur.rowcount > 0
+
+
+def delete_session(session_id: str, db_path: Optional[str] = None) -> bool:
+    """Delete a conversation and all of its messages."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        with managed_transaction(conn):
+            conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
+            try:
+                conn.execute("DELETE FROM messages_fts WHERE session_id = ?", (session_id,))
+            except sqlite3.OperationalError:
+                pass
+            cur = conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+            return cur.rowcount > 0
 
 
 def get_all_sessions(db_path: Optional[str] = None) -> List[Dict[str, Any]]:
-    """List all stored sessions."""
+    """List stored conversations with message counts and active project state."""
     init_db(db_path)
     with get_connection(db_path) as conn:
         cursor = conn.execute(
-            "SELECT id, title, created_at FROM sessions ORDER BY created_at DESC"
+            """
+            SELECT s.id, s.title, s.created_at, s.updated_at, s.project_state, s.metadata,
+                   (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id) AS message_count
+            FROM sessions s
+            ORDER BY COALESCE(s.updated_at, s.created_at) DESC, s.rowid DESC
+            """
         )
         return [dict(row) for row in cursor.fetchall()]
 
