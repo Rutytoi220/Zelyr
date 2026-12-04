@@ -1,0 +1,459 @@
+"""Focused tests for the modern Zelyr full-screen TUI wiring."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from zelyr.cli import tui as tui_mod
+from zelyr.cli.repl import COMMANDS
+from zelyr.cli.tui import (
+    confirm_policy_decision_ui,
+    create_tui_app,
+    format_zelyr_turn,
+    format_tool_strip,
+    format_tool_done,
+    format_you_turn,
+    toggle_thinking_display,
+)
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+class _FakeApp:
+    def __init__(self) -> None:
+        self.invalidated = 0
+        self.focused = None
+        self.exited = False
+
+        class _Layout:
+            def focus(self, widget: Any) -> None:
+                self_outer.focused = widget
+
+        outer = self
+        self_outer = self
+        self.layout = _Layout()
+
+    def invalidate(self) -> None:
+        self.invalidated += 1
+
+    def exit(self) -> None:
+        self.exited = True
+
+    def create_background_task(self, coro: Any) -> Any:
+        try:
+            coro.close()
+        except Exception:
+            pass
+        return None
+
+
+def _confirmation(tool_id: str = "execute_command") -> Any:
+    return SimpleNamespace(
+        tool_id=tool_id,
+        risk_level=SimpleNamespace(value="privileged"),
+        normalized_arguments={"action": "run", "command": "echo smoke"},
+        rule_ids=["risk:privileged_or_ring0"],
+        arg_digest="0123456789abcdef" * 2,
+    )
+
+
+def _find_input_buffer(container: Any, seen: set[int] | None = None) -> Any:
+    if seen is None:
+        seen = set()
+    if id(container) in seen:
+        return None
+    seen.add(id(container))
+    control = getattr(container, "content", None)
+    buffer = getattr(control, "buffer", None)
+    if buffer is not None and getattr(buffer, "accept_handler", None) is not None:
+        return buffer
+    if control is not None:
+        found = _find_input_buffer(control, seen)
+        if found is not None:
+            return found
+    for child in getattr(container, "children", None) or []:
+        found = _find_input_buffer(child, seen)
+        if found is not None:
+            return found
+    return None
+
+
+def test_tui_layout_compact_header_footer_and_required_commands(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zelyr.config import ZelyrConfig
+
+    cfg = ZelyrConfig()
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+
+    async def _build():
+        app = create_tui_app()
+        return app
+
+    app = asyncio.run(_build())
+    main_body = app.layout.container.content
+    assert len(main_body.children) == 4
+    header, history, composer, footer = main_body.children
+    input_buffer = app.current_buffer
+    assert header.height == 1
+    input_buffer = app.current_buffer
+    assert input_buffer is not None
+    assert footer.height == 1
+    assert history.content.buffer.read_only() is True
+    assert input_buffer.accept_handler is not None
+
+    def _plain(value: Any) -> str:
+        raw = getattr(value, "value", value)
+        if isinstance(raw, (list, tuple)):
+            return "".join(str(part[1]) if isinstance(part, tuple) else str(part) for part in raw)
+        return re.sub(r"<[^>]+>", "", str(raw))
+
+    header_text = _plain(header.content.text())
+    assert "Z." in header_text
+    assert "zelyr" in header_text
+    assert "32k" in header_text
+    assert "local-first" not in header_text
+    assert "conservative" not in header_text
+    assert "[ ●" not in header_text
+    assert "██████" not in header_text
+    footer_text = _plain(footer.content.text())
+    assert "ChienGPT:" in footer_text
+    assert "t:0/15" in footer_text
+    assert "tool:0/25" in footer_text
+    assert "/status" not in footer_text
+
+    required = {"/help", "/status", "/progress", "/model", "/context", "/policy", "/undo", "/doctor", "/exit"}
+    assert required.issubset(set(COMMANDS))
+    assert required.issubset(set(tui_mod.COMMAND_REGISTRY))
+
+
+def test_tui_slash_command_dispatch_and_thinking_toggle(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def _build():
+        app = create_tui_app()
+        return app
+
+    app = asyncio.run(_build())
+    main_body = app.layout.container.content
+    header, history, composer, footer = main_body.children
+    history_buf = history.content.buffer
+    input_buffer = app.current_buffer
+    accept = input_buffer.accept_handler
+    fake_app = _FakeApp()
+    monkeypatch.setattr(tui_mod, "get_app", lambda: fake_app)
+
+    # /help
+    accept(SimpleNamespace(text="/help"))
+    assert "[Commands]" in history_buf.text
+
+    # /status
+    accept(SimpleNamespace(text="/status"))
+    assert "[Status]" in history_buf.text
+    assert "session=" in history_buf.text
+
+    # /progress
+    accept(SimpleNamespace(text="/progress"))
+    assert "[Progress]" in history_buf.text
+
+    # /model opens the model modal without touching the network.
+    accept(SimpleNamespace(text="/model"))
+    assert tui_mod.MODAL_VISIBLE is True
+    assert tui_mod.active_modal == "model"
+
+    # Ctrl+O thinking toggle
+    before = tui_mod.THINKING_EXPANDED
+    after = toggle_thinking_display()
+    assert after is (not before)
+    toggle_thinking_display()
+
+
+def test_tui_policy_confirmation_approve_deny_and_session_allow() -> None:
+    allowlist: set[str] = set()
+    assert confirm_policy_decision_ui(
+        _confirmation(),
+        session_allowlist=allowlist,
+        input_fn=lambda prompt: "y",
+        isatty_fn=lambda: True,
+    ) is True
+    assert allowlist == set()
+
+    assert confirm_policy_decision_ui(
+        _confirmation("shell"),
+        session_allowlist=allowlist,
+        input_fn=lambda prompt: "n",
+        isatty_fn=lambda: True,
+    ) is False
+
+    assert confirm_policy_decision_ui(
+        _confirmation("manage_workspace_file"),
+        session_allowlist=allowlist,
+        input_fn=lambda prompt: "a",
+        isatty_fn=lambda: True,
+    ) is True
+    assert "manage_workspace_file" in allowlist
+
+    # Session allowlist short-circuits without stdin.
+    assert confirm_policy_decision_ui(
+        _confirmation("manage_workspace_file"),
+        session_allowlist=allowlist,
+        input_fn=lambda prompt: (_ for _ in ()).throw(AssertionError("must not prompt")),
+        isatty_fn=lambda: True,
+    ) is True
+
+    # Non-TTY fails closed without calling input().
+    assert confirm_policy_decision_ui(
+        _confirmation("shell"),
+        session_allowlist=set(),
+        input_fn=lambda prompt: (_ for _ in ()).throw(AssertionError("must not prompt")),
+        isatty_fn=lambda: False,
+    ) is False
+
+
+@pytest.mark.integration
+def test_non_tty_and_plain_repl_fallback_do_not_hang(tmp_path: Path) -> None:
+    env = dict(os.environ)
+    env.update({
+        "HOME": str(tmp_path),
+        "XDG_CONFIG_HOME": str(tmp_path / ".config"),
+        "XDG_DATA_HOME": str(tmp_path / ".local" / "share"),
+        "ZELYR_CONFIG_DIR": str(tmp_path / ".config" / "zelyr"),
+        "ZELYR_TESTING": "1",
+    })
+    res = subprocess.run(
+        [sys.executable, "-m", "zelyr.cli.main", "repl", "--plain"],
+        cwd=str(REPO),
+        env=env,
+        input="/exit\n",
+        capture_output=True,
+        text=True,
+        timeout=45,
+    )
+    assert res.returncode == 0, res.stderr
+    combined = (res.stdout or "") + (res.stderr or "")
+    assert "Traceback" not in combined
+
+
+def test_tui_header_and_footer_are_width_safe_at_64_80_150(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _build():
+        return create_tui_app()
+
+    app = asyncio.run(_build())
+    header, history, composer, footer = app.layout.container.content.children
+
+    class _Size:
+        def __init__(self, cols: int) -> None:
+            self.columns = cols
+            self.rows = 24
+
+    class _Output:
+        def __init__(self, cols: int) -> None:
+            self._size = _Size(cols)
+
+        def get_size(self) -> _Size:
+            return self._size
+
+    class _SizedApp(_FakeApp):
+        def __init__(self, cols: int) -> None:
+            super().__init__()
+            self.output = _Output(cols)
+
+    def _plain(value: Any) -> str:
+        raw = getattr(value, "value", value)
+        if isinstance(raw, (list, tuple)):
+            return "".join(str(part[1]) if isinstance(part, tuple) else str(part) for part in raw)
+        return re.sub(r"<[^>]+>", "", str(raw))
+
+    from zelyr.config import ZelyrConfig
+
+    cfg = ZelyrConfig()
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+
+    for cols in (64, 80, 150):
+        sized = _SizedApp(cols)
+        monkeypatch.setattr(tui_mod, "get_app", lambda: sized)
+        header_lines = _plain(header.content.text()).splitlines()
+        footer_line = _plain(footer.content.text())
+        assert all(len(line) <= cols - 1 for line in header_lines)
+        assert len(footer_line) <= cols - 1
+        # The full short session ID lives in the top bar, never truncated to 'session_'.
+        assert "session_" in header_lines[0]
+        assert len(header_lines[0].split("session_", 1)[1].split()[0]) >= 10
+
+    empty_text = str(history.content.buffer.text)
+    assert "Zelyr." in empty_text
+    assert "Your AI. Your machine. Your rules." in empty_text
+    assert "/model · /context · /help · ctrl+o thinking" in empty_text
+    assert "local-first" not in empty_text
+    assert "[ ● Models:" not in empty_text
+
+
+def test_tui_zelyr_org_turn_and_execution_tree_formatting() -> None:
+    """User/assistant turns and tool tree rows match the zelyr.org preview."""
+    assert "you ›" in format_you_turn("Build the service")
+    assert "zelyr. ›" in format_zelyr_turn("Done.")
+    row = format_tool_strip("search_code", {"query": "status"}, status="success", duration_ms=42)
+    assert "├ tool" in row
+    assert "search_code" in row
+    assert "✓" in row
+    assert "42ms" in row
+    assert "└ done" in format_tool_done(1)
+
+
+def test_tui_context_command_updates_active_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The /context command reports and mutates the live active context size."""
+    from zelyr.config import ZelyrConfig
+
+    cfg = ZelyrConfig()
+    cfg.ollama_num_ctx = 32768
+    monkeypatch.setattr(cfg, "save", lambda: None)
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+    monkeypatch.setattr(tui_mod, "CURRENT_NUM_CTX", None)
+
+    async def _build():
+        return create_tui_app()
+
+    app = asyncio.run(_build())
+    main_body = app.layout.container.content
+    header, history, composer, footer = main_body.children
+    history_buf = history.content.buffer
+    accept = app.current_buffer.accept_handler
+    fake_app = _FakeApp()
+    monkeypatch.setattr(tui_mod, "get_app", lambda: fake_app)
+
+    def _plain(value: Any) -> str:
+        raw = getattr(value, "value", value)
+        if isinstance(raw, (list, tuple)):
+            return "".join(str(part[1]) if isinstance(part, tuple) else str(part) for part in raw)
+        return re.sub(r"<[^>]+>", "", str(raw))
+
+    accept(SimpleNamespace(text="/context"))
+    assert "32,768 tokens (32k)" in history_buf.text
+
+    accept(SimpleNamespace(text="/context 64k"))
+    assert cfg.ollama_num_ctx == 65536
+    assert tui_mod.CURRENT_NUM_CTX == 65536
+    assert "65,536 tokens (64k)" in history_buf.text
+    assert "64k" in _plain(header.content.text())
+
+    accept(SimpleNamespace(text="/context not-a-size"))
+    assert "Usage: /context" in history_buf.text
+
+
+def test_tui_command_palette_order_and_obsidian_style(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The slash palette is curated and uses the lifted obsidian/lavender style."""
+    from zelyr.config import ZelyrConfig
+
+    cfg = ZelyrConfig()
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+
+    async def _build():
+        return create_tui_app()
+
+    app = asyncio.run(_build())
+    style = app.style
+
+    expected = (
+        "/model",
+        "/context",
+        "/status",
+        "/progress",
+        "/policy",
+        "/undo",
+        "/doctor",
+        "/clear",
+        "/resume",
+        "/help",
+        "/exit",
+    )
+    document = SimpleNamespace(text_before_cursor="/")
+    completions = list(tui_mod.SlashCommandCompleter().get_completions(document, None))
+    assert tuple(c.text for c in completions) == expected
+    assert "/cwd" not in {c.text for c in completions}
+    assert "/ver" not in {c.text for c in completions}
+    assert "/copy" not in {c.text for c in completions}
+    assert all(c.display_meta_text for c in completions)
+
+    assert style.get_attrs_for_style_str("class:canvas").bgcolor == "11121a"
+    assert style.get_attrs_for_style_str("class:header").bgcolor == "11121a"
+    assert style.get_attrs_for_style_str("class:composer").bgcolor == "191a26"
+    assert style.get_attrs_for_style_str("class:border").color == "33364d"
+    assert style.get_attrs_for_style_str("class:text").color == "e6e6f0"
+    assert style.get_attrs_for_style_str("class:muted").color == "9a9ab2"
+
+    menu = style.get_attrs_for_style_str("class:completion-menu.completion")
+    selected = style.get_attrs_for_style_str("class:completion-menu.completion.current")
+    meta = style.get_attrs_for_style_str("class:completion-menu.meta.completion")
+    meta_selected = style.get_attrs_for_style_str("class:completion-menu.meta.completion.current")
+    assert menu.bgcolor == "191a26"
+    assert selected.bgcolor == "26233a"
+    assert selected.color == "a78bfa"
+    assert selected.bold
+    assert meta.bgcolor == "191a26"
+    assert meta_selected.bgcolor == "26233a"
+    assert selected.bgcolor != menu.bgcolor
+    assert style.get_attrs_for_style_str("class:scrollbar.background").bgcolor == "191a26"
+    assert style.get_attrs_for_style_str("class:scrollbar.button").bgcolor == "33364d"
+
+
+def test_tui_context_persists_and_upgrades_legacy_8192(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Legacy 8K configs lift to 32K, and /context writes the chosen size back."""
+    import json
+
+    import zelyr.config as config_mod
+    from zelyr.config import ZelyrConfig
+
+    monkeypatch.delenv("ZELYR_NUM_CTX", raising=False)
+    monkeypatch.delenv("AXIOM_NUM_CTX", raising=False)
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps({"num_ctx": 8192}), encoding="utf-8")
+
+    cfg = ZelyrConfig.load(config_path)
+    assert cfg.ollama_num_ctx == 32768
+
+    # An explicit env pin remains the authoritative 8K selection.
+    monkeypatch.setenv("ZELYR_NUM_CTX", "8192")
+    pinned = ZelyrConfig.load(config_path)
+    assert pinned.ollama_num_ctx == 8192
+    monkeypatch.delenv("ZELYR_NUM_CTX", raising=False)
+
+    monkeypatch.setattr(config_mod, "get_config_dir", lambda: tmp_path)
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+    monkeypatch.setattr(tui_mod, "CURRENT_NUM_CTX", None)
+
+    async def _build():
+        return create_tui_app()
+
+    app = asyncio.run(_build())
+    main_body = app.layout.container.content
+    header, history, composer, footer = main_body.children
+    accept = app.current_buffer.accept_handler
+    fake_app = _FakeApp()
+    monkeypatch.setattr(tui_mod, "get_app", lambda: fake_app)
+
+    accept(SimpleNamespace(text="/context 64k"))
+    assert cfg.ollama_num_ctx == 65536
+    assert tui_mod.CURRENT_NUM_CTX == 65536
+    saved = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    assert saved["ollama_num_ctx"] == 65536
+
+    def _plain(value: Any) -> str:
+        raw = getattr(value, "value", value)
+        if isinstance(raw, (list, tuple)):
+            return "".join(str(part[1]) if isinstance(part, tuple) else str(part) for part in raw)
+        return re.sub(r"<[^>]+>", "", str(raw))
+
+    assert "64k" in _plain(header.content.text())
