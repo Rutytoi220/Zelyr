@@ -271,14 +271,16 @@ Returns:
         if self._is_blocked(command):
             return ToolResult(success=False, error='Command blocked by shell safety policy')
         try:
-            result = await asyncio.wait_for(self._run_command(command, cwd), timeout=timeout)
+            result = await asyncio.wait_for(self._run_command(command, cwd, timeout=timeout), timeout=timeout + 2)
             return result
+        except asyncio.CancelledError:
+            raise
         except asyncio.TimeoutError:
             return ToolResult(success=False, error=f'Command timed out after {timeout} seconds')
         except Exception as e:
             return ToolResult(success=False, error=f'Error executing command: {str(e)}')
 
-    async def _run_command(self, command: str, cwd: Optional[str]=None) -> ToolResult:
+    async def _run_command(self, command: str, cwd: Optional[str]=None, timeout: Optional[int]=None) -> ToolResult:
         """Auto-generated docstring.
 
 Args:
@@ -308,16 +310,45 @@ Returns:
             )
             
         from zelyr.core.sandbox import SandboxRunner, SandboxPolicy
-        # Note: ShellTool might be used for arbitrary execution, so we enforce bwrap.
-        policy = SandboxPolicy(workspace_dir=cwd or '/tmp/zelyr_sandbox', require_network=True)
+        eff_timeout = max(1, int(timeout if timeout is not None else self._timeout))
+        eff_cwd = cwd or '/tmp/zelyr_sandbox'
+        policy = SandboxPolicy(workspace_dir=eff_cwd, require_network=True, timeout_seconds=eff_timeout)
         runner = SandboxRunner(policy)
-        
+
         returncode, stdout, stderr = await runner.run_async("bash", "-c", command)
-        
+        from zelyr.engine.execution_ledger import _redact_sensitive_text
+        safe_stdout = _redact_sensitive_text(stdout) or ""
+        safe_stderr = _redact_sensitive_text(stderr) or ""
+
+        if runner.last_timed_out:
+            return ToolResult(
+                success=False,
+                output={
+                    'stdout': safe_stdout,
+                    'stderr': safe_stderr,
+                    'returncode': returncode,
+                    'cwd': eff_cwd,
+                    'timed_out': True,
+                    'truncated': runner.last_truncated,
+                    'sandboxed': runner._has_bwrap,
+                    'sandbox_backend': 'bwrap' if runner._has_bwrap else 'none',
+                },
+                error=f'Command timed out after {eff_timeout} seconds',
+            )
+
         return ToolResult(
-            success=returncode == 0, 
-            output={'stdout': stdout, 'stderr': stderr, 'returncode': returncode, 'sandboxed': runner._has_bwrap, 'sandbox_backend': 'bwrap' if runner._has_bwrap else 'none'}, 
-            error=None if returncode == 0 else f'Command exited with return code {returncode}'
+            success=returncode == 0,
+            output={
+                'stdout': safe_stdout,
+                'stderr': safe_stderr,
+                'returncode': returncode,
+                'cwd': eff_cwd,
+                'timed_out': False,
+                'truncated': runner.last_truncated,
+                'sandboxed': runner._has_bwrap,
+                'sandbox_backend': 'bwrap' if runner._has_bwrap else 'none',
+            },
+            error=None if returncode == 0 else f'Command exited with return code {returncode}',
         )
 
     def add_blocklist_pattern(self, pattern: str) -> None:
@@ -870,6 +901,7 @@ Returns:
         self._sandbox_runtime = None
         self.add_parameter(ToolParameter(name='command', type='string', description='The shell command to execute', required=True))
         self.add_parameter(ToolParameter(name='timeout', type='integer', description='Timeout in seconds', required=False, default=30))
+        self.add_parameter(ToolParameter(name='cwd', type='string', description='Working directory for command', required=False, default=None))
 
     def set_sandbox_runtime(self, runtime) -> None:
         """Inject a SandboxRuntime for OS-level command isolation."""

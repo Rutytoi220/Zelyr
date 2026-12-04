@@ -115,6 +115,8 @@ _READ_ONLY_TOOL_IDS: Set[str] = {
     "capture_som_screen",
     "blackboard_read",
     "semantic_memory_search",
+    "search_code",
+    "verify_outcome",
 }
 
 _REVERSIBLE_TOOL_IDS: Set[str] = {
@@ -261,6 +263,61 @@ _DANGEROUS_UI_INSTRUCTION_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)\bformat\s+(?:disk|drive|partition)\b"),
     re.compile(r"(?i)\bwipe\s+(?:disk|drive|filesystem|system)\b"),
 )
+
+_SENSITIVE_BROWSER_OR_UI_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("credentials_or_login", re.compile(r"(?i)(?:\b(?:login|log\s*in|signin|sign\s*in|authenticate|oauth|2fa|otp|passcode|api[_\s-]?key|secret)\b|password|passwd|credential)")),
+    ("payment_or_financial", re.compile(r"(?i)\b(?:checkout|payment|pay\s+now|billing|credit[_\s-]?card|cvv|iban|wire\s+transfer|purchase|place\s+order|stripe|paypal)\b")),
+    ("external_message_or_post", re.compile(r"(?i)\b(?:send\s+(?:email|mail|message|dm|reply)|post\s+(?:comment|tweet|update|message)|publish|broadcast|compose\s+mail)\b")),
+    ("external_upload_or_download", re.compile(r"(?i)\b(?:upload(?:\s+file)?|download(?:\s+file)?|attach\s+file|export\s+data)\b")),
+    ("destructive_ui_or_file", re.compile(r"(?i)\b(?:delete\s+(?:account|project|repository|repo|file|folder|all|item|record)|remove\s+(?:account|file|item)|empty\s+trash|move\s+to\s+trash|permanent(?:ly)?\s+delete|purge|overwrite)\b")),
+)
+
+
+def _is_loopback_http_url(raw_url: str) -> bool:
+    u = (raw_url or "").strip().lower()
+    if not u:
+        return False
+    if u == "about:blank":
+        return True
+    parsed = urllib.parse.urlparse(u)
+    if parsed.scheme not in ("http", "https"):
+        return False
+    return (parsed.hostname or "").strip("[]") in ("127.0.0.1", "localhost", "::1")
+
+
+DEFAULT_DEV_SERVER_HOST = "127.0.0.1"
+_LOOPBACK_BIND_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "0:0:0:0:0:0:0:1", ""})
+
+
+def _is_loopback_host(raw_host: str) -> bool:
+    """Return True when a bind host is loopback-only (127.0.0.1/localhost/::1)."""
+    return str(raw_host or "").strip().lower().strip("[]") in _LOOPBACK_BIND_HOSTS
+
+
+
+def _detect_sensitive_ui_or_browser_category(tid: str, action: str, args: Mapping[str, Any]) -> Optional[str]:
+    if action in {"upload", "upload_file", "download", "download_file"}:
+        return "external_upload_or_download"
+    if action in {"submit", "submit_form"}:
+        return "form_submission"
+    parts: List[str] = []
+    for key in ("url", "selector", "text", "query", "target", "instruction", "expression", "label", "value", "key"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            parts.append(val)
+    blob = " | ".join(parts)
+    if blob:
+        for category, pat in _SENSITIVE_BROWSER_OR_UI_PATTERNS:
+            if pat.search(blob):
+                # Allow benign loopback URLs unless an explicit sensitive path/element/text matched
+                if category == "external_upload_or_download" and _is_loopback_http_url(str(args.get("url") or "")) and action in {"navigate_url", "navigate", "open_tab", "new_tab"}:
+                    continue
+                return category
+    if tid in {"desktop_control", "desktop_automation", "press_key"}:
+        key_s = str(args.get("key") or args.get("keys") or "").strip().lower()
+        if key_s in {"shift+delete", "ctrl+shift+delete", "super+shift+q"}:
+            return "destructive_ui_or_file"
+    return None
 
 _PATH_ARG_KEYS: Tuple[str, ...] = (
     "path",
@@ -1399,7 +1456,50 @@ class RiskClassifier:
             rules.append("risk:external_tool")
             return RiskLevel.EXTERNAL_ACTION, rules
 
+        # 3b. Workspace-scoped background dev servers: loopback starts are reversible,
+        # public (non-loopback) binds require confirmation, and inspection is read-only.
+        if tid == "manage_dev_server":
+            if action in {"status", "logs", "list"}:
+                rules.append(f"risk:dev_server_read_only:{action}")
+                return RiskLevel.READ_ONLY, rules
+            if action in {"stop", "stop_all", "kill"}:
+                rules.append(f"risk:dev_server_lifecycle:{action}")
+                return RiskLevel.REVERSIBLE_WRITE, rules
+            bind_host = str(
+                normalized_arguments.get("host")
+                or normalized_arguments.get("bind")
+                or normalized_arguments.get("bind_host")
+                or DEFAULT_DEV_SERVER_HOST
+            ).strip().lower()
+            cmd_lower = cmd.lower()
+            public_bind = not _is_loopback_host(bind_host)
+            for marker in ("0.0.0.0", "[::]", "::", "*"):
+                if marker in cmd_lower:
+                    public_bind = True
+                    break
+            if not public_bind and isinstance(normalized_arguments.get("health_url"), str):
+                health = str(normalized_arguments.get("health_url") or "").strip()
+                if health:
+                    try:
+                        health_host = (urllib.parse.urlparse(health).hostname or "").strip().lower()
+                    except Exception:
+                        health_host = ""
+                    if health_host and not _is_loopback_host(health_host):
+                        public_bind = True
+            if public_bind:
+                rules.append("risk:dev_server_public_bind_requires_confirmation")
+                return RiskLevel.MUTATING, rules
+            rules.append("risk:dev_server_loopback_start")
+            return RiskLevel.REVERSIBLE_WRITE, rules
+
         # 4. Privileged / Ring-0 / OS automation / shell execution.
+        if tid == "manage_desktop_window":
+            if action in {"list", "get_active", "monitors", "geometry", "inspect", "observe"}:
+                rules.append(f"risk:window_read_only:{action}")
+                return RiskLevel.READ_ONLY, rules
+            rules.append(f"risk:window_mutation:{action or 'dispatch'}")
+            return RiskLevel.MUTATING, rules
+
         # EchoTool is explicitly safe read-only even when Ring 0 in test registries.
         if tid in _PRIVILEGED_TOOL_IDS or (
             required_ring == 0 and tid not in _READ_ONLY_TOOL_IDS and tid != "manage_workspace_file"
@@ -1415,9 +1515,65 @@ class RiskClassifier:
             }:
                 rules.append(f"risk:desktop_read_only:{action}")
                 return RiskLevel.READ_ONLY, rules
-            if tid == "manage_desktop_window" and action in {"list", "get_active", "monitors", "geometry", "inspect"}:
+            if tid == "manage_desktop_window" and action in {"list", "get_active", "monitors", "geometry", "inspect", "observe"}:
                 rules.append(f"risk:window_read_only:{action}")
                 return RiskLevel.READ_ONLY, rules
+            if tid in {"interact_with_browser", "playwright_web", "browser"}:
+                if tid == "interact_with_browser" and action in {
+                    "list_tabs",
+                    "tabs",
+                    "get_active_tab",
+                    "get_page_snapshot",
+                    "snapshot",
+                    "extract_page_content",
+                    "get_dom",
+                    "get_content",
+                    "content",
+                    "ping",
+                    "verify_dom_state",
+                    "capture_tab_screenshot",
+                    "screenshot",
+                    "wait_for_selector",
+                    "wait_for_navigation",
+                }:
+                    rules.append(f"risk:browser_read_only:{action}")
+                    return RiskLevel.READ_ONLY, rules
+                sens_cat = _detect_sensitive_ui_or_browser_category(tid, action, normalized_arguments)
+                if sens_cat:
+                    rules.append(f"risk:sensitive_browser_action:{sens_cat}")
+                    return RiskLevel.EXTERNAL_ACTION, rules
+                if action == "evaluate_script" or (
+                    action in ("fill_element", "type") and bool(normalized_arguments.get("submit"))
+                ):
+                    rules.append("risk:sensitive_browser_action:form_submit_or_script")
+                    return RiskLevel.EXTERNAL_ACTION, rules
+                if tid == "interact_with_browser" and action in {"navigate_url", "navigate", "open_tab", "new_tab", "switch_tab"}:
+                    nav_url = str(normalized_arguments.get("url") or normalized_arguments.get("query") or "").strip()
+                    if (action == "switch_tab" and not nav_url.startswith(("http://", "https://"))) or _is_loopback_http_url(nav_url):
+                        rules.append("risk:browser_local_loopback_navigation")
+                        return RiskLevel.REVERSIBLE_WRITE, rules
+            if tid in {
+                "interact_with_ui",
+                "desktop_control",
+                "desktop_automation",
+                "gui_actuate",
+                "click_tag",
+                "type_text",
+                "press_key",
+                "click_mouse",
+                "move_mouse",
+            }:
+                sens_ui = _detect_sensitive_ui_or_browser_category(tid, action, normalized_arguments)
+                if sens_ui:
+                    rules.append(f"risk:sensitive_desktop_action:{sens_ui}")
+                    return RiskLevel.PRIVILEGED, rules
+            if tid in ("desktop_control", "desktop_automation") and action == "keyboard_type":
+                rules.append(
+                    "risk:desktop_gui_form_submit"
+                    if bool(normalized_arguments.get("press_enter"))
+                    else "risk:desktop_gui_text_input"
+                )
+                return RiskLevel.PRIVILEGED, rules
             if tid == "desktop_automation" and action == "open_url":
                 url = str(normalized_arguments.get("url") or "").strip().lower()
                 if url.startswith(("https://", "http://")):
@@ -1922,6 +2078,21 @@ class ExecutionPolicyEngine:
                     else "Operation blocked by execution policy."
                 ),
             )
+
+        # Sensitive browser/desktop actions ALWAYS require explicit confirmation (except explicit autopilot/override).
+        has_sensitive_ui_rule = any(r.startswith("risk:sensitive_") for r in rule_ids)
+        if (
+            has_sensitive_ui_rule
+            and base_outcome == PolicyDecisionOutcome.ALLOW
+            and self.config.policy_mode != "autopilot"
+            and not (override and "outcome" in override)
+        ):
+            base_outcome = PolicyDecisionOutcome.REQUIRE_CONFIRMATION
+            sens_rule_id = "rule5:sensitive_action_requires_confirmation"
+            rule_ids.append(sens_rule_id)
+            baseline_stage = "rule5:risk_policy"
+            baseline_rule_id = sens_rule_id
+            baseline_reason_code = "sensitive_action_requires_confirmation"
 
         if base_outcome == PolicyDecisionOutcome.ALLOW:
             return _finalize(

@@ -107,6 +107,7 @@ TIER_1_PATTERNS = [
 TIER_2_PATTERNS = [
     r"\b(browser|chrome|chromium|brave|zen|firefox|monkeytype|gemini|youtube|electron|google|bing|duckduckgo)\b",
     r"\b(dom|html|css selector|website|webpage|web page|web app|tab|url|href)\b",
+    r"https?://\S+",
     r"\b(evaluate_script|javascript|js)\b",
     r"\b(?:inspect|evaluate)\s+(?:the\s+|this\s+|current\s+)?(?:dom|element|elements|page|webpage|web\s+page|tab|tabs|selector|css|html|script)\b",
     r"\b(?:inspect|evaluate)\s+(?:in\s+)?(?:browser|chrome|chromium|firefox|zen|brave)\b",
@@ -186,6 +187,7 @@ class ActuatorArbiter:
         "monitors",
         "workspaces",
         "get_geometry",
+        "observe",
     })
     WINDOW_CONTROL_TOOLS = frozenset({
         "manage_desktop_window",
@@ -295,16 +297,95 @@ class ActuatorArbiter:
                 return stripped
         return clean
 
+    CODING_CORE_TOOLS = frozenset({
+        "manage_workspace_file",
+        "search_code",
+        "execute_command",
+        "verify_outcome",
+        "manage_dev_server",
+    })
+    _NON_CODING_DISTRACTOR_TOOLS = frozenset({
+        "manage_desktop_window",
+        "manage_system_process",
+        "manage_system_clipboard",
+        "query_system_journal",
+        "manage_media_playback",
+        "send_desktop_notification",
+        "inspect_network",
+        "interact_with_browser",
+        "web_search",
+        "fetch_web_page",
+        "interact_with_ui",
+        "capture_screen",
+        "screen_capture",
+        "desktop_control",
+        "desktop_automation",
+        "vision",
+        "capture_som_screen",
+        "click_tag",
+        "som_click",
+        "som_type",
+        "som_key",
+        "app_launcher",
+        "clipboard_read",
+        "clipboard_write",
+    })
+    _REPO_CODING_PATTERNS = (
+        r"\b(repository|repo|codebase|source\s+code|pytest|unittest|unit\s+tests?|test\s+suite)\b",
+        r"\b(refactor|patch|git\s+(?:diff|status|commit|branch|merge)|pyproject\.toml)\b",
+        r"\b\w+\.(?:py|tsx?|jsx?|rs|go|java|c|cpp|h|hpp|rb|php|sh|sql)\b",
+        r"\b(function|class|module|pricing\s+engine|package|import|syntax\s*error|traceback)\b",
+    )
+    _NON_CODING_OS_PATTERNS = (
+        r"\b(clipboard|wl-copy|wl-paste|journalctl|systemd|process|processes|pid|kill\s+pid)\b",
+        r"\b(notify|notification|notify-send|media|music|spotify|volume|playerctl|playback|mpris)\b",
+        r"\b(network|gateway|tailscale|dns|ping|vpn|wifi|nmcli)\b",
+    )
+
+    @classmethod
+    def has_pure_repo_coding_intent(cls, task: str) -> bool:
+        """Return True when a prompt targets pure repository coding/testing without desktop/browser/OS-admin intent."""
+        task_clean = re.sub(r"\[Active Window:[^\]]*\]\s*", "", task or "")
+        task_lower = task_clean.lower().strip()
+        if not task_lower:
+            return False
+        if not any(re.search(p, task_lower) for p in cls._REPO_CODING_PATTERNS):
+            return False
+        if cls.has_explicit_desktop_gui_intent(task_clean) or cls.has_explicit_window_control_intent(task_clean):
+            return False
+        if any(re.search(p, task_lower) for p in TIER_2_PATTERNS):
+            return False
+        if any(re.search(p, task_lower) for p in cls._NON_CODING_OS_PATTERNS):
+            return False
+        return True
+
     @classmethod
     def filter_tool_schemas_for_intent(
         cls,
         schemas: List[Dict[str, Any]],
         user_prompt: Optional[str],
+        acceptance_spec: Any = None,
     ) -> List[Dict[str, Any]]:
-        """Drop mutating desktop GUI schemas unless user_prompt explicitly requests desktop GUI interaction."""
+        """Scope exposed schemas by intent: drop desktop GUI tools unless requested, and keep pure coding prompts compact."""
         prompt_text = user_prompt if isinstance(user_prompt, str) else ""
-        if cls.has_explicit_desktop_gui_intent(prompt_text):
+        has_desktop_spec = False
+        has_browser_spec = False
+        if acceptance_spec:
+            from zelyr.engine.execution_ledger import KNOWN_DESKTOP_CHECKS, parse_acceptance_criteria
+            from zelyr.engine.verifier import BROWSER_VERIFICATION_CHECKS
+            parsed_specs = parse_acceptance_criteria(acceptance_spec)
+            has_desktop_spec = any(
+                str(c.get("check") or "").strip().lower() in KNOWN_DESKTOP_CHECKS
+                for c in parsed_specs
+            )
+            has_browser_spec = any(
+                str(c.get("check") or "").strip().lower() in BROWSER_VERIFICATION_CHECKS
+                for c in parsed_specs
+            )
+        if cls.has_explicit_desktop_gui_intent(prompt_text) or has_desktop_spec:
             return list(schemas)
+
+        pure_coding = cls.has_pure_repo_coding_intent(prompt_text) and not has_browser_spec
         filtered: List[Dict[str, Any]] = []
         for schema in schemas or ():
             if not isinstance(schema, dict):
@@ -314,8 +395,10 @@ class ActuatorArbiter:
             norm_name = cls._normalize_guard_tool_name(raw_name)
             if norm_name in cls.DESKTOP_INPUT_TOOLS:
                 continue
+            if pure_coding and norm_name in cls._NON_CODING_DISTRACTOR_TOOLS:
+                continue
             filtered.append(schema)
-        return filtered
+        return filtered if filtered else list(schemas)
 
     @classmethod
     def check_desktop_intent_guard(

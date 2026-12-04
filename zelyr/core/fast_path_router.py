@@ -83,8 +83,19 @@ class FastestPathRouter:
         combined_text = f"{action_lower} {param_str}".lower()
 
         # ── 1. Web URLs & Browser Navigation ──────────────────────────────
-        url_match = cls.URL_PATTERN.search(param_str or action)
-        if url_match or any(w in combined_text for w in ["open browser", "navigate to", "open url", "browse to"]):
+        # Never hijack explicit text-typing or form-fill actions just because the text contains a URL.
+        is_text_typing_action = action_lower in {
+            "keyboard_type",
+            "type",
+            "type_text",
+            "fill",
+            "fill_element",
+            "som_type",
+        }
+        url_match = None if is_text_typing_action else cls.URL_PATTERN.search(param_str or action)
+        if not is_text_typing_action and (
+            url_match or any(w in combined_text for w in ["open browser", "navigate to", "open url", "browse to"])
+        ):
             target_url = url_match.group(1) if url_match else "https://google.com"
             if not target_url.startswith(("http://", "https://")):
                 target_url = "https://" + target_url

@@ -89,6 +89,12 @@ def _validate_python_syntax(content: str, target_path: Path, action_label: str) 
                 f"at line {exc.lineno}: {exc.msg}. Fix syntax/indentation and retry; "
                 f"file was left unmodified."
             ),
+            error_type="INVALID_ARGUMENTS",
+            remedy_hint=(
+                "Fix the Python syntax or indentation error (when using 'patch', include exact "
+                "leading indentation in both search_text and every line of replace_text) and retry."
+            ),
+            allowed_actions=["manage_workspace_file"],
         )
 
 
@@ -101,9 +107,11 @@ class ManageWorkspaceFileTool(BaseTool):
             name="manage_workspace_file",
             description=(
                 "Tier 1 Safe Workspace File Operations: Inspect, create, edit, and revert repository files with atomic backups. "
-                "Actions: 'read' (read lines up to max_lines; returns tree if target is a directory), "
-                "'write' (atomic write creating parent dirs with backup), "
-                "'patch' (strict single-occurrence replacement with backup), "
+                "Prefer 'patch' over 'write' when editing existing files so unrelated code and tests are preserved; "
+                "include exact leading indentation in both search_text and replace_text. "
+                "Actions: 'read' (read line-numbered contents with optional start_line/end_line and max_lines; returns tree if target is a directory), "
+                "'write' (atomic full-file write for new files or intentional full rewrites, with backup), "
+                "'patch' / 'replace' (strict single-occurrence replacement with atomic backup and nearby-line diagnostics on mismatch), "
                 "'mkdir' / 'create_directory' (create directory with parents), "
                 "'rollback' (atomic restore from latest backup), "
                 "'list_tree' (tree up to depth 3 respecting .gitignore)."
@@ -113,7 +121,7 @@ class ManageWorkspaceFileTool(BaseTool):
             ToolParameter(
                 name="action",
                 type="string",
-                description="File action: 'read', 'write', 'patch', 'mkdir', 'rollback', 'list_tree'.",
+                description="File action: 'read', 'write', 'patch' (or 'replace'), 'mkdir', 'rollback', 'list_tree'.",
                 required=True,
             ),
             ToolParameter(
@@ -133,16 +141,36 @@ class ManageWorkspaceFileTool(BaseTool):
             ToolParameter(
                 name="search_text",
                 type="string",
-                description="Exact string to find and replace when action is 'patch' (must appear exactly once).",
+                description=(
+                    "Exact raw file text to find and replace when action is 'patch' (must appear exactly once; "
+                    "include exact leading indentation and NEVER include line-number prefixes like '12: ')."
+                ),
                 required=False,
                 default="",
             ),
             ToolParameter(
                 name="replace_text",
                 type="string",
-                description="Replacement string when action is 'patch'.",
+                description=(
+                    "Exact replacement raw file text when action is 'patch' "
+                    "(match target indentation; NEVER include line-number prefixes like '12: ')."
+                ),
                 required=False,
                 default="",
+            ),
+            ToolParameter(
+                name="start_line",
+                type="integer",
+                description="Optional 1-based inclusive starting line number when action is 'read'.",
+                required=False,
+                default=None,
+            ),
+            ToolParameter(
+                name="end_line",
+                type="integer",
+                description="Optional 1-based inclusive ending line number when action is 'read'.",
+                required=False,
+                default=None,
             ),
             ToolParameter(
                 name="max_lines",
@@ -205,6 +233,107 @@ class ManageWorkspaceFileTool(BaseTool):
             if fnmatch.fnmatch(name, pat) or fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(f"{name}/", pat):
                 return True
         return False
+
+    @staticmethod
+    def _find_nearby_context(current_content: str, search_text: str, max_context_lines: int = 15) -> List[str]:
+        """Return bounded line-numbered snippets near the closest matching line for patch recovery."""
+        file_lines = current_content.splitlines()
+        if not file_lines:
+            return []
+        search_lines = [ln.strip() for ln in search_text.splitlines() if ln.strip()]
+        anchor = search_lines[0] if search_lines else search_text.strip()
+        if not anchor:
+            return [f"{i}: {ln}" for i, ln in enumerate(file_lines[:max_context_lines], 1)]
+
+        # Score lines by exact stripped match, substring match, or token overlap
+        anchor_low = anchor.lower()
+        anchor_tokens = {tok for tok in re.findall(r"[A-Za-z0-9_]+", anchor_low) if len(tok) >= 2}
+        best_idx = -1
+        best_score = 0
+        for idx, fline in enumerate(file_lines):
+            stripped = fline.strip()
+            low = stripped.lower()
+            if not low:
+                continue
+            score = 0
+            if low == anchor_low:
+                score = 100
+            elif anchor_low in low or (len(low) >= 4 and low in anchor_low):
+                score = 60
+            elif anchor_tokens:
+                line_tokens = set(re.findall(r"[A-Za-z0-9_]+", low))
+                overlap = len(anchor_tokens & line_tokens)
+                if overlap:
+                    score = overlap * 10
+            if score > best_score:
+                best_score = score
+                best_idx = idx
+
+        if best_idx < 0:
+            return [f"{i}: {ln}" for i, ln in enumerate(file_lines[:max_context_lines], 1)]
+
+        half = max(2, max_context_lines // 2)
+        lo = max(0, best_idx - half)
+        hi = min(len(file_lines), lo + max_context_lines)
+        return [f"{i}: {file_lines[i - 1]}" for i in range(lo + 1, hi + 1)]
+
+    @staticmethod
+    def _find_match_line_numbers(current_content: str, search_text: str) -> List[int]:
+        """Return 1-based starting line numbers for every exact occurrence of search_text."""
+        positions: List[int] = []
+        start = 0
+        while True:
+            idx = current_content.find(search_text, start)
+            if idx < 0:
+                break
+            line_no = current_content.count("\n", 0, idx) + 1
+            positions.append(line_no)
+            start = idx + max(1, len(search_text))
+        return positions
+
+    @staticmethod
+    def _find_trailing_ws_tolerant_spans(
+        current_content: str,
+        search_text: str,
+    ) -> List[tuple[int, int, int]]:
+        """Find spans where multiline search_text matches line-for-line ignoring trailing spaces/tabs only.
+
+        Preserves strict leading indentation and every non-trailing-whitespace character on every line.
+        Returns a list of (start_char_offset, end_char_offset, 1_based_start_line) tuples.
+        """
+        if "\n" not in search_text:
+            return []
+        search_lines = search_text.splitlines(keepends=False)
+        if not search_lines:
+            return []
+        has_trailing_nl = search_text.endswith("\n")
+        norm_search = [ln.rstrip(" \t\r") for ln in search_lines]
+
+        file_raw_lines = current_content.splitlines(keepends=True)
+        if len(file_raw_lines) < len(search_lines):
+            return []
+        norm_file = [ln.rstrip("\r\n").rstrip(" \t") for ln in file_raw_lines]
+
+        # Precompute character start offsets for every line in current_content
+        line_offsets: List[int] = []
+        pos = 0
+        for raw_ln in file_raw_lines:
+            line_offsets.append(pos)
+            pos += len(raw_ln)
+
+        n_search = len(norm_search)
+        matches: List[tuple[int, int, int]] = []
+        for idx in range(len(norm_file) - n_search + 1):
+            if norm_file[idx : idx + n_search] == norm_search:
+                start_off = line_offsets[idx]
+                last_idx = idx + n_search - 1
+                last_raw = file_raw_lines[last_idx]
+                if has_trailing_nl:
+                    end_off = line_offsets[last_idx] + len(last_raw)
+                else:
+                    end_off = line_offsets[last_idx] + len(last_raw.rstrip("\r\n"))
+                matches.append((start_off, end_off, idx + 1))
+        return matches
 
     @staticmethod
     def _attach_file_preview(payload: Dict[str, Any], content: str, key: str) -> None:
@@ -288,12 +417,14 @@ class ManageWorkspaceFileTool(BaseTool):
 
         raw_action = str(merged.get("action") or "").strip().lower()
         if not raw_action:
-            if "search_text" in merged or "replace_text" in merged:
+            if any(k in merged for k in ("search_text", "replace_text", "old_text", "new_text")):
                 raw_action = "patch"
             elif "content" in merged:
                 raw_action = "write"
             else:
                 raw_action = "read"
+        if raw_action == "replace":
+            raw_action = "patch"
         action = raw_action
         path_str = str(merged.get("path") or "").strip()
         cwd_param = merged.get("cwd")
@@ -317,19 +448,99 @@ class ManageWorkspaceFileTool(BaseTool):
                 max_lines = int(merged.get("max_lines") or 200)
             except (ValueError, TypeError):
                 max_lines = 200
+            max_lines = max(1, min(max_lines, 2000))
+
+            start_line_raw = merged.get("start_line")
+            end_line_raw = merged.get("end_line")
+            start_line: Optional[int] = None
+            end_line: Optional[int] = None
+            if start_line_raw is not None:
+                try:
+                    if isinstance(start_line_raw, bool):
+                        raise ValueError("bool")
+                    start_line = int(start_line_raw)
+                except (ValueError, TypeError):
+                    return ToolResult(
+                        False,
+                        error=f"Invalid argument: 'start_line' must be a positive integer, got {start_line_raw!r}.",
+                        error_type="INVALID_ARGUMENTS",
+                        remedy_hint="Pass a 1-based integer for 'start_line'.",
+                        allowed_actions=["manage_workspace_file"],
+                    )
+                if start_line < 1:
+                    return ToolResult(
+                        False,
+                        error=f"Invalid argument: 'start_line' must be >= 1, got {start_line}.",
+                        error_type="INVALID_ARGUMENTS",
+                        remedy_hint="Use 1-based line numbers (start_line >= 1).",
+                        allowed_actions=["manage_workspace_file"],
+                    )
+            if end_line_raw is not None:
+                try:
+                    if isinstance(end_line_raw, bool):
+                        raise ValueError("bool")
+                    end_line = int(end_line_raw)
+                except (ValueError, TypeError):
+                    return ToolResult(
+                        False,
+                        error=f"Invalid argument: 'end_line' must be a positive integer, got {end_line_raw!r}.",
+                        error_type="INVALID_ARGUMENTS",
+                        remedy_hint="Pass a 1-based integer for 'end_line'.",
+                        allowed_actions=["manage_workspace_file"],
+                    )
+                if end_line < 1:
+                    return ToolResult(
+                        False,
+                        error=f"Invalid argument: 'end_line' must be >= 1, got {end_line}.",
+                        error_type="INVALID_ARGUMENTS",
+                        remedy_hint="Use 1-based line numbers (end_line >= 1).",
+                        allowed_actions=["manage_workspace_file"],
+                    )
+            if start_line is not None and end_line is not None and end_line < start_line:
+                return ToolResult(
+                    False,
+                    error=f"Invalid argument: 'end_line' ({end_line}) must be >= 'start_line' ({start_line}).",
+                    error_type="INVALID_ARGUMENTS",
+                    remedy_hint="Ensure end_line >= start_line.",
+                    allowed_actions=["manage_workspace_file"],
+                )
 
             try:
                 content = target_path.read_text(encoding="utf-8", errors="replace")
                 all_lines = content.splitlines()
                 total_lines = len(all_lines)
-                truncated = total_lines > max_lines
-                read_lines = all_lines[:max_lines]
+                eff_start = start_line if start_line is not None else 1
+                if total_lines == 0:
+                    read_lines: List[str] = []
+                    eff_end = 0
+                    truncated = False
+                else:
+                    if eff_start > total_lines:
+                        return ToolResult(
+                            False,
+                            error=f"Invalid argument: start_line ({eff_start}) exceeds total_lines ({total_lines}) in {target_path.name}.",
+                            error_type="INVALID_ARGUMENTS",
+                            remedy_hint=f"Pass start_line between 1 and {total_lines}.",
+                            allowed_actions=["manage_workspace_file"],
+                        )
+                    req_end = min(end_line, total_lines) if end_line is not None else total_lines
+                    capped_end = min(req_end, eff_start + max_lines - 1)
+                    read_lines = all_lines[eff_start - 1 : capped_end]
+                    eff_end = eff_start + len(read_lines) - 1
+                    truncated = capped_end < req_end or (end_line is None and capped_end < total_lines)
+
+                numbered = "\n".join(
+                    f"{eff_start + idx}: {line}" for idx, line in enumerate(read_lines)
+                )
 
                 return ToolResult(
                     True,
                     output={
                         "path": str(target_path),
                         "content": "\n".join(read_lines),
+                        "numbered_content": numbered,
+                        "start_line": eff_start if read_lines else 0,
+                        "end_line": eff_end,
                         "lines_read": len(read_lines),
                         "total_lines": total_lines,
                         "truncated": truncated,
@@ -377,11 +588,25 @@ class ManageWorkspaceFileTool(BaseTool):
             if not target_path.is_file():
                 return ToolResult(False, error=f"File does not exist to patch: {target_path}")
 
-            search_text = str(merged.get("search_text", ""))
-            replace_text = str(merged.get("replace_text", ""))
+            search_text = str(
+                merged.get("search_text")
+                if merged.get("search_text") is not None
+                else merged.get("old_text", "")
+            )
+            replace_text = str(
+                merged.get("replace_text")
+                if merged.get("replace_text") is not None
+                else merged.get("new_text", "")
+            )
 
             if not search_text:
-                return ToolResult(False, error="search_text must not be empty for patch action.")
+                return ToolResult(
+                    False,
+                    error="search_text must not be empty for patch action.",
+                    error_type="INVALID_ARGUMENTS",
+                    remedy_hint="Provide a non-empty exact 'search_text' block from the file.",
+                    allowed_actions=["manage_workspace_file"],
+                )
 
             try:
                 current_content = target_path.read_text(encoding="utf-8", errors="replace")
@@ -391,19 +616,86 @@ class ManageWorkspaceFileTool(BaseTool):
                         search_text = unescaped_search
                         replace_text = _unescape_double_escaped_text(replace_text, suffix=target_path.suffix)
                 count = current_content.count(search_text)
+                tolerant_span: Optional[tuple[int, int, int]] = None
+                tolerant_match_lines: Optional[List[int]] = None
+
+                if count == 0 and "\n" in search_text:
+                    tws_spans = self._find_trailing_ws_tolerant_spans(current_content, search_text)
+                    if len(tws_spans) == 1:
+                        tolerant_span = tws_spans[0]
+                        count = 1
+                    elif len(tws_spans) > 1:
+                        count = len(tws_spans)
+                        tolerant_match_lines = [s[2] for s in tws_spans]
 
                 if count == 0:
+                    nearby = self._find_nearby_context(current_content, search_text)
+                    has_line_prefixes = bool(re.search(r"(?:^|\n)\s*\d+:\s", search_text))
+                    err_msg = (
+                        f"Patch aborted: search_text appeared 0 times in {target_path.name}. "
+                        "Verify exact indentation and whitespace."
+                    )
+                    remedy = (
+                        "Remove line-number prefixes (e.g. '12: ') from search_text and replace_text — "
+                        "pass only raw file lines with exact leading indentation."
+                        if has_line_prefixes
+                        else (
+                            "Inspect 'nearby_lines' or call manage_workspace_file(action='read', path=..., "
+                            "start_line=..., end_line=...) to copy exact raw indentation/whitespace "
+                            "(without line-number prefixes like '12: ') before retrying patch."
+                        )
+                    )
                     return ToolResult(
                         False,
-                        error=f"Patch aborted: search_text appeared 0 times in {target_path.name}. Verify exact indentation and whitespace.",
+                        output={
+                            "success": False,
+                            "error_type": "PATCH_TARGET_NOT_FOUND",
+                            "path": str(target_path),
+                            "occurrences": 0,
+                            "nearby_lines": nearby,
+                            "error": err_msg,
+                            "retryable": True,
+                        },
+                        error=err_msg,
+                        error_type="PATCH_TARGET_NOT_FOUND",
+                        remedy_hint=remedy,
+                        allowed_actions=["manage_workspace_file"],
                     )
                 if count > 1:
+                    match_lines = (
+                        tolerant_match_lines
+                        if tolerant_match_lines is not None
+                        else self._find_match_line_numbers(current_content, search_text)
+                    )
+                    err_msg = (
+                        f"Patch aborted: search_text appeared {count} times in {target_path.name} "
+                        f"(at lines {match_lines}). Patch requires exact single occurrence to prevent accidental corruption."
+                    )
                     return ToolResult(
                         False,
-                        error=f"Patch aborted: search_text appeared {count} times in {target_path.name}. Patch requires exact single occurrence to prevent accidental corruption.",
+                        output={
+                            "success": False,
+                            "error_type": "INVALID_ARGUMENTS",
+                            "path": str(target_path),
+                            "occurrences": count,
+                            "match_lines": match_lines,
+                            "error": err_msg,
+                            "retryable": True,
+                        },
+                        error=err_msg,
+                        error_type="INVALID_ARGUMENTS",
+                        remedy_hint=(
+                            f"Include surrounding context lines around one of lines {match_lines} so "
+                            "'search_text' matches uniquely."
+                        ),
+                        allowed_actions=["manage_workspace_file"],
                     )
 
-                new_content = current_content.replace(search_text, replace_text, 1)
+                if tolerant_span is not None:
+                    s_off, e_off, _ = tolerant_span
+                    new_content = current_content[:s_off] + replace_text + current_content[e_off:]
+                else:
+                    new_content = current_content.replace(search_text, replace_text, 1)
                 syntax_err = _validate_python_syntax(new_content, target_path, "Patch")
                 if syntax_err is not None:
                     return syntax_err
