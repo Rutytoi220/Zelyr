@@ -234,7 +234,7 @@ def test_autonomous_react_loop_and_single_dispatch():
 
 
 def test_max_depth_bound():
-    print("[CHECK 4] Testing ReAct Max Depth Bound (5 steps)...")
+    print("[CHECK 4] Testing ReAct Max Depth Bound (default 15 turns)...")
     orch = NativeOrchestrator()
     loop_count = 0
 
@@ -281,11 +281,11 @@ def test_max_depth_bound():
                         streamed.append(c)
 
             out = "".join(streamed)
-            assert "Reached maximum autonomous ReAct steps (5)" in out, f"Expected max steps notice, got: {out}"
-            assert loop_count == 5, f"Expected exactly 5 LLM requests before cutoff, got {loop_count}"
+            assert "Reached maximum autonomous ReAct steps (15)" in out, f"Expected max steps notice, got: {out}"
+            assert loop_count == 15, f"Expected exactly 15 LLM requests before cutoff, got {loop_count}"
 
     asyncio.run(run_depth_test())
-    print("✓ Check 4 PASSED: ReAct loop bounded strictly at 5 steps.\n")
+    print("✓ Check 4 PASSED: ReAct loop bounded strictly at 15 steps.\n")
 
 
 def test_native_api_multiple_tool_calls_enforcement():

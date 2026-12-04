@@ -182,9 +182,9 @@ class TestEvaluationHarness(unittest.IsolatedAsyncioTestCase):
         self.assertIn("eval_l1_false_success", summary)
 
     def test_production_default_backward_compatibility(self) -> None:
-        """Verify NativeOrchestrator maintains existing production defaults when unconfigured."""
+        """Verify NativeOrchestrator maintains production defaults with normal 15-turn execution budget."""
         orch = NativeOrchestrator()
-        self.assertEqual(orch.max_steps, 5)
+        self.assertEqual(orch.max_steps, 15)
         self.assertIsNone(orch.model_provider)
         self.assertIsNone(orch.tool_schemas)
         from zelyr.core.plugins import execute_tool

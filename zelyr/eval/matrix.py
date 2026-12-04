@@ -123,7 +123,7 @@ class ModelMatrixEvaluator:
     ) -> MatrixTaskOutcome:
         """Execute a single matrix task against a simulated model archetype."""
         t0 = time.perf_counter()
-        orch = NativeOrchestrator()
+        orch = NativeOrchestrator(max_steps=5)
         turn_counter = 0
         executed_tools: List[str] = []
 
