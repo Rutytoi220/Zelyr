@@ -82,7 +82,7 @@ def test_tui_ollama_and_provider_commands(tmp_path: Path, monkeypatch: pytest.Mo
 
     tui_mod.RESPONSE_HISTORY[:] = ["copyable answer"]
     accept(SimpleNamespace(text="/copy"))
-    assert "Copied response via test-clipboard" in history.content.buffer.text
+    assert "Copied response to clipboard" in history.content.buffer.text
 
 
 def test_cloud_provider_routing_uses_bearer_header(monkeypatch: pytest.MonkeyPatch) -> None:

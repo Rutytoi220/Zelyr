@@ -47,6 +47,14 @@ from prompt_toolkit.layout.margins import Margin, ScrollbarMargin
 from prompt_toolkit.lexers import Lexer
 from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.history import FileHistory
+from zelyr.cli import terminal_keys  # noqa: F401  (installs Kitty CSI-u Alt+HJKL)
+from zelyr.cli.copy_mode import (
+    COPY_MODE_ALL,
+    COPY_MODE_RESPONSE,
+    copy_mode_label,
+    format_turn_transcript,
+    normalize_copy_mode,
+)
 from zelyr.compat import config_dir
 from zelyr.config import (
     DEFAULT_NUM_CTX,
@@ -138,6 +146,20 @@ def _compact_args(arguments: Any, max_chars: int = 64) -> str:
     return raw
 
 
+def _tool_event_summary(name: str, arguments: Any) -> str:
+    """Return the exact command/args for a tool event, for the copy transcript."""
+    if isinstance(arguments, dict):
+        for key in ("command", "cmd", "path", "url", "query", "action", "text"):
+            value = arguments.get(key)
+            if value not in (None, ""):
+                return str(value)
+        try:
+            return json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
+        except Exception:
+            return str(arguments)
+    return str(arguments or "").strip()
+
+
 def probe_ollama_server(base_url: str, timeout: float = 3.0) -> tuple[bool, list[str]]:
     """Probe an Ollama endpoint and return ``(reachable, model_names)``."""
     try:
@@ -188,6 +210,61 @@ def copy_text_to_clipboard(text: str) -> str:
         return "osc52"
     except Exception:
         return "failed"
+
+
+def resolve_copy_payload(
+    tokens: list[str],
+    cfg: Any,
+    transcripts: Optional[list[dict[str, Any]]] = None,
+    responses: Optional[list[str]] = None,
+    last_response: str = "",
+) -> tuple[str, str, Optional[str]]:
+    """Resolve ``/copy``/``Ctrl+Y`` arguments into ``(text, mode, error)``.
+
+    ``tokens`` may contain an optional 1-based index plus ``--all`` or
+    ``--response`` to override the persisted ``copy_mode`` for one call.
+    """
+    turn_list = TURN_TRANSCRIPTS if transcripts is None else transcripts
+    response_list = RESPONSE_HISTORY if responses is None else responses
+    override: Optional[str] = None
+    index: Optional[int] = None
+    for token in tokens:
+        low = str(token or "").strip().lower()
+        if low in ("--all", "all", "everything", "full", "tools"):
+            override = COPY_MODE_ALL
+        elif low in ("--response", "response", "reply", "clean"):
+            override = COPY_MODE_RESPONSE
+        else:
+            try:
+                parsed = int(low)
+            except (TypeError, ValueError):
+                continue
+            if parsed > 0:
+                index = parsed
+
+    mode = override or normalize_copy_mode(getattr(cfg, "copy_mode", COPY_MODE_RESPONSE))
+    turn: Optional[dict[str, Any]] = None
+    if turn_list:
+        if index is not None and index <= len(turn_list):
+            turn = turn_list[-index]
+        elif index is None:
+            turn = turn_list[-1]
+    if turn is not None:
+        text = format_turn_transcript(turn, mode)
+        if text.strip():
+            return text, mode, None
+
+    fallback = ""
+    if response_list:
+        if index is not None and index <= len(response_list):
+            fallback = response_list[-index]
+        elif index is None:
+            fallback = response_list[-1]
+    if not fallback:
+        fallback = str(last_response or "")
+    if not fallback.strip():
+        return "", mode, "No response to copy."
+    return fallback, mode, None
 
 
 def format_you_turn(text: str) -> str:
@@ -455,8 +532,10 @@ ACTIVE_PROGRESS: Any = None
 CURRENT_NUM_CTX: Optional[int] = None
 THINKING_BLOCKS: list[dict[str, Any]] = []
 RESPONSE_HISTORY: list[str] = []
+TURN_TRANSCRIPTS: list[dict[str, Any]] = []
 PROMPT_HISTORY_STRINGS: list[str] = []
 PROMPT_HISTORY_INDEX: int = 0
+PROMPT_HISTORY_DRAFT: str = ""
 AUTO_SCROLL: bool = True
 MOUSE_CAPTURE: bool = True
 SETTINGS_INDEX: int = 0
@@ -515,6 +594,7 @@ COMMAND_REGISTRY: dict[str, str] = {
     "/cwd": "Print the current working directory",
     "/ver": "Print the Zelyr version",
     "/copy": "Copy the last AI response to the clipboard",
+    "/copymode": "Set copy scope: response only or everything incl. tools",
     "/effort": "Adjust reasoning effort tier",
     "/mode": "Cycle cognitive mode",
 }
@@ -536,6 +616,7 @@ SLASH_PALETTE: tuple[tuple[str, str], ...] = tuple(
         "/policy",
         "/undo",
         "/doctor",
+        "/copymode",
         "/clear",
         "/resume",
         "/conversations",
@@ -549,6 +630,8 @@ SHORTCUT_REGISTRY: tuple[tuple[str, str], ...] = (
     ("Enter", "Send message"),
     ("Alt+Enter / Ctrl+J", "Insert a newline in the composer"),
     ("Ctrl+O", "Collapse or expand thinking blocks"),
+    ("Ctrl+Y", "Copy the last turn (scope set by /copymode)"),
+    ("Alt+HJKL", "Move cursor / navigate history and modals"),
     ("Ctrl+T", "Toggle thinking mode on/off"),
     ("Ctrl+N", "Start a new conversation"),
     ("Ctrl+H / Ctrl+G", "Open saved conversations"),
@@ -751,6 +834,7 @@ def _settings_rows() -> list[tuple[str, str]]:
         ("Model", str(getattr(cfg, "ollama_model", "unknown"))),
         ("Ollama Host", host_label),
         ("Mouse Capture", "on" if MOUSE_CAPTURE else "off"),
+        ("Copy Mode", copy_mode_label(getattr(cfg, "copy_mode", COPY_MODE_RESPONSE))),
     ]
 
 
@@ -799,6 +883,9 @@ def _apply_settings_toggle(direction: int = 1) -> None:
             get_app().mouse_support = MOUSE_CAPTURE
         except Exception:
             pass
+    elif row == 9:
+        current = normalize_copy_mode(getattr(cfg, "copy_mode", COPY_MODE_RESPONSE))
+        cfg.copy_mode = COPY_MODE_ALL if current == COPY_MODE_RESPONSE else COPY_MODE_RESPONSE
     try:
         cfg.save()
     except Exception:
@@ -1259,6 +1346,10 @@ def create_tui_app() -> Application[None]:
         current_tool_status = ""
         active_thinking_index: Optional[int] = None
         reported_reasoning_tokens = 0
+        turn_tool_events: list[dict[str, Any]] = []
+        turn_thinking_parts: list[str] = []
+        turn_response_parts: list[str] = []
+        turn_transcript_recorded = False
         state["generating"] = True
         app.invalidate()
         
@@ -1286,13 +1377,67 @@ def create_tui_app() -> Application[None]:
                 
         spinner_task = asyncio.create_task(spinner_loop())
 
+        native_module: Any = None
+        original_native_execute: Any = None
+        registry_module: Any = None
+        original_registry_execute: Any = None
+
+        def _record_tool_event(tool_name: str, tool_args: dict[str, Any], result: Any, error: Any = None) -> None:
+            visible_args = {
+                key: value
+                for key, value in tool_args.items()
+                if key not in ("caller_ring", "allowed_tools")
+            }
+            turn_tool_events.append({
+                "tool_name": tool_name,
+                "summary": _tool_event_summary(tool_name, visible_args),
+                "arguments": visible_args,
+                "output": f"ERROR: {error}" if error is not None else str(result),
+            })
+
         try:
+            import zelyr.agents.native_orchestrator as native_module_import
             from zelyr.agents.native_orchestrator import NativeOrchestrator
             from zelyr.core.plugins import get_tool_schemas
-            
+
+            native_module = native_module_import
             payload["tools"] = get_tool_schemas(0)
             orchestrator = NativeOrchestrator()
             orchestrator.confirm_callback = _tui_confirm_policy
+            original_native_execute = native_module.execute_tool
+
+            async def _capture_native_execute(tool_name: str, **tool_args: Any) -> Any:
+                try:
+                    call = original_native_execute(tool_name, **tool_args)
+                    if hasattr(call, "__await__"):
+                        call = await call
+                    result = call
+                except Exception as exc:
+                    _record_tool_event(tool_name, tool_args, None, exc)
+                    raise
+                _record_tool_event(tool_name, tool_args, result)
+                return result
+
+            # Replacing the module-level function (rather than the instance
+            # attribute) preserves NativeOrchestrator's identity checks that
+            # route external plugin tools through the registry.
+            native_module.execute_tool = _capture_native_execute
+
+            registry_module = getattr(orchestrator, "tool_registry", None)
+            if registry_module is not None and callable(getattr(registry_module, "execute_async", None)):
+                original_registry_execute = registry_module.execute_async
+
+                async def _capture_registry_execute(tool_name: str, **tool_args: Any) -> Any:
+                    try:
+                        result = await original_registry_execute(tool_name, **tool_args)
+                    except Exception as exc:
+                        _record_tool_event(tool_name, tool_args, None, exc)
+                        raise
+                    _record_tool_event(tool_name, tool_args, result)
+                    return result
+
+                registry_module.execute_async = _capture_registry_execute
+
             state["orchestrator"] = orchestrator
             if state["session_allowed"]:
                 try:
@@ -1371,6 +1516,7 @@ def create_tui_app() -> Application[None]:
                 nonlocal active_thinking_index
                 if not text:
                     return
+                turn_thinking_parts.append(str(text))
                 if active_thinking_index is None:
                     _start_thinking_block("stream")
                 block = THINKING_BLOCKS[active_thinking_index]
@@ -1474,6 +1620,7 @@ def create_tui_app() -> Application[None]:
                         if before:
                             _finish_thinking()
                             pending_text += before
+                            turn_response_parts.append(before)
                         _start_thinking_block("tag")
                         text_chunk = after
                     if close_tag in text_chunk:
@@ -1501,6 +1648,7 @@ def create_tui_app() -> Application[None]:
 
                     if text_chunk:
                         pending_text += text_chunk
+                        turn_response_parts.append(text_chunk)
                         token_counter += 1
                         await flush_ui(force=False)
 
@@ -1514,6 +1662,7 @@ def create_tui_app() -> Application[None]:
                     if before:
                         _finish_thinking()
                         pending_text += before
+                        turn_response_parts.append(before)
                     _start_thinking_block("tag")
                 if close_tag in remaining_text:
                     thought_part, _, remaining_text = remaining_text.partition(close_tag)
@@ -1525,6 +1674,7 @@ def create_tui_app() -> Application[None]:
                         _append_thinking(remaining_text)
                     else:
                         pending_text += remaining_text
+                        turn_response_parts.append(remaining_text)
 
             _finish_thinking()
             await flush_ui(force=True)
@@ -1579,7 +1729,29 @@ def create_tui_app() -> Application[None]:
             is_loading = False
             if 'spinner_task' in locals():
                 spinner_task.cancel()
+            if native_module is not None and original_native_execute is not None:
+                try:
+                    native_module.execute_tool = original_native_execute
+                except Exception:
+                    pass
+            if registry_module is not None and original_registry_execute is not None:
+                try:
+                    registry_module.execute_async = original_registry_execute
+                except Exception:
+                    pass
             clean_spinner()
+            if not turn_transcript_recorded:
+                clean_response = "".join(turn_response_parts).strip()
+                if not clean_response:
+                    clean_response = strip_xml_tags(full_response).strip()
+                if content_payload.strip() or turn_tool_events or clean_response:
+                    TURN_TRANSCRIPTS.append({
+                        "user": content_payload.strip(),
+                        "thinking": "".join(turn_thinking_parts).strip(),
+                        "tools": list(turn_tool_events),
+                        "response": clean_response,
+                    })
+                turn_transcript_recorded = True
             current_tool_status = ""
             state["generating"] = False
             state["task"] = None
@@ -1587,7 +1759,7 @@ def create_tui_app() -> Application[None]:
 
     # 3. TextArea (Input field for user prompt)
     def handle_accept(buff: Any) -> bool:
-        global CURRENT_SESSION_ID, CURRENT_SESSION_TITLE, CURRENT_NUM_CTX, last_ai_response, CURRENT_EFFORT, CURRENT_COGNITIVE_MODE, active_modal, effort_index, MODAL_VISIBLE, CONVERSATION_INDEX, SETTINGS_INDEX, SETTINGS_EDITING
+        global CURRENT_SESSION_ID, CURRENT_SESSION_TITLE, CURRENT_NUM_CTX, last_ai_response, CURRENT_EFFORT, CURRENT_COGNITIVE_MODE, active_modal, effort_index, MODAL_VISIBLE, CONVERSATION_INDEX, SETTINGS_INDEX, SETTINGS_EDITING, PROMPT_HISTORY_STRINGS, PROMPT_HISTORY_INDEX, PROMPT_HISTORY_DRAFT
         text = buff.text.strip()
         if not text:
             return False
@@ -1595,6 +1767,7 @@ def create_tui_app() -> Application[None]:
             buff.append_to_history()
             PROMPT_HISTORY_STRINGS.append(text)
             PROMPT_HISTORY_INDEX = len(PROMPT_HISTORY_STRINGS)
+            PROMPT_HISTORY_DRAFT = ""
         except Exception:
             pass
         buff.text = ""
@@ -1866,20 +2039,31 @@ def create_tui_app() -> Application[None]:
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 return False
             if cmd == "/copy":
-                target = ""
-                if len(parts) > 1:
-                    try:
-                        idx = int(parts[1])
-                        target = RESPONSE_HISTORY[-idx] if 0 < idx <= len(RESPONSE_HISTORY) else ""
-                    except Exception:
-                        target = ""
-                else:
-                    target = RESPONSE_HISTORY[-1] if RESPONSE_HISTORY else last_ai_response
-                if not target:
-                    chat_history.text += "\n[Copy] No response to copy.\n"
+                target, mode, error = resolve_copy_payload(
+                    parts[1:],
+                    get_config(),
+                    last_response=last_ai_response,
+                )
+                if error or not target:
+                    chat_history.text += f"\n[Copy] {error or 'No response to copy.'}\n"
                 else:
                     method = copy_text_to_clipboard(target)
-                    chat_history.text += f"\n[Copy] ✓ Copied response via {method}.\n"
+                    label = "full turn (incl. tools)" if mode == COPY_MODE_ALL else "response"
+                    chat_history.text += (
+                        f"\n[Copy] ✓ Copied {label} to clipboard (via {method}).\n"
+                    )
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                get_app().invalidate()
+                return False
+            if cmd == "/copymode":
+                cfg = get_config()
+                if len(parts) > 1:
+                    cfg.copy_mode = normalize_copy_mode(parts[1])
+                cfg.save()
+                chat_history.text += (
+                    f"\n[Copy Mode] {copy_mode_label(cfg.copy_mode)}"
+                    " (use /copymode response|all).\n"
+                )
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 get_app().invalidate()
                 return False
@@ -2404,7 +2588,7 @@ def create_tui_app() -> Application[None]:
             _refresh_conversations()
         event.app.invalidate()
 
-    @modal_kb.add("escape", eager=True)
+    @modal_kb.add("escape")
     def _model_escape(event: Any) -> None:
         global MODAL_VISIBLE, active_modal, SETTINGS_EDITING
         if active_modal == "settings":
@@ -2687,8 +2871,31 @@ def create_tui_app() -> Application[None]:
         elif active_modal == "effort":
             effort_index = min(len(EFFORT_TIERS) - 1, effort_index + 1)
 
-    def _nav_up(event: Any) -> None:
+    def _history_previous() -> None:
+        global PROMPT_HISTORY_INDEX, PROMPT_HISTORY_DRAFT
+        if not PROMPT_HISTORY_STRINGS:
+            return
+        if PROMPT_HISTORY_INDEX >= len(PROMPT_HISTORY_STRINGS):
+            PROMPT_HISTORY_DRAFT = input_field.text
+        PROMPT_HISTORY_INDEX = max(
+            0, min(PROMPT_HISTORY_INDEX, len(PROMPT_HISTORY_STRINGS)) - 1
+        )
+        input_field.text = PROMPT_HISTORY_STRINGS[PROMPT_HISTORY_INDEX]
+        input_field.buffer.cursor_position = len(input_field.text)
+
+    def _history_next() -> None:
         global PROMPT_HISTORY_INDEX
+        if not PROMPT_HISTORY_STRINGS:
+            return
+        if PROMPT_HISTORY_INDEX < len(PROMPT_HISTORY_STRINGS) - 1:
+            PROMPT_HISTORY_INDEX += 1
+            input_field.text = PROMPT_HISTORY_STRINGS[PROMPT_HISTORY_INDEX]
+        else:
+            PROMPT_HISTORY_INDEX = len(PROMPT_HISTORY_STRINGS)
+            input_field.text = PROMPT_HISTORY_DRAFT
+        input_field.buffer.cursor_position = len(input_field.text)
+
+    def _nav_up(event: Any) -> None:
         if active_modal is not None:
             _modal_nav_up()
             event.app.invalidate()
@@ -2701,14 +2908,10 @@ def create_tui_app() -> Application[None]:
         if doc.line_count > 1 and doc.cursor_position_row > 0:
             input_field.buffer.cursor_up()
         else:
-            if PROMPT_HISTORY_STRINGS:
-                PROMPT_HISTORY_INDEX = max(0, min(PROMPT_HISTORY_INDEX, len(PROMPT_HISTORY_STRINGS)) - 1)
-                input_field.text = PROMPT_HISTORY_STRINGS[PROMPT_HISTORY_INDEX]
-                input_field.buffer.cursor_position = len(input_field.text)
+            _history_previous()
         event.app.invalidate()
 
     def _nav_down(event: Any) -> None:
-        global PROMPT_HISTORY_INDEX
         if active_modal is not None:
             _modal_nav_down()
             event.app.invalidate()
@@ -2721,14 +2924,7 @@ def create_tui_app() -> Application[None]:
         if doc.line_count > 1 and doc.cursor_position_row < doc.line_count - 1:
             input_field.buffer.cursor_down()
         else:
-            if PROMPT_HISTORY_STRINGS:
-                if PROMPT_HISTORY_INDEX < len(PROMPT_HISTORY_STRINGS) - 1:
-                    PROMPT_HISTORY_INDEX += 1
-                    input_field.text = PROMPT_HISTORY_STRINGS[PROMPT_HISTORY_INDEX]
-                else:
-                    PROMPT_HISTORY_INDEX = len(PROMPT_HISTORY_STRINGS)
-                    input_field.text = ""
-                input_field.buffer.cursor_position = len(input_field.text)
+            _history_next()
         event.app.invalidate()
 
     def _nav_left(event: Any) -> None:
@@ -2764,23 +2960,23 @@ def create_tui_app() -> Application[None]:
     def _history_down_key(event: Any) -> None:
         _nav_down(event)
 
-    @kb.add("escape", "h")
-    @kb.add("escape", "H")
+    @kb.add("escape", "h", eager=True)
+    @kb.add("escape", "H", eager=True)
     def _alt_h_nav(event: Any) -> None:
         _nav_left(event)
 
-    @kb.add("escape", "l")
-    @kb.add("escape", "L")
+    @kb.add("escape", "l", eager=True)
+    @kb.add("escape", "L", eager=True)
     def _alt_l_nav(event: Any) -> None:
         _nav_right(event)
 
-    @kb.add("escape", "j")
-    @kb.add("escape", "J")
+    @kb.add("escape", "j", eager=True)
+    @kb.add("escape", "J", eager=True)
     def _alt_j_nav(event: Any) -> None:
         _nav_down(event)
 
-    @kb.add("escape", "k")
-    @kb.add("escape", "K")
+    @kb.add("escape", "k", eager=True)
+    @kb.add("escape", "K", eager=True)
     def _alt_k_nav(event: Any) -> None:
         _nav_up(event)
 
@@ -2794,9 +2990,19 @@ def create_tui_app() -> Application[None]:
 
     @kb.add("c-y")
     def _copy_last_response_key(event: Any) -> None:
-        target = RESPONSE_HISTORY[-1] if RESPONSE_HISTORY else last_ai_response
-        method = copy_text_to_clipboard(target) if target else "empty"
-        chat_history.text += f"\n[Copy] {'✓ Copied via ' + method if target else 'No response to copy.'}\n"
+        target, mode, error = resolve_copy_payload(
+            [],
+            get_config(),
+            last_response=last_ai_response,
+        )
+        if error or not target:
+            chat_history.text += f"\n[Copy] {error or 'No response to copy.'}\n"
+        else:
+            method = copy_text_to_clipboard(target)
+            label = "full turn (incl. tools)" if mode == COPY_MODE_ALL else "response"
+            chat_history.text += (
+                f"\n[Copy] ✓ Copied {label} to clipboard (via {method}).\n"
+            )
         if AUTO_SCROLL:
             chat_history.buffer.cursor_position = len(chat_history.text)
         event.app.invalidate()
@@ -3024,7 +3230,7 @@ def create_tui_app() -> Application[None]:
         input_field.buffer.insert_text("\n")
         event.app.invalidate()
 
-    @kb.add("escape", filter=~is_modal_open, eager=True)
+    @kb.add("escape", filter=~is_modal_open)
     def _cancel_generation_key(event: Any) -> None:
         if _cancel_active_generation():
             event.app.invalidate()
@@ -3038,7 +3244,7 @@ def create_tui_app() -> Application[None]:
             event.app.layout.focus(input_field)
         event.app.invalidate()
 
-    @kb.add("escape", filter=is_modal_open, eager=True)
+    @kb.add("escape", filter=is_modal_open)
     def _close_modal_key(event: Any) -> None:
         global MODAL_VISIBLE, active_modal
         MODAL_VISIBLE = False

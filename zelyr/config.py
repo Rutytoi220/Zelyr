@@ -14,6 +14,24 @@ DEFAULT_NUM_CTX = 32768
 MIN_NUM_CTX = 1024
 MAX_NUM_CTX = 2_097_152
 
+COPY_MODE_RESPONSE = 'response'
+COPY_MODE_ALL = 'all'
+
+
+def normalize_copy_mode(value: Any) -> str:
+    """Normalize a copy mode to the persisted ``response`` or ``all`` value."""
+    text = str(value or '').strip().lower()
+    if text in {
+        'all',
+        'everything',
+        'full',
+        'tools',
+        'everything (incl. tools)',
+        'everything (including tools)',
+    }:
+        return COPY_MODE_ALL
+    return COPY_MODE_RESPONSE
+
 
 def _upgrade_legacy_num_ctx_payload(data: dict) -> None:
     """Upgrade the legacy in-memory 8K config ceiling unless env pins 8192.
@@ -192,9 +210,13 @@ Returns:
 """
         if self.behavior is None:
             self.behavior = BehaviorConfig()
+        self.copy_mode = normalize_copy_mode(getattr(self, 'copy_mode', 'response'))
     ollama_base_url: str = 'http://127.0.0.1:11434'
     provider: str = 'ollama'
     vim_mode: bool = True
+    # Clipboard transcript scope: 'response' (clean assistant reply) or 'all'
+    # (entire turn including tool calls and shell commands).
+    copy_mode: str = 'response'
     provider_base_url: str = ''
     api_keys: dict = field(default_factory=dict)
     ollama_model: str = 'qwen3:8b'
@@ -354,6 +376,9 @@ Returns:
                 logger.warning(f"Invalid execution_policy_mode {filtered['execution_policy_mode']!r}; falling back to 'conservative'.")
                 filtered['execution_policy_mode'] = 'conservative'
 
+        if 'copy_mode' in filtered:
+            filtered['copy_mode'] = normalize_copy_mode(filtered['copy_mode'])
+
         for dict_key in (
             'execution_policy_risk_defaults',
             'execution_policy_tool_overrides',
@@ -418,6 +443,7 @@ Returns:
             'ollama_base_url': self.ollama_base_url, 
             'provider': self.provider,
             'vim_mode': self.vim_mode,
+            'copy_mode': normalize_copy_mode(self.copy_mode),
             'provider_base_url': self.provider_base_url,
             'api_keys': self.api_keys,
             'ollama_model': self.ollama_model,
