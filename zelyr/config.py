@@ -206,6 +206,8 @@ Returns:
     local_balanced_model: str = 'qwen3.5:4b'
     local_heavy_model: str = 'qwen3:8b'
     ollama_temperature: float = 0.7
+    # None = auto-enable for small local models / <=32K contexts.
+    small_model_schema_narrowing: Optional[bool] = None
     db_path: str = 'zelyr.db'
     max_history: int = 1000
     max_agents: int = 10
@@ -243,6 +245,10 @@ Returns:
     # Plugins
     disabled_plugins: list[str] = field(default_factory=list)
     model_usage_counts: dict = field(default_factory=dict)
+
+    # Optional lightweight stdio MCP bridge servers:
+    # {"server_name": {"command": ["python3", "server.py"], "args": []}}
+    mcp_servers: dict = field(default_factory=dict)
 
     # Verification-Driven Graph Recovery Policy (trusted application configuration)
     graph_recovery_max_attempts: int = 2
@@ -313,6 +319,22 @@ Returns:
 
         if 'ollama_num_ctx' in filtered:
             filtered['ollama_num_ctx'] = validate_and_clamp_num_ctx(filtered['ollama_num_ctx'])
+
+        if 'mcp_servers' in filtered and not isinstance(filtered['mcp_servers'], dict):
+            filtered['mcp_servers'] = {}
+
+        if 'small_model_schema_narrowing' in filtered:
+            raw_narrow = filtered['small_model_schema_narrowing']
+            if raw_narrow is None:
+                pass
+            elif isinstance(raw_narrow, bool):
+                filtered['small_model_schema_narrowing'] = raw_narrow
+            elif isinstance(raw_narrow, str) and raw_narrow.strip().lower() in ("1", "true", "yes", "on"):
+                filtered['small_model_schema_narrowing'] = True
+            elif isinstance(raw_narrow, str) and raw_narrow.strip().lower() in ("0", "false", "no", "off"):
+                filtered['small_model_schema_narrowing'] = False
+            else:
+                filtered['small_model_schema_narrowing'] = None
 
         if 'auth_mode' in filtered and isinstance(filtered['auth_mode'], str):
             try:
@@ -400,6 +422,7 @@ Returns:
             'ollama_read_timeout': self.ollama_read_timeout,
             'embedding_model': self.embedding_model, 
             'ollama_temperature': self.ollama_temperature, 
+            'small_model_schema_narrowing': self.small_model_schema_narrowing,
             'db_path': self.db_path, 
             'max_history': self.max_history, 
             'max_agents': self.max_agents, 
@@ -433,6 +456,7 @@ Returns:
             'remote_server_ip': self.remote_server_ip,
             'disabled_plugins': self.disabled_plugins,
             'model_usage_counts': self.model_usage_counts,
+            'mcp_servers': self.mcp_servers,
             'show_thinking': self.show_thinking,
             'graph_recovery_max_attempts': self.graph_recovery_max_attempts,
             'graph_recovery_backoff_base_seconds': self.graph_recovery_backoff_base_seconds,

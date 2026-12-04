@@ -1255,6 +1255,10 @@ def get_tui_hints() -> Dict[str, str]:
 
 PROVISIONED_TOOLS = {
     "remember_fact",
+    "manage_user_memory",
+    "load_skill",
+    "discover_tools",
+    "save_skill",
     "manage_system_process",
     "manage_system_clipboard",
     "query_system_journal",

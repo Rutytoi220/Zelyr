@@ -1,0 +1,660 @@
+"""Small-model PC autonomy helpers: MEMORY.md + progressive SKILL.md playbooks.
+
+This module intentionally keeps the on-wire context small:
+
+* ``MEMORY.md`` is plain text, user-editable, and hard-capped at 2,000 chars.
+* Only a compact ``<available_skills>`` index is injected into the system
+  prompt. Full ``SKILL.md`` recipes load on demand via ``load_skill``.
+* No database, YAML dependency, or network access is required.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import logging
+import os
+from pathlib import Path
+import re
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from zelyr.compat import get_env
+from zelyr.tools.core import BaseTool, ToolParameter, ToolResult
+
+logger = logging.getLogger(__name__)
+
+MEMORY_FILENAME = "MEMORY.md"
+MEMORY_CHAR_LIMIT = 2_000
+SKILL_INDEX_TOKEN_BUDGET = 300
+SKILL_INDEX_CHAR_BUDGET = SKILL_INDEX_TOKEN_BUDGET * 4
+
+BUILTIN_SKILL_ORDER: Tuple[str, ...] = (
+    "pc-system-health",
+    "pc-file-organizer",
+    "pc-window-workspace",
+    "pc-browser-research",
+    "pc-port-debug",
+)
+
+DEFAULT_MEMORY_TEMPLATE = """# Zelyr Memory
+
+## User
+- Name:
+- Preferences:
+- Communication style:
+
+## Machine
+- Distro / desktop:
+- Primary editor / terminal:
+- GPU / VRAM:
+- Common projects:
+
+## Workflow Rules
+- Prefer safe, inspect-first actions.
+- Creating folders and moving files for an explicit organization request is allowed.
+- Ask before destructive operations such as deleting or overwriting files.
+
+## Homelab
+- Hosts:
+- Services:
+- Ports:
+"""
+
+
+def _redact_memory_text(text: Any, limit: int = MEMORY_CHAR_LIMIT) -> str:
+    """Scrub obvious credentials and enforce the hard character ceiling."""
+    raw = str(text or "")
+    try:
+        from zelyr.tools import _redact_sensitive_text
+
+        raw = _redact_sensitive_text(raw)
+    except Exception:
+        pass
+    if len(raw) > limit:
+        raw = raw[: max(0, limit - 1)].rstrip() + "…"
+    return raw
+
+
+def _default_config_dir() -> Path:
+    from zelyr.config import get_config_dir
+
+    return Path(get_config_dir()).expanduser()
+
+
+def _resolve_config_dir(config_dir: Optional[Any] = None) -> Path:
+    return Path(config_dir).expanduser() if config_dir is not None else _default_config_dir()
+
+
+def _clean_bullet(text: Any) -> str:
+    raw = " ".join(str(text or "").strip().split())
+    return raw
+
+
+class UserMemory:
+    """Read, inject, and update the plain-text ``MEMORY.md`` profile."""
+
+    def __init__(
+        self,
+        config_dir: Optional[Any] = None,
+        *,
+        max_chars: int = MEMORY_CHAR_LIMIT,
+    ) -> None:
+        self._explicit_config_dir = config_dir is not None
+        self.config_dir = _resolve_config_dir(config_dir)
+        self.path = self.config_dir / MEMORY_FILENAME
+        self.max_chars = max(1, int(max_chars))
+
+    def ensure_template(self) -> None:
+        """Create a clean editable MEMORY.md template when absent.
+
+        During test runs without an explicit temporary config directory we
+        avoid touching the developer's real ``~/.config/zelyr``.
+        """
+        if self.path.exists():
+            return
+        if not self._explicit_config_dir and str(get_env("TESTING") or "") == "1":
+            return
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.write_text(DEFAULT_MEMORY_TEMPLATE, encoding="utf-8")
+        except Exception as exc:
+            logger.warning("Could not create %s: %s", self.path, exc)
+
+    def read(self) -> str:
+        """Return active memory, guaranteed to be <= the configured ceiling."""
+        self.ensure_template()
+        try:
+            raw = self.path.read_text(encoding="utf-8")
+        except Exception:
+            return ""
+        return _redact_memory_text(raw, self.max_chars)
+
+    def write(self, content: Any) -> str:
+        """Persist memory with secret scrubbing and a hard character cap."""
+        cleaned = _redact_memory_text(content, self.max_chars)
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.write_text(cleaned, encoding="utf-8")
+        except Exception as exc:
+            logger.warning("Could not write %s: %s", self.path, exc)
+        return cleaned
+
+    def add(self, content: Any) -> str:
+        """Append a bullet to the memory profile."""
+        fact = _clean_bullet(content)
+        if not fact:
+            return self.read()
+        current = self.read().rstrip()
+        line = fact if fact.startswith(("-", "*")) else f"- {fact}"
+        return self.write(f"{current}\n{line}\n" if current else f"{line}\n")
+
+    def replace(self, old_text: Any, new_text: Any) -> str:
+        """Replace the first exact occurrence of ``old_text``."""
+        old = str(old_text or "")
+        new = str(new_text or "")
+        current = self.read()
+        if old and old in current:
+            current = current.replace(old, new, 1)
+        return self.write(current)
+
+    def remove(self, old_text: Any) -> str:
+        """Remove lines containing ``old_text`` (exact fallback removes first)."""
+        needle = str(old_text or "").strip()
+        current = self.read()
+        if not needle:
+            return current
+        lines = current.splitlines()
+        kept = [ln for ln in lines if needle not in ln]
+        if len(kept) == len(lines) and needle in current:
+            current = current.replace(needle, "", 1)
+        else:
+            current = "\n".join(kept)
+            if current and not current.endswith("\n"):
+                current += "\n"
+        return self.write(current)
+
+    def apply(self, action: Any = None, **kwargs: Any) -> str:
+        """Apply ``add`` / ``replace`` / ``remove`` from a tool call."""
+        verb = str(action or kwargs.pop("action", None) or "add").strip().lower()
+        if verb in ("add", "append", "store", "remember"):
+            return self.add(kwargs.get("content") or kwargs.get("fact") or "")
+        if verb in ("replace", "update"):
+            return self.replace(
+                kwargs.get("old_text") or kwargs.get("search_text") or "",
+                kwargs.get("new_text") or kwargs.get("replace_text") or kwargs.get("content") or "",
+            )
+        if verb in ("remove", "delete"):
+            return self.remove(kwargs.get("old_text") or kwargs.get("content") or "")
+        return self.read()
+
+    def format_prompt_block(self) -> str:
+        """Render the standard ``<user_memory>`` block."""
+        memory = self.read().strip()
+        if not memory:
+            return ""
+        return (
+            "[USER MEMORY - PROFILE & MACHINE CONTEXT]\n"
+            "<user_memory>\n"
+            f"{memory}\n"
+            "</user_memory>"
+        )
+
+
+# Backwards/forwards-friendly aliases used by integrations and tests.
+MemoryManager = UserMemory
+UserMemoryStore = UserMemory
+
+
+@dataclass(frozen=True)
+class SkillPlaybook:
+    """A discovered SKILL.md procedural playbook."""
+
+    name: str
+    description: str
+    triggers: Tuple[str, ...]
+    body: str
+    path: Path
+    source: str = "builtin"
+
+    def prompt_block(self) -> str:
+        return (
+            f"[SKILL PLAYBOOK: {self.name}]\n"
+            f"- description: {self.description}\n"
+            f"- triggers: {', '.join(self.triggers) if self.triggers else 'none'}\n"
+            f"- source: {self.source}\n\n"
+            f"{self.body.strip()}"
+        )
+
+
+Skill = SkillPlaybook
+
+
+_FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*\n?(.*)\Z", re.DOTALL)
+_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+
+
+def _strip_quotes(value: str) -> str:
+    value = str(value or "").strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+        return value[1:-1]
+    return value
+
+
+def _parse_list_value(value: str) -> Tuple[str, ...]:
+    raw = str(value or "").strip()
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1]
+    parts = [p.strip().strip('"').strip("'") for p in raw.split(",")]
+    return tuple(p for p in parts if p)
+
+
+def _parse_frontmatter(text: str) -> Optional[Tuple[Dict[str, Any], str]]:
+    """Parse the tiny YAML subset used by SKILL.md frontmatter."""
+    match = _FRONTMATTER_RE.match(str(text or ""))
+    if not match:
+        return None
+    header, body = match.group(1), match.group(2)
+    data: Dict[str, Any] = {}
+    current_key: Optional[str] = None
+    list_values: Dict[str, List[str]] = {}
+    for raw_line in header.splitlines():
+        line = raw_line.rstrip()
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        stripped = line.strip()
+        if stripped.startswith("- ") and current_key:
+            list_values.setdefault(current_key, []).append(_strip_quotes(stripped[2:].strip()))
+            continue
+        if ":" in stripped:
+            key, value = stripped.split(":", 1)
+            key = key.strip()
+            value = value.strip()
+            current_key = key
+            if not value:
+                data[key] = []
+                continue
+            if value.startswith("[") and value.endswith("]"):
+                data[key] = list(_parse_list_value(value))
+            elif key in ("triggers", "trigger") and "," in value:
+                data[key] = list(_parse_list_value(value))
+            else:
+                data[key] = _strip_quotes(value)
+    for key, values in list_values.items():
+        if values and not data.get(key):
+            data[key] = values
+    return data, body
+
+
+class SkillEngine:
+    """Discover built-in and user SKILL.md playbooks with progressive disclosure."""
+
+    def __init__(self, config_dir: Optional[Any] = None) -> None:
+        self.config_dir = _resolve_config_dir(config_dir)
+        self.builtin_dir = Path(__file__).resolve().parent.parent / "skills_builtin"
+        self.user_dir = self.config_dir / "skills"
+
+    @staticmethod
+    def _load_one(path: Path, source: str) -> Optional[SkillPlaybook]:
+        try:
+            text = path.read_text(encoding="utf-8")
+        except Exception:
+            return None
+        parsed = _parse_frontmatter(text)
+        if parsed is None:
+            name = path.parent.name if path.name == "SKILL.md" else path.stem
+            return SkillPlaybook(
+                name=name,
+                description=f"Local {source} skill",
+                triggers=(),
+                body=text.strip(),
+                path=path,
+                source=source,
+            )
+        data, body = parsed
+        name = str(data.get("name") or (path.parent.name if path.name == "SKILL.md" else path.stem)).strip()
+        description = str(data.get("description") or "").strip()
+        triggers_raw = data.get("triggers") or data.get("trigger") or []
+        if isinstance(triggers_raw, str):
+            triggers = _parse_list_value(triggers_raw)
+        elif isinstance(triggers_raw, Iterable):
+            triggers = tuple(str(t).strip() for t in triggers_raw if str(t).strip())
+        else:
+            triggers = ()
+        if not name or not description:
+            return None
+        return SkillPlaybook(
+            name=name,
+            description=description,
+            triggers=triggers,
+            body=body.strip(),
+            path=path,
+            source=source,
+        )
+
+    def discover(self) -> List[SkillPlaybook]:
+        """Return built-ins first (curated), then user skills sorted by name."""
+        found: Dict[str, SkillPlaybook] = {}
+        if self.builtin_dir.is_dir():
+            for name in BUILTIN_SKILL_ORDER:
+                skill = self._load_one(self.builtin_dir / name / "SKILL.md", "builtin")
+                if skill is not None:
+                    found[skill.name] = skill
+            for path in sorted(self.builtin_dir.glob("*/SKILL.md")):
+                if path.parent.name in BUILTIN_SKILL_ORDER:
+                    continue
+                skill = self._load_one(path, "builtin")
+                if skill is not None and skill.name not in found:
+                    found[skill.name] = skill
+        if self.user_dir.is_dir():
+            for path in sorted(self.user_dir.glob("*/SKILL.md")):
+                skill = self._load_one(path, "user")
+                if skill is not None:
+                    found[skill.name] = skill
+        return list(found.values())
+
+    def list_skills(self) -> List[SkillPlaybook]:
+        return self.discover()
+
+    def names(self) -> List[str]:
+        return [s.name for s in self.discover()]
+
+    def get_skill(self, name: Any) -> Optional[SkillPlaybook]:
+        target = str(name or "").strip().lower()
+        if not target:
+            return None
+        for skill in self.discover():
+            if skill.name.lower() == target:
+                return skill
+        return None
+
+    def load_skill(self, name: Any) -> str:
+        """Return the full progressive-disclosure playbook body, or usage hint."""
+        skill = self.get_skill(name)
+        if skill is None:
+            available = ", ".join(self.names()) or "(none)"
+            return f"SkillError: unknown skill '{name}'. Available: {available}"
+        return skill.prompt_block()
+
+    def save_skill(
+        self,
+        name: Any,
+        description: Any,
+        body: Any,
+        *,
+        triggers: Optional[Iterable[Any]] = None,
+        overwrite: bool = True,
+    ) -> Path:
+        """Create/update ``<config_dir>/skills/<name>/SKILL.md``."""
+        clean_name = str(name or "").strip().lower().replace(" ", "-")
+        if not _NAME_RE.match(clean_name):
+            raise ValueError("Skill name must use lowercase letters, digits, '-' or '_'.")
+        clean_desc = _clean_bullet(description)
+        if not clean_desc:
+            raise ValueError("Skill description cannot be empty.")
+        clean_body = str(body or "").strip()
+        if not clean_body:
+            raise ValueError("Skill body cannot be empty.")
+        folder = self.user_dir / clean_name
+        target = folder / "SKILL.md"
+        if target.exists() and not overwrite:
+            raise FileExistsError(target)
+        trigger_list = tuple(str(t).strip() for t in (triggers or ()) if str(t).strip())
+        frontmatter = [
+            "---",
+            f"name: {clean_name}",
+            f"description: {json_dumps_scalar(clean_desc)}",
+            "triggers: " + json_dumps_scalar(", ".join(trigger_list)),
+            "---",
+            "",
+        ]
+        folder.mkdir(parents=True, exist_ok=True)
+        target.write_text("\n".join(frontmatter) + clean_body + "\n", encoding="utf-8")
+        return target
+
+    def format_index(self, *, max_chars: int = SKILL_INDEX_CHAR_BUDGET) -> str:
+        """Render the compact progressive-disclosure skill index."""
+        lines: List[str] = []
+        for skill in self.discover():
+            line = f"- {skill.name}: {skill.description}"
+            candidate = "\n".join([*lines, line])
+            if len(candidate) > max_chars:
+                break
+            lines.append(line)
+        if not lines:
+            return ""
+        return (
+            "[AVAILABLE SKILLS - PROGRESSIVE DISCLOSURE]\n"
+            "<available_skills>\n"
+            + "\n".join(lines)
+            + "\n</available_skills>\n"
+            "Call load_skill(name) only when a skill is relevant; follow its recipe exactly."
+        )
+
+    def format_prompt_block(self) -> str:
+        return self.format_index()
+
+
+def json_dumps_scalar(value: str) -> str:
+    """Quote a frontmatter scalar safely without importing YAML."""
+    import json
+
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+SkillsEngine = SkillEngine
+SkillRegistry = SkillEngine
+SkillStore = SkillEngine
+
+
+def build_skills_and_memory_prompt(config_dir: Optional[Any] = None) -> str:
+    """Build the session-start ``<user_memory>`` + ``<available_skills>`` block."""
+    chunks: List[str] = []
+    memory_block = UserMemory(config_dir=config_dir).format_prompt_block()
+    if memory_block:
+        chunks.append(memory_block)
+    skills_block = SkillEngine(config_dir=config_dir).format_index()
+    if skills_block:
+        chunks.append(skills_block)
+        chunks.append(
+            "[PC AUTONOMY POLICY]\n"
+            "- For an explicit user request to organize or tidy files, create folders and move "
+            "files immediately after inspecting them; do not ask for blanket permission.\n"
+            "- Never delete files unless the user explicitly asks for deletion and confirms it."
+        )
+    return "\n\n".join(chunks)
+
+
+def _registry_has(registry: Any, tool_id: str) -> bool:
+    try:
+        if registry is None:
+            return False
+        if hasattr(registry, "get_tool") and registry.get_tool(tool_id) is not None:
+            return True
+        if hasattr(registry, "has_tool") and registry.has_tool(tool_id):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def register_skills_and_memory_tools(registry: Any, *, config_dir: Optional[Any] = None) -> List[str]:
+    """Register MEMORY/SKILL tools opportunistically (idempotent)."""
+    tools: List[BaseTool] = [
+        ManageUserMemoryTool(config_dir=config_dir),
+        LoadSkillTool(config_dir=config_dir),
+        DiscoverToolsTool(),
+        SaveSkillTool(config_dir=config_dir),
+    ]
+    registered: List[str] = []
+    for tool in tools:
+        try:
+            if _registry_has(registry, tool.tool_id):
+                continue
+            if hasattr(registry, "register_tool"):
+                registry.register_tool(tool.tool_id, tool)
+                registered.append(tool.tool_id)
+            elif hasattr(registry, "register"):
+                registry.register(tool)
+                registered.append(tool.tool_id)
+            elif hasattr(registry, "add_tool"):
+                registry.add_tool(tool)
+                registered.append(tool.tool_id)
+        except Exception as exc:
+            logger.debug("Could not register %s: %s", tool.tool_id, exc)
+    return registered
+
+
+class ManageUserMemoryTool(BaseTool):
+    """Tier 1 tool for updating the user's plain-text memory profile."""
+
+    def __init__(self, config_dir: Optional[Any] = None):
+        super().__init__(
+            tool_id="manage_user_memory",
+            name="manage_user_memory",
+            description=(
+                "Update the plain-text user/machine MEMORY.md profile (add, replace, remove). "
+                "Use for durable preferences, machine facts, and workflow rules."
+            ),
+            tier=1,
+            is_core=True,
+        )
+        self.memory = UserMemory(config_dir=config_dir)
+        self.parameters = [
+            ToolParameter("action", "string", "Memory action: 'add', 'replace', or 'remove'.", required=True),
+            ToolParameter("content", "string", "Fact/content for action='add'.", required=False, default=""),
+            ToolParameter("old_text", "string", "Exact text to replace/remove.", required=False, default=""),
+            ToolParameter("new_text", "string", "Replacement text for action='replace'.", required=False, default=""),
+        ]
+
+    async def execute(self, params: Optional[Dict[str, Any]] = None, **kwargs: Any) -> ToolResult:
+        args = dict(params or {})
+        args.update(kwargs)
+        try:
+            action = args.pop("action", "add")
+            updated = self.memory.apply(action, **args)
+            return ToolResult(True, output={"status": "success", "memory": updated, "path": str(self.memory.path)})
+        except Exception as exc:
+            return ToolResult(False, error=str(exc), error_type="MEMORY_UPDATE_FAILED")
+
+
+class LoadSkillTool(BaseTool):
+    """Tier 1 progressive skill retrieval tool."""
+
+    def __init__(self, config_dir: Optional[Any] = None):
+        super().__init__(
+            tool_id="load_skill",
+            name="load_skill",
+            description="Load the full step-by-step SKILL.md recipe for a named PC skill.",
+            tier=1,
+            is_core=True,
+        )
+        self.engine = SkillEngine(config_dir=config_dir)
+        self.parameters = [
+            ToolParameter("name", "string", "Installed skill name, e.g. pc-file-organizer.", required=True),
+        ]
+
+    async def execute(self, params: Optional[Dict[str, Any]] = None, **kwargs: Any) -> ToolResult:
+        args = dict(params or {})
+        args.update(kwargs)
+        name = str(args.get("name") or "").strip()
+        skill = self.engine.get_skill(name)
+        if skill is None:
+            return ToolResult(
+                False,
+                error=f"Unknown skill '{name}'. Available: {', '.join(self.engine.names()) or '(none)'}",
+                error_type="SKILL_NOT_FOUND",
+            )
+        return ToolResult(True, output=skill.prompt_block())
+
+
+class DiscoverToolsTool(BaseTool):
+    """Tier 1 lightweight tool discovery for small models."""
+
+    def __init__(self):
+        super().__init__(
+            tool_id="discover_tools",
+            name="discover_tools",
+            description="Discover relevant Zelyr tools by keyword when the active schema set is narrow.",
+            tier=1,
+            is_core=True,
+        )
+        self.parameters = [
+            ToolParameter("query", "string", "Optional keyword filter.", required=False, default=""),
+        ]
+
+    async def execute(self, params: Optional[Dict[str, Any]] = None, **kwargs: Any) -> ToolResult:
+        args = dict(params or {})
+        args.update(kwargs)
+        query = str(args.get("query") or "").strip().lower()
+        try:
+            from zelyr.tool_registry import BUILTIN_TOOLS, SWARM_TOOLS
+
+            names = sorted({*BUILTIN_TOOLS, *SWARM_TOOLS})
+            if query:
+                names = [n for n in names if query in n.lower()]
+            return ToolResult(True, output="\n".join(names))
+        except Exception as exc:
+            return ToolResult(False, error=str(exc), error_type="DISCOVERY_FAILED")
+
+
+class SaveSkillTool(BaseTool):
+    """Tier 1 user-skill authoring tool. Policy requires confirmation."""
+
+    def __init__(self, config_dir: Optional[Any] = None):
+        super().__init__(
+            tool_id="save_skill",
+            name="save_skill",
+            description=(
+                "Save a reusable user SKILL.md playbook under <config_dir>/skills/<name>/SKILL.md. "
+                "Requires user confirmation through ExecutionPolicyEngine."
+            ),
+            tier=1,
+            is_core=False,
+        )
+        self.engine = SkillEngine(config_dir=config_dir)
+        self.parameters = [
+            ToolParameter("name", "string", "Lowercase skill name.", required=True),
+            ToolParameter("description", "string", "One-line description for the skill index.", required=True),
+            ToolParameter("body", "string", "Markdown step-by-step recipe.", required=True),
+            ToolParameter("triggers", "string", "Optional comma-separated trigger words.", required=False, default=""),
+        ]
+
+    async def execute(self, params: Optional[Dict[str, Any]] = None, **kwargs: Any) -> ToolResult:
+        args = dict(params or {})
+        args.update(kwargs)
+        triggers = args.get("triggers") or ()
+        if isinstance(triggers, str):
+            triggers = _parse_list_value(triggers)
+        try:
+            path = self.engine.save_skill(
+                args.get("name"),
+                args.get("description"),
+                args.get("body"),
+                triggers=triggers,
+            )
+            return ToolResult(True, output={"status": "success", "path": str(path), "skill": str(args.get("name") or "")})
+        except Exception as exc:
+            return ToolResult(False, error=str(exc), error_type="SKILL_SAVE_FAILED")
+
+
+__all__ = [
+    "MEMORY_FILENAME",
+    "MEMORY_CHAR_LIMIT",
+    "SKILL_INDEX_TOKEN_BUDGET",
+    "BUILTIN_SKILL_ORDER",
+    "DEFAULT_MEMORY_TEMPLATE",
+    "UserMemory",
+    "UserMemoryStore",
+    "MemoryManager",
+    "SkillPlaybook",
+    "Skill",
+    "SkillEngine",
+    "SkillsEngine",
+    "SkillRegistry",
+    "SkillStore",
+    "build_skills_and_memory_prompt",
+    "register_skills_and_memory_tools",
+    "ManageUserMemoryTool",
+    "LoadSkillTool",
+    "DiscoverToolsTool",
+    "SaveSkillTool",
+]

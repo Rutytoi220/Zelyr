@@ -132,7 +132,7 @@ def test_tui_layout_compact_header_footer_and_required_commands(
     assert "tool:0/25" in footer_text
     assert "/status" not in footer_text
 
-    required = {"/help", "/status", "/progress", "/model", "/context", "/policy", "/undo", "/doctor", "/exit"}
+    required = {"/help", "/status", "/progress", "/model", "/context", "/skills", "/policy", "/undo", "/doctor", "/exit"}
     assert required.issubset(set(COMMANDS))
     assert required.issubset(set(tui_mod.COMMAND_REGISTRY))
 
@@ -366,6 +366,7 @@ def test_tui_command_palette_order_and_obsidian_style(monkeypatch: pytest.Monkey
     expected = (
         "/model",
         "/context",
+        "/skills",
         "/status",
         "/progress",
         "/policy",

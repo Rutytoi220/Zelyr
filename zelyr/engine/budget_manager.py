@@ -88,7 +88,7 @@ MODEL_CONTEXT_CATALOG: Dict[str, int] = {
 }
 
 
-def get_model_context_limit(model_name: Optional[str], default_limit: int = 8192) -> int:
+def get_model_context_limit(model_name: Optional[str], default_limit: int = 32768) -> int:
     """Resolve effective context window limit for a model name from catalog."""
     if not model_name:
         return default_limit
@@ -398,7 +398,7 @@ class ContextBudgetEngine:
     def __init__(
         self,
         default_model: str = "qwen2.5-coder:7b",
-        default_max_tokens: int = 8192,
+        default_max_tokens: int = 32768,
         reserve_ratio: float = 0.20,
         min_reserve_tokens: int = 1000,
         max_reserve_tokens: int = 4096,

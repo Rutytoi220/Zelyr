@@ -14,11 +14,11 @@ from zelyr.core.plugins import get_tool_schemas, filter_tool_schemas_by_tier, lo
 class TestContextBudgetFix(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         load_plugins()
-        self.orchestrator = NativeOrchestrator()
+        self.orchestrator = NativeOrchestrator(max_context_tokens=8192)
         self.all_schemas = get_tool_schemas(0)
 
-    def test_max_context_tokens_is_8192(self):
-        """NativeOrchestrator max_context_tokens should default to 8192."""
+    def test_max_context_tokens_explicit_override(self):
+        """NativeOrchestrator should preserve an explicit 8192 override."""
         self.assertEqual(self.orchestrator.max_context_tokens, 8192)
 
     def test_tier1_tool_filtering(self):

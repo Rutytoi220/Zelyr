@@ -95,20 +95,6 @@ def _spinner_context(label: str):
 
 def cmd_chat(args: argparse.Namespace) -> None:
     """Launch the interactive streaming chat REPL with multi-turn persistence."""
-    if getattr(args, "tui", False):
-        server_proc = subprocess.Popen(
-            [sys.executable, "-m", "zelyr.cli.main", "server"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        try:
-            from zelyr.cli.tui import run_tui
-            run_tui()
-        finally:
-            server_proc.terminate()
-            server_proc.wait()
-        return
-
     from zelyr.memory.sessions import SessionManager
 
     session_mgr = SessionManager()
@@ -179,7 +165,19 @@ def cmd_chat(args: argparse.Namespace) -> None:
         cfg.ollama_model = model_override
         cfg.save()
 
-    # 5. Launch inline REPL
+    # 5. Launch full-screen TUI on real interactive terminals unless --plain.
+    interactive_tty = bool(sys.stdin.isatty() and sys.stdout.isatty())
+    wants_tui = bool(getattr(args, "tui", False))
+    plain = bool(getattr(args, "plain", False))
+    if interactive_tty and not plain and (
+        wants_tui or getattr(args, "command", None) in (None, "chat", "repl")
+    ):
+        from zelyr.cli.tui import run_tui
+
+        run_tui(session_id=session_id)
+        return
+
+    # 6. Launch inline REPL
     from zelyr.cli.repl import run_repl
 
     run_repl(session_id=session_id)
@@ -3371,6 +3369,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_chat.add_argument("--delete", "-d", type=str, default=None, help="Delete a stored session by ID")
     p_chat.add_argument("--model", "-m", type=str, default=None, help="Override model for the chat session")
     p_chat.add_argument("--tui", action="store_true", default=False, help="Launch full-screen TUI interface")
+    p_chat.add_argument("--plain", action="store_true", default=False, help="Force the non-fullscreen inline REPL")
 
     sub.add_parser("ui",     aliases=["gui"], help="Launch the PySide6 desktop UI")
     sub.add_parser("server", help="Print Zelyr Distributed Server panel (stub)")

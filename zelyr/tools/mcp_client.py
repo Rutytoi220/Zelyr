@@ -1,0 +1,453 @@
+"""Lightweight stdio MCP (Model Context Protocol) client bridge for Zelyr.
+
+This is intentionally dependency-free: it speaks newline-delimited JSON-RPC 2.0
+over a child process's stdin/stdout and exposes discovered tools through the
+normal :class:`zelyr.tool_registry.ToolRegistry` surface.
+
+Every bridged tool is marked ``is_external=True`` so the central
+ExecutionPolicyEngine classifies it as ``EXTERNAL_ACTION`` and requires
+confirmation unless an explicit trusted policy override allowlists it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import shlex
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
+
+from zelyr.tools.core import BaseTool, ToolParameter, ToolResult
+
+logger = logging.getLogger("zelyr.tools.mcp_client")
+
+
+def _safe_tool_fragment(value: Any) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_]+", "_", str(value or "").strip()).strip("_")
+    return cleaned or "tool"
+
+
+def _normalize_server_spec(spec: Any) -> Tuple[List[str], List[str]]:
+    """Return ``(command_argv, args)`` from a trusted MCP server config entry."""
+    if isinstance(spec, str):
+        return shlex.split(spec), []
+    if isinstance(spec, (list, tuple)):
+        return [str(x) for x in spec if str(x)], []
+    if isinstance(spec, Mapping):
+        command = spec.get("command") or spec.get("cmd") or ""
+        args = spec.get("args") or []
+        if isinstance(command, (list, tuple)):
+            argv = [str(x) for x in command if str(x)]
+            extra = [str(x) for x in (args if isinstance(args, (list, tuple)) else [args])]
+            return argv, extra
+        cmd_argv = shlex.split(str(command)) if isinstance(command, str) else []
+        extra = [str(x) for x in (args if isinstance(args, (list, tuple)) else [args])]
+        return cmd_argv, extra
+    raise ValueError(f"Invalid MCP server config: {spec!r}")
+
+
+@dataclass
+class MCPToolInfo:
+    """Discovered MCP tool metadata."""
+
+    server: str
+    name: str
+    description: str = ""
+    input_schema: Dict[str, Any] | None = None
+
+
+class MCPStdioClient:
+    """Async JSON-RPC 2.0 client for one stdio MCP server process."""
+
+    def __init__(self, name: str, command: Any, args: Optional[Iterable[Any]] = None):
+        self.name = str(name or "mcp")
+        argv, extra_args = _normalize_server_spec(command)
+        self.command = argv
+        self.args = [str(a) for a in extra_args] + [str(a) for a in (args or [])]
+        self.process: Optional[asyncio.subprocess.Process] = None
+        self._request_id = 0
+        self._pending: Dict[int, asyncio.Future] = {}
+        self._read_task: Optional[asyncio.Task] = None
+        self._stderr_task: Optional[asyncio.Task] = None
+        self._lock = asyncio.Lock()
+        self._running = False
+        self.server_info: Dict[str, Any] = {}
+        self.capabilities: Dict[str, Any] = {}
+
+    @property
+    def argv(self) -> List[str]:
+        return [*self.command, *self.args]
+
+    def _next_id(self) -> int:
+        self._request_id += 1
+        return self._request_id
+
+    async def connect(self, *, timeout: float = 10.0) -> bool:
+        if not self.command:
+            logger.error("[%s] Empty MCP command", self.name)
+            return False
+        try:
+            self.process = await asyncio.create_subprocess_exec(
+                *self.argv,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            self._running = True
+            self._read_task = asyncio.create_task(self._read_loop())
+            self._stderr_task = asyncio.create_task(self._drain_stderr())
+            init = await self.request(
+                "initialize",
+                {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "zelyr", "version": "11.5"},
+                },
+                timeout=timeout,
+            )
+            if "error" in init:
+                logger.error("[%s] MCP initialize failed: %s", self.name, init["error"])
+                await self.close()
+                return False
+            result = init.get("result", {}) if isinstance(init.get("result"), dict) else {}
+            self.server_info = dict(result.get("serverInfo") or {})
+            self.capabilities = dict(result.get("capabilities") or {})
+            await self.notify("notifications/initialized", {})
+            logger.info("[%s] MCP server initialized", self.name)
+            return True
+        except Exception as exc:
+            logger.error("[%s] Failed to connect MCP server: %s", self.name, exc)
+            await self.close()
+            return False
+
+    async def _drain_stderr(self) -> None:
+        if self.process is None or self.process.stderr is None:
+            return
+        try:
+            while self._running:
+                line = await self.process.stderr.readline()
+                if not line:
+                    return
+                logger.debug("[%s] stderr: %s", self.name, line.decode("utf-8", "replace").rstrip())
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            return
+
+    async def _read_loop(self) -> None:
+        if self.process is None or self.process.stdout is None:
+            return
+        try:
+            while self._running:
+                line = await self.process.stdout.readline()
+                if not line:
+                    break
+                try:
+                    payload = json.loads(line.decode("utf-8", "replace"))
+                except json.JSONDecodeError:
+                    continue
+                req_id = payload.get("id")
+                if req_id is not None:
+                    fut = self._pending.pop(int(req_id), None)
+                    if fut is not None and not fut.done():
+                        fut.set_result(payload)
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            logger.debug("[%s] read loop ended: %s", self.name, exc)
+        finally:
+            for fut in list(self._pending.values()):
+                if not fut.done():
+                    fut.set_exception(RuntimeError("MCP server disconnected"))
+            self._pending.clear()
+
+    async def _send(self, payload: Dict[str, Any]) -> None:
+        if self.process is None or self.process.stdin is None or not self._running:
+            raise RuntimeError("MCP process not running")
+        raw = json.dumps(payload, ensure_ascii=False) + "\n"
+        async with self._lock:
+            self.process.stdin.write(raw.encode("utf-8"))
+            await self.process.stdin.drain()
+
+    async def notify(self, method: str, params: Optional[Dict[str, Any]] = None) -> None:
+        payload: Dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            payload["params"] = params
+        await self._send(payload)
+
+    async def request(
+        self,
+        method: str,
+        params: Optional[Dict[str, Any]] = None,
+        *,
+        timeout: float = 30.0,
+    ) -> Dict[str, Any]:
+        if not self._running:
+            return {"error": {"message": "MCP process not running"}}
+        req_id = self._next_id()
+        payload: Dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
+        if params is not None:
+            payload["params"] = params
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        self._pending[req_id] = fut
+        try:
+            await self._send(payload)
+            return await asyncio.wait_for(fut, timeout=timeout)
+        except asyncio.TimeoutError:
+            self._pending.pop(req_id, None)
+            return {"error": {"message": f"Timeout waiting for MCP method {method}"}}
+        except Exception as exc:
+            self._pending.pop(req_id, None)
+            return {"error": {"message": str(exc)}}
+
+    async def list_tools(self) -> List[Dict[str, Any]]:
+        response = await self.request("tools/list", {})
+        if "error" in response:
+            logger.error("[%s] tools/list failed: %s", self.name, response["error"])
+            return []
+        result = response.get("result", {})
+        tools = result.get("tools", []) if isinstance(result, dict) else []
+        return [dict(t) for t in tools if isinstance(t, dict)]
+
+    async def call_tool(self, name: str, arguments: Optional[Dict[str, Any]] = None, *, timeout: float = 30.0) -> Dict[str, Any]:
+        response = await self.request(
+            "tools/call",
+            {"name": str(name), "arguments": dict(arguments or {})},
+            timeout=timeout,
+        )
+        if "error" in response:
+            return {"success": False, "error": str((response.get("error") or {}).get("message") or response["error"])}
+        result = response.get("result", {})
+        if not isinstance(result, dict):
+            return {"success": False, "error": "Malformed MCP tools/call result"}
+        content = result.get("content") or []
+        text_parts: List[str] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                text_parts.append(str(item.get("text") or ""))
+        text = "\n".join(text_parts)
+        if bool(result.get("isError")):
+            return {"success": False, "error": text or "MCP tool returned an error"}
+        return {"success": True, "output": text, "metadata": {"server": self.name, "tool": name}}
+
+    async def close(self) -> None:
+        self._running = False
+        for task in (self._read_task, self._stderr_task):
+            if task is not None and not task.done():
+                task.cancel()
+        self._read_task = None
+        self._stderr_task = None
+        if self.process is not None:
+            try:
+                if self.process.returncode is None:
+                    self.process.terminate()
+                    try:
+                        await asyncio.wait_for(self.process.wait(), timeout=2.0)
+                    except asyncio.TimeoutError:
+                        self.process.kill()
+            except ProcessLookupError:
+                pass
+            except Exception:
+                pass
+            self.process = None
+
+
+class MCPBridgedTool(BaseTool):
+    """External MCP tool exposed through the normal Zelyr ToolRegistry."""
+
+    def __init__(self, server_name: str, client: MCPStdioClient, tool_def: Mapping[str, Any]):
+        raw_name = str(tool_def.get("name") or "").strip()
+        safe_name = _safe_tool_fragment(raw_name)
+        tool_id = f"mcp_{_safe_tool_fragment(server_name)}_{safe_name}"
+        description = str(tool_def.get("description") or f"MCP tool {raw_name} from {server_name}").strip()
+        super().__init__(
+            tool_id=tool_id,
+            name=tool_id,
+            description=f"[MCP:{server_name}] {description}",
+            tier=2,
+            is_core=False,
+            requires_bridge=True,
+            token_cost=max(50, min(250, len(description) // 4 + 50)),
+        )
+        self.is_external = True
+        self.source_id = f"mcp:{server_name}"
+        self.source_type = "mcp_stdio"
+        self.external_tool_name = raw_name
+        self.source_endpoint = " ".join(client.argv)
+        self.required_ring = 1
+        self._server_name = server_name
+        self._client = client
+        self._mcp_tool_name = raw_name
+        self._preserved_input_schema = (
+            dict(tool_def.get("inputSchema") or {})
+            if isinstance(tool_def.get("inputSchema"), Mapping)
+            else {"type": "object", "properties": {}}
+        )
+        props = self._preserved_input_schema.get("properties") if isinstance(self._preserved_input_schema, Mapping) else {}
+        required = self._preserved_input_schema.get("required") if isinstance(self._preserved_input_schema, Mapping) else []
+        if isinstance(props, Mapping):
+            required_set = set(required or ())
+            for key, prop in props.items():
+                if not isinstance(prop, Mapping):
+                    continue
+                self.parameters.append(
+                    ToolParameter(
+                        str(key),
+                        str(prop.get("type") or "string"),
+                        str(prop.get("description") or ""),
+                        required=str(key) in required_set,
+                        default=prop.get("default"),
+                        enum=prop.get("enum"),
+                    )
+                )
+
+    @property
+    def schema(self) -> Dict[str, Any]:
+        return dict(self._preserved_input_schema or {"type": "object", "properties": {}})
+
+    async def execute(self, params: Optional[Dict[str, Any]] = None, **kwargs: Any) -> ToolResult:
+        args = dict(params or {})
+        args.update(kwargs)
+        try:
+            response = await self._client.call_tool(self._mcp_tool_name, args, timeout=30.0)
+            if not response.get("success"):
+                return ToolResult(
+                    False,
+                    error=str(response.get("error") or "MCP tool call failed"),
+                    error_type="MCP_TOOL_ERROR",
+                )
+            return ToolResult(True, output=response.get("output", ""), metadata=response.get("metadata") or {})
+        except asyncio.TimeoutError:
+            return ToolResult(False, error=f"MCP tool {self.tool_id} timed out", error_type="MCP_TIMEOUT")
+        except Exception as exc:
+            return ToolResult(False, error=str(exc), error_type="MCP_TOOL_ERROR")
+
+
+class MCPStdioBridge:
+    """Start configured stdio MCP servers and register their tools."""
+
+    def __init__(self, config: Any = None, tool_registry: Any = None, *, event_bus: Any = None):
+        self.config = config
+        self.registry = tool_registry
+        self.event_bus = event_bus
+        self.clients: Dict[str, MCPStdioClient] = {}
+        self.bridged_tools: Dict[str, List[str]] = {}
+
+    def _server_configs(self) -> Dict[str, Any]:
+        cfg = self.config
+        if cfg is None:
+            return {}
+        servers = getattr(cfg, "mcp_servers", None)
+        if servers is None and isinstance(cfg, Mapping):
+            servers = cfg.get("mcp_servers") or cfg.get("mcpServers") or {}
+        return dict(servers or {}) if isinstance(servers, Mapping) else {}
+
+    async def start_all(self) -> List[str]:
+        registered: List[str] = []
+        for name, spec in self._server_configs().items():
+            try:
+                registered.extend(await self.start_server(str(name), spec))
+            except Exception as exc:
+                logger.error("[mcp:%s] failed to start: %s", name, exc)
+        return registered
+
+    async def start_server(self, name: str, spec: Any) -> List[str]:
+        if name in self.clients:
+            return list(self.bridged_tools.get(name, ()))
+        try:
+            command = spec
+            extra_args: List[str] = []
+            if isinstance(spec, Mapping):
+                command = spec.get("command") or spec.get("cmd") or ""
+                extra_args = [str(a) for a in (spec.get("args") or [])]
+            client = MCPStdioClient(name, command, extra_args)
+        except Exception as exc:
+            logger.error("[mcp:%s] invalid config: %s", name, exc)
+            return []
+        if not await client.connect():
+            return []
+        self.clients[name] = client
+        self.bridged_tools[name] = []
+        try:
+            tools = await client.list_tools()
+        except Exception as exc:
+            logger.error("[mcp:%s] tools/list failed: %s", name, exc)
+            tools = []
+        for tool_def in tools:
+            bridged = MCPBridgedTool(name, client, tool_def)
+            if self.registry is not None and hasattr(self.registry, "register_tool"):
+                try:
+                    self.registry.register_tool(bridged.tool_id, bridged)
+                except Exception as exc:
+                    logger.debug("[mcp:%s] could not register %s: %s", name, bridged.tool_id, exc)
+                    continue
+            self.bridged_tools[name].append(bridged.tool_id)
+        return list(self.bridged_tools.get(name, ()))
+
+    async def stop_all(self) -> None:
+        for name, client in list(self.clients.items()):
+            try:
+                await client.close()
+            except Exception:
+                pass
+            for tool_id in self.bridged_tools.get(name, ()):
+                try:
+                    if self.registry is not None and hasattr(self.registry, "unregister_tool"):
+                        self.registry.unregister_tool(tool_id)
+                except Exception:
+                    pass
+        self.clients.clear()
+        self.bridged_tools.clear()
+
+    async def close(self) -> None:
+        await self.stop_all()
+
+    def get_status(self) -> Dict[str, Any]:
+        servers = []
+        for name, client in self.clients.items():
+            servers.append(
+                {
+                    "name": name,
+                    "transport": "stdio",
+                    "command": list(client.argv),
+                    "tools_count": len(self.bridged_tools.get(name, ())),
+                }
+            )
+        return {
+            "connected_servers": servers,
+            "bridged_tools_count": sum(len(v) for v in self.bridged_tools.values()),
+        }
+
+
+# Friendly aliases for integrations that use slightly different names.
+StdioMCPClient = MCPStdioClient
+MCPClient = MCPStdioClient
+MCPClientBridge = MCPStdioBridge
+MCPBridge = MCPStdioBridge
+McpStdioBridge = MCPStdioBridge
+
+
+async def start_mcp_servers(config: Any = None, tool_registry: Any = None, *, event_bus: Any = None) -> MCPStdioBridge:
+    """Convenience entry point used by CLI/TUI startup paths."""
+    bridge = MCPStdioBridge(config=config, tool_registry=tool_registry, event_bus=event_bus)
+    await bridge.start_all()
+    return bridge
+
+
+__all__ = [
+    "MCPToolInfo",
+    "MCPStdioClient",
+    "StdioMCPClient",
+    "MCPClient",
+    "MCPBridgedTool",
+    "MCPStdioBridge",
+    "MCPClientBridge",
+    "MCPBridge",
+    "McpStdioBridge",
+    "start_mcp_servers",
+]
