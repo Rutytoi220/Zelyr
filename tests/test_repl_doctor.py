@@ -112,7 +112,10 @@ class TestReplDoctorAndUndo(unittest.TestCase):
 
             ws_uri = f"ws://{repl.bridge.host}:{repl.bridge.port}"
             import websockets
-            async with websockets.connect(ws_uri):
+            async with websockets.connect(
+                ws_uri,
+                additional_headers={"Authorization": f"Bearer {repl.bridge.auth_token}"},
+            ):
                 await asyncio.sleep(0.05)
                 self.assertTrue(repl.bridge.is_connected())
 

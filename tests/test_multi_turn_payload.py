@@ -298,3 +298,38 @@ class TestMultiTurnPayload(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestStablePromptPrefix(unittest.IsolatedAsyncioTestCase):
+    """The system-prompt prefix must stay byte-identical across turns for KV-cache reuse."""
+
+    async def test_system_prefix_is_identical_across_three_turns(self) -> None:
+        async def mock_stream(payload: dict) -> AsyncGenerator[dict, None]:
+            yield {"choices": [{"delta": {"content": "ok"}}]}
+
+        orchestrator = NativeOrchestrator(
+            stream_provider=mock_stream,
+            max_context_tokens=32768,
+            config=ZelyrConfig(ollama_keep_alive="10m"),
+        )
+        conversation = [{"role": "user", "content": "Turn one question"}]
+        system_contents: List[str] = []
+
+        for turn in range(3):
+            payload = {
+                "model": "qwen3:8b",
+                "session_id": "prefix-stability-session",
+                "messages": list(conversation),
+            }
+            async for _ in orchestrator.generate_stream(payload):
+                pass
+            system_contents.append(payload["messages"][0]["content"])
+            conversation = list(payload["messages"])
+            conversation.append({"role": "assistant", "content": "ok"})
+            conversation.append({"role": "user", "content": f"Follow-up question {turn + 2}"})
+
+        self.assertEqual(len(system_contents), 3)
+        self.assertEqual(system_contents[0], system_contents[1])
+        self.assertEqual(system_contents[1], system_contents[2])
+        # Static memory/skills prefix remains anchored at the front.
+        self.assertTrue(system_contents[0].strip())

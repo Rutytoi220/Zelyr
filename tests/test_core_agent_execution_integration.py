@@ -343,10 +343,15 @@ class TestBrowserExtensionIntegration:
             await asyncio.sleep(0.05)
 
             async def mock_ext():
-                for _ in range(2):
+                verified = 0
+                while verified < 2:
                     raw = await client.recv()
                     msg = json.loads(raw)
+                    if msg.get("action") == "ping":
+                        await client.send(json.dumps({"id": msg["id"], "success": True, "action": "ping"}))
+                        continue
                     assert msg["action"] == "verify_dom_state"
+                    verified += 1
                     await client.send(json.dumps({
                         "id": msg["id"],
                         "success": True,

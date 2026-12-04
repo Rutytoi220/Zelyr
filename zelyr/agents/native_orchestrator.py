@@ -81,6 +81,8 @@ class NativeOrchestrator:
         self.current_ledger: Optional[Any] = None
         self.last_finish_reason: Optional[str] = None
         self.last_budget: Optional[Any] = init_budget
+        self._session_system_prompt_cache: Optional[str] = None
+        self._session_system_prompt_cache_key: Optional[tuple[Any, ...]] = None
 
         from zelyr.engine.budget_manager import ContextBudgetEngine
         self.budget_engine = ContextBudgetEngine(
@@ -425,6 +427,61 @@ class NativeOrchestrator:
             tool_registry=registry,
             caller_ring=eff_ring,
             allowed_tools=eff_allowed,
+        )
+
+    def invalidate_system_prompt_cache(self) -> None:
+        """Drop the session-stable prompt prefix after model/context changes."""
+        self._session_system_prompt_cache = None
+        self._session_system_prompt_cache_key = None
+
+    def _system_prompt_cache_key(
+        self,
+        payload: dict[str, Any],
+        config: Any,
+        caller_ring: Optional[int],
+        allowed_tools: Optional[List[str]],
+    ) -> tuple[Any, ...]:
+        """Build a key covering only explicit session-level prompt changes.
+
+        Per-turn data (query, cwd, active window, turn counter, recalled memory)
+        must never invalidate this key: it belongs after the cacheable prefix.
+        """
+        try:
+            from zelyr.compat import config_file
+
+            def _file_signature(path: Any) -> tuple[int, int]:
+                try:
+                    st = Path(path).expanduser().stat()
+                    return int(st.st_mtime_ns), int(st.st_size)
+                except Exception:
+                    return 0, 0
+
+            memory_sig = _file_signature(config_file("MEMORY.md"))
+            instructions_sig = _file_signature(config_file("instructions.md"))
+        except Exception:
+            memory_sig = (0, 0)
+            instructions_sig = (0, 0)
+
+        try:
+            effective_ctx = config.get_effective_num_ctx()
+        except Exception:
+            effective_ctx = getattr(self, "_explicit_max_context_tokens", None)
+        if isinstance(allowed_tools, (list, tuple, set, frozenset)):
+            allowed_key = tuple(sorted(str(t) for t in allowed_tools))
+        elif allowed_tools is None:
+            allowed_key = ()
+        else:
+            allowed_key = (str(allowed_tools),)
+        return (
+            str(getattr(config, "ollama_model", "") or payload.get("model") or ""),
+            str(getattr(config, "provider", "") or ""),
+            str(getattr(config, "get_effective_ollama_base_url", lambda: "")()),
+            effective_ctx,
+            str(payload.get("session_id") or getattr(self, "_session_id", "") or ""),
+            int(caller_ring) if isinstance(caller_ring, int) else caller_ring,
+            allowed_key,
+            memory_sig,
+            instructions_sig,
         )
 
     @staticmethod
@@ -1535,7 +1592,7 @@ class NativeOrchestrator:
         eff_keep_alive = (
             active_cfg.get_effective_keep_alive(payload.get("keep_alive"))
             if hasattr(active_cfg, "get_effective_keep_alive")
-            else (payload.get("keep_alive") if payload.get("keep_alive") is not None else "5m")
+            else (payload.get("keep_alive") if payload.get("keep_alive") is not None else "10m")
         )
         try:
             async with httpx.AsyncClient(timeout=15.0) as client:
@@ -2564,23 +2621,6 @@ class NativeOrchestrator:
                                         break
                             break
 
-            system_prompt_content = self._build_system_prompt(
-                caller_ring=eff_caller_ring,
-                allowed_tools=eff_allowed_tools,
-            )
-
-            # Small-model PC autonomy layer: session-start MEMORY.md profile plus
-            # a compact progressive-disclosure <available_skills> index.
-            if not is_recovery_turn:
-                try:
-                    from zelyr.engine.skills_and_memory import build_skills_and_memory_prompt
-
-                    ma_block = build_skills_and_memory_prompt()
-                    if ma_block and ma_block not in system_prompt_content:
-                        system_prompt_content += f"\n\n{ma_block}"
-                except Exception:
-                    pass
-
             # Query relevance-based persistent memory (Phase 2 token-budgeted hydration)
             user_prompt = ""
             for msg in reversed(payload.get("messages", [])):
@@ -2592,60 +2632,96 @@ class NativeOrchestrator:
                         user_prompt = " ".join(part.get("text", "") for part in c if isinstance(part, dict))
                     break
 
-            if user_prompt and not is_retry and not is_recovery_turn:
+            prefix_key = self._system_prompt_cache_key(
+                payload,
+                config,
+                eff_caller_ring,
+                eff_allowed_tools,
+            )
+            cache_hit = (
+                self._session_system_prompt_cache is not None
+                and self._session_system_prompt_cache_key == prefix_key
+            )
+            if cache_hit:
+                # Byte-identical prefix across turns is the whole point: Ollama
+                # can then reuse the llama.cpp KV slot instead of re-evaluating
+                # the system prompt + prior conversation every turn.
+                system_prompt_content = self._session_system_prompt_cache or ""
+            else:
+                system_prompt_content = self._build_system_prompt(
+                    caller_ring=eff_caller_ring,
+                    allowed_tools=eff_allowed_tools,
+                )
+
+                # Small-model PC autonomy layer: session-start MEMORY.md profile plus
+                # a compact progressive-disclosure <available_skills> index.
+                if not is_recovery_turn:
+                    try:
+                        from zelyr.engine.skills_and_memory import build_skills_and_memory_prompt
+
+                        ma_block = build_skills_and_memory_prompt()
+                        if ma_block and ma_block not in system_prompt_content:
+                            system_prompt_content += f"\n\n{ma_block}"
+                    except Exception:
+                        pass
+
+                if user_prompt and not is_retry and not is_recovery_turn:
+                    try:
+                        from zelyr.engine.memory_hydration import MemoryHydrator
+                        clean_search = re.sub(r"\[Active Window:.*?\]\n?", "", user_prompt).strip()
+                        hydrator = MemoryHydrator(db_path=eff_db_path, max_tokens=350)
+                        recalled_mems = hydrator.get_relevant_memories(clean_search)
+                        mem_block = hydrator.format_recalled_memory_block(recalled_mems)
+                        if mem_block:
+                            system_prompt_content += f"\n\n{mem_block}"
+                        elif eff_stream_provider is None:
+                            from zelyr.memory.semantic import search_memories
+                            recalled = search_memories(clean_search, top_k=3)
+                            if recalled:
+                                mem_block = (
+                                    "\n\n[Contextual Memory]:\n"
+                                    "<recalled_memory>\n"
+                                    + "\n".join(f"- {m}" for m in recalled)
+                                    + "\n</recalled_memory>"
+                                )
+                                system_prompt_content += mem_block
+                    except Exception:
+                        pass
+
+                # Multi-step task progress injection ([TASK PROGRESS]) keeps the root
+                # objective and unfinished milestones visible across turns.
                 try:
-                    from zelyr.engine.memory_hydration import MemoryHydrator
-                    clean_search = re.sub(r"\[Active Window:.*?\]\n?", "", user_prompt).strip()
-                    hydrator = MemoryHydrator(db_path=eff_db_path, max_tokens=350)
-                    recalled_mems = hydrator.get_relevant_memories(clean_search)
-                    mem_block = hydrator.format_recalled_memory_block(recalled_mems)
-                    if mem_block:
-                        system_prompt_content += f"\n\n{mem_block}"
-                    elif eff_stream_provider is None:
-                        from zelyr.memory.semantic import search_memories
-                        recalled = search_memories(clean_search, top_k=3)
-                        if recalled:
-                            mem_block = (
-                                "\n\n[Contextual Memory]:\n"
-                                "<recalled_memory>\n"
-                                + "\n".join(f"- {m}" for m in recalled)
-                                + "\n</recalled_memory>"
+                    from zelyr.engine.task_progress import (
+                        TaskProgressTracker,
+                        format_task_progress_block,
+                    )
+
+                    payload_progress = payload.get("task_progress")
+                    if payload_progress and hasattr(eff_ledger, "set_task_progress"):
+                        existing = getattr(eff_ledger, "_task_progress", None)
+                        if existing is None or not getattr(existing, "get_milestones", lambda: [])():
+                            eff_ledger.set_task_progress(
+                                TaskProgressTracker.from_dict(payload_progress)
                             )
-                            system_prompt_content += mem_block
+                    progress_tracker = (
+                        eff_ledger.get_task_progress()
+                        if hasattr(eff_ledger, "get_task_progress")
+                        else None
+                    )
+                    if progress_tracker is not None:
+                        if not getattr(progress_tracker, "objective", "") and user_prompt:
+                            try:
+                                progress_tracker.set_objective(user_prompt)
+                            except Exception:
+                                pass
+                        progress_block = format_task_progress_block(progress_tracker)
+                        if progress_block and progress_block not in system_prompt_content:
+                            system_prompt_content += f"\n\n{progress_block}"
                 except Exception:
                     pass
 
-            # Multi-step task progress injection ([TASK PROGRESS]) keeps the root
-            # objective and unfinished milestones visible across turns.
-            try:
-                from zelyr.engine.task_progress import (
-                    TaskProgressTracker,
-                    format_task_progress_block,
-                )
-
-                payload_progress = payload.get("task_progress")
-                if payload_progress and hasattr(eff_ledger, "set_task_progress"):
-                    existing = getattr(eff_ledger, "_task_progress", None)
-                    if existing is None or not getattr(existing, "get_milestones", lambda: [])():
-                        eff_ledger.set_task_progress(
-                            TaskProgressTracker.from_dict(payload_progress)
-                        )
-                progress_tracker = (
-                    eff_ledger.get_task_progress()
-                    if hasattr(eff_ledger, "get_task_progress")
-                    else None
-                )
-                if progress_tracker is not None:
-                    if not getattr(progress_tracker, "objective", "") and user_prompt:
-                        try:
-                            progress_tracker.set_objective(user_prompt)
-                        except Exception:
-                            pass
-                    progress_block = format_task_progress_block(progress_tracker)
-                    if progress_block and progress_block not in system_prompt_content:
-                        system_prompt_content += f"\n\n{progress_block}"
-            except Exception:
-                pass
+                self._session_system_prompt_cache = system_prompt_content
+                self._session_system_prompt_cache_key = prefix_key
 
             system_prompt = {
                 "role": "system",
@@ -2835,11 +2911,14 @@ class NativeOrchestrator:
                 s for s in active_tools
                 if (s.get("function", {}).get("name") or s.get("name") or "") in external_names
             ]
+            cross_tiers = None
+            if has_cross_surface:
+                cross_tiers = {1, 2} if browser_active else {1, 2, 3}
             payload["tools"] = filter_tool_schemas_by_tier(
                 native_tools_only,
                 tier,
                 is_browser=browser_active,
-                include_tiers=({1, 2, 3} if has_cross_surface else None),
+                include_tiers=cross_tiers,
             )
             payload["tools"].extend(external_tools_only)
 
@@ -2875,7 +2954,7 @@ class NativeOrchestrator:
                     model_name=getattr(config, "ollama_model", None),
                     parameter_size=getattr(config, "model_parameter_size", None),
                     override=narrow_override,
-                ):
+                ) and not has_cross_surface:
                     payload["tools"] = ActuatorArbiter.narrow_schemas_for_small_model(
                         payload["tools"],
                         user_query_for_intent,
@@ -2894,8 +2973,8 @@ class NativeOrchestrator:
         if (
             not disable_tools
             and eff_task_local_scope is None
+            and eff_tool_schemas is None
             and (self.tool_registry is None or has_valid_registry)
-            and (eff_tool_schemas is None or has_valid_schemas_list)
             and payload.get("tools") is not None
         ):
             existing_tool_names = {

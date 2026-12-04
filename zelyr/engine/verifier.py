@@ -2196,9 +2196,9 @@ async def verify_browser_outcome_async(
                     criterion=criterion_obj,
                 )
         else:
-            # Prefer user-private AF_UNIX Native Messaging host first, then authenticated WS bridge
+            # Prefer user-private AF_UNIX Native Messaging host first, then authenticated WS bridge.
             default_client = NativeBrowserClient()
-            if default_client.is_socket_present():
+            if default_client.is_socket_present() and await default_client.is_available():
                 client = default_client
             if client is None:
                 try:

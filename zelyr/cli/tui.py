@@ -2019,6 +2019,16 @@ def create_tui_app() -> Application[None]:
                         ollama_ok = int(getattr(resp, "status", 200)) == 200
                 except Exception:
                     pass
+                try:
+                    from zelyr.engine.config_diagnostics import (
+                        collect_ollama_cache_diagnostics,
+                        format_ollama_cache_diagnostics,
+                    )
+
+                    cache_report = collect_ollama_cache_diagnostics(config=cfg)
+                    cache_text = format_ollama_cache_diagnostics(cache_report)
+                except Exception as exc:
+                    cache_text = f"Ollama KV-Cache Diagnostics:\n  unavailable ({exc})"
                 chat_history.text += (
                     "\n[Doctor]\n"
                     f"  python=PASS  ollama={'PASS' if ollama_ok else 'FAIL'}  "
@@ -2026,6 +2036,7 @@ def create_tui_app() -> Application[None]:
                     f"  chromium={'PASS' if shutil.which('chromium') else 'FAIL'}  "
                     f"daemons={len(ACTIVE_DAEMONS)}  cron={cron_count if cron_ok else 'unavailable'}\n"
                     f"  ledger={getattr(cfg, 'db_path', 'zelyr.db')}\n"
+                    f"{cache_text}\n"
                 )
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 return False

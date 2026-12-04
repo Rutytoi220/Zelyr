@@ -113,7 +113,7 @@ _EXECUTE_COMMAND_TEMPLATE = (
     "            continue\n"
     "        env[k] = v\n"
     '    env.setdefault("PAGER", "cat")\n'
-    '    env.setdefault("TERM", "dumb")\n'
+    '    env["TERM"] = "dumb"\n'
     '    env.setdefault("DEBIAN_FRONTEND", "noninteractive")\n'
     '    env.setdefault("CI", "1")\n'
     '    env.setdefault("PYTHONUNBUFFERED", "1")\n'
@@ -1225,7 +1225,12 @@ def filter_tool_schemas_by_tier(
         result = list(schemas)
 
     if is_browser:
-        purged_browser_tools = ("interact_with_ui", "desktop_control")
+        # interact_with_ui is always forbidden in browser contexts. desktop_control
+        # is normally purged too, unless the caller explicitly requested Tier 3
+        # (cross-surface browser + desktop workflows).
+        purged_browser_tools = {"interact_with_ui"}
+        if 3 not in explicit_tiers:
+            purged_browser_tools.add("desktop_control")
         result = [
             s for s in result
             if (s.get("function", {}).get("name") or s.get("name")) not in purged_browser_tools

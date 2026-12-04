@@ -21,6 +21,31 @@ def qapp() -> QApplication:
     yield app
 
 
+@pytest.fixture(autouse=True)
+def _restore_global_config_after_test():
+    """GUI tests mutate the process-wide config; restore it for later test modules."""
+    import copy
+    from dataclasses import fields
+
+    from zelyr.config import get_config, set_config
+
+    original = get_config()
+    snapshot = {
+        f.name: copy.deepcopy(getattr(original, f.name))
+        for f in fields(original)
+        if hasattr(original, f.name)
+    }
+    try:
+        yield
+    finally:
+        for key, value in snapshot.items():
+            try:
+                setattr(original, key, value)
+            except Exception:
+                pass
+        set_config(original)
+
+
 def test_project_manager_initializes_without_none_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     from zelyr.memory.projects import ProjectManager

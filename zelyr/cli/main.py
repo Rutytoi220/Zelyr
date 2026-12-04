@@ -1806,6 +1806,30 @@ def cmd_doctor(args: argparse.Namespace) -> None:
         tools_detail = str(exc)
     _add("tool_registry", tools_ok, tools_detail)
 
+    try:
+        from zelyr.engine.config_diagnostics import collect_ollama_cache_diagnostics
+
+        cache_report = collect_ollama_cache_diagnostics(config=cfg, base_url=base_url)
+        fa = cache_report.get("flash_attention") or {}
+        kv = cache_report.get("kv_cache_type") or {}
+        warm = cache_report.get("warm_prompt_eval") or {}
+        cache_ok = bool(fa.get("ok", True) and kv.get("ok", True))
+        warm_detail = (
+            f"warm_prompt_eval={warm.get('warm_prompt_eval_ms')}ms"
+            if warm.get("reachable")
+            else f"warm_prompt_eval=unavailable ({warm.get('error')})"
+        )
+        _add(
+            "ollama_kv_cache",
+            cache_ok,
+            f"flash_attention={fa.get('value') or 'unset'} "
+            f"kv_cache_type={kv.get('value') or 'unset'} {warm_detail}",
+        )
+        if not cache_ok and cache_report.get("recommendations"):
+            checks[-1]["recommendations"] = list(cache_report.get("recommendations") or [])
+    except Exception as exc:
+        _add("ollama_kv_cache", False, f"diagnostics unavailable: {exc}")
+
     passed = all(c["success"] for c in checks)
     if want_json:
         print(json.dumps({"ready": passed, "checks": checks}, indent=2))

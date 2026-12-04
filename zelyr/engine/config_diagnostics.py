@@ -379,7 +379,7 @@ class ConfigurationDiagnostics:
             eff_ka = config.ollama_keep_alive
             ka_src = _cfg_source("ollama_keep_alive", config.ollama_keep_alive, defaults.ollama_keep_alive)
         else:
-            eff_ka = "5m"
+            eff_ka = "10m"
             ka_src = "default"
 
         # read_timeout
@@ -739,9 +739,158 @@ def format_configuration_diagnostics(report: ConfigurationDiagnosticReport) -> s
     return "\n".join(lines)
 
 
+def collect_ollama_cache_diagnostics(
+    *,
+    config: Optional[ZelyrConfig] = None,
+    env: Optional[Mapping[str, str]] = None,
+    base_url: Optional[str] = None,
+    timeout: float = 2.0,
+    request_fn: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Inspect Ollama KV-cache/Flash-Attention settings and measure warm prompt eval."""
+    import time
+    import urllib.request
+
+    cfg = config if config is not None else get_config()
+    env_map = env if env is not None else os.environ
+    try:
+        ctx_tokens = int(cfg.get_effective_num_ctx())
+    except Exception:
+        ctx_tokens = DEFAULT_NUM_CTX
+    high_context = ctx_tokens >= 32768
+
+    fa_raw = str(env_map.get("OLLAMA_FLASH_ATTENTION", "") or "").strip()
+    kv_raw = str(env_map.get("OLLAMA_KV_CACHE_TYPE", "") or "").strip()
+    fa_ok = fa_raw.lower() in {"1", "true", "yes", "on"}
+    kv_ok = kv_raw.lower() in {"q8_0", "q8_0f16", "q4_0"}
+    hints: List[str] = []
+    if high_context and not fa_ok:
+        hints.append("export OLLAMA_FLASH_ATTENTION=1")
+    if high_context and not kv_ok:
+        hints.append("export OLLAMA_KV_CACHE_TYPE=q8_0")
+    if hints:
+        hints.append("# restart the Ollama service after exporting so the environment applies")
+
+    model = str(getattr(cfg, "ollama_model", "") or "")
+    eff_base = str(
+        base_url
+        or (
+            cfg.get_effective_ollama_base_url()
+            if hasattr(cfg, "get_effective_ollama_base_url")
+            else getattr(cfg, "ollama_base_url", "http://127.0.0.1:11434")
+        )
+    ).rstrip("/")
+    keep_alive = (
+        cfg.get_effective_keep_alive()
+        if hasattr(cfg, "get_effective_keep_alive")
+        else "10m"
+    )
+
+    def _default_request(url: str, payload: Dict[str, Any], req_timeout: float) -> Dict[str, Any]:
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=req_timeout) as resp:
+            raw = resp.read().decode("utf-8")
+        parsed = json.loads(raw or "{}")
+        return parsed if isinstance(parsed, dict) else {}
+
+    warm: Dict[str, Any] = {
+        "reachable": False,
+        "warm_prompt_eval_ms": None,
+        "model": model,
+        "error": None,
+    }
+    if not model:
+        warm["error"] = "No Ollama model configured"
+    else:
+        call = request_fn or _default_request
+        endpoint = f"{eff_base}/api/generate"
+        probe_payload = {
+            "model": model,
+            "prompt": "Reply with OK.",
+            "stream": False,
+            "keep_alive": keep_alive,
+            "options": {
+                "num_ctx": ctx_tokens,
+                "num_predict": 1,
+                "temperature": 0,
+            },
+        }
+        try:
+            call(endpoint, probe_payload, timeout)  # cold load
+            started = time.perf_counter()
+            second = call(endpoint, probe_payload, timeout)
+            wall_ms = round((time.perf_counter() - started) * 1000.0, 3)
+            ns = second.get("prompt_eval_duration") if isinstance(second, dict) else None
+            warm["reachable"] = True
+            warm["wall_ms"] = wall_ms
+            if isinstance(ns, (int, float)) and ns >= 0:
+                warm["warm_prompt_eval_ms"] = round(float(ns) / 1_000_000.0, 3)
+            else:
+                warm["warm_prompt_eval_ms"] = wall_ms
+        except Exception as exc:
+            warm["error"] = str(exc)
+
+    return {
+        "context_tokens": ctx_tokens,
+        "high_context": high_context,
+        "flash_attention": {
+            "value": fa_raw or None,
+            "configured": bool(fa_raw),
+            "recommended": "1",
+            "ok": fa_ok if high_context else True,
+        },
+        "kv_cache_type": {
+            "value": kv_raw or None,
+            "configured": bool(kv_raw),
+            "recommended": "q8_0",
+            "ok": kv_ok if high_context else True,
+        },
+        "recommendations": hints,
+        "warm_prompt_eval": warm,
+        "base_url": eff_base,
+        "keep_alive": keep_alive,
+    }
+
+
+def format_ollama_cache_diagnostics(report: Mapping[str, Any]) -> str:
+    """Render Ollama KV-cache diagnostics as concise terminal-ready lines."""
+    fa = report.get("flash_attention") or {}
+    kv = report.get("kv_cache_type") or {}
+    warm = report.get("warm_prompt_eval") or {}
+    ctx = int(report.get("context_tokens") or 0)
+    lines = [
+        "Ollama KV-Cache Diagnostics:",
+        f"  context: {ctx:,} tokens ({'32k+ high-context profile' if report.get('high_context') else 'standard profile'})",
+        f"  OLLAMA_FLASH_ATTENTION: {fa.get('value') or 'unset'}"
+        f" ({'ok' if fa.get('ok') else 'recommended: ' + str(fa.get('recommended'))})",
+        f"  OLLAMA_KV_CACHE_TYPE: {kv.get('value') or 'unset'}"
+        f" ({'ok' if kv.get('ok') else 'recommended: ' + str(kv.get('recommended'))})",
+    ]
+    if warm.get("reachable"):
+        lines.append(
+            f"  warm prompt_eval: {warm.get('warm_prompt_eval_ms')} ms"
+            f" (model={warm.get('model')}, keep_alive={report.get('keep_alive')})"
+        )
+    else:
+        lines.append(f"  warm prompt_eval: unavailable ({warm.get('error') or 'unreachable'})")
+    hints = list(report.get("recommendations") or [])
+    if hints:
+        lines.append("  action:")
+        lines.extend(f"    {hint}" for hint in hints)
+    return "\n".join(lines)
+
+
 __all__ = [
     "ConfigurationDiagnosticReport",
     "ConfigurationDiagnostics",
+    "collect_ollama_cache_diagnostics",
     "diagnose_configuration",
     "format_configuration_diagnostics",
+    "format_ollama_cache_diagnostics",
 ]

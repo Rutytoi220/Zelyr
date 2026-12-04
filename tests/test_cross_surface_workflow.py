@@ -126,7 +126,8 @@ async def test_cross_surface_tool_selection_preserves_tools_across_window_transi
     )
     assert ActuatorArbiter.has_cross_surface_browser_and_desktop_intent(prompt) is True
 
-    # 1. During active Chromium window turn, negative gating purges desktop_control/interact_with_ui
+    # 1. Explicit Tier-3 inclusion keeps desktop_control available while still
+    # hiding the forbidden interact_with_ui tool inside browser contexts.
     browser_turn = filter_tool_schemas_by_tier(
         all_schemas,
         "tier2_browser",
@@ -135,7 +136,7 @@ async def test_cross_surface_tool_selection_preserves_tools_across_window_transi
     )
     browser_names = {s["function"]["name"] for s in browser_turn}
     assert "interact_with_browser" in browser_names
-    assert "desktop_control" not in browser_names
+    assert "desktop_control" in browser_names
     assert "interact_with_ui" not in browser_names
 
     # 2. Orchestrator recovers desktop tools from _base_payload_tools when active window switches to desktop
