@@ -194,6 +194,7 @@ Returns:
             self.behavior = BehaviorConfig()
     ollama_base_url: str = 'http://127.0.0.1:11434'
     provider: str = 'ollama'
+    vim_mode: bool = True
     provider_base_url: str = ''
     api_keys: dict = field(default_factory=dict)
     ollama_model: str = 'qwen3:8b'
@@ -416,6 +417,7 @@ Returns:
             'proactive_kernel': self.proactive_kernel, 
             'ollama_base_url': self.ollama_base_url, 
             'provider': self.provider,
+            'vim_mode': self.vim_mode,
             'provider_base_url': self.provider_base_url,
             'api_keys': self.api_keys,
             'ollama_model': self.ollama_model,

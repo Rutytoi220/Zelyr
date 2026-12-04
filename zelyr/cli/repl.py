@@ -59,6 +59,8 @@ COMMANDS = {
     "/help": "Show this command reference and usage guide",
     "/model": "Switch the active language or vision model",
     "/context": "Show or set the active context size (/context <tokens|16k|32k|64k|128k>)",
+    "/settings": "Open the interactive settings summary",
+    "/vim": "Toggle Vim keybindings on/off",
     "/ollama": "Show or set the Ollama server (local or remote PC)",
     "/host": "Alias for /ollama",
     "/provider": "Set cloud provider and optional base URL",
@@ -98,6 +100,8 @@ slash_completer = WordCompleter(
         "/thought toggle",
         "/session new",
         "/conversations",
+        "/settings",
+        "/vim",
         "/ollama",
         "/provider",
         "/key",
@@ -117,6 +121,8 @@ slash_completer = WordCompleter(
         "/memory add": "Store a permanent fact in semantic memory",
         "/session new": "Start a fresh conversation session",
         "/conversations": "List and switch saved conversations",
+        "/settings": "Show/persist core settings",
+        "/vim": "Toggle Vim keybindings",
         "/ollama": "Show or set the Ollama server host",
         "/provider": "Set cloud provider and optional endpoint",
         "/key": "Store a masked API key",
@@ -826,6 +832,34 @@ class InlineRepl:
                     console.print(f"\n[title]Task progress:[/title] [value]{tracker_obj.progress_line()}[/value]")
                     console.print(tracker_obj.format_prompt_block() + "\n")
             console.print()
+            return True
+
+        elif cmd == "/settings":
+            cfg = get_config()
+
+            body = (
+                f"[label]Keybindings:[/label] [value]{'Vim' if getattr(cfg, 'vim_mode', False) else 'Standard'}[/value]\n"
+                f"[label]Policy:[/label] [value]{getattr(cfg, 'execution_policy_mode', 'conservative') or 'conservative'}[/value]\n"
+                f"[label]Thinking:[/label] [value]{'on' if getattr(cfg, 'show_thinking', True) else 'off'}[/value]\n"
+                f"[label]Context:[/label] [value]{format_num_ctx(cfg.get_effective_num_ctx())}[/value]\n"
+                f"[label]Provider:[/label] [value]{getattr(cfg, 'provider', 'ollama')}[/value]\n"
+                f"[label]Model:[/label] [value]{getattr(cfg, 'ollama_model', 'unknown')}[/value]\n"
+                f"[label]Ollama:[/label] [value]{cfg.get_effective_ollama_base_url()}[/value]\n"
+                "\n[dim]Use /vim, /provider, /key, /ollama, /context, /model to change settings live.[/dim]"
+            )
+            console.print(Panel(body, title="[title]Settings[/title]", border_style="#a78bfa"))
+            return True
+
+        elif cmd == "/vim":
+            cfg = get_config()
+            if len(parts) > 1:
+                cfg.vim_mode = parts[1].lower() in {"on", "true", "1", "enable", "enabled"}
+            else:
+                cfg.vim_mode = not bool(getattr(cfg, "vim_mode", False))
+            cfg.save()
+            console.print(
+                f"[success]✓ Alt+HJKL navigation {'on' if cfg.vim_mode else 'off'}.[/success]\n"
+            )
             return True
 
         elif cmd in ("/ollama", "/host"):
