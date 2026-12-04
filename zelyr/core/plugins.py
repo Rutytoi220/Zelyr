@@ -966,6 +966,10 @@ TIER_1_BUILTIN = {
     "manage_dev_server",
     "send_desktop_notification",
     "inspect_network",
+    "manage_user_memory",
+    "load_skill",
+    "discover_tools",
+    "save_skill",
 }
 
 

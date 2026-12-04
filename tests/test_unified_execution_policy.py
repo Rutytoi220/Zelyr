@@ -164,7 +164,7 @@ class TestClassificationPrecedenceAndUntrustedInputs:
     def test_3_high_risk_shell_ui_external_require_confirmation_under_conservative(self, tmp_path: Path):
         engine = ExecutionPolicyEngine(config=ExecutionPolicyConfig(policy_mode="conservative"))
         cases = (
-            ("shell", {"command": "ls -la"}, None, False, RiskLevel.PRIVILEGED),
+            ("shell", {"command": "ls -la"}, None, False, RiskLevel.READ_ONLY),
             ("execute_command", {"command": "pytest -q"}, None, False, RiskLevel.PRIVILEGED),
             ("interact_with_ui", {"instruction": "Click Confirm"}, 0, False, RiskLevel.PRIVILEGED),
             ("gui_actuate", {"action": "click", "x": 10, "y": 20}, 0, False, RiskLevel.PRIVILEGED),

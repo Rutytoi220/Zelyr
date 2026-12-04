@@ -4397,8 +4397,25 @@ def resolve_root_execution_outcome(
     )
 
 
+EXPLANATORY_PROMPT_PATTERNS = (
+    r"^\s*(?:please\s+)?(?:explain|describe|summari[sz]e|compare|contrast|tell\s+me\s+about|walk\s+me\s+through)\b",
+    r"^\s*(?:what|why|when|where|which|who|how)\s+(?:is|are|does|do|did|should|would|could|can)\b",
+    r"^\s*(?:give|write|show)\s+(?:me\s+)?(?:an?\s+)?example\b",
+    r"\bdifference\s+between\b",
+    r"\b(?:pros|cons|trade-?offs?)\s+of\b",
+)
+
+
+def is_explanatory_prompt(prompt: str) -> bool:
+    """Return True for conceptual Q&A/examples that should not force tool execution."""
+    lower = str(prompt or "").lower()
+    return any(re.search(pattern, lower) for pattern in EXPLANATORY_PROMPT_PATTERNS)
+
+
 def has_imperative_action_intent(prompt: str) -> bool:
     """Check if user prompt explicitly requests machine host actuation."""
+    if is_explanatory_prompt(prompt):
+        return False
     lower = prompt.lower()
     for pattern in IMPERATIVE_ACTION_DIRECTIVES:
         if re.search(pattern, lower):

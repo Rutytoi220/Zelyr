@@ -18,6 +18,7 @@ import json
 from pathlib import Path
 import re
 import secrets
+import shlex
 import sqlite3
 import threading
 import time
@@ -117,6 +118,8 @@ _READ_ONLY_TOOL_IDS: Set[str] = {
     "semantic_memory_search",
     "search_code",
     "verify_outcome",
+    "load_skill",
+    "discover_tools",
 }
 
 _REVERSIBLE_TOOL_IDS: Set[str] = {
@@ -257,6 +260,135 @@ _IRREVERSIBLE_SHELL_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)\b(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh)\b"),
     re.compile(r":\(\)\s*\{\s*:\|\s*:\s*&\s*\}\s*;?:?"),
 )
+
+_READ_ONLY_SHELL_BINARIES: Set[str] = {
+    "uptime",
+    "free",
+    "df",
+    "ps",
+    "ls",
+    "cat",
+    "head",
+    "tail",
+    "rg",
+    "grep",
+    "find",
+    "wc",
+    "uname",
+    "lscpu",
+    "lsblk",
+    "nvidia-smi",
+    "ss",
+    "ip",
+    "which",
+    "pwd",
+    "whoami",
+    "id",
+    "date",
+    "hostname",
+    "stat",
+    "du",
+    "file",
+    "echo",
+    "printf",
+    "git",
+}
+
+_READ_ONLY_GIT_SUBCOMMANDS: Set[str] = {
+    "status",
+    "log",
+    "diff",
+    "show",
+    "branch",
+    "rev-parse",
+    "ls-files",
+    "describe",
+    "blame",
+}
+
+_SHELL_CONTROL_RE = re.compile(r"(?:&&|\|\||;|\|)")
+_SHELL_REDIRECTION_RE = re.compile(r"(?:^|[^|])(?:>>?|<)(?!=)")
+_SHELL_SUBSTITUTION_RE = re.compile(r"(?:\$\(|`|\$\{)")
+
+
+def _split_shell_segments(command: str) -> List[str]:
+    """Split a simple command on top-level &&, ||, ;, and | separators."""
+    parts = _SHELL_CONTROL_RE.split(command)
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _is_read_only_shell_command(command: Any) -> Tuple[bool, str]:
+    """Return whether a shell command is a simple, non-mutating inspection.
+
+    The check is intentionally conservative: any write redirection, command
+    substitution, mutating git subcommand, find action, sudo, or unknown
+    binary is rejected and therefore falls back to normal policy risk.
+    """
+    raw = str(command or "").strip()
+    if not raw:
+        return False, "empty"
+    if _SHELL_SUBSTITUTION_RE.search(raw) or _SHELL_REDIRECTION_RE.search(raw):
+        return False, "shell_substitution_or_redirection"
+    if re.search(r"(?i)(?:^|[;&|\s])(?:sudo|doas)\b", raw):
+        return False, "elevation"
+
+    segments = _split_shell_segments(raw)
+    if not segments:
+        return False, "empty"
+
+    disallowed_tokens = {
+        "-delete",
+        "-exec",
+        "-execdir",
+        "-ok",
+        "-okdir",
+        "-fprint",
+        "-fprintf",
+        "-fls",
+        "xargs",
+        "tee",
+    }
+    for segment in segments:
+        try:
+            tokens = shlex.split(segment, posix=True)
+        except ValueError:
+            return False, "parse_error"
+        if not tokens:
+            continue
+        if any(tok in disallowed_tokens for tok in tokens):
+            return False, "mutating_find_or_xargs"
+        joined_tokens = " ".join(tokens)
+        if any(marker in joined_tokens for marker in _HARD_RESTRICTED_PATH_MARKERS):
+            return False, "hard_restricted_path"
+        if any(Path(tok).name in _SENSITIVE_FILENAMES for tok in tokens):
+            return False, "sensitive_filename"
+        binary = Path(tokens[0]).name.lower()
+        if binary not in _READ_ONLY_SHELL_BINARIES:
+            return False, "binary_not_read_only"
+        args = tokens[1:]
+        if binary == "find":
+            if any(tok in disallowed_tokens for tok in args):
+                return False, "find_action"
+        elif binary == "git":
+            sub = next((a for a in args if not a.startswith("-")), "")
+            if not sub or sub.lower() not in _READ_ONLY_GIT_SUBCOMMANDS:
+                return False, "git_subcommand"
+            if sub.lower() == "branch" and any(a in {"-d", "-D", "-m", "-M", "--delete", "--move"} for a in args):
+                return False, "git_branch_mutation"
+            if sub.lower() == "tag":
+                non_flags = [a for a in args if not a.startswith("-")]
+                if len(non_flags) > 1:
+                    return False, "git_tag_mutation"
+        elif binary == "ip":
+            ip_args = [a for a in args if not a.startswith("-")]
+            if not ip_args:
+                return False, "ip_missing_subcommand"
+            if any(a in {"set", "add", "del", "delete", "flush", "change", "replace", "up", "down"} for a in ip_args):
+                return False, "ip_mutation"
+        elif binary in {"sed", "awk"}:
+            return False, "text_mutation_tools"
+    return True, "read_only_shell"
+
 
 _DANGEROUS_UI_INSTRUCTION_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b"),
@@ -1492,6 +1624,15 @@ class RiskClassifier:
             rules.append("risk:dev_server_loopback_start")
             return RiskLevel.REVERSIBLE_WRITE, rules
 
+        # 3c. Simple read-only shell inspection commands are low-risk in balanced mode.
+        # Mutating commands, redirection, sudo, find actions, and unknown binaries
+        # deliberately fall through to the privileged shell classification below.
+        if tid in {"shell", "execute_command", "shell_exec", "shell_command", "bash", "sh"} and cmd:
+            safe_shell, _shell_reason = _is_read_only_shell_command(cmd)
+            if safe_shell:
+                rules.append("risk:read_only_shell_command")
+                return RiskLevel.READ_ONLY, rules
+
         # 4. Privileged / Ring-0 / OS automation / shell execution.
         if tid == "manage_desktop_window":
             if action in {"list", "get_active", "monitors", "geometry", "inspect", "observe"}:
@@ -2061,6 +2202,25 @@ class ExecutionPolicyEngine:
                 baseline_reason_code = f"risk_default_{base_outcome.value}:{risk_level.value}"
             else:
                 baseline_reason_code = f"risk_policy_{base_outcome.value}:{risk_level.value}"
+
+        # Conservative/strict mode retains an explicit confirmation gate even for
+        # read-only shell diagnostics; balanced/autopilot intentionally auto-allow.
+        if (
+            "risk:read_only_shell_command" in rule_ids
+            and self.config.policy_mode in ("conservative", "strict")
+            and not confirmation_token
+            and not confirmation_id
+        ):
+            return _finalize(
+                PolicyDecisionOutcome.REQUIRE_CONFIRMATION,
+                f"Read-only shell inspection for '{tid}' requires confirmation under {self.config.policy_mode} mode.",
+                reason_code="read_only_shell_confirmation",
+                precedence_stage="rule5:risk_policy",
+                determining_rule_id="rule5:read_only_shell_confirmation",
+                conf_req=True,
+                conf_status="pending",
+                remediation="Approve this read-only inspection command once, or use balanced/autopilot mode for frictionless diagnostics.",
+            )
 
         # Unknown and Irreversible default to DENY under Rule 5 and NEVER accept casual overrides unless trusted policy explicitly permitted confirmation.
         if base_outcome == PolicyDecisionOutcome.DENY:
