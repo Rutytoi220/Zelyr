@@ -684,8 +684,12 @@ class ObservationFramingEngine:
             "PROHIBITED_BY_USER",
             "CYCLE_DETECTED",
             "PERMISSION_DENIED",
+            "AUTHENTICATION_FAILED",
+            "NON_RETRYABLE_ERROR",
         }
         is_recoverable = bool(getattr(classification, "is_recoverable", True))
+        if isinstance(res.get("retryable"), bool) and res["retryable"] is False:
+            is_recoverable = False
         if eff_err_type in non_recoverable_types or exec_status == ObservationExecutionStatus.CANCELLED.value:
             is_recoverable = False
 
@@ -1203,6 +1207,29 @@ class ObservationFramingEngine:
             "error": safe_err,
             "domain_fields": safe_domain if isinstance(safe_domain, dict) else {},
         }
+        if isinstance(parsed, dict):
+            if isinstance(parsed.get("retryable"), bool):
+                structured_result["retryable"] = parsed["retryable"]
+            for diag_key in (
+                "invalid_argument",
+                "invalid_parameter",
+                "invalid_property",
+                "expected_type",
+                "valid_properties",
+                "valid_options",
+                "hint",
+                "usage",
+            ):
+                if diag_key in parsed and parsed[diag_key] is not None:
+                    d_val = parsed[diag_key]
+                    if isinstance(d_val, str):
+                        clean_dv, dv_red, _ = _sanitize_untrusted_text(
+                            d_val, is_external=is_ext, escape_anchors=True, max_chars=512
+                        )
+                        any_redacted = any_redacted or dv_red
+                        structured_result[diag_key] = clean_dv
+                    else:
+                        structured_result[diag_key] = d_val
 
         obs_obj = StructuredObservation(
             observation_id=obs_id,
@@ -1589,7 +1616,17 @@ class ObservationFramingEngine:
                 else:
                     out_val = raw_str if status == "SUCCESS" else ""
 
-                output = json.dumps(out_val, default=str) if isinstance(out_val, dict) else str(out_val if out_val is not None else "")
+                if isinstance(out_val, dict):
+                    compact_out = dict(out_val)
+                    if "numbered_content" in compact_out and "content" in compact_out:
+                        compact_out.pop("content", None)
+                    if "formatted" in compact_out and "matches" in compact_out:
+                        compact_out.pop("matches", None)
+                    if "formatted" in compact_out and "files" in compact_out:
+                        compact_out.pop("files", None)
+                    output = json.dumps(compact_out, default=str)
+                else:
+                    output = str(out_val if out_val is not None else "")
 
                 # Stderr extraction
                 if "stderr" in parsed and parsed["stderr"]:

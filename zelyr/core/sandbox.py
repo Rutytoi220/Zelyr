@@ -1,12 +1,30 @@
 import os
+import re
 import shlex
 import shutil
+import signal
 import logging
 import asyncio
 from dataclasses import dataclass, field
 from typing import List, Dict, Optional, Tuple
 
 logger = logging.getLogger(__name__)
+
+_SANDBOX_SENSITIVE_ENV_RE = re.compile(
+    r"(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|CREDENTIAL|AUTH_HEADER|SESSION_KEY|AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|GEMINI_API_KEY|HF_TOKEN|GITHUB_TOKEN|GH_TOKEN|NPM_TOKEN|PYPI_TOKEN|BEARER)",
+    re.IGNORECASE,
+)
+
+
+def _sanitized_sandbox_env() -> Dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not _SANDBOX_SENSITIVE_ENV_RE.search(k)}
+    env.setdefault("PAGER", "cat")
+    env.setdefault("TERM", "dumb")
+    env.setdefault("DEBIAN_FRONTEND", "noninteractive")
+    env.setdefault("CI", "1")
+    env.setdefault("PYTHONUNBUFFERED", "1")
+    return env
+
 
 @dataclass
 class SandboxPolicy:
@@ -16,6 +34,7 @@ class SandboxPolicy:
     allow_home_read: bool = False
     bind_paths: List[str] = field(default_factory=list)
     timeout_seconds: int = 300
+    max_output_bytes: int = 256 * 1024
 
 class SandboxRunner:
     """A clean abstraction for safely executing commands within a bwrap boundary."""
@@ -23,6 +42,8 @@ class SandboxRunner:
     def __init__(self, policy: SandboxPolicy):
         self.policy = policy
         self._has_bwrap = shutil.which("bwrap") is not None
+        self.last_truncated: bool = False
+        self.last_timed_out: bool = False
 
     def _build_command(self, command: str, args: List[str]) -> List[str]:
         os.makedirs(self.policy.workspace_dir, exist_ok=True)
@@ -64,42 +85,99 @@ class SandboxRunner:
         Executes the command asynchronously under the defined SandboxPolicy.
         Returns (exit_code, stdout, stderr).
         """
+        self.last_truncated = False
+        self.last_timed_out = False
         full_args = list(args)
         cmd_list = self._build_command(command, full_args)
-        
-        # If running inside bwrap, we execute it. 
-        # If it's bash -c "...", we format it correctly.
-        
-        # If we have a single string shell command, we must format it for shell
+        safe_env = _sanitized_sandbox_env()
+        start_new_session = hasattr(os, "setsid")
+        max_bytes = max(4096, int(getattr(self.policy, "max_output_bytes", 256 * 1024) or (256 * 1024)))
+
         if len(args) == 0 and " " in command and not self._has_bwrap:
-            # It's a raw shell string being executed un-sandboxed
             proc = await asyncio.create_subprocess_shell(
                 command,
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                cwd=self.policy.workspace_dir
+                cwd=self.policy.workspace_dir,
+                env=safe_env,
+                start_new_session=start_new_session,
             )
         else:
             proc = await asyncio.create_subprocess_exec(
                 *cmd_list,
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                cwd=self.policy.workspace_dir if not self._has_bwrap else None
+                cwd=self.policy.workspace_dir if not self._has_bwrap else None,
+                env=safe_env,
+                start_new_session=start_new_session,
             )
 
-        try:
-            stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                proc.communicate(), 
-                timeout=self.policy.timeout_seconds
-            )
-            return proc.returncode, stdout_bytes.decode(errors='replace'), stderr_bytes.decode(errors='replace')
-        except asyncio.TimeoutError:
+        async def _read_bounded(stream: Optional[asyncio.StreamReader]) -> Tuple[bytes, bool]:
+            if stream is None:
+                return b"", False
+            buf = bytearray()
+            truncated = False
             try:
-                proc.kill()
-                await proc.wait()
+                while True:
+                    chunk = await stream.read(65536)
+                    if not chunk:
+                        break
+                    if len(buf) < max_bytes:
+                        remaining = max_bytes - len(buf)
+                        if len(chunk) > remaining:
+                            truncated = True
+                        buf.extend(chunk[:remaining])
+                    else:
+                        truncated = True
+            except (asyncio.CancelledError, Exception):
+                pass
+            return bytes(buf), truncated
+
+        async def _reap_proc() -> None:
+            has_pg = hasattr(os, "killpg") and hasattr(os, "getpgid")
+            try:
+                if has_pg:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                else:
+                    proc.terminate()
             except (OSError, ProcessLookupError):
                 pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=1.5)
+            except (asyncio.TimeoutError, TimeoutError):
+                try:
+                    if has_pg:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    else:
+                        proc.kill()
+                except (OSError, ProcessLookupError):
+                    pass
+                try:
+                    await proc.wait()
+                except Exception:
+                    pass
+
+        try:
+            (stdout_bytes, out_trunc), (stderr_bytes, err_trunc) = await asyncio.wait_for(
+                asyncio.gather(_read_bounded(proc.stdout), _read_bounded(proc.stderr)),
+                timeout=self.policy.timeout_seconds,
+            )
+            await proc.wait()
+            self.last_truncated = bool(out_trunc or err_trunc)
+            return (
+                proc.returncode if proc.returncode is not None else -1,
+                stdout_bytes.decode(errors="replace"),
+                stderr_bytes.decode(errors="replace"),
+            )
+        except asyncio.TimeoutError:
+            self.last_timed_out = True
+            await _reap_proc()
             return -1, "", f"Execution timed out after {self.policy.timeout_seconds} seconds."
+        except asyncio.CancelledError:
+            await _reap_proc()
+            raise
 
     def run_bash_script(self, script_body: str) -> str:
         """Helper backward-compatibility wrapper used for converting string commands."""

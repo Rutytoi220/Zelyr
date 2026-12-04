@@ -632,6 +632,14 @@ class InteractWithUITool(BaseTool):
             logical_x = int(x / scale)
             logical_y = int(y / scale)
             
+            # Never click on UI state that changed since the model last observed it
+            if action in ("click", "type"):
+                from zelyr.perception.unified_observer import check_observation_fresh
+
+                stale = await check_observation_fresh()
+                if stale is not None:
+                    return stale
+
             # Execute via ydotool
             if action == "click" or action == "hover":
                 # Move mouse

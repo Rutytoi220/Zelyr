@@ -159,7 +159,11 @@ _TEXT_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"eyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}(?:\.[A-Za-z0-9_\-]+)?"), "[REDACTED:jwt]"),
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"), "[REDACTED:private_key]"),
     (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*"), "Bearer [REDACTED]"),
-    (re.compile(r"(?i)\b(api[_-]?key|apikey|access[_-]?token|auth[_-]?token|password|passwd|secret|token)\s*([=:])\s*([^\s,;'\"\]\}]+)"), r"\1\2[REDACTED]"),
+    (re.compile(r"(?i)\b(api[_-]?key|apikey|access[_-]?token|auth[_-]?token|password|passwd|passphrase|psk|secret|token)\s*([=:])\s*(?:'[^']*'|\"[^\"]*\"|[^\s,;'\"\]\}]+)"), r"\1\2[REDACTED]"),
+    (re.compile(r"(?i)(--?(?:password|passwd|passphrase|psk|secret|api[-_]?key|token)\s+)(?:'[^']*'|\"[^\"]*\"|[^\s;&|]+)"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)\b(nmcli\b[^\n;|&]*?\b(?:password|passwd|wifi-sec\.psk|802-11-wireless-security\.psk)\s+)(?:'[^']*'|\"[^\"]*\"|[^\s;&|]+)"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)\b((?:wifi-sec\.psk|802-11-wireless-security\.psk)\s+)(?:'[^']*'|\"[^\"]*\"|[^\s;&|]+)"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)\b(wpa_passphrase\s+(?:'[^']*'|\"[^\"]*\"|[^\s;&|]+)\s+)(?:'[^']*'|\"[^\"]*\"|[^\s;&|]+)"), r"\1[REDACTED]"),
 )
 
 # Strict RFC-8259 numeric patterns (reject leading zeros such as "010", hex, underscores, Inf/NaN).
