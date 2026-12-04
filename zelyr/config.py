@@ -193,6 +193,9 @@ Returns:
         if self.behavior is None:
             self.behavior = BehaviorConfig()
     ollama_base_url: str = 'http://127.0.0.1:11434'
+    provider: str = 'ollama'
+    provider_base_url: str = ''
+    api_keys: dict = field(default_factory=dict)
     ollama_model: str = 'qwen3:8b'
     ollama_num_ctx: int = DEFAULT_NUM_CTX
     ollama_keep_alive: str = '5m'
@@ -412,6 +415,9 @@ Returns:
             'log_level': self.log_level, 
             'proactive_kernel': self.proactive_kernel, 
             'ollama_base_url': self.ollama_base_url, 
+            'provider': self.provider,
+            'provider_base_url': self.provider_base_url,
+            'api_keys': self.api_keys,
             'ollama_model': self.ollama_model,
             'auto_route_local_models': self.auto_route_local_models,
             'local_fast_model': self.local_fast_model,
@@ -636,6 +642,10 @@ Returns:
                 p.parent.mkdir(parents=True, exist_ok=True)
                 with open(p, 'w', encoding='utf-8') as f:
                     json.dump(data, f, indent=4)
+                try:
+                    os.chmod(p, 0o600)
+                except OSError:
+                    pass
                 self._config_source_path = str(p)
             except Exception as e:
                 print(f"Failed to save Zelyr config to {p}: {e}")
@@ -684,6 +694,31 @@ Returns:
 AxiomConfig = ZelyrConfig
 
 _config = ZelyrConfig.load()
+
+def normalize_ollama_url(raw: str) -> str:
+    """Normalize ``local``/host[:port] into a full Ollama HTTP endpoint."""
+    value = str(raw or "").strip()
+    if not value or value.lower() in {"local", "localhost", "127.0.0.1"}:
+        return "http://127.0.0.1:11434"
+    if "://" not in value:
+        value = "http://" + value
+    parsed = __import__("urllib.parse", fromlist=["urlparse"]).urlparse(value)
+    scheme = parsed.scheme or "http"
+    host = parsed.hostname or ""
+    port = parsed.port or 11434
+    path = parsed.path.rstrip("/")
+    return f"{scheme}://{host}:{port}{path}"
+
+
+def mask_secret(value: str) -> str:
+    """Mask API keys without exposing their raw value."""
+    text = str(value or "")
+    if not text:
+        return "(not set)"
+    if len(text) <= 8:
+        return "••••"
+    return f"{text[:3]}…{text[-4:]}"
+
 
 def get_config() -> ZelyrConfig:
     """Get global Zelyr configuration."""

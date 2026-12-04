@@ -19,10 +19,12 @@ from zelyr.cli.repl import COMMANDS
 from zelyr.cli.tui import (
     confirm_policy_decision_ui,
     create_tui_app,
+    format_thought_duration,
     format_zelyr_turn,
     format_tool_strip,
     format_tool_done,
     format_you_turn,
+    render_thinking_block,
     toggle_thinking_display,
 )
 
@@ -120,7 +122,7 @@ def test_tui_layout_compact_header_footer_and_required_commands(
 
     header_text = _plain(header.content.text())
     assert "Z." in header_text
-    assert "zelyr" in header_text
+    assert "Zelyr" in header_text
     assert "32k" in header_text
     assert "local-first" not in header_text
     assert "conservative" not in header_text
@@ -301,7 +303,7 @@ def test_tui_header_and_footer_are_width_safe_at_64_80_150(
 def test_tui_zelyr_org_turn_and_execution_tree_formatting() -> None:
     """User/assistant turns and tool tree rows match the zelyr.org preview."""
     assert "you ›" in format_you_turn("Build the service")
-    assert "zelyr. ›" in format_zelyr_turn("Done.")
+    assert "Zelyr. ›" in format_zelyr_turn("Done.")
     row = format_tool_strip("search_code", {"query": "status"}, status="success", duration_ms=42)
     assert "├ tool" in row
     assert "search_code" in row
@@ -366,6 +368,9 @@ def test_tui_command_palette_order_and_obsidian_style(monkeypatch: pytest.Monkey
     expected = (
         "/model",
         "/context",
+        "/ollama",
+        "/provider",
+        "/key",
         "/skills",
         "/status",
         "/progress",
@@ -374,6 +379,8 @@ def test_tui_command_palette_order_and_obsidian_style(monkeypatch: pytest.Monkey
         "/doctor",
         "/clear",
         "/resume",
+        "/conversations",
+        "/new",
         "/help",
         "/exit",
     )
@@ -458,3 +465,296 @@ def test_tui_context_persists_and_upgrades_legacy_8192(
         return re.sub(r"<[^>]+>", "", str(raw))
 
     assert "64k" in _plain(header.content.text())
+
+
+def test_thinking_block_streaming_and_completed_states() -> None:
+    """Thinking starts as a clean live header, then becomes a compact thought summary."""
+    live = render_thinking_block(
+        "The user wants a direct answer.",
+        1.2,
+        0,
+        expanded=True,
+        streaming=True,
+    )
+    assert "│ Thinking... 1.2s" in live
+    assert "The user wants a direct answer." in live
+    assert "│ Thinking... 1.2sThe" not in live
+    assert "───" not in live
+
+    completed = render_thinking_block(
+        "The user wants a direct answer.",
+        1.2,
+        7,
+        expanded=True,
+        streaming=False,
+    )
+    assert "▾ Thought for 1.2s, 7 tokens" in completed
+    assert "│ The user wants a direct answer." in completed
+    assert "───" not in completed
+
+    collapsed = render_thinking_block(
+        "The user wants a direct answer.",
+        12.4,
+        7,
+        expanded=False,
+        streaming=False,
+    )
+    assert "▸ Thought for 12s, 7 tokens" in collapsed
+    assert "The user wants a direct answer." not in collapsed
+    assert format_thought_duration(0.84) == "0.8s"
+
+
+def test_tui_conversation_lifecycle_autosave_title_switch_and_project_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_TITLE", "New Conversation")
+    monkeypatch.setattr(tui_mod, "THINKING_BLOCKS", [])
+
+    from zelyr.config import ZelyrConfig
+    from zelyr.db.memory import (
+        add_message,
+        get_all_sessions,
+        get_session,
+        get_session_messages,
+        set_session_project_state,
+    )
+    from zelyr.engine.task_progress import TaskProgressTracker
+
+    cfg = ZelyrConfig()
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+
+    async def _build():
+        return create_tui_app()
+
+    app = asyncio.run(_build())
+    history = app.layout.container.content.children[1]
+    accept = app.current_buffer.accept_handler
+    fake_app = _FakeApp()
+    monkeypatch.setattr(tui_mod, "get_app", lambda: fake_app)
+
+    first_id = tui_mod.CURRENT_SESSION_ID
+    add_message(first_id, "user", "Refactor the auth middleware")
+    add_message(first_id, "assistant", "I will break this into safe steps.")
+    tracker = TaskProgressTracker()
+    tracker.set_objective("Auth refactor")
+    tracker.upsert_milestone("m1", "Extract middleware", status="completed")
+    tracker.upsert_milestone("m2", "Add tests", status="pending")
+    set_session_project_state(first_id, tracker.to_dict())
+
+    accept(SimpleNamespace(text="/save Auth Refactor"))
+    record = get_session(first_id)
+    assert record and record["title"] == "Auth Refactor"
+
+    accept(SimpleNamespace(text="/new Scratch"))
+    second_id = tui_mod.CURRENT_SESSION_ID
+    assert second_id != first_id
+    add_message(second_id, "user", "Second conversation")
+
+    accept(SimpleNamespace(text="/switch Auth Refactor"))
+    assert tui_mod.CURRENT_SESSION_ID == first_id
+    assert "Refactor the auth middleware" in history.content.buffer.text
+    assert "project" in history.content.buffer.text.lower()
+
+    accept(SimpleNamespace(text="/conversations"))
+    assert tui_mod.active_modal == "conversations"
+    assert any(item.get("title") == "Auth Refactor" for item in tui_mod.CONVERSATIONS)
+    tui_mod.MODAL_VISIBLE = False
+    tui_mod.active_modal = None
+
+    accept(SimpleNamespace(text="/delete Auth Refactor"))
+    assert all(item["id"] != first_id for item in get_all_sessions())
+    assert tui_mod.CURRENT_SESSION_ID != first_id
+
+
+def test_tui_required_keyboard_shortcuts_are_bound(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+    monkeypatch.setattr(tui_mod, "THINKING_BLOCKS", [])
+
+    from zelyr.config import ZelyrConfig
+
+    cfg = ZelyrConfig()
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+
+    async def _build():
+        return create_tui_app()
+
+    app = asyncio.run(_build())
+    fake_app = _FakeApp()
+    monkeypatch.setattr(tui_mod, "get_app", lambda: fake_app)
+    keys = {str(binding.keys) for binding in app.key_bindings.bindings}
+    for expected in ("c-n", "c-h", "c-g", "c-t", "c-o", "c-p", "c-l", "c-m", "c-d", "c-y", "f2", "pageup", "pagedown"):
+        assert any(expected in key for key in keys), (expected, keys)
+
+
+def test_tui_thinking_stream_transitions_and_ctrl_o_toggle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_TITLE", "New Conversation")
+    monkeypatch.setattr(tui_mod, "THINKING_BLOCKS", [])
+    monkeypatch.setattr(tui_mod, "THINKING_EXPANDED", False)
+
+    from zelyr.config import ZelyrConfig
+    import zelyr.agents.native_orchestrator as nat_mod
+
+    class _FakeOrchestrator:
+        def __init__(self, *args, **kwargs):
+            self.allowed_tools = None
+            self.current_ledger = None
+
+        async def generate_stream(self, payload):
+            yield {"choices": [{"delta": {"reasoning_content": "First"}}]}
+            yield {"choices": [{"delta": {"reasoning_content": " second"}}]}
+            yield {"choices": [{"delta": {"content": "Answer."}, "finish_reason": "stop"}]}
+
+    monkeypatch.setattr(nat_mod, "NativeOrchestrator", _FakeOrchestrator)
+    cfg = ZelyrConfig()
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+
+    async def _build():
+        return create_tui_app()
+
+    app = asyncio.run(_build())
+    history = app.layout.container.content.children[1]
+    accept = app.current_buffer.accept_handler
+    loop = asyncio.new_event_loop()
+    try:
+        class _LoopApp(_FakeApp):
+            def create_background_task(self, coro):
+                self.task = loop.create_task(coro)
+                return self.task
+
+        fake_app = _LoopApp()
+        monkeypatch.setattr(tui_mod, "get_app", lambda: fake_app)
+        accept(SimpleNamespace(text="Explain the mechanism briefly"))
+        loop.run_until_complete(fake_app.task)
+    finally:
+        loop.close()
+
+    text = history.content.buffer.text
+    assert "▸ Thought for" in text
+    assert "First second" not in text
+    assert "│ Thinking... 0.0sFirst" not in text
+    assert "Answer." in text
+    assert "───" not in text
+
+    binding = next(b for b in app.key_bindings.bindings if "c-o" in str(b.keys))
+    binding.handler(SimpleNamespace(app=fake_app))
+    text = history.content.buffer.text
+    assert "▾ Thought for" in text
+    assert "│ First second" in text
+    binding.handler(SimpleNamespace(app=fake_app))
+    assert "First second" not in history.content.buffer.text
+
+
+def test_tui_esc_and_ctrl_c_cancel_active_generation_without_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+    monkeypatch.setattr(tui_mod, "THINKING_BLOCKS", [])
+
+    from zelyr.config import ZelyrConfig
+    import zelyr.agents.native_orchestrator as nat_mod
+
+    class _SlowOrchestrator:
+        def __init__(self, *args, **kwargs):
+            self.allowed_tools = None
+            self.current_ledger = None
+
+        async def generate_stream(self, payload):
+            yield {"choices": [{"delta": {"reasoning_content": "Still thinking"}}]}
+            await asyncio.sleep(60)
+            yield {"choices": [{"delta": {"content": "never"}}]}
+
+    monkeypatch.setattr(nat_mod, "NativeOrchestrator", _SlowOrchestrator)
+    cfg = ZelyrConfig()
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+
+    async def _build():
+        return create_tui_app()
+
+    app = asyncio.run(_build())
+    history = app.layout.container.content.children[1]
+    accept = app.current_buffer.accept_handler
+    loop = asyncio.new_event_loop()
+    try:
+        class _LoopApp(_FakeApp):
+            def create_background_task(self, coro):
+                self.task = loop.create_task(coro)
+                return self.task
+
+        fake_app = _LoopApp()
+        monkeypatch.setattr(tui_mod, "get_app", lambda: fake_app)
+        accept(SimpleNamespace(text="Keep thinking until stopped"))
+        loop.run_until_complete(asyncio.sleep(0.05))
+        assert not fake_app.task.done()
+        c_c = next(b for b in app.key_bindings.bindings if "c-c" in str(b.keys))
+        c_c.handler(SimpleNamespace(app=fake_app))
+        loop.run_until_complete(asyncio.gather(fake_app.task, return_exceptions=True))
+        assert fake_app.exited is False
+        assert "│ generation stopped" in history.content.buffer.text
+        assert tui_mod.CONVERSATIONS is not None
+        # Idle Ctrl+C exits cleanly.
+        c_c.handler(SimpleNamespace(app=fake_app))
+        assert fake_app.exited is True
+    finally:
+        loop.close()
+
+
+def test_tui_auto_scroll_history_copy_and_mouse_toggle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config" / "zelyr"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+    monkeypatch.setattr(tui_mod, "THINKING_BLOCKS", [])
+    monkeypatch.setattr(tui_mod, "RESPONSE_HISTORY", ["copy target"])
+
+    from zelyr.config import ZelyrConfig
+
+    cfg = ZelyrConfig()
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+    monkeypatch.setattr(tui_mod, "copy_text_to_clipboard", lambda text: "test-clipboard")
+
+    async def _build():
+        return create_tui_app()
+
+    app = asyncio.run(_build())
+    input_buffer = app.current_buffer
+    history = app.layout.container.content.children[1]
+    fake_app = _FakeApp()
+    monkeypatch.setattr(tui_mod, "get_app", lambda: fake_app)
+
+    assert tui_mod.update_auto_scroll(0, 100) is False
+    assert tui_mod.update_auto_scroll(100, 100) is True
+
+    tui_mod.PROMPT_HISTORY_STRINGS[:] = ["first prompt"]
+    tui_mod.PROMPT_HISTORY_INDEX = 1
+    input_buffer.text = "draft"
+    up_binding = next(
+        b for b in app.key_bindings.bindings
+        if "Keys.Up" in str(b.keys) and "Keys.Escape" not in str(b.keys)
+    )
+    up_binding.handler(SimpleNamespace(app=fake_app))
+    assert "first prompt" in input_buffer.text
+
+    monkeypatch.setattr(tui_mod, "MOUSE_CAPTURE", True)
+    f2_binding = next(b for b in app.key_bindings.bindings if "Keys.F2" in str(b.keys))
+    f2_binding.handler(SimpleNamespace(app=fake_app))
+    assert tui_mod.MOUSE_CAPTURE is False
+
+    c_y_binding = next(b for b in app.key_bindings.bindings if "c-y" in str(b.keys))
+    c_y_binding.handler(SimpleNamespace(app=fake_app))
+    assert "Copied via test-clipboard" in history.content.buffer.text

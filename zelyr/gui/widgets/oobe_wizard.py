@@ -104,6 +104,12 @@ class OobeWizardDialog(QDialog):
         self._build_persona_page()
         self._build_directives_page()
 
+        # Keep every OOBE input comfortably readable at 36px minimum.
+        for combo in self.findChildren(QComboBox):
+            combo.setMinimumHeight(36)
+        for line_edit in self.findChildren(QLineEdit):
+            line_edit.setMinimumHeight(36)
+
         # UNIFIED TOOLBAR
         toolbar = QHBoxLayout()
         toolbar.addStretch()
@@ -188,17 +194,6 @@ class OobeWizardDialog(QDialog):
         l.addStretch()
 
         self._on_theme_selected(self.config.theme or "minimalist")
-
-        btn = QPushButton("Next")
-        btn.setObjectName("oobe_primary_btn")
-        btn.setFixedWidth(150)
-        btn.clicked.connect(lambda: self.stack.setCurrentIndex(2))
-
-        h_btn = QHBoxLayout()
-        h_btn.addStretch()
-        h_btn.addWidget(btn)
-        l.addLayout(h_btn)
-
         self.stack.addWidget(page)
 
     def _on_theme_selected(self, theme_name: str):
@@ -246,21 +241,29 @@ class OobeWizardDialog(QDialog):
         grid.setSpacing(15)
 
         self.name_input = QLineEdit()
+        self.name_input.setObjectName("oobe_text_input")
+        self.name_input.setMinimumHeight(36)
         self.role_input = QLineEdit()
+        self.role_input.setObjectName("oobe_text_input")
+        self.role_input.setMinimumHeight(36)
         self.tone_combo = QComboBox()
         self.tone_combo.setObjectName("oobe_combo")
+        self.tone_combo.setMinimumHeight(36)
         self.tone_combo.addItems(["Highly Formal", "Balanced", "Casual/Snarky"])
 
         self.verbosity_combo = QComboBox()
         self.verbosity_combo.setObjectName("oobe_combo")
+        self.verbosity_combo.setMinimumHeight(36)
         self.verbosity_combo.addItems(["Concise", "Standard", "Explain like I'm 5"])
 
         self.tech_depth_combo = QComboBox()
         self.tech_depth_combo.setObjectName("oobe_combo")
+        self.tech_depth_combo.setMinimumHeight(36)
         self.tech_depth_combo.addItems(["Layman", "Standard", "Developer", "Systems Architect"])
 
         self.formatting_combo = QComboBox()
         self.formatting_combo.setObjectName("oobe_combo")
+        self.formatting_combo.setMinimumHeight(36)
         self.formatting_combo.addItems(["Standard Markdown", "Heavy Code Blocks", "Bullet-Point Strict"])
 
         grid.addWidget(QLabel("Name:"), 0, 0)
@@ -281,17 +284,6 @@ class OobeWizardDialog(QDialog):
 
         saved_key = self.config.persona_key if self.config.persona_key in PERSONA_PRESETS else "default"
         self._apply_persona_preset(saved_key)
-
-        btn = QPushButton("Next")
-        btn.setObjectName("oobe_primary_btn")
-        btn.setFixedWidth(150)
-        btn.clicked.connect(lambda: self.stack.setCurrentIndex(3))
-
-        h_btn = QHBoxLayout()
-        h_btn.addStretch()
-        h_btn.addWidget(btn)
-        l.addLayout(h_btn)
-
         self.stack.addWidget(page)
 
     def _on_persona_selected(self, persona_key: str):

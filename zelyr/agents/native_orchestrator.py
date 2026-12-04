@@ -1383,6 +1383,110 @@ class NativeOrchestrator:
 
         return ObservationFramingEngine.frame_observation(tool_name, tool_result, as_json=as_json)
 
+    def _select_cloud_provider(self, provider: str, model_name: str) -> tuple[str, str, str]:
+        """Resolve provider/model/base URL for OpenAI-compatible or Anthropic APIs."""
+        cfg = self._active_config()
+        eff_provider = str(provider or getattr(cfg, "provider", "ollama") or "ollama").lower()
+        eff_model = str(model_name or "").strip()
+        for prefix in ("openrouter", "openai", "anthropic", "custom"):
+            if eff_model.lower().startswith(prefix + "/"):
+                eff_provider = prefix
+                eff_model = eff_model[len(prefix) + 1 :]
+                break
+        defaults = {
+            "openrouter": "https://openrouter.ai/api/v1",
+            "openai": "https://api.openai.com/v1",
+            "anthropic": "https://api.anthropic.com/v1",
+            "custom": "",
+        }
+        base = str(getattr(cfg, "provider_base_url", "") or "").strip().rstrip("/")
+        if not base:
+            base = defaults.get(eff_provider, "")
+        return eff_provider, eff_model, base
+
+    async def _stream_cloud_events(
+        self,
+        payload: dict,
+        provider: str,
+        model_name: str,
+        cfg: Any,
+    ) -> AsyncGenerator[dict, None]:
+        """Stream cloud-provider completions via OpenAI-compatible or Anthropic APIs."""
+        eff_provider, eff_model, base = self._select_cloud_provider(provider, model_name)
+        api_key = str((getattr(cfg, "api_keys", {}) or {}).get(eff_provider, "") or "")
+        env_map = {
+            "openrouter": "OPENROUTER_API_KEY",
+            "openai": "OPENAI_API_KEY",
+            "anthropic": "ANTHROPIC_API_KEY",
+            "custom": "ZELYR_CUSTOM_API_KEY",
+        }
+        if not api_key:
+            api_key = os.environ.get(env_map.get(eff_provider, ""), "")
+        if not base:
+            yield {"_api_error": f"No base URL configured for provider '{eff_provider}'."}
+            return
+        messages = list(payload.get("messages") or [])
+        if eff_provider == "anthropic":
+            url = base + ("/messages" if not base.endswith("/messages") else "")
+            body = {
+                "model": eff_model,
+                "messages": messages,
+                "max_tokens": int(payload.get("max_tokens") or 4096),
+                "stream": True,
+            }
+            if payload.get("tools"):
+                body["tools"] = payload["tools"]
+            headers = {
+                "x-api-key": api_key,
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            }
+        else:
+            url = base + ("/chat/completions" if not base.endswith("/chat/completions") else "")
+            body = {
+                "model": eff_model,
+                "messages": messages,
+                "stream": True,
+            }
+            if payload.get("tools"):
+                body["tools"] = payload["tools"]
+            for key in ("temperature", "max_tokens", "top_p"):
+                if payload.get(key) is not None:
+                    body[key] = payload[key]
+            headers = {"content-type": "application/json"}
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
+        timeout = httpx.Timeout(connect=10.0, read=float(getattr(cfg, "ollama_read_timeout", 300.0) or 300.0), write=20.0, pool=20.0)
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                async with client.stream("POST", url, json=body, headers=headers) as resp:
+                    if resp.status_code != 200:
+                        await resp.aread()
+                        yield {"_api_error": f"HTTP {resp.status_code}: {resp.text}"}
+                        return
+                    async for line in resp.aiter_lines():
+                        if not line or not line.startswith("data:"):
+                            continue
+                        raw = line[5:].strip()
+                        if raw == "[DONE]":
+                            break
+                        try:
+                            event = json.loads(raw)
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(event, dict) and event.get("error"):
+                            yield {"_api_error": str(event["error"])}
+                            return
+                        if eff_provider == "anthropic":
+                            delta = event.get("delta") or {}
+                            text = delta.get("text") if isinstance(delta, dict) else ""
+                            if text:
+                                yield {"choices": [{"delta": {"content": text}}]}
+                        else:
+                            yield event
+        except Exception as exc:
+            yield {"_api_error": f"Cloud provider request failed: {exc}"}
+
     async def _stream_model_events(self, payload: dict, base_url: str, stream_provider: Optional[Any] = None) -> AsyncGenerator[dict, None]:
         active_provider = stream_provider or getattr(self, "stream_provider", None) or getattr(self, "model_provider", None)
         if active_provider is not None:
@@ -1410,6 +1514,16 @@ class NativeOrchestrator:
                         continue
                 elif isinstance(item, dict):
                     yield item
+            return
+
+        active_cfg = self._active_config()
+        requested_model = str(payload.get("model") or "")
+        provider = str(getattr(active_cfg, "provider", "ollama") or "ollama").lower()
+        if requested_model.lower().startswith(("openrouter/", "openai/", "anthropic/", "custom/")):
+            provider = requested_model.split("/", 1)[0].lower()
+        if provider != "ollama":
+            async for cloud_evt in self._stream_cloud_events(payload, provider, requested_model, active_cfg):
+                yield cloud_evt
             return
 
         # Default production path: Ollama over HTTP
