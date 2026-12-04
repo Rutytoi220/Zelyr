@@ -37,7 +37,16 @@ import rich.box
 
 import zelyr.agents.native_orchestrator as nat_orch
 from zelyr.agents.native_orchestrator import NativeOrchestrator
+from zelyr.cli import terminal_keys  # noqa: F401  (installs Kitty CSI-u Alt+HJKL)
+from zelyr.cli.copy_mode import (
+    COPY_MODE_ALL,
+    COPY_MODE_RESPONSE,
+    copy_mode_label,
+    format_turn_transcript,
+    normalize_copy_mode,
+)
 from zelyr.config import format_num_ctx, get_config, mask_secret, normalize_ollama_url, parse_num_ctx_value
+from zelyr.cli.tui import copy_text_to_clipboard
 from zelyr.core.plugins import get_tool_schemas, load_plugins
 from zelyr.db.memory import (
     add_message,
@@ -89,6 +98,8 @@ COMMANDS = {
     "/status": "Display live system, bridge, desktop, tool, and execution-budget telemetry (/status [--json])",
     "/doctor": "Run diagnostic health checks across all 6 subsystems",
     "/undo": "Rollback the last modified file to its previous state",
+    "/copy": "Copy the last turn to the clipboard (/copy [index] [--all|--response])",
+    "/copymode": "Set copy scope: response only or everything incl. tools (/copymode response|all)",
     "/exit": "Quit the Zelyr REPL cleanly",
 }
 
@@ -102,6 +113,8 @@ slash_completer = WordCompleter(
         "/conversations",
         "/settings",
         "/vim",
+        "/copy",
+        "/copymode",
         "/ollama",
         "/provider",
         "/key",
@@ -123,6 +136,8 @@ slash_completer = WordCompleter(
         "/conversations": "List and switch saved conversations",
         "/settings": "Show/persist core settings",
         "/vim": "Toggle Vim keybindings",
+        "/copy": "Copy the last turn (scope follows /copymode)",
+        "/copymode": "Set copy scope: response only or everything incl. tools",
         "/ollama": "Show or set the Ollama server host",
         "/provider": "Set cloud provider and optional endpoint",
         "/key": "Store a masked API key",
@@ -144,6 +159,20 @@ slash_completer = WordCompleter(
 # ---------------------------------------------------------------------------
 # Policy Confirmation UX
 # ---------------------------------------------------------------------------
+
+
+def _repl_tool_summary(arguments: Any) -> str:
+    """Return exact command/path/args for the clipboard transcript."""
+    if isinstance(arguments, dict):
+        for key in ("command", "cmd", "path", "url", "query", "action", "text"):
+            value = arguments.get(key)
+            if value not in (None, ""):
+                return str(value)
+        try:
+            return json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
+        except Exception:
+            return str(arguments)
+    return str(arguments or "").strip()
 
 
 def format_policy_confirmation(policy_decision: Any) -> str:
@@ -427,13 +456,46 @@ class InlineRepl:
         load_plugins()
 
         self.last_thought: str = ""
+        self.turn_transcripts: List[Dict[str, Any]] = []
         self._current_task: Optional[asyncio.Task] = None
         self._session_approved_tools: set[str] = set()
         kb = KeyBindings()
 
+        @kb.add("escape", "h", eager=True)
+        @kb.add("escape", "H", eager=True)
+        def _alt_h(event):
+            event.current_buffer.cursor_left()
+
+        @kb.add("escape", "l", eager=True)
+        @kb.add("escape", "L", eager=True)
+        def _alt_l(event):
+            event.current_buffer.cursor_right()
+
+        @kb.add("escape", "j", eager=True)
+        @kb.add("escape", "J", eager=True)
+        def _alt_j(event):
+            event.current_buffer.history_forward()
+
+        @kb.add("escape", "k", eager=True)
+        @kb.add("escape", "K", eager=True)
+        def _alt_k(event):
+            event.current_buffer.history_backward()
+
         @kb.add("c-o")
         def _toggle_thinking(event):
             run_in_terminal(self.toggle_thinking)
+
+        @kb.add("c-y", eager=True)
+        def _copy_last_turn(event):
+            turn = self.turn_transcripts[-1] if self.turn_transcripts else None
+            mode = normalize_copy_mode(getattr(self.config, "copy_mode", COPY_MODE_RESPONSE))
+            payload = format_turn_transcript(turn, mode) if turn else ""
+            if not payload.strip():
+                console.print("[dim]No response to copy.[/dim]")
+                return
+            method = copy_text_to_clipboard(payload)
+            label = "full turn (incl. tools)" if mode == COPY_MODE_ALL else "response"
+            console.print(f"[success]✓ Copied {label} to clipboard (via {method}).[/success]")
 
         self.prompt_session: PromptSession = PromptSession(
             history=FileHistory(str(self.history_file)),
@@ -845,9 +907,54 @@ class InlineRepl:
                 f"[label]Provider:[/label] [value]{getattr(cfg, 'provider', 'ollama')}[/value]\n"
                 f"[label]Model:[/label] [value]{getattr(cfg, 'ollama_model', 'unknown')}[/value]\n"
                 f"[label]Ollama:[/label] [value]{cfg.get_effective_ollama_base_url()}[/value]\n"
-                "\n[dim]Use /vim, /provider, /key, /ollama, /context, /model to change settings live.[/dim]"
+                f"[label]Copy Mode:[/label] [value]{copy_mode_label(getattr(cfg, 'copy_mode', COPY_MODE_RESPONSE))}[/value]\n"
+                "\n[dim]Use /vim, /provider, /key, /ollama, /context, /model, /copymode to change settings live.[/dim]"
             )
             console.print(Panel(body, title="[title]Settings[/title]", border_style="#a78bfa"))
+            return True
+
+        elif cmd == "/copymode":
+            cfg = get_config()
+            if len(parts) > 1:
+                cfg.copy_mode = normalize_copy_mode(parts[1])
+            cfg.save()
+            console.print(
+                f"[success]✓ Copy Mode: {copy_mode_label(cfg.copy_mode)}[/success] "
+                "[dim](/copymode response|all)[/dim]\n"
+            )
+            return True
+
+        elif cmd == "/copy":
+            tokens = parts[1:]
+            override: Optional[str] = None
+            index: Optional[int] = None
+            for token in tokens:
+                low = token.lower()
+                if low in ("--all", "all", "everything", "full", "tools"):
+                    override = COPY_MODE_ALL
+                elif low in ("--response", "response", "reply", "clean"):
+                    override = COPY_MODE_RESPONSE
+                else:
+                    try:
+                        parsed = int(low)
+                    except (TypeError, ValueError):
+                        continue
+                    if parsed > 0:
+                        index = parsed
+            mode = override or normalize_copy_mode(getattr(self.config, "copy_mode", COPY_MODE_RESPONSE))
+            turn = None
+            if self.turn_transcripts:
+                if index is not None and index <= len(self.turn_transcripts):
+                    turn = self.turn_transcripts[-index]
+                elif index is None:
+                    turn = self.turn_transcripts[-1]
+            payload = format_turn_transcript(turn, mode) if turn else ""
+            if not payload.strip():
+                console.print("[dim]No response to copy.[/dim]\n")
+                return True
+            method = copy_text_to_clipboard(payload)
+            label = "full turn (incl. tools)" if mode == COPY_MODE_ALL else "response"
+            console.print(f"[success]✓ Copied {label} to clipboard (via {method}).[/success]\n")
             return True
 
         elif cmd == "/vim":
@@ -1754,6 +1861,7 @@ class InlineRepl:
 
     async def stream_response(self, user_prompt: str) -> None:
         """Streams LLM tokens and reasoning blocks directly to stdout."""
+        turn_tool_events: List[Dict[str, Any]] = []
         # 0. Ensure local AI engine is responsive
         ensure_ollama_running(self.config.ollama_base_url)
 
@@ -2008,6 +2116,12 @@ class InlineRepl:
                         pass
             res_str = _redact_sensitive_text(str(res)) or ""
             short_res = res_str[:160] + "..." if len(res_str) > 160 else res_str
+            turn_tool_events.append({
+                "tool_name": name,
+                "summary": _repl_tool_summary(kwargs),
+                "arguments": dict(kwargs),
+                "output": res_str,
+            })
             if is_err_res:
                 console.print(f"  [bold yellow]✗ {name} failed:[/bold yellow] [dim]{short_res}[/dim]\n")
             else:
@@ -2250,6 +2364,18 @@ class InlineRepl:
                 final_text,
                 tool_calls_emitted if tool_calls_emitted else None,
             )
+
+        # 6b. Record structured transcript for /copy and Ctrl+Y.
+        try:
+            self.turn_transcripts.append({
+                "user": str(user_prompt or "").strip(),
+                "thinking": "".join(last_thought_buffer).strip(),
+                "tools": list(turn_tool_events),
+                "response": final_text,
+            })
+        except Exception:
+            pass
+
         self._save_project_state()
 
         # 7. Display concise post-turn execution budget & verification telemetry when tools ran or budget stopped turn

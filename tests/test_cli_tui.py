@@ -378,6 +378,7 @@ def test_tui_command_palette_order_and_obsidian_style(monkeypatch: pytest.Monkey
         "/policy",
         "/undo",
         "/doctor",
+        "/copymode",
         "/clear",
         "/resume",
         "/conversations",
@@ -391,6 +392,7 @@ def test_tui_command_palette_order_and_obsidian_style(monkeypatch: pytest.Monkey
     assert "/cwd" not in {c.text for c in completions}
     assert "/ver" not in {c.text for c in completions}
     assert "/copy" not in {c.text for c in completions}
+    assert "/copymode" in {c.text for c in completions}
     assert all(c.display_meta_text for c in completions)
 
     assert style.get_attrs_for_style_str("class:canvas").bgcolor == "11121a"
@@ -758,7 +760,7 @@ def test_tui_auto_scroll_history_copy_and_mouse_toggle(
 
     c_y_binding = next(b for b in app.key_bindings.bindings if "c-y" in str(b.keys))
     c_y_binding.handler(SimpleNamespace(app=fake_app))
-    assert "Copied via test-clipboard" in history.content.buffer.text
+    assert "Copied response to clipboard" in history.content.buffer.text
 
 
 def test_tui_backspace_is_not_conversations_hotkey(
@@ -885,4 +887,281 @@ def test_tui_alt_hjkl_composer_cursor_and_history(
     _key("K").handler(SimpleNamespace(app=fake_app))
     assert buf.text == "first prompt"
     _key("J").handler(SimpleNamespace(app=fake_app))
-    assert buf.text == ""
+    assert buf.text == "draft"
+
+
+def test_tui_alt_hjkl_csiu_sequences_decode_to_escape_pairs() -> None:
+    """Kitty/Ghostty/WezTerm/Foot CSI-u Alt sequences map to ESC+key."""
+    from prompt_toolkit.input.vt100_parser import Vt100Parser
+    from prompt_toolkit.keys import Keys
+
+    import zelyr.cli.terminal_keys  # noqa: F401
+
+    expected = {
+        "\x1b[104;3u": (Keys.Escape, "h"),
+        "\x1b[72;3u": (Keys.Escape, "H"),
+        "\x1b[106;3u": (Keys.Escape, "j"),
+        "\x1b[74;3u": (Keys.Escape, "J"),
+        "\x1b[107;3u": (Keys.Escape, "k"),
+        "\x1b[75;3u": (Keys.Escape, "K"),
+        "\x1b[108;3u": (Keys.Escape, "l"),
+        "\x1b[76;3u": (Keys.Escape, "L"),
+    }
+    for sequence, expected_pair in expected.items():
+        captured: list[Any] = []
+        parser = Vt100Parser(lambda key: captured.append(key.key))
+        parser.feed(sequence)
+        parser.flush()
+        assert tuple(captured) == expected_pair
+
+
+def test_tui_alt_hjkl_bindings_are_eager(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config" / "zelyr"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+    from prompt_toolkit.keys import Keys
+
+    from zelyr.config import ZelyrConfig
+
+    cfg = ZelyrConfig()
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+    app = create_tui_app()
+
+    for letter in ("h", "H", "j", "J", "k", "K", "l", "L"):
+        binding = next(
+            b for b in app.key_bindings.bindings
+            if b.keys == (Keys.Escape, letter)
+        )
+        assert binding.eager(), f"Alt+{letter} must be eager to beat TextArea"
+
+    # A bare eager Escape binding would swallow ESC before the following
+    # character arrives, breaking every Alt+key combination.
+    standalone_escape = [
+        b for b in app.key_bindings.bindings if b.keys == (Keys.Escape,)
+    ]
+    assert standalone_escape
+    assert all(not b.eager() for b in standalone_escape)
+
+
+def test_tui_copy_mode_response_and_all_transcripts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config" / "zelyr"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+    monkeypatch.setattr(tui_mod, "THINKING_BLOCKS", [])
+    monkeypatch.setattr(tui_mod, "RESPONSE_HISTORY", [])
+    monkeypatch.setattr(
+        tui_mod,
+        "TURN_TRANSCRIPTS",
+        [{
+            "user": "list the repo",
+            "thinking": "Need a directory listing",
+            "tools": [{
+                "tool_name": "execute_command",
+                "summary": "ls -la",
+                "arguments": {"command": "ls -la"},
+                "output": "total 0\ndrwxr-xr-x",
+            }],
+            "response": "Here are the files.",
+        }],
+    )
+
+    from zelyr.config import ZelyrConfig
+
+    cfg = ZelyrConfig()
+    cfg.copy_mode = "response"
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+    copied: list[str] = []
+    monkeypatch.setattr(tui_mod, "copy_text_to_clipboard", lambda text: copied.append(text) or "test-clipboard")
+
+    async def _build():
+        return create_tui_app()
+
+    app = asyncio.run(_build())
+    history = app.layout.container.content.children[1]
+    accept = app.current_buffer.accept_handler
+    fake_app = _FakeApp()
+    monkeypatch.setattr(tui_mod, "get_app", lambda: fake_app)
+
+    c_y_binding = next(b for b in app.key_bindings.bindings if "c-y" in str(b.keys))
+    c_y_binding.handler(SimpleNamespace(app=fake_app))
+    assert copied[-1] == "Here are the files."
+    assert "Copied response to clipboard" in history.content.buffer.text
+
+    accept(SimpleNamespace(text="/copymode all"))
+    assert cfg.copy_mode == "all"
+    assert "Everything (incl. tools)" in history.content.buffer.text
+
+    accept(SimpleNamespace(text="/copy"))
+    assert "You: list the repo" in copied[-1]
+    assert "[Tool] execute_command: ls -la" in copied[-1]
+    assert "total 0" in copied[-1]
+    assert "Zelyr: Here are the files." in copied[-1]
+    assert "Copied full turn (incl. tools) to clipboard" in history.content.buffer.text
+
+    # Per-invocation override wins over the persisted setting.
+    accept(SimpleNamespace(text="/copy --response"))
+    assert copied[-1] == "Here are the files."
+
+
+def test_tui_settings_copy_mode_row_toggles_and_persists(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config" / "zelyr"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+    monkeypatch.setattr(tui_mod, "SETTINGS_INDEX", 0)
+
+    from prompt_toolkit.keys import Keys
+
+    from zelyr.config import ZelyrConfig
+
+    cfg = ZelyrConfig()
+    cfg.copy_mode = "response"
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+    app = create_tui_app()
+    accept = app.current_buffer.accept_handler
+    fake_app = _FakeApp()
+    monkeypatch.setattr(tui_mod, "get_app", lambda: fake_app)
+
+    accept(SimpleNamespace(text="/settings"))
+    assert tui_mod.active_modal == "settings"
+    assert "Copy Mode" in str(tui_mod.get_modal_content())
+
+    modal_control = next(
+        control for control in app.layout.find_all_controls()
+        if getattr(control, "key_bindings", None) is not None
+        and any("Keys.Escape" in str(b.keys) for b in control.key_bindings.bindings)
+    )
+    l_binding = next(
+        b for b in modal_control.key_bindings.bindings
+        if b.keys == (Keys.Escape, "l")
+    )
+    tui_mod.SETTINGS_INDEX = 9
+    l_binding.handler(SimpleNamespace(app=fake_app))
+    assert cfg.copy_mode == "all"
+    saved_cfg = (tmp_path / "config" / "zelyr" / "config.json").read_text(encoding="utf-8")
+    assert '"copy_mode": "all"' in saved_cfg
+
+    h_binding = next(
+        b for b in modal_control.key_bindings.bindings
+        if b.keys == (Keys.Escape, "h")
+    )
+    h_binding.handler(SimpleNamespace(app=fake_app))
+    assert cfg.copy_mode == "response"
+
+
+def test_config_normalizes_copy_mode_aliases() -> None:
+    from zelyr.config import ZelyrConfig
+
+    assert ZelyrConfig(copy_mode="everything").copy_mode == "all"
+    assert ZelyrConfig(copy_mode="response").copy_mode == "response"
+    assert ZelyrConfig(copy_mode="bogus").copy_mode == "response"
+    assert ZelyrConfig.from_dict({"copy_mode": "everything (incl. tools)"}).copy_mode == "all"
+    assert ZelyrConfig.from_dict({"copy_mode": "nonsense"}).copy_mode == "response"
+    assert ZelyrConfig().to_dict()["copy_mode"] == "response"
+
+
+def test_tui_turn_transcript_captures_tool_command_and_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The TUI records exact tool arguments/output and the clean response."""
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config" / "zelyr"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+    monkeypatch.setattr(tui_mod, "THINKING_BLOCKS", [])
+    monkeypatch.setattr(tui_mod, "TURN_TRANSCRIPTS", [])
+
+    import zelyr.agents.native_orchestrator as nat_mod
+    from zelyr.config import ZelyrConfig
+
+    async def _fake_execute(tool_name: str, **kwargs: Any) -> str:
+        assert tool_name == "execute_command"
+        assert kwargs.get("command") == "echo smoke"
+        return "smoke output"
+
+    class _ToolOrchestrator:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.allowed_tools = None
+            self.current_ledger = None
+            self.tool_registry = None
+            self.confirm_callback = None
+
+        async def generate_stream(self, payload: dict[str, Any]):
+            await nat_mod.execute_tool("execute_command", command="echo smoke")
+            yield {"choices": [{"delta": {"content": "Done."}}]}
+
+    monkeypatch.setattr(nat_mod, "execute_tool", _fake_execute)
+    monkeypatch.setattr(nat_mod, "NativeOrchestrator", _ToolOrchestrator)
+    cfg = ZelyrConfig()
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+
+    async def _build():
+        return create_tui_app()
+
+    app = asyncio.run(_build())
+    accept = app.current_buffer.accept_handler
+    loop = asyncio.new_event_loop()
+    try:
+        class _LoopApp(_FakeApp):
+            def create_background_task(self, coro: Any) -> Any:
+                self.task = loop.create_task(coro)
+                return self.task
+
+        fake_app = _LoopApp()
+        monkeypatch.setattr(tui_mod, "get_app", lambda: fake_app)
+        accept(SimpleNamespace(text="run the smoke test"))
+        loop.run_until_complete(asyncio.sleep(0.2))
+    finally:
+        loop.close()
+
+    assert len(tui_mod.TURN_TRANSCRIPTS) == 1
+    turn = tui_mod.TURN_TRANSCRIPTS[0]
+    assert turn["user"] == "run the smoke test"
+    assert turn["response"] == "Done."
+    assert turn["tools"] == [{
+        "tool_name": "execute_command",
+        "summary": "echo smoke",
+        "arguments": {"command": "echo smoke"},
+        "output": "smoke output",
+    }]
+
+
+def test_repl_copy_and_copymode_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config" / "zelyr"))
+    import zelyr.cli.repl as repl_mod
+    from zelyr.config import ZelyrConfig
+
+    cfg = ZelyrConfig()
+    cfg.copy_mode = "response"
+    repl = repl_mod.InlineRepl.__new__(repl_mod.InlineRepl)
+    repl.config = cfg
+    repl.turn_transcripts = [{
+        "user": "check disk",
+        "thinking": "",
+        "tools": [{
+            "tool_name": "execute_command",
+            "summary": "df -h",
+            "arguments": {"command": "df -h"},
+            "output": "/dev/nvme0n1p1  500G  200G  300G",
+        }],
+        "response": "Plenty of space.",
+    }]
+    copied: list[str] = []
+    monkeypatch.setattr(repl_mod, "get_config", lambda: cfg)
+    monkeypatch.setattr(repl_mod, "copy_text_to_clipboard", lambda text: copied.append(text) or "test-clipboard")
+
+    assert repl.handle_command("/copymode all") is True
+    assert cfg.copy_mode == "all"
+    assert repl.handle_command("/copy") is True
+    assert "You: check disk" in copied[-1]
+    assert "[Tool] execute_command: df -h" in copied[-1]
+    assert "Zelyr: Plenty of space." in copied[-1]
+
+    assert repl.handle_command("/copy --response") is True
+    assert copied[-1] == "Plenty of space."
