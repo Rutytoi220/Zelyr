@@ -84,7 +84,7 @@ class NativeOrchestrator:
 
         from zelyr.engine.budget_manager import ContextBudgetEngine
         self.budget_engine = ContextBudgetEngine(
-            default_max_tokens=self._explicit_max_context_tokens or 8192,
+            default_max_tokens=self._explicit_max_context_tokens or 32768,
         )
 
     def resolve_budget(
@@ -2455,6 +2455,18 @@ class NativeOrchestrator:
                 allowed_tools=eff_allowed_tools,
             )
 
+            # Small-model PC autonomy layer: session-start MEMORY.md profile plus
+            # a compact progressive-disclosure <available_skills> index.
+            if not is_recovery_turn:
+                try:
+                    from zelyr.engine.skills_and_memory import build_skills_and_memory_prompt
+
+                    ma_block = build_skills_and_memory_prompt()
+                    if ma_block and ma_block not in system_prompt_content:
+                        system_prompt_content += f"\n\n{ma_block}"
+                except Exception:
+                    pass
+
             # Query relevance-based persistent memory (Phase 2 token-budgeted hydration)
             user_prompt = ""
             for msg in reversed(payload.get("messages", [])):
@@ -2739,6 +2751,29 @@ class NativeOrchestrator:
                     payload["tools"],
                 )
             ]
+
+            # Small local models perform far more reliably with a narrow, intent-ranked
+            # tool surface. This is hard-capped at six schemas per turn.
+            try:
+                narrow_override = getattr(config, "small_model_schema_narrowing", None)
+                if ActuatorArbiter.should_narrow_schemas_for_small_model(
+                    num_ctx=eff_ctx,
+                    model_name=getattr(config, "ollama_model", None),
+                    parameter_size=getattr(config, "model_parameter_size", None),
+                    override=narrow_override,
+                ):
+                    payload["tools"] = ActuatorArbiter.narrow_schemas_for_small_model(
+                        payload["tools"],
+                        user_query_for_intent,
+                        active_window,
+                        max_tools=6,
+                        num_ctx=eff_ctx,
+                        model_name=getattr(config, "ollama_model", None),
+                        parameter_size=getattr(config, "model_parameter_size", None),
+                        override=narrow_override,
+                    )
+            except Exception:
+                pass
 
         # Core Sandbox Protection: Ensure essential actuators (execute_command, manage_workspace_file) are never dropped,
         # UNLESS running in an isolated task-local test scope or excluded by caller restrictions.

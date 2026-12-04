@@ -57,9 +57,9 @@ class TestModelContextCatalogAndBudget:
         assert get_model_context_limit("gemini-1.5-pro") == 2097152
         assert get_model_context_limit("deepseek-r1:14b") == 65536
 
-        # Unknown models default safely to 8192
-        assert get_model_context_limit("my-custom-finetune") == 8192
-        assert get_model_context_limit(None) == 8192
+        # Unknown models default safely to 32K
+        assert get_model_context_limit("my-custom-finetune") == 32768
+        assert get_model_context_limit(None) == 32768
 
     def test_budget_calculator_and_reserve(self):
         """Verify reserve margin calculation and target budget headroom."""

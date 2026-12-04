@@ -11,6 +11,9 @@ from typing import Any, Dict, List, Mapping, Optional, Union
 
 from zelyr.compat import config_dir, config_file
 from zelyr.config import (
+    DEFAULT_NUM_CTX,
+    MAX_NUM_CTX,
+    MIN_NUM_CTX,
     AuthMode,
     ZelyrConfig,
     get_config,
@@ -318,8 +321,8 @@ class ConfigurationDiagnostics:
             raw_ctx_source_val is not None
             and (
                 not isinstance(raw_ctx_source_val, int)
-                or raw_ctx_source_val < 1024
-                or raw_ctx_source_val > 65536
+                or raw_ctx_source_val < MIN_NUM_CTX
+                or raw_ctx_source_val > MAX_NUM_CTX
             )
         ):
             issues.append(
@@ -327,23 +330,29 @@ class ConfigurationDiagnostics:
                     "severity": "warning",
                     "field": "ollama_num_ctx",
                     "code": "out_of_range",
-                    "message": f"ollama_num_ctx={raw_ctx_source_val!r} is outside [1024, 65536]; clamped to 8192.",
+                    "message": (
+                        f"ollama_num_ctx={raw_ctx_source_val!r} is outside "
+                        f"[{MIN_NUM_CTX}, {MAX_NUM_CTX}]; clamped to {DEFAULT_NUM_CTX}."
+                    ),
                 }
             )
         z_ctx, z_ctx_var = _lookup_env(env_map, "NUM_CTX")
         if z_ctx is not None:
             try:
                 parsed_env_ctx = int(z_ctx)
-                if parsed_env_ctx < 1024 or parsed_env_ctx > 65536:
+                if parsed_env_ctx < MIN_NUM_CTX or parsed_env_ctx > MAX_NUM_CTX:
                     issues.append(
                         {
                             "severity": "warning",
                             "field": "ollama_num_ctx",
                             "code": "env_out_of_range",
-                            "message": f"{z_ctx_var}={z_ctx!r} outside [1024, 65536]; falls back to 8192.",
+                            "message": (
+                                f"{z_ctx_var}={z_ctx!r} outside [{MIN_NUM_CTX}, {MAX_NUM_CTX}]; "
+                                f"falls back to {DEFAULT_NUM_CTX}."
+                            ),
                         }
                     )
-                    eff_ctx = 8192
+                    eff_ctx = DEFAULT_NUM_CTX
                 else:
                     eff_ctx = parsed_env_ctx
             except (TypeError, ValueError):
@@ -352,10 +361,10 @@ class ConfigurationDiagnostics:
                         "severity": "error",
                         "field": "ollama_num_ctx",
                         "code": "invalid_env_int",
-                        "message": f"{z_ctx_var}={z_ctx!r} is not a valid integer; falls back to 8192.",
+                        "message": f"{z_ctx_var}={z_ctx!r} is not a valid integer; falls back to {DEFAULT_NUM_CTX}.",
                     }
                 )
-                eff_ctx = 8192
+                eff_ctx = DEFAULT_NUM_CTX
             ctx_src = f"env:{z_ctx_var}"
         else:
             eff_ctx = config.get_effective_num_ctx()

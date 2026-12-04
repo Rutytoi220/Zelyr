@@ -37,7 +37,7 @@ import rich.box
 
 import zelyr.agents.native_orchestrator as nat_orch
 from zelyr.agents.native_orchestrator import NativeOrchestrator
-from zelyr.config import get_config
+from zelyr.config import format_num_ctx, get_config, parse_num_ctx_value
 from zelyr.core.plugins import get_tool_schemas, load_plugins
 from zelyr.db.memory import add_message, create_session, get_session_messages
 
@@ -48,6 +48,8 @@ from zelyr.db.memory import add_message, create_session, get_session_messages
 COMMANDS = {
     "/help": "Show this command reference and usage guide",
     "/model": "Switch the active language or vision model",
+    "/context": "Show or set the active context size (/context <tokens|16k|32k|64k|128k>)",
+    "/skills": "List installed PC skill playbooks or show one (/skills <name>)",
     "/session": "Display session stats or switch/create conversation sessions",
     "/resume": "Reload and resume the previous session history",
     "/progress": "Show current multi-step milestone progress and resume cursor",
@@ -491,6 +493,50 @@ class InlineRepl:
             else:
                 current = getattr(self.config, "effort_tier", "medium")
                 console.print(f"[label]Current effort tier:[/label] [value]{current}[/value]. [label]Usage: /effort <low|medium|high|ultra|adhd>[/label]\n")
+            return True
+
+        elif cmd == "/context":
+            if len(parts) > 1:
+                parsed = parse_num_ctx_value(parts[1])
+                if parsed is None:
+                    console.print(
+                        "[label]Usage:[/label] /context <tokens|16k|32k|64k|128k> "
+                        f"[dim](range 1024..{2_097_152:,})[/dim]\n"
+                    )
+                    return True
+                self.config.ollama_num_ctx = parsed
+                self.config.save()
+                try:
+                    self.orchestrator.max_context_tokens = parsed
+                except Exception:
+                    pass
+                console.print(f"[success]✓ Context set to {format_num_ctx(parsed)}.[/success]\n")
+            else:
+                try:
+                    current = self.orchestrator.max_context_tokens
+                except Exception:
+                    current = self.config.get_effective_num_ctx()
+                console.print(f"[label]Context:[/label] [value]{format_num_ctx(current)}[/value]\n")
+            return True
+
+        elif cmd == "/skills":
+            from zelyr.engine.skills_and_memory import SkillEngine
+
+            engine = SkillEngine()
+            skills = engine.list_skills()
+            if not skills:
+                console.print("[dim]No skill playbooks installed.[/dim]\n")
+            elif len(parts) > 1:
+                console.print(engine.load_skill(parts[1]))
+                console.print()
+            else:
+                table = Table(title="Installed Skills", box=rich.box.SIMPLE)
+                table.add_column("Skill", style="#a78bfa")
+                table.add_column("Description", style="#d4d4dc")
+                for skill in skills:
+                    table.add_row(skill.name, skill.description)
+                console.print(table)
+                console.print("[dim]Use /skills <name> or load_skill(name) for the full recipe.[/dim]\n")
             return True
 
         elif cmd == "/session":

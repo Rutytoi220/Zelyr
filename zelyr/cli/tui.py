@@ -367,6 +367,7 @@ if not TOOL_STATE_MAP:
 COMMAND_REGISTRY: dict[str, str] = {
     "/model": "Switch model",
     "/context": "Show or set context size",
+    "/skills": "List installed PC skill playbooks",
     "/status": "Live runtime status",
     "/progress": "Multi-step plan progress",
     "/policy": "Execution policy status",
@@ -393,6 +394,7 @@ SLASH_PALETTE: tuple[tuple[str, str], ...] = tuple(
     for cmd in (
         "/model",
         "/context",
+        "/skills",
         "/status",
         "/progress",
         "/policy",
@@ -1084,6 +1086,24 @@ def create_tui_app() -> Application[None]:
                         except Exception:
                             pass
                     chat_history.text += f"\n[Context] {format_num_ctx(current)}\n"
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                get_app().invalidate()
+                return False
+            if cmd == "/skills":
+                from zelyr.engine.skills_and_memory import SkillEngine
+
+                engine = SkillEngine()
+                skills = engine.list_skills()
+                if not skills:
+                    chat_history.text += "\n[Skills] No skill playbooks installed.\n"
+                elif len(parts) > 1:
+                    chat_history.text += "\n" + engine.load_skill(parts[1]) + "\n"
+                else:
+                    lines = ["\n[Skills]"]
+                    for skill in skills:
+                        lines.append(f"  {skill.name:<22} {skill.description}")
+                    lines.append("  Use /skills <name> or load_skill(name) for the full recipe.")
+                    chat_history.text += "\n".join(lines) + "\n"
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 get_app().invalidate()
                 return False

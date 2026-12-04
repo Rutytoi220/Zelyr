@@ -33,10 +33,10 @@ class TestMultiTurnPayload(unittest.IsolatedAsyncioTestCase):
 
     def test_context_precedence_hierarchy(self) -> None:
         """Verify strict 4-tier context hierarchy and clamping validation."""
-        # Tier 4: Default system fallback is 8192
-        self.assertEqual(get_effective_num_ctx(), 8192)
+        # Tier 4: Default system fallback is 32K
+        self.assertEqual(get_effective_num_ctx(), 32768)
         orch_default = NativeOrchestrator()
-        self.assertEqual(orch_default.max_context_tokens, 8192)
+        self.assertEqual(orch_default.max_context_tokens, 32768)
 
         # Tier 3: Config setting in ZelyrConfig
         self.test_config.ollama_num_ctx = 4096
@@ -56,11 +56,11 @@ class TestMultiTurnPayload(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(orch_explicit.max_context_tokens, 12288)
 
         # Validation and clamping
-        self.assertEqual(validate_and_clamp_num_ctx(None), 8192)
-        self.assertEqual(validate_and_clamp_num_ctx(500), 8192)  # < 1024
-        self.assertEqual(validate_and_clamp_num_ctx(100000), 8192)  # > 65536
-        self.assertEqual(validate_and_clamp_num_ctx("not_a_number"), 8192)
-        self.assertEqual(validate_and_clamp_num_ctx(True), 8192)  # Boolean rejected
+        self.assertEqual(validate_and_clamp_num_ctx(None), 32768)
+        self.assertEqual(validate_and_clamp_num_ctx(500), 32768)  # < 1024
+        self.assertEqual(validate_and_clamp_num_ctx(100000), 100000)
+        self.assertEqual(validate_and_clamp_num_ctx("not_a_number"), 32768)
+        self.assertEqual(validate_and_clamp_num_ctx(True), 32768)  # Boolean rejected
         self.assertEqual(validate_and_clamp_num_ctx(8192), 8192)
         self.assertEqual(validate_and_clamp_num_ctx("16384"), 16384)
 
@@ -113,6 +113,7 @@ class TestMultiTurnPayload(unittest.IsolatedAsyncioTestCase):
         orchestrator = NativeOrchestrator(
             stream_provider=mock_stream_provider,
             tool_executor=mock_tool_executor,
+            max_context_tokens=8192,
             max_depth=3,
             task_local_scope=TaskLocalToolScope(tool_names=("mock_read",)),
         )

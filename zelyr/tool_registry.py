@@ -1215,6 +1215,30 @@ BUILTIN_TOOLS: Dict[str, BuiltinToolDef] = {
         module_path="zelyr.tools.manage_memory",
         class_name="ManageMemoryTool",
     ),
+    "manage_user_memory": BuiltinToolDef(
+        tool_id="manage_user_memory",
+        description="Tier 1 user profile memory: update MEMORY.md with durable preferences and machine facts.",
+        module_path="zelyr.engine.skills_and_memory",
+        class_name="ManageUserMemoryTool",
+    ),
+    "load_skill": BuiltinToolDef(
+        tool_id="load_skill",
+        description="Tier 1 progressive skill loader: retrieve the full SKILL.md recipe by name.",
+        module_path="zelyr.engine.skills_and_memory",
+        class_name="LoadSkillTool",
+    ),
+    "discover_tools": BuiltinToolDef(
+        tool_id="discover_tools",
+        description="Tier 1 tool discovery: list available tools and filter by keyword.",
+        module_path="zelyr.engine.skills_and_memory",
+        class_name="DiscoverToolsTool",
+    ),
+    "save_skill": BuiltinToolDef(
+        tool_id="save_skill",
+        description="Tier 1 user skill authoring: persist a reusable SKILL.md playbook (requires confirmation).",
+        module_path="zelyr.engine.skills_and_memory",
+        class_name="SaveSkillTool",
+    ),
     "manage_routine": BuiltinToolDef(
         tool_id="manage_routine",
         description="Autonomous background routine scheduling, temporal task management, and execution lifecycle actuator.",

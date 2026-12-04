@@ -400,6 +400,171 @@ class ActuatorArbiter:
             filtered.append(schema)
         return filtered if filtered else list(schemas)
 
+    # Tool-name keyword groups used for deterministic top-K schema narrowing.
+    _SMALL_MODEL_TOOL_KEYWORDS: Dict[str, Tuple[str, ...]] = {
+        "pc-system-health": ("health", "cpu", "ram", "memory", "gpu", "vram", "disk", "systemd", "journal", "temperature", "uptime"),
+        "pc-file-organizer": ("organize", "file", "files", "folder", "directory", "pdf", "png", "log", "move", "rename", "clean"),
+        "pc-window-workspace": ("window", "workspace", "hyprland", "focus", "switch", "tile", "floating", "monitor"),
+        "pc-browser-research": ("browser", "tab", "page", "web", "url", "dom", "article", "research", "extract", "chrome", "chromium", "zen"),
+        "pc-port-debug": ("port", "listen", "process", "pid", "dev", "server", "log", "journal", "conflict", "8000", "3000"),
+    }
+    _SMALL_MODEL_TOOL_HINTS: Dict[str, Tuple[str, ...]] = {
+        "manage_workspace_file": ("file", "folder", "directory", "read", "write", "patch", "mkdir", "rollback", "tree", "organize", "move"),
+        "execute_command": ("command", "shell", "run", "check", "inspect", "ps", "ss", "df", "free", "uptime", "find", "move", "mv", "mkdir"),
+        "manage_system_process": ("process", "pid", "kill", "ps", "uptime", "cpu"),
+        "query_system_journal": ("journal", "journalctl", "systemd", "log", "error", "service"),
+        "system_info": ("cpu", "memory", "ram", "disk", "os", "system", "host"),
+        "manage_media_playback": ("media", "music", "volume", "player", "track", "playback"),
+        "manage_system_clipboard": ("clipboard", "copy", "paste", "wl-copy", "wl-paste"),
+        "send_desktop_notification": ("notify", "notification", "alert"),
+        "inspect_network": ("network", "ip", "gateway", "dns", "ping", "wifi", "vpn", "tailscale"),
+        "manage_desktop_window": ("window", "workspace", "hyprland", "focus", "switch", "tile", "floating", "monitor"),
+        "interact_with_browser": ("browser", "tab", "page", "web", "url", "dom", "article", "research", "extract", "chrome", "chromium", "zen"),
+        "web_search": ("search", "web", "research", "lookup"),
+        "fetch_web_page": ("url", "web", "page", "fetch", "download", "article"),
+        "manage_dev_server": ("dev", "server", "port", "start", "stop", "logs", "lifecycle", "3000", "8000"),
+        "get_page_snapshot": ("browser", "page", "dom", "elements", "tab"),
+        "extract_page_content": ("browser", "page", "article", "read", "extract", "web"),
+        "scroll_page": ("scroll", "page", "browser"),
+        "click_element": ("click", "button", "browser", "page"),
+        "fill_element": ("fill", "type", "input", "browser", "page"),
+        "desktop_control": ("desktop", "mouse", "keyboard", "click", "type", "drag", "scroll"),
+        "capture_screen": ("screenshot", "screen", "desktop", "visual", "gui"),
+        "interact_with_ui": ("desktop", "gui", "app", "window"),
+        "load_skill": ("skill", "playbook", "recipe", "steps", "workflow"),
+        "discover_tools": ("tool", "tools", "discover", "capability", "available"),
+    }
+    _PINNED_SMALL_MODEL_TOOLS = frozenset({"load_skill", "discover_tools", "manage_user_memory"})
+
+    @staticmethod
+    def _model_parameter_billions(model_name: Optional[str], parameter_size: Optional[str] = None) -> Optional[float]:
+        """Best-effort parameter count in billions from Ollama metadata or model name."""
+        for raw in (parameter_size, model_name):
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            match = re.search(r"(\d+(?:\.\d+)?)\s*[bB]\b", raw)
+            if match:
+                try:
+                    return float(match.group(1))
+                except ValueError:
+                    continue
+        return None
+
+    @classmethod
+    def should_narrow_schemas_for_small_model(
+        cls,
+        *,
+        num_ctx: Optional[int] = None,
+        model_name: Optional[str] = None,
+        parameter_size: Optional[str] = None,
+        override: Optional[bool] = None,
+    ) -> bool:
+        """Return whether intent-based top-K narrowing should be applied."""
+        if override is not None:
+            return bool(override)
+        if isinstance(num_ctx, int) and not isinstance(num_ctx, bool) and num_ctx <= 32768:
+            return True
+        billions = cls._model_parameter_billions(model_name, parameter_size)
+        if billions is not None and billions <= 14.0:
+            return True
+        return False
+
+    @classmethod
+    def narrow_schemas_for_small_model(
+        cls,
+        schemas: List[Dict[str, Any]],
+        prompt: Optional[str],
+        active_window: Any = None,
+        *,
+        max_tools: int = 6,
+        num_ctx: Optional[int] = None,
+        model_name: Optional[str] = None,
+        parameter_size: Optional[str] = None,
+        override: Optional[bool] = None,
+    ) -> List[Dict[str, Any]]:
+        """Rank and cap schemas to the most relevant 4-6 tools for the turn.
+
+        The bound is hard: the returned list never contains more than
+        ``max_tools`` entries. ``load_skill``, ``discover_tools`` and
+        ``manage_user_memory`` are pinned when present so a small local model
+        can still grow its capabilities on demand.
+        """
+        if not schemas:
+            return []
+        if not cls.should_narrow_schemas_for_small_model(
+            num_ctx=num_ctx,
+            model_name=model_name,
+            parameter_size=parameter_size,
+            override=override,
+        ):
+            return list(schemas)
+
+        limit = max(1, int(max_tools))
+        prompt_lower = re.sub(r"\[Active Window:[^\]]*\]\s*", "", str(prompt or "")).lower()
+        if isinstance(active_window, dict):
+            window_text = " ".join(
+                str(active_window.get(k) or "")
+                for k in ("class", "initialClass", "title", "initialTitle", "workspace", "name")
+            ).lower()
+        else:
+            window_text = str(active_window or "").lower()
+        query_text = f"{prompt_lower} {window_text}".strip()
+        query_tokens = set(re.findall(r"[a-z0-9][a-z0-9_.-]*", query_text))
+
+        desktop_intent = cls.has_explicit_desktop_gui_intent(prompt_lower) or cls.has_explicit_window_control_intent(prompt_lower)
+        browser_intent = any(re.search(p, prompt_lower) for p in TIER_2_PATTERNS) or any(
+            tok in query_tokens for tok in ("browser", "tab", "web", "url", "chrome", "chromium", "zen")
+        ) or is_browser_window(active_window)
+
+        ranked: List[Tuple[int, int, Dict[str, Any]]] = []
+        for index, schema in enumerate(schemas):
+            if not isinstance(schema, dict):
+                continue
+            fn_obj = schema.get("function") if isinstance(schema.get("function"), dict) else {}
+            name = str(fn_obj.get("name") or schema.get("name") or "").strip()
+            if not name:
+                continue
+            norm = cls._normalize_guard_tool_name(name)
+            desc = str(fn_obj.get("description") or "").lower()
+            haystack = f"{norm} {desc}".lower()
+            score = 0
+            if norm in cls._PINNED_SMALL_MODEL_TOOLS:
+                score += 1000
+            for hint in cls._SMALL_MODEL_TOOL_HINTS.get(norm, ()):
+                if hint in query_text or hint in query_tokens:
+                    score += 18
+                if hint in haystack:
+                    score += 2
+            for group, hints in cls._SMALL_MODEL_TOOL_KEYWORDS.items():
+                if any(h in query_text or h in query_tokens for h in hints):
+                    if any(h in haystack for h in hints):
+                        score += 10
+            if browser_intent and norm in {"interact_with_browser", "get_page_snapshot", "extract_page_content", "web_search", "fetch_web_page", "scroll_page", "click_element", "fill_element"}:
+                score += 60
+            if desktop_intent and norm in {"manage_desktop_window", "desktop_control", "capture_screen", "interact_with_ui"}:
+                score += 50
+            if norm in {"execute_command", "manage_workspace_file"} and any(
+                tok in query_tokens for tok in ("file", "files", "folder", "directory", "organize", "move", "port", "process", "journal", "disk", "cpu")
+            ):
+                score += 30
+            # Stable lightweight tie-breakers.
+            score += max(0, 6 - index // 8)
+            ranked.append((score, -index, schema))
+
+        ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        result: List[Dict[str, Any]] = []
+        seen: set[str] = set()
+        for _, _, schema in ranked:
+            fn_obj = schema.get("function") if isinstance(schema.get("function"), dict) else {}
+            name = str(fn_obj.get("name") or schema.get("name") or "")
+            if name in seen:
+                continue
+            seen.add(name)
+            result.append(schema)
+            if len(result) >= limit:
+                break
+        return result
+
     @classmethod
     def check_desktop_intent_guard(
         cls,

@@ -110,6 +110,8 @@ def test_repl_help_and_command_registry_cover_required_surfaces() -> None:
         "/status",
         "/progress",
         "/model",
+        "/context",
+        "/skills",
         "/policy",
         "/env",
         "/diagnose",
