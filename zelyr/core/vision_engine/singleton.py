@@ -1,20 +1,27 @@
+from contextlib import contextmanager
 import gc
 import importlib
+import importlib.util
 import logging
 import os
 import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Iterator, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
+# Lock ordering policy: whenever both locks are required, always acquire
+# _engine_lock BEFORE _vla_lock to prevent AB-BA deadlocks while preserving
+# strict mutual exclusion between ZelyrGroundingEngine and SpotlessVLA.
 _engine_instance = None
 _engine_lock = threading.Lock()
 
 _vla_instance = None
 _vla_lock = threading.Lock()
+_vla_cond = threading.Condition(_vla_lock)
+_vla_active_count = 0
 
 _SPOTLESS_CHECKPOINT_DIR = Path.home() / "Projects" / "good-llm" / "checkpoints"
 _SPOTLESS_PACKAGE = "spotless_arms"
@@ -100,6 +107,15 @@ def is_spotless_arms_available() -> bool:
             evict_vla_engine()
             return False
 
+    if _SPOTLESS_PACKAGE not in sys.modules:
+        try:
+            spec = importlib.util.find_spec(_SPOTLESS_PACKAGE)
+        except (ModuleNotFoundError, ValueError):
+            spec = None
+        if spec is None:
+            evict_vla_engine()
+            return False
+
     try:
         _import_spotless_components()
         return True
@@ -111,48 +127,109 @@ def is_spotless_arms_available() -> bool:
 
 
 def _evict_ollama_vram() -> None:
-    """Unload active Ollama models (keep_alive=0) so RTX 4060 8GB VRAM is clear for VLA."""
+    """Inspect Ollama `/api/ps` for resident models without unloading user sessions.
+
+    Ollama's HTTP API (`/api/ps`, `/api/generate`) identifies loaded models globally by
+    model name alone and exposes no per-client session or instance ownership metadata.
+    Because Zelyr cannot prove that a resident Ollama model belongs exclusively to this
+    process rather than a pre-existing or concurrent user session, no `keep_alive=0`
+    unload request is sent. If resident models are detected, a warning is logged to
+    report the 8GB VRAM coexistence constraint.
+    """
     try:
         import httpx
         from zelyr.config import get_config
 
         config = get_config()
         base_url = getattr(config, "ollama_base_url", "http://127.0.0.1:11434").rstrip("/")
-        evicted = False
+
         with httpx.Client(timeout=3.0) as client:
-            if getattr(config, "ollama_model", None):
-                try:
-                    client.post(
-                        f"{base_url}/api/generate",
-                        json={"model": config.ollama_model, "keep_alive": 0},
-                    )
-                    evicted = True
-                except Exception:
-                    pass
+            ps_resp = client.get(f"{base_url}/api/ps", timeout=2.0)
+            if ps_resp.status_code != 200:
+                return
+
+            models = ps_resp.json().get("models", []) or []
+            resident = [
+                (m.get("name") or m.get("model"))
+                for m in models
+                if isinstance(m, dict) and (m.get("name") or m.get("model"))
+            ]
+            if resident:
+                logger.warning(
+                    "Ollama models %s are currently resident in VRAM, but safe Zelyr session "
+                    "ownership cannot be established from Ollama /api/ps. Skipping keep_alive=0 "
+                    "unload to preserve the user's existing Ollama session (8GB VRAM ceiling "
+                    "may be constrained).",
+                    resident,
+                )
+    except Exception as exc:
+        logger.debug("Ollama VRAM check skipped or failed: %s", exc)
+
+
+def _evict_grounding_engine_unlocked() -> None:
+    """Internal helper: evict resident ZelyrGroundingEngine. Caller MUST hold _engine_lock."""
+    global _engine_instance
+    if _engine_instance is not None:
+        print(">>> [Zelyr] Evicting resident ZelyrGroundingEngine from CUDA memory...")
+        instance = _engine_instance
+        _engine_instance = None
+        try:
+            if hasattr(instance, "unload"):
+                instance.unload()
+        except Exception as e:
+            print(f"Warning during vision engine eviction: {e}")
+        try:
+            from zelyr.core.vision_engine.zelyr_engine import ZelyrGroundingEngine
+            ZelyrGroundingEngine._instance = None
+        except Exception:
+            pass
+        del instance
+        gc.collect()
+        torch_mod = sys.modules.get("torch")
+        if torch_mod is not None:
             try:
-                ps_resp = client.get(f"{base_url}/api/ps", timeout=2.0)
-                if ps_resp.status_code == 200:
-                    for m in ps_resp.json().get("models", []):
-                        m_name = m.get("name") or m.get("model")
-                        if m_name and m_name != getattr(config, "ollama_model", None):
-                            client.post(
-                                f"{base_url}/api/generate",
-                                json={"model": m_name, "keep_alive": 0},
-                            )
-                            evicted = True
+                if torch_mod.cuda.is_available():
+                    torch_mod.cuda.empty_cache()
             except Exception:
                 pass
-        if evicted:
-            time.sleep(0.8)
-    except Exception as exc:
-        logger.debug("Ollama VRAM eviction skipped/failed: %s", exc)
+
+
+def _evict_vla_engine_unlocked() -> None:
+    """Internal helper: evict resident SpotlessVLA after waiting for active operations.
+
+    Caller MUST hold _vla_lock / _vla_cond.
+    """
+    global _vla_instance
+    while _vla_active_count > 0 and _vla_instance is not None:
+        _vla_cond.wait()
+
+    if _vla_instance is not None:
+        print(">>> [Zelyr] Evicting resident SpotlessVLA from CUDA memory...")
+        instance = _vla_instance
+        _vla_instance = None
+        try:
+            if hasattr(instance, "unload"):
+                instance.unload()
+        except Exception as exc:
+            logger.debug("Warning during SpotlessVLA unload: %s", exc)
+        finally:
+            del instance
+            gc.collect()
+            torch_mod = sys.modules.get("torch")
+            if torch_mod is not None:
+                try:
+                    if torch_mod.cuda.is_available():
+                        torch_mod.cuda.empty_cache()
+                except Exception:
+                    pass
 
 
 def get_grounding_engine():
     global _engine_instance
     with _engine_lock:
         if _engine_instance is None:
-            evict_vla_engine()
+            with _vla_cond:
+                _evict_vla_engine_unlocked()
             try:
                 from zelyr.core.vision_engine.zelyr_engine import ZelyrGroundingEngine
             except ImportError as e:
@@ -167,28 +244,8 @@ def get_grounding_engine():
 
 
 def evict_grounding_engine():
-    global _engine_instance
     with _engine_lock:
-        if _engine_instance is not None:
-            print(">>> [Zelyr] Evicting resident ZelyrGroundingEngine from CUDA memory...")
-            try:
-                if hasattr(_engine_instance, "unload"):
-                    _engine_instance.unload()
-            except Exception as e:
-                print(f"Warning during vision engine eviction: {e}")
-            _engine_instance = None
-            try:
-                from zelyr.core.vision_engine.zelyr_engine import ZelyrGroundingEngine
-                ZelyrGroundingEngine._instance = None
-            except Exception:
-                pass
-            gc.collect()
-            try:
-                import torch
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-            except (ImportError, Exception):
-                pass
+        _evict_grounding_engine_unlocked()
 
 
 def get_vla_engine(
@@ -196,9 +253,10 @@ def get_vla_engine(
     motor_head_path: Optional[str] = None,
     device: str = "cuda",
     _spotless_vla_cls: Optional[Any] = None,
+    _acquire_lease: bool = False,
 ):
-    """Return resident SpotlessVLA engine, unloading Ollama & legacy VLM if needed."""
-    global _vla_instance
+    """Return resident SpotlessVLA engine, unloading legacy VLM if needed."""
+    global _vla_instance, _vla_active_count
     if _spotless_vla_cls is None:
         spotless_vla_cls, _, _, _ = _load_spotless_components_or_evict()
     else:
@@ -209,9 +267,10 @@ def get_vla_engine(
             )
         spotless_vla_cls = _spotless_vla_cls
 
-    with _vla_lock:
+    # Canonical lock order: _engine_lock -> _vla_lock (_vla_cond)
+    with _engine_lock, _vla_cond:
         if _vla_instance is None:
-            evict_grounding_engine()
+            _evict_grounding_engine_unlocked()
             _evict_ollama_vram()
 
             resolved_adapter = adapter_path
@@ -233,32 +292,31 @@ def get_vla_engine(
                 device=device,
                 prefer_motor_adapter=True,
             )
-    return _vla_instance
+        if _acquire_lease:
+            _vla_active_count += 1
+        return _vla_instance
+
+
+@contextmanager
+def _acquire_vla_engine_lease(
+    _spotless_vla_cls: Optional[Any] = None,
+) -> Iterator[Any]:
+    """Acquire resident SpotlessVLA and prevent eviction until the active operation finishes."""
+    global _vla_active_count
+    vla = get_vla_engine(_spotless_vla_cls=_spotless_vla_cls, _acquire_lease=True)
+    try:
+        yield vla
+    finally:
+        with _vla_cond:
+            _vla_active_count = max(0, _vla_active_count - 1)
+            if _vla_active_count == 0:
+                _vla_cond.notify_all()
 
 
 def evict_vla_engine() -> None:
-    """Evict resident SpotlessVLA from CUDA memory."""
-    global _vla_instance
-    with _vla_lock:
-        if _vla_instance is not None:
-            print(">>> [Zelyr] Evicting resident SpotlessVLA from CUDA memory...")
-            instance = _vla_instance
-            _vla_instance = None
-            try:
-                if hasattr(instance, "unload"):
-                    instance.unload()
-            except Exception as exc:
-                logger.debug("Warning during SpotlessVLA unload: %s", exc)
-            finally:
-                del instance
-                gc.collect()
-                torch_mod = sys.modules.get("torch")
-                if torch_mod is not None:
-                    try:
-                        if torch_mod.cuda.is_available():
-                            torch_mod.cuda.empty_cache()
-                    except Exception:
-                        pass
+    """Evict resident SpotlessVLA from CUDA memory once active operations complete."""
+    with _vla_cond:
+        _evict_vla_engine_unlocked()
 
 
 def run_reflex_action(
@@ -283,34 +341,33 @@ def run_reflex_action(
     ) = _load_spotless_components_or_evict()
 
     t0 = time.perf_counter()
-    vla = get_vla_engine(_spotless_vla_cls=spotless_vla_cls)
+    with _acquire_vla_engine_lease(_spotless_vla_cls=spotless_vla_cls) as vla:
+        torch_mod = sys.modules.get("torch")
+        if torch_mod is not None:
+            try:
+                if torch_mod.cuda.is_available():
+                    torch_mod.cuda.reset_peak_memory_stats()
+            except Exception:
+                pass
 
-    torch_mod = sys.modules.get("torch")
-    if torch_mod is not None:
-        try:
-            if torch_mod.cuda.is_available():
-                torch_mod.cuda.reset_peak_memory_stats()
-        except Exception:
-            pass
-
-    with screen_buffer_cls(jpeg_quality=80, max_width=1280) as screen_buf, virtual_arm_cls(
-        dry_run=dry_run_arm
-    ) as arm:
-        runner = pipelined_runner_cls(
-            vla=vla,
-            arm=arm,
-            screen_buffer=screen_buf,
-            k_initial=k_initial,
-            k_track=k_track,
-            auto_halt_on_click=True,
-            halt_on_convergence=True,
-        )
-        telemetry = runner.run(
-            prompt=instruction,
-            max_ticks=max_ticks,
-            move_only=move_only,
-            verbose=verbose,
-        )
+        with screen_buffer_cls(jpeg_quality=80, max_width=1280) as screen_buf, virtual_arm_cls(
+            dry_run=dry_run_arm
+        ) as arm:
+            runner = pipelined_runner_cls(
+                vla=vla,
+                arm=arm,
+                screen_buffer=screen_buf,
+                k_initial=k_initial,
+                k_track=k_track,
+                auto_halt_on_click=True,
+                halt_on_convergence=True,
+            )
+            telemetry = runner.run(
+                prompt=instruction,
+                max_ticks=max_ticks,
+                move_only=move_only,
+                verbose=verbose,
+            )
 
     total_ms = (time.perf_counter() - t0) * 1000.0
     peak_vram_gb = 0.0

@@ -97,29 +97,17 @@ Physical workstation control is partitioned into three deterministic tiers with 
    - Set-of-Mark (SoM) bounding box detection, OCR, and vision-language model (VLM) grounding.
    - Reserved strictly as a fallback for non-DOM applications (legacy X11/Qt widgets, canvas games, remote desktops) where no IPC or DOM introspection exists.
 
-### Persistent Memory Store (SQLite WAL + FTS5)
-Persistent memory is implemented via [`zelyr/db/memory.py`](zelyr/db/memory.py):
-- **Concurrency & Resilience:** SQLite configured with Write-Ahead Logging (`PRAGMA journal_mode=WAL`), high busy timeouts (`PRAGMA busy_timeout=5000`), and foreign key enforcement.
-- **Full-Text Retrieval:** Virtual FTS5 tables (`memories_fts`) with triggers automatically index stored facts.
-- **Categorization & Versioning:** Enforces strict categories (`preference`, `environment`, `homelab`, `workflow`, `capability`). Superseded facts track historical lineage without data loss.
-- **Session Fact Promotion:** Automatically hydrates relevant memories into initial conversational context and records structured facts across reboots.
-
-### Autonomous Dynamic Tool Crafting & Lifecycle Management
-Zelyr synthesizes, validates, and installs new tools at runtime into `~/.config/zelyr/tools.d/` via [`zelyr/tools/tool_crafter.py`](zelyr/tools/tool_crafter.py) and [`zelyr/tools/tool_manager.py`](zelyr/tools/tool_manager.py):
-- **AST Contract Inspection:** Statically parses candidate code with Python's `ast` module to confirm valid syntax, required `async def execute` definitions, and standard schema exports (`TOOL_SCHEMA`, `REQUIRED_RING`, `TIER`, `TUI_HINT`).
-- **Privilege Escalation Protection:** Generated dynamic tools cannot claim `REQUIRED_RING = 0` (Ring 0 is immutable and reserved for built-in actuators).
-- **Isolated Staging Dry-Run:** Stages the code into `/tmp/zelyr_stage_<uuid>.py`, dynamically imports it via `importlib.util.spec_from_file_location`, tests execution under a 5.0s timeout, and cleans up `sys.modules` and scratch files.
-- **Atomic Rollback:** If plugin reloading fails, the file is unlinked, the runtime schema is unregistered, and persistent memory is restored to the previous working version.
-
-### Benchmark & Evaluation Harness (`zelyr.eval`)
-Zelyr includes a deterministic and live benchmark evaluation suite via [`zelyr/eval/`](zelyr/eval/):
-- **Level 1 (Deterministic Offline):** 6 self-contained tasks evaluating tool dispatch, recovery envelopes, step limits, false success rejection, memory roundtrips, and timeouts in under 3 seconds with zero GPU or network dependencies.
-- **Level 2 (Live Model Evaluation):** Exercises real multi-turn ReAct loops against local or configured Ollama models (`qwen3:8b`, `qwen3:1.7b`) with independent disk and state validators.
-- **Level 3 (Complex Workflows):** Tests multi-step triage, tool self-repair, and containment.
-- **Levels 4 & 5 (Autonomous Runtime Patching & Multi-Agent / MCP Federation):** Evaluates multi-file runtime bug patching, triad swarm consensus, and federated MCP tool execution under explicit `TaskLocalToolScope` isolation.
-- **Matrix & Distributed Subprocess Runner (`zelyr.eval.matrix`, `zelyr.eval.distributed`):** Runs multi-model evaluation matrices and dispatches worker tasks via local `python -m zelyr.eval.distributed_worker` subprocesses spawned on the coordinator host. Each worker subprocess sends HTTP inference requests to its configured Ollama endpoint (`worker.endpoint`) while executing tools and workspace outcome verification locally in the worker subprocess.
-- **Anti-Hallucination Outcome Verification:** Rejects verbal conversational claims if real observable side-effects (e.g. disk artifacts) were not produced, tagging them as `FALSE_SUCCESS`.
-- **Measured Token Telemetry:** Distinguishes measured prompt and evaluation tokens reported by the Ollama stream from character-based estimations.
+### Documentation Map
+| Guide | Description | Target Audience |
+| :--- | :--- | :--- |
+| **[`docs/INDEX.md`](docs/INDEX.md)** | **Central AI & Developer Navigation Map** | Coding agents, contributors |
+| **[`docs/WORKFLOWS.md`](docs/WORKFLOWS.md)** | **End-to-End Operational Workflows & CLI Reference** | Operators, users, contributors |
+| **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)** | Runtime architecture, request lifecycle, context budgeting | Architects, developers |
+| **[`docs/SUBSYSTEMS.md`](docs/SUBSYSTEMS.md)** | Subsystem catalog, module responsibilities, public APIs | Developers, maintainers |
+| **[`docs/TOOLS.md`](docs/TOOLS.md)** | Tool creation guide, dynamic plugin format, capability tiers | Tool authors, extenders |
+| **[`docs/SECURITY.md`](docs/SECURITY.md)** | SSRF protection, prompt injection containment, shell auth | Security auditors, engineers |
+| **[`docs/DEVELOPER_GUIDE.md`](docs/DEVELOPER_GUIDE.md)** | Developer workflows, headless testing, packaging | All contributors |
+| **[`AGENTS.md`](AGENTS.md)** | Behavioral & empirical verification standard for AI agents | Autonomous coding agents |
 
 ---
 
@@ -158,15 +146,33 @@ zelyr ui
 # Start background FastAPI compute node & OpenAI-compatible proxy
 zelyr server
 
-# Run autonomous agent with natural-language prompt (optional --base-url for remote Ollama)
+# Run autonomous agent with natural-language prompt (optional --base-url, --plan, --verify)
 zelyr run "Inspect open windows and list system memory"
 zelyr run --base-url http://192.168.1.50:11434 "Summarize repository status"
+zelyr run --plan --confirm --max-concurrency 2 "Verify config and generate report.txt"
+
+# Validate config, model compatibility, execution policy, and runtime environment
+zelyr config validate --strict
+zelyr model check
+zelyr policy show
+zelyr policy explain manage_workspace_file --args '{"action": "write", "path": "a.txt", "content": "hi"}'
+zelyr env --model-check
+
+# Inspect executions, checkpoints, diagnostics, and measured observability metrics
+zelyr executions --resumable
+zelyr checkpoint list
+zelyr resume <execution_id> --inspect
+zelyr diagnose <execution_id> --verify
+zelyr metrics [<execution_id>]
 
 # List all registered and dynamic tools
 zelyr tool list
 
 # Execute a tool directly by ID
 zelyr tool run query_system_journal --args '{"lines": 10}'
+
+# Provision a 0600 remote shell bearer token (no secret in argv or logs)
+zelyr remote-shell init-token
 
 # Show system and daemon telemetry
 zelyr status
@@ -207,6 +213,7 @@ Zelyr operates under a transparent, single-user workstation security model:
 - **Prompt Injection Isolation:** Web content and search results are enclosed in `<external_web_content>` XML boundaries with tag escaping.
 - **Fail-Closed Shell Confirmation:** Arbitrary shell commands require explicit interactive user approval via [`zelyr/tools/__init__.py`](zelyr/tools/__init__.py) (`_request_shell_authorization`) and fail closed in non-interactive sessions unless `ZELYR_TESTING=1` or `ZELYR_AUTOPILOT=1` is explicitly set.
 - **Built-in vs. Dynamic Plugin Execution Reality (`RLIMIT_AS`):** Built-in Ring-0 core actuators execute in-process (or via `asyncio.to_thread`) under the host user's UID. User-created dynamic plugins (`REQUIRED_RING >= 1` in `~/.config/zelyr/tools.d/`) execute in a separate child process via [`SandboxedPluginRunner`](zelyr/core/plugin_sandbox.py) with `RLIMIT_AS` (512 MB address space cap), `RLIMIT_CORE = 0`, `/dev/null` stdin, and bounded wall-clock timeouts (`SIGTERM` followed by `SIGKILL`) for crash and memory containment. Because child processes still run under the host user's UID without kernel user/mount/network namespaces, `seccomp`, or `chroot`, this is resource/crash containment rather than an OS-level kernel sandbox.
+- **Remote Shell Deployment Boundary:** The headless node binds to Tailscale when available and otherwise defaults to `127.0.0.1`; LAN binding requires explicit `--no-tailscale`/`--bind`. It serves plain HTTP with no trusted reverse-proxy mode, rejects forwarding headers, requires exactly one Uvicorn worker (startup fails closed otherwise), and accepts only loopback/LAN/Tailscale sources with a Bearer token. Application controls are not an OS sandbox: authorized commands run as the service user. Provision tokens with `zelyr remote-shell init-token`; see [`docs/SECURITY.md`](docs/SECURITY.md#8-remote-shell-deployment-boundary-verified).
 - **Local Default & Explicit Remote Ollama Configuration:** By default, inference traffic remains on local loopback (`http://127.0.0.1:11434`) with zero external analytics or telemetry. Operators can explicitly point Zelyr to a remote or LAN Ollama endpoint via `ZELYR_OLLAMA_BASE_URL`, `config.ollama_base_url`, or `zelyr run --base-url <url>` (validated by [`validate_ollama_base_url`](zelyr/config.py), with keep-alive and read timeouts resolved via `ZELYR_OLLAMA_KEEP_ALIVE` / `get_effective_keep_alive` and `ZELYR_OLLAMA_READ_TIMEOUT` / `get_effective_read_timeout`).
 
 For full technical specifications, read [`docs/SECURITY.md`](docs/SECURITY.md) and [`docs/security_model.md`](docs/security_model.md).

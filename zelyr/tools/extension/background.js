@@ -5,14 +5,20 @@
  */
 
 const WS_URL = "ws://127.0.0.1:41144";
+const NATIVE_HOST_NAME = "ai.zelyr.browser_host";
 let socket = null;
+let nativePort = null;
 let reconnectTimer = null;
+let nativeReconnectTimer = null;
 let pingTimer = null;
 const INITIAL_RECONNECT_DELAY = 1000; // 1000ms initial reconnect delay (legacy 2000)
 const MAX_RECONNECT_DELAY = 10000;    // 10000ms max reconnect delay (legacy 5000)
+const MAX_NATIVE_RECONNECT_DELAY = 30000;
 const RECONNECT_MULTIPLIER = 1.5;
 const PING_INTERVAL_MS = 10000; // 10 seconds
 let reconnectDelay = INITIAL_RECONNECT_DELAY;
+let nativeReconnectDelay = INITIAL_RECONNECT_DELAY;
+const _replyTransports = new Map();
 
 function log(msg, ...args) {
   console.log(`[Zelyr Extension] ${msg}`, ...args);
@@ -56,13 +62,23 @@ function connect() {
     return;
   }
 
-  socket.onopen = () => {
+  socket.onopen = async () => {
     log("Connected to Zelyr daemon.");
     reconnectDelay = INITIAL_RECONNECT_DELAY;
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
+    try {
+      let wsToken = "";
+      if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local && typeof chrome.storage.local.get === "function") {
+        const stored = await chrome.storage.local.get(["zelyr_ws_token"]);
+        wsToken = stored && stored.zelyr_ws_token ? String(stored.zelyr_ws_token) : "";
+      }
+      if (wsToken && socket && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: "auth", token: wsToken }));
+      }
+    } catch (_) {}
     startKeepAlivePing();
   };
 
@@ -81,6 +97,7 @@ function connect() {
         log("Invalid command payload:", event.data);
         return;
       }
+      _replyTransports.set(msg.id, "ws");
       await handleCommand(msg);
     } catch (err) {
       log("Error processing message:", err);
@@ -113,6 +130,62 @@ function scheduleReconnect() {
   }, reconnectDelay);
 }
 
+function connectNativeHost() {
+  if (typeof chrome === "undefined" || !chrome.runtime || typeof chrome.runtime.connectNative !== "function") {
+    return;
+  }
+  if (nativePort) {
+    return;
+  }
+  try {
+    log(`Connecting to Native Messaging host '${NATIVE_HOST_NAME}'...`);
+    nativePort = chrome.runtime.connectNative(NATIVE_HOST_NAME);
+  } catch (err) {
+    log("Native messaging connection failed:", err);
+    scheduleNativeReconnect();
+    return;
+  }
+
+  nativeReconnectDelay = INITIAL_RECONNECT_DELAY;
+  if (nativeReconnectTimer) {
+    clearTimeout(nativeReconnectTimer);
+    nativeReconnectTimer = null;
+  }
+
+  nativePort.onMessage.addListener(async (msg) => {
+    try {
+      if (!msg) return;
+      if (msg.type === "pong" || msg.action === "pong") {
+        return;
+      }
+      if (!msg.id || !msg.action) {
+        log("Invalid native command payload:", msg);
+        return;
+      }
+      _replyTransports.set(msg.id, "native");
+      await handleCommand(msg);
+    } catch (err) {
+      log("Error processing native message:", err);
+    }
+  });
+
+  nativePort.onDisconnect.addListener(() => {
+    const err = chrome.runtime && chrome.runtime.lastError ? chrome.runtime.lastError.message : "disconnected";
+    log(`Native messaging host disconnected: ${err}`);
+    nativePort = null;
+    scheduleNativeReconnect();
+  });
+}
+
+function scheduleNativeReconnect() {
+  if (nativeReconnectTimer) return;
+  nativeReconnectTimer = setTimeout(() => {
+    nativeReconnectTimer = null;
+    nativeReconnectDelay = Math.min(Math.round(nativeReconnectDelay * RECONNECT_MULTIPLIER), MAX_NATIVE_RECONNECT_DELAY);
+    connectNativeHost();
+  }, nativeReconnectDelay);
+}
+
 function sendReply(data) {
   if (typeof global !== "undefined" && typeof global.__zelyrSendReplyHook === "function") {
     try {
@@ -120,19 +193,45 @@ function sendReply(data) {
       return;
     } catch (_) {}
   }
+  const msgId = data && data.id ? data.id : null;
+  const transport = msgId ? _replyTransports.get(msgId) : null;
+  if (msgId) {
+    _replyTransports.delete(msgId);
+  }
+  if (transport === "native" && nativePort) {
+    try {
+      nativePort.postMessage(data);
+      return;
+    } catch (err) {
+      log("Failed to post reply over native port:", err);
+    }
+  }
   if (socket && socket.readyState === WebSocket.OPEN) {
     socket.send(JSON.stringify(data));
+  } else if (nativePort) {
+    try {
+      nativePort.postMessage(data);
+    } catch (err) {
+      log("Cannot send reply over native port:", err);
+    }
   } else {
-    log("Cannot send reply: socket not open", data);
+    log("Cannot send reply: no active transport open", data);
   }
 }
 
 async function getTargetTab(msg) {
-  if (msg.tab_id) {
+  if (msg.tab_id !== undefined && msg.tab_id !== null && String(msg.tab_id).trim() !== "") {
+    const requestedId = Number(msg.tab_id);
+    if (!Number.isInteger(requestedId) || requestedId < 1) {
+      return null;
+    }
     try {
-      const tab = await chrome.tabs.get(Number(msg.tab_id));
-      if (tab) return tab;
-    } catch (_) {}
+      const tab = await chrome.tabs.get(requestedId);
+      return tab || null;
+    } catch (_) {
+      // Fail closed when an explicit tab_id is closed or invalid instead of silently hijacking another tab.
+      return null;
+    }
   }
 
   // Fallback to active tab in current or last focused window
@@ -148,6 +247,49 @@ async function getTargetTab(msg) {
 
   const allTabs = await chrome.tabs.query({});
   return allTabs.length > 0 ? allTabs[0] : null;
+}
+
+async function getStrictTargetTab(msg) {
+  if (msg.tab_id !== undefined && msg.tab_id !== null && String(msg.tab_id).trim() !== "") {
+    const requestedId = Number(msg.tab_id);
+    if (!Number.isInteger(requestedId) || requestedId < 1) {
+      return { tab: null, error: `Invalid tab_id '${msg.tab_id}'.`, errorCode: "INVALID_TAB_ID" };
+    }
+    try {
+      const tab = await chrome.tabs.get(requestedId);
+      if (!tab || !tab.id) {
+        return { tab: null, error: `Target tab ${requestedId} not found.`, errorCode: "TAB_NOT_FOUND" };
+      }
+      return { tab, error: null, errorCode: null };
+    } catch (_) {
+      return { tab: null, error: `Target tab ${requestedId} is closed or unavailable.`, errorCode: "TAB_NOT_FOUND" };
+    }
+  }
+
+  const activeFocused = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  if (activeFocused && activeFocused.length === 1) {
+    return { tab: activeFocused[0], error: null, errorCode: null };
+  }
+  if (activeFocused && activeFocused.length > 1) {
+    return {
+      tab: null,
+      error: "Multiple active tabs detected in focused window; supply explicit tab_id.",
+      errorCode: "AMBIGUOUS_ACTIVE_TABS",
+    };
+  }
+
+  const anyActive = await chrome.tabs.query({ active: true });
+  if (anyActive && anyActive.length === 1) {
+    return { tab: anyActive[0], error: null, errorCode: null };
+  }
+  if (anyActive && anyActive.length > 1) {
+    return {
+      tab: null,
+      error: "Ambiguous active browser tabs across multiple windows; focus target window or pass explicit tab_id.",
+      errorCode: "AMBIGUOUS_ACTIVE_TABS",
+    };
+  }
+  return { tab: null, error: "No active browser tab available.", errorCode: "NO_ACTIVE_TAB" };
 }
 
 function waitForSettled(options = {}) {
@@ -517,7 +659,25 @@ async function handleCommand(msg) {
   try {
     switch (action) {
       case "ping": {
-        sendReply({ id: msg.id, action: "pong", success: true });
+        let extId = null;
+        let extVersion = null;
+        try {
+          if (typeof chrome !== "undefined" && chrome.runtime) {
+            extId = chrome.runtime.id || null;
+            if (typeof chrome.runtime.getManifest === "function") {
+              const mf = chrome.runtime.getManifest();
+              extVersion = mf && mf.version ? String(mf.version) : null;
+            }
+          }
+        } catch (_) {}
+        sendReply({
+          id: msg.id,
+          action: "pong",
+          success: true,
+          extension_id: extId,
+          extension_version: extVersion,
+          transport: _replyTransports.get(msg.id) || "unknown",
+        });
         return;
       }
 
@@ -639,10 +799,8 @@ async function handleCommand(msg) {
         }
 
         try {
-          await chrome.tabs.update(tab.id, { url });
-
-          // Await tab status === "complete" or a 4-second timeout
-          await new Promise((resolve) => {
+          // Register onUpdated listener BEFORE chrome.tabs.update so fast/cached loads never miss completion.
+          const waitCompletePromise = new Promise((resolve) => {
             let timer = null;
             let listener = null;
 
@@ -677,6 +835,9 @@ async function handleCommand(msg) {
               resolve();
             }
           });
+
+          await chrome.tabs.update(tab.id, { url });
+          await waitCompletePromise;
 
           // Followed by waitForSettled in the page
           try {
@@ -916,7 +1077,15 @@ async function handleCommand(msg) {
         const results = await chrome.scripting.executeScript({
           target: { tabId: tab.id },
           func: (sel) => {
-            const el = document.querySelector(sel);
+            let el = null;
+            try {
+              el = document.querySelector(sel);
+            } catch (err) {
+              return {
+                success: false,
+                error: `Invalid CSS selector '${sel}': ${err && err.message ? err.message : String(err)}. Use standard CSS selectors or call get_page_snapshot then click_element(element_id=...).`,
+              };
+            }
             if (!el) {
               return { success: false, error: `Element not found for selector: '${sel}'` };
             }
@@ -928,14 +1097,14 @@ async function handleCommand(msg) {
               success: true,
               result: `Clicked <${el.tagName.toLowerCase()}> element (${sel})`,
               tagName: el.tagName,
-              id: el.id,
+              dom_id: el.id,
             };
           },
           args: [selector],
         });
 
-        const execResult = results && results[0] ? results[0].result : { success: false, error: "Script execution produced no result" };
-        sendReply({ id, action: "click", selector, ...execResult });
+        const execResult = (results && results[0] && results[0].result != null) ? results[0].result : { success: false, error: "Script execution produced no result" };
+        sendReply({ ...execResult, id, action: "click", selector });
         break;
       }
 
@@ -956,7 +1125,15 @@ async function handleCommand(msg) {
         const results = await chrome.scripting.executeScript({
           target: { tabId: tab.id },
           func: (sel, val) => {
-            const el = document.querySelector(sel);
+            let el = null;
+            try {
+              el = document.querySelector(sel);
+            } catch (err) {
+              return {
+                success: false,
+                error: `Invalid CSS selector '${sel}': ${err && err.message ? err.message : String(err)}. Use standard CSS selectors or call get_page_snapshot then fill_element(element_id=...).`,
+              };
+            }
             if (!el) {
               return { success: false, error: `Element not found for selector: '${sel}'` };
             }
@@ -979,8 +1156,8 @@ async function handleCommand(msg) {
           args: [selector, text],
         });
 
-        const execResult = results && results[0] ? results[0].result : { success: false, error: "Script execution produced no result" };
-        sendReply({ id, action: "type", selector, ...execResult });
+        const execResult = (results && results[0] && results[0].result != null) ? results[0].result : { success: false, error: "Script execution produced no result" };
+        sendReply({ ...execResult, id, action: "type", selector });
         break;
       }
 
@@ -1004,7 +1181,7 @@ async function handleCommand(msg) {
         });
 
         const execResult = results && results[0] ? results[0].result : { success: false, error: "Script execution produced no result" };
-        sendReply({ id, success: true, action: "get_dom", ...execResult });
+        sendReply({ success: true, ...execResult, id, action: "get_dom" });
         break;
       }
 
@@ -1228,7 +1405,7 @@ async function handleCommand(msg) {
         });
 
         const execResult = results && results[0] ? results[0].result : { success: false, error: "Snapshot script produced no result" };
-        sendReply({ id, success: true, action: "get_page_snapshot", ...execResult });
+        sendReply({ success: true, ...execResult, tab_id: tab.id, id, action: "get_page_snapshot" });
         break;
       }
 
@@ -1598,23 +1775,34 @@ async function handleCommand(msg) {
               }, 400);
             } catch (_) {}
 
+            const clickedId = elemId != null ? elemId : (el.getAttribute("data-zelyr-id") ? Number(el.getAttribute("data-zelyr-id")) : null);
+            const clickedTag = el.tagName;
+            const clickedText = (el.innerText || el.textContent || "").trim().slice(0, 100);
+            const anchorEl = typeof el.closest === "function" ? el.closest("a[href]") : null;
+            const hrefAttr = anchorEl ? (anchorEl.getAttribute("href") || "").trim() : "";
+            const isCrossDocNav = Boolean(hrefAttr && !hrefAttr.startsWith("#") && !hrefAttr.toLowerCase().startsWith("javascript:"));
+
             el.click();
 
-            // Await DOM settlement before completing
-            await waitForSettled();
+            // Skip post-click async settlement on cross-document navigation links so page unload does not void the result
+            if (!isCrossDocNav) {
+              await waitForSettled();
+            }
 
             return {
               success: true,
-              clicked_id: elemId != null ? elemId : (el.getAttribute("data-zelyr-id") ? Number(el.getAttribute("data-zelyr-id")) : null),
-              tag: el.tagName,
-              text: (el.innerText || el.textContent || "").trim().slice(0, 100),
+              clicked_id: clickedId,
+              tag: clickedTag,
+              text: clickedText,
+              url: window.location.href,
+              title: document.title,
             };
           },
           args: [selector, elementId],
         });
 
-        const execResult = results && results[0] ? results[0].result : { success: false, error: "Click script execution produced no result" };
-        sendReply({ id, action: "click_element", ...execResult });
+        const execResult = (results && results[0] && results[0].result != null) ? results[0].result : { success: false, error: "Click script execution produced no result" };
+        sendReply({ ...execResult, tab_id: tab.id, id, action: "click_element" });
         break;
       }
 
@@ -2007,11 +2195,22 @@ async function handleCommand(msg) {
               el.dispatchEvent(new Event("input", { bubbles: true }));
               el.dispatchEvent(new Event("change", { bubbles: true }));
             } else if ("value" in el) {
-              el.value = val;
+              // Use native prototype setter when available so React/Vue controlled inputs receive updates
+              const proto = tag === "textarea"
+                ? (typeof HTMLTextAreaElement !== "undefined" ? HTMLTextAreaElement.prototype : null)
+                : (typeof HTMLInputElement !== "undefined" ? HTMLInputElement.prototype : null);
+              const desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
+              if (desc && typeof desc.set === "function") {
+                desc.set.call(el, val);
+              } else {
+                el.value = val;
+              }
               el.dispatchEvent(new Event("input", { bubbles: true }));
               el.dispatchEvent(new Event("change", { bubbles: true }));
             } else {
               el.textContent = val;
+              el.dispatchEvent(new Event("input", { bubbles: true }));
+              el.dispatchEvent(new Event("change", { bubbles: true }));
             }
 
             let submitted = false;
@@ -2057,13 +2256,15 @@ async function handleCommand(msg) {
               value: currentVal,
               text: val,
               submitted: submitted,
+              url: window.location.href,
+              title: document.title,
             };
           },
           args: [selector, text, submit, elementId],
         });
 
-        const execResult = results && results[0] ? results[0].result : { success: false, error: "Fill script execution produced no result" };
-        sendReply({ id, action: "fill_element", ...execResult });
+        const execResult = (results && results[0] && results[0].result != null) ? results[0].result : { success: false, error: "Fill script execution produced no result" };
+        sendReply({ ...execResult, tab_id: tab.id, id, action: "fill_element" });
         break;
       }
 
@@ -2298,7 +2499,7 @@ async function handleCommand(msg) {
         });
 
         const execResult = results && results[0] ? results[0].result : { success: false, error: "Scroll execution produced no result" };
-        sendReply({ id, action: "scroll_page", ...execResult });
+        sendReply({ ...execResult, id, action: "scroll_page" });
         break;
       }
 
@@ -2450,7 +2651,7 @@ async function handleCommand(msg) {
         });
 
         const execResult = results && results[0] ? results[0].result : { success: false, error: "Content extraction script produced no result" };
-        sendReply({ id, action: "extract_page_content", ...execResult });
+        sendReply({ ...execResult, tab_id: tab.id, id, action: "extract_page_content" });
         break;
       }
 
@@ -2482,7 +2683,7 @@ async function handleCommand(msg) {
           });
 
           const execResult = results && results[0] ? results[0].result : { success: false, error: "Script execution produced no result" };
-          sendReply({ id, action: "evaluate_script", ...execResult });
+          sendReply({ ...execResult, id, action: "evaluate_script" });
         } catch (err) {
           sendReply({ id, success: false, action: "evaluate_script", error: `Failed to evaluate script: ${err.message || String(err)}` });
         }
@@ -2585,6 +2786,512 @@ async function handleCommand(msg) {
         break;
       }
 
+      case "verify_dom_state": {
+        const { tab, error: tabErr, errorCode } = await getStrictTargetTab(msg);
+        if (!tab || !tab.id) {
+          sendReply({
+            id,
+            success: false,
+            action: "verify_dom_state",
+            error_type: errorCode || "TAB_UNAVAILABLE",
+            stale: true,
+            error: tabErr || "No active browser tab available.",
+          });
+          return;
+        }
+        if (tab.discarded) {
+          sendReply({
+            id,
+            success: false,
+            action: "verify_dom_state",
+            tab_id: tab.id,
+            error_type: "TAB_DISCARDED",
+            stale: true,
+            error: `Target tab ${tab.id} is discarded.`,
+          });
+          return;
+        }
+
+        let liveTab = tab;
+        if (liveTab.status === "loading") {
+          const deadline = Date.now() + Math.min(Number(msg.wait_ms || 800), 2000);
+          while (liveTab.status === "loading" && Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 50));
+            try {
+              liveTab = await chrome.tabs.get(tab.id);
+            } catch (_) {
+              sendReply({
+                id,
+                success: false,
+                action: "verify_dom_state",
+                tab_id: tab.id,
+                error_type: "TAB_CLOSED",
+                stale: true,
+                error: `Target tab ${tab.id} closed while loading.`,
+              });
+              return;
+            }
+          }
+          if (liveTab.status === "loading") {
+            sendReply({
+              id,
+              success: false,
+              action: "verify_dom_state",
+              tab_id: liveTab.id,
+              url: liveTab.url || "",
+              title: liveTab.title || "",
+              error_type: "PAGE_STALE_LOADING",
+              stale: true,
+              error: `Target tab ${liveTab.id} is still loading.`,
+            });
+            return;
+          }
+        }
+
+        const tabUrl = String(liveTab.url || "");
+        const mode = String(msg.mode || "snapshot").trim().toLowerCase();
+        const selector = msg.selector !== undefined && msg.selector !== null ? String(msg.selector) : "";
+
+        if (
+          tabUrl.startsWith("chrome://") ||
+          tabUrl.startsWith("devtools://") ||
+          tabUrl.startsWith("chrome-extension://") ||
+          tabUrl.startsWith("view-source:")
+        ) {
+          sendReply({
+            id,
+            success: false,
+            action: "verify_dom_state",
+            tab_id: liveTab.id,
+            url: tabUrl,
+            title: liveTab.title || "",
+            error_type: "UNVERIFIABLE_INTERNAL_PAGE",
+            stale: true,
+            error: `Cannot inspect internal browser URL '${tabUrl}'.`,
+          });
+          return;
+        }
+
+        const expUrl = msg.expected_url ? String(msg.expected_url).trim() : "";
+        const expOrigin = msg.expected_origin ? String(msg.expected_origin).trim() : "";
+        const urlPrefix = msg.url_prefix ? String(msg.url_prefix).trim() : "";
+        if (expUrl || expOrigin || urlPrefix) {
+          let parsedTab = null;
+          try {
+            parsedTab = new URL(tabUrl);
+          } catch (_) {
+            parsedTab = null;
+          }
+          if (expOrigin && (!parsedTab || parsedTab.origin !== expOrigin.replace(/\/+$/, ""))) {
+            sendReply({
+              id,
+              success: false,
+              action: "verify_dom_state",
+              tab_id: liveTab.id,
+              url: tabUrl,
+              origin: parsedTab ? parsedTab.origin : "",
+              title: liveTab.title || "",
+              context_mismatch: true,
+              error_type: "CONTEXT_MISMATCH",
+              error: `Active tab origin '${parsedTab ? parsedTab.origin : tabUrl}' does not match requested context origin '${expOrigin}'.`,
+            });
+            return;
+          }
+          if (expUrl && tabUrl.replace(/\/+$/, "") !== expUrl.replace(/\/+$/, "")) {
+            sendReply({
+              id,
+              success: false,
+              action: "verify_dom_state",
+              tab_id: liveTab.id,
+              url: tabUrl,
+              origin: parsedTab ? parsedTab.origin : "",
+              title: liveTab.title || "",
+              context_mismatch: true,
+              error_type: "CONTEXT_MISMATCH",
+              error: `Active tab URL '${tabUrl}' does not match requested context URL '${expUrl}'.`,
+            });
+            return;
+          }
+          if (urlPrefix && !tabUrl.startsWith(urlPrefix)) {
+            sendReply({
+              id,
+              success: false,
+              action: "verify_dom_state",
+              tab_id: liveTab.id,
+              url: tabUrl,
+              origin: parsedTab ? parsedTab.origin : "",
+              title: liveTab.title || "",
+              context_mismatch: true,
+              error_type: "CONTEXT_MISMATCH",
+              error: `Active tab URL '${tabUrl}' does not match requested prefix '${urlPrefix}'.`,
+            });
+            return;
+          }
+        }
+
+        if (
+          !tabUrl ||
+          (!tabUrl.startsWith("http://") && !tabUrl.startsWith("https://"))
+        ) {
+          if (mode === "url" || mode === "origin" || mode === "title") {
+            let obsOrigin = "";
+            try {
+              obsOrigin = tabUrl ? new URL(tabUrl).origin : "";
+            } catch (_) {
+              obsOrigin = "";
+            }
+            sendReply({
+              id,
+              success: true,
+              action: "verify_dom_state",
+              tab_id: liveTab.id,
+              url: tabUrl,
+              origin: obsOrigin,
+              title: liveTab.title || "",
+              ready_state: "complete",
+              match_count: 0,
+              visible_count: 0,
+              matches: [],
+            });
+            return;
+          }
+          sendReply({
+            id,
+            success: false,
+            action: "verify_dom_state",
+            tab_id: liveTab.id,
+            url: tabUrl,
+            title: liveTab.title || "",
+            error_type: "PAGE_NOT_HTTP",
+            stale: true,
+            error: `Active tab URL '${tabUrl || "empty"}' is not an HTTP/HTTPS document.`,
+          });
+          return;
+        }
+
+        const results = await chrome.scripting.executeScript({
+          target: { tabId: liveTab.id },
+          func: (selStr) => {
+            function isElVisible(el) {
+              if (!el || typeof window === "undefined" || typeof window.getComputedStyle !== "function") {
+                return false;
+              }
+              try {
+                let cur = el;
+                while (cur && cur.nodeType === 1) {
+                  if (cur.hidden) return false;
+                  const style = window.getComputedStyle(cur);
+                  if (
+                    style.display === "none" ||
+                    style.visibility === "hidden" ||
+                    parseFloat(style.opacity || "1") === 0
+                  ) {
+                    return false;
+                  }
+                  cur = cur.parentElement;
+                }
+                const rect = el.getBoundingClientRect();
+                if (rect && rect.width === 0 && rect.height === 0) {
+                  return false;
+                }
+              } catch (_) {
+                return false;
+              }
+              return true;
+            }
+
+            const baseInfo = {
+              url: String(window.location.href || ""),
+              origin: String(window.location.origin || ""),
+              title: String(document.title || ""),
+              ready_state: String(document.readyState || ""),
+            };
+
+            if (!selStr) {
+              return {
+                ...baseInfo,
+                success: true,
+                match_count: 0,
+                visible_count: 0,
+                matches: [],
+              };
+            }
+
+            let nodes = [];
+            try {
+              // Validate selector syntax immediately on the top-level document
+              document.querySelectorAll(selStr);
+            } catch (selErr) {
+              return {
+                ...baseInfo,
+                success: false,
+                invalid_selector: true,
+                error: `Invalid CSS selector '${selStr}': ${selErr.message || String(selErr)}`,
+              };
+            }
+
+            const seenNodes = new Set();
+            const collectDeepMatches = (root, depth) => {
+              if (!root || depth > 10) return;
+              try {
+                for (const m of root.querySelectorAll(selStr)) {
+                  if (!seenNodes.has(m)) {
+                    seenNodes.add(m);
+                    nodes.push(m);
+                  }
+                }
+              } catch (_) {}
+              try {
+                for (const child of root.querySelectorAll("*")) {
+                  if (child.shadowRoot) {
+                    collectDeepMatches(child.shadowRoot, depth + 1);
+                  }
+                  if (child.tagName === "IFRAME" || child.tagName === "FRAME") {
+                    try {
+                      const doc = child.contentDocument || (child.contentWindow && child.contentWindow.document);
+                      if (doc) collectDeepMatches(doc, depth + 1);
+                    } catch (_) {}
+                  }
+                }
+              } catch (_) {}
+            };
+            collectDeepMatches(document, 0);
+
+            let visibleCount = 0;
+            const matches = [];
+            for (const el of nodes) {
+              const vis = isElVisible(el);
+              if (vis) visibleCount += 1;
+              if (matches.length >= 5) continue;
+
+              const tag = String(el.tagName || "").toLowerCase();
+              const inputType = tag === "input" ? String(el.type || "text").toLowerCase() : "";
+              const autoAttr = String(el.getAttribute && (el.getAttribute("autocomplete") || "")).toLowerCase();
+              const isSensitive = (tag === "input" && inputType === "password") || autoAttr.includes("password");
+
+              const visibleText = (!isSensitive && vis)
+                ? String(el.innerText !== undefined ? el.innerText : (el.textContent || ""))
+                    .trim()
+                    .replace(/\s+/g, " ")
+                    .slice(0, 2048)
+                : "";
+              const textContent = !isSensitive
+                ? String(el.textContent || "").trim().replace(/\s+/g, " ").slice(0, 2048)
+                : "";
+
+              let fieldValue = null;
+              let selectedOptions = null;
+              if (!isSensitive && (tag === "input" || tag === "textarea" || tag === "select")) {
+                fieldValue = String(el.value !== undefined && el.value !== null ? el.value : "").slice(0, 2048);
+                if (tag === "select" && el.selectedOptions) {
+                  selectedOptions = Array.from(el.selectedOptions)
+                    .slice(0, 10)
+                    .map((opt) => ({
+                      value: String(opt.value || "").slice(0, 256),
+                      text: String(opt.textContent || "").trim().slice(0, 256),
+                    }));
+                }
+              }
+
+              const checked = (inputType === "checkbox" || inputType === "radio")
+                ? Boolean(el.checked)
+                : (el.getAttribute && el.getAttribute("aria-checked") !== null
+                    ? el.getAttribute("aria-checked") === "true"
+                    : null);
+
+              const disabled = Boolean(
+                el.disabled || (el.getAttribute && el.getAttribute("aria-disabled") === "true")
+              );
+              const selected = (tag === "option")
+                ? Boolean(el.selected)
+                : (el.getAttribute && el.getAttribute("aria-selected") !== null
+                    ? el.getAttribute("aria-selected") === "true"
+                    : null);
+              const focused = document.activeElement === el;
+
+              matches.push({
+                tag,
+                input_type: inputType || null,
+                visible: vis,
+                disabled,
+                checked,
+                selected,
+                focused,
+                sensitive_redacted: isSensitive,
+                visible_text: visibleText,
+                text_content: textContent,
+                value: fieldValue,
+                selected_options: selectedOptions,
+              });
+            }
+
+            return {
+              ...baseInfo,
+              success: true,
+              match_count: nodes.length,
+              visible_count: visibleCount,
+              matches,
+            };
+          },
+          args: [selector],
+        });
+
+        const execResult = results && results[0] && results[0].result
+          ? results[0].result
+          : { success: false, stale: true, error: "DOM verification script produced no result." };
+        sendReply({
+          ...execResult,
+          id,
+          action: "verify_dom_state",
+          tab_id: liveTab.id,
+        });
+        break;
+      }
+
+      case "wait_for_selector": {
+        const selector = (msg.selector || "").trim();
+        if (!selector) {
+          sendReply({ id, success: false, action: "wait_for_selector", error: "Missing selector parameter" });
+          return;
+        }
+        const waitMs = Math.max(50, Math.min(Number(msg.wait_timeout_ms || 4000) || 4000, 30000));
+        const tab = await getTargetTab(msg);
+        if (!tab || !tab.id) {
+          sendReply({ id, success: false, action: "wait_for_selector", error_type: "TAB_NOT_FOUND", error: "No target tab available" });
+          return;
+        }
+
+        const results = await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          func: async (selStr, timeoutMs) => {
+            try {
+              document.querySelector(selStr);
+            } catch (selErr) {
+              return {
+                success: false,
+                invalid_selector: true,
+                error: `Invalid CSS selector '${selStr}': ${selErr.message || String(selErr)}`,
+              };
+            }
+            const findDeep = (root, depth) => {
+              if (!root || depth > 10) return null;
+              try {
+                const hit = root.querySelector(selStr);
+                if (hit) return hit;
+              } catch (_) {}
+              try {
+                for (const child of root.querySelectorAll("*")) {
+                  if (child.shadowRoot) {
+                    const hit = findDeep(child.shadowRoot, depth + 1);
+                    if (hit) return hit;
+                  }
+                  if (child.tagName === "IFRAME" || child.tagName === "FRAME") {
+                    try {
+                      const doc = child.contentDocument || (child.contentWindow && child.contentWindow.document);
+                      if (doc) {
+                        const hit = findDeep(doc, depth + 1);
+                        if (hit) return hit;
+                      }
+                    } catch (_) {}
+                  }
+                }
+              } catch (_) {}
+              return null;
+            };
+
+            const deadline = Date.now() + timeoutMs;
+            while (Date.now() <= deadline) {
+              const found = findDeep(document, 0);
+              if (found) {
+                return {
+                  success: true,
+                  found: true,
+                  selector: selStr,
+                  url: window.location.href,
+                  title: document.title,
+                  text: String(found.innerText || found.textContent || "").trim().slice(0, 256),
+                };
+              }
+              await new Promise((r) => setTimeout(r, 100));
+            }
+            return {
+              success: false,
+              found: false,
+              timed_out: true,
+              selector: selStr,
+              url: window.location.href,
+              title: document.title,
+              error: `Timed out after ${timeoutMs}ms waiting for selector '${selStr}'.`,
+            };
+          },
+          args: [selector, waitMs],
+        });
+
+        const execResult = results && results[0] && results[0].result
+          ? results[0].result
+          : { success: false, error: "wait_for_selector script produced no result" };
+        sendReply({ ...execResult, tab_id: tab.id, id, action: "wait_for_selector" });
+        break;
+      }
+
+      case "wait_for_navigation": {
+        const waitMs = Math.max(50, Math.min(Number(msg.wait_timeout_ms || 4000) || 4000, 30000));
+        const expectedUrl = String(msg.expected_url || msg.url || "").trim();
+        const urlPrefix = String(msg.url_prefix || "").trim();
+        const tab = await getTargetTab(msg);
+        if (!tab || !tab.id) {
+          sendReply({ id, success: false, action: "wait_for_navigation", error_type: "TAB_NOT_FOUND", error: "No target tab available" });
+          return;
+        }
+
+        const deadline = Date.now() + waitMs;
+        let currentTab = tab;
+        while (Date.now() <= deadline) {
+          try {
+            currentTab = await chrome.tabs.get(tab.id);
+          } catch (_) {
+            sendReply({
+              id,
+              success: false,
+              action: "wait_for_navigation",
+              tab_id: tab.id,
+              error_type: "TAB_CLOSED",
+              error: `Target tab ${tab.id} closed during navigation wait.`,
+            });
+            return;
+          }
+          const curUrl = String(currentTab.url || "");
+          const isComplete = currentTab.status !== "loading";
+          const urlMatches =
+            (!expectedUrl || curUrl === expectedUrl) &&
+            (!urlPrefix || curUrl.startsWith(urlPrefix));
+          if (isComplete && urlMatches) {
+            sendReply({
+              id,
+              success: true,
+              action: "wait_for_navigation",
+              tab_id: currentTab.id,
+              url: curUrl,
+              title: String(currentTab.title || ""),
+              status: currentTab.status || "complete",
+            });
+            return;
+          }
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        sendReply({
+          id,
+          success: false,
+          timed_out: true,
+          action: "wait_for_navigation",
+          tab_id: currentTab.id,
+          url: String(currentTab.url || ""),
+          title: String(currentTab.title || ""),
+          error: `Timed out after ${waitMs}ms waiting for navigation completion.`,
+        });
+        break;
+      }
+
       default:
         sendReply({
           id,
@@ -2607,11 +3314,18 @@ async function handleCommand(msg) {
 // Start connection immediately on extension load
 if (typeof chrome !== "undefined" && chrome.runtime) {
   connect();
+  connectNativeHost();
   if (chrome.runtime.onStartup) {
-    chrome.runtime.onStartup.addListener(() => connect());
+    chrome.runtime.onStartup.addListener(() => {
+      connect();
+      connectNativeHost();
+    });
   }
   if (chrome.runtime.onInstalled) {
-    chrome.runtime.onInstalled.addListener(() => connect());
+    chrome.runtime.onInstalled.addListener(() => {
+      connect();
+      connectNativeHost();
+    });
   }
 }
 
@@ -2621,9 +3335,12 @@ if (typeof chrome !== "undefined" && chrome.alarms) {
     chrome.alarms.create("zelyr_keep_alive", { periodInMinutes: 0.33 }); // Every ~20s
     chrome.alarms.onAlarm.addListener((alarm) => {
       if (alarm.name === "zelyr_keep_alive") {
-        log("Keep-alive alarm triggered: ensuring WebSocket link is active");
+        log("Keep-alive alarm triggered: ensuring browser bridge links are active");
         if (!socket || socket.readyState !== WebSocket.OPEN) {
           connect();
+        }
+        if (!nativePort) {
+          connectNativeHost();
         }
       }
     });

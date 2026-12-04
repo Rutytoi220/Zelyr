@@ -16,8 +16,11 @@ _NON_RECOVERABLE_ERROR_TYPES = frozenset(
     {
         "TOOL_NOT_FOUND",
         "AUTHORIZATION_DENIED",
+        "PERMISSION_DENIED",
+        "AUTHENTICATION_FAILED",
         "CANCELLED",
         "TOOL_UNAVAILABLE",
+        "BACKEND_UNAVAILABLE",
         "DESKTOP_UNAVAILABLE",
         "BROWSER_UNAVAILABLE",
     }
@@ -28,15 +31,25 @@ def _redact_secrets(text: str) -> str:
     """Scrub common credentials/tokens before surfacing error diagnostics."""
     if not text:
         return ""
-    scrubbed = re.sub(r"(?i)(https?://)([^:/@\s]+):([^/@\s]+)@", r"\1\2:[REDACTED]@", text)
-    scrubbed = re.sub(r"(?i)\b(bearer\s+)[a-z0-9._\-+=]+", r"\1[REDACTED]", scrubbed)
-    scrubbed = re.sub(r"\bsk-[A-Za-z0-9_\-]{8,}", "[REDACTED]", scrubbed)
-    scrubbed = re.sub(
-        r"(?i)\b(api[_-]?key|token|secret|password)\s*([=:])\s*['\"]?([^\s,'\"&;]+)['\"]?",
-        r"\1\2[REDACTED]",
-        scrubbed,
-    )
-    return scrubbed
+    try:
+        from zelyr.engine.execution_ledger import _redact_sensitive_text
+
+        return _redact_sensitive_text(text) or ""
+    except Exception:
+        scrubbed = re.sub(r"(?i)(https?://)([^:/@\s]+):([^/@\s]+)@", r"\1\2:[REDACTED]@", text)
+        scrubbed = re.sub(r"(?i)\b(bearer\s+)[a-z0-9._\-+=]+", r"\1[REDACTED]", scrubbed)
+        scrubbed = re.sub(r"\bsk-[A-Za-z0-9_\-]{8,}", "[REDACTED]", scrubbed)
+        scrubbed = re.sub(
+            r"(?i)\b(api[_-]?key|token|secret|password|passwd|passphrase|psk)\s*([=:])\s*(?:'[^']*'|\"[^\"]*\"|[^\s,'\"&;]+)",
+            r"\1\2[REDACTED]",
+            scrubbed,
+        )
+        scrubbed = re.sub(
+            r"(?i)(--?(?:password|passwd|passphrase|psk|secret|api[-_]?key|token)\s+)(?:'[^']*'|\"[^\"]*\"|[^\s;&|]+)",
+            r"\1[REDACTED]",
+            scrubbed,
+        )
+        return scrubbed
 
 
 def _extract_structured_envelope(
@@ -162,18 +175,97 @@ def classify_tool_error(
             allowed_actions=[],
         )
 
-    # 5. Desktop window manager unavailable
+    # 5. Desktop session / window manager unavailable
     if (
         structured_type == "DESKTOP_UNAVAILABLE"
         or "desktop_unavailable" in combined
         or "hyprland session not detected" in combined
+        or "no active wayland/x11 desktop session" in combined
+        or "wayland_display and display are unset" in combined
         or ("hyprland" in combined and any(k in combined for k in ("not detected", "not running", "not found", "unavailable", "unreachable")))
     ):
         return ErrorClassification(
             error_type="DESKTOP_UNAVAILABLE",
-            summary="Desktop window manager (Hyprland) is unavailable",
-            remedy_hint="Desktop window manager (Hyprland) is not running or socket is unreachable. Use standard shell utilities or verify XDG_RUNTIME_DIR.",
+            summary="Desktop display session or compositor is unavailable",
+            remedy_hint="Desktop session or compositor is unavailable or unreachable. Verify WAYLAND_DISPLAY / DISPLAY / XDG_RUNTIME_DIR or fall back to non-GUI inspection.",
             allowed_actions=["execute_command"],
+        )
+
+    # 5b. Desktop/screenshot/input backend missing
+    if (
+        structured_type == "BACKEND_UNAVAILABLE"
+        or "backend_unavailable" in combined
+    ):
+        return ErrorClassification(
+            error_type="BACKEND_UNAVAILABLE",
+            summary="Required desktop input or screenshot backend is unavailable",
+            remedy_hint="Required desktop backend (grim/uinput/ydotool/wtype) is unavailable. Check system capabilities before retrying or report the missing backend.",
+            allowed_actions=["execute_command"],
+        )
+
+    # 5c. Desktop focus lost before or during UI interaction
+    if (
+        structured_type == "FOCUS_LOST"
+        or "focus_lost" in combined
+        or "expected window lost focus" in combined
+        or "target window is not focused" in combined
+    ):
+        return ErrorClassification(
+            error_type="FOCUS_LOST",
+            summary="Target desktop window lost focus before interaction",
+            remedy_hint="Target desktop window lost focus. Call manage_desktop_window with action='focus' on the target window and re-verify before retrying desktop_control.",
+            allowed_actions=["manage_desktop_window", "capture_screen", "desktop_control"],
+        )
+
+    # 5d. Invalid desktop coordinates
+    if (
+        structured_type == "INVALID_COORDINATES"
+        or "invalid_coordinates" in combined
+        or "coordinates out of monitor bounds" in combined
+    ):
+        return ErrorClassification(
+            error_type="INVALID_COORDINATES",
+            summary="Desktop pointer coordinates are invalid or out of monitor bounds",
+            remedy_hint="Coordinates are invalid or outside monitor bounds. Call desktop_control(action='get_screen_size') or capture_screen to inspect monitor and window bounds before retrying.",
+            allowed_actions=["capture_screen", "desktop_control", "manage_desktop_window"],
+        )
+
+    # 5e. Invalid desktop input key or parameters
+    if (
+        structured_type == "INVALID_INPUT"
+        or "invalid_input" in combined
+        or "unsupported or invalid key" in combined
+    ):
+        return ErrorClassification(
+            error_type="INVALID_INPUT",
+            summary="Invalid keyboard key, modifier combo, or mouse button specified",
+            remedy_hint="Check supported key names (e.g. 'enter', 'tab', 'ctrl+c', 'alt+tab') and retry desktop_control.",
+            allowed_actions=["desktop_control"],
+        )
+
+    # 5f. Screenshot capture or image decoding failed
+    if (
+        structured_type == "SCREENSHOT_FAILED"
+        or "screenshot_failed" in combined
+    ):
+        return ErrorClassification(
+            error_type="SCREENSHOT_FAILED",
+            summary="Desktop screenshot capture failed or timed out",
+            remedy_hint="Screenshot capture failed. Check display/monitor state via manage_desktop_window or inspect desktop environment.",
+            allowed_actions=["manage_desktop_window", "capture_screen", "execute_command"],
+        )
+
+    # 5g. Desktop input dispatch failed or timed out
+    if (
+        structured_type in ("INPUT_FAILED", "INPUT_TIMEOUT")
+        or "input_failed" in combined
+        or "input_timeout" in combined
+    ):
+        return ErrorClassification(
+            error_type=structured_type if structured_type in ("INPUT_FAILED", "INPUT_TIMEOUT") else "INPUT_FAILED",
+            summary="Desktop input dispatch failed or timed out",
+            remedy_hint="Verify target window focus and input backend state via manage_desktop_window or capture_screen before retrying.",
+            allowed_actions=["manage_desktop_window", "capture_screen", "desktop_control"],
         )
 
     # 6. Window not found
@@ -214,14 +306,16 @@ def classify_tool_error(
     if (
         structured_type == "ELEMENT_NOT_FOUND"
         or "element_not_found" in combined
+        or "element not found" in combined
         or "target element id was not found" in combined
         or ("element id" in combined and "not found" in combined)
         or ("element not found for id" in combined)
+        or ("element not found for selector" in combined)
     ):
         return ErrorClassification(
             error_type="ELEMENT_NOT_FOUND",
             summary="Target element not found on page",
-            remedy_hint="Target element ID was not found on the active page. Call get_page_snapshot to refresh element IDs.",
+            remedy_hint="Target element ID or selector was not found on the active page. Call interact_with_browser(action='get_page_snapshot') to refresh element IDs.",
             allowed_actions=["interact_with_browser"],
         )
 
@@ -258,6 +352,16 @@ def classify_tool_error(
         or "timed out" in combined
         or "timeout" in combined
     ):
+        if tname in ("interact_with_browser", "browser_cdp", "browser_navigate", "fetch_web_page"):
+            return ErrorClassification(
+                error_type="TIMEOUT",
+                summary="Browser action timed out",
+                remedy_hint=(
+                    "Browser action timed out. Refresh page state with interact_with_browser(action='get_page_snapshot'), "
+                    "reload the tab, or retry the browser action."
+                ),
+                allowed_actions=["interact_with_browser", "execute_command"],
+            )
         return ErrorClassification(
             error_type="TIMEOUT",
             summary="Command execution timed out",
@@ -277,6 +381,70 @@ def classify_tool_error(
             summary="Permission denied on target resource",
             remedy_hint="Permission denied on target resource. Inspect permissions using 'ls -la'. Do NOT invoke interactive sudo.",
             allowed_actions=["execute_command", "manage_workspace_file"],
+        )
+
+    # 12b. Authentication / credential failures (non-recoverable via blind secret retries)
+    if (
+        structured_type in ("AUTHENTICATION_FAILED", "INVALID_CREDENTIALS", "SECRETS_REQUIRED")
+        or "authentication failed" in combined
+        or "secrets were required, but not provided" in combined
+        or "invalid password" in combined
+        or "wrong password" in combined
+        or "bad password" in combined
+        or "incorrect password" in combined
+        or "802.1x authentication failed" in combined
+    ):
+        return ErrorClassification(
+            error_type="AUTHENTICATION_FAILED",
+            summary="Authentication failed or required credentials were rejected",
+            remedy_hint=(
+                "Authentication failed. Do NOT repeatedly retry, guess, or echo passwords in commands or diagnostics. "
+                "Inform the user and request secure credential verification or interactive prompting."
+            ),
+            allowed_actions=[],
+        )
+
+    # 12c. Invalid configuration property / setting name (recoverable by inspecting valid properties)
+    if (
+        structured_type in ("INVALID_PROPERTY", "UNKNOWN_PROPERTY", "INVALID_SETTING")
+        or "invalid property" in combined
+        or "unknown property" in combined
+        or "no such property" in combined
+        or "invalid setting" in combined
+        or "unknown setting" in combined
+        or ("property" in combined and any(k in combined for k in ("not valid", "not supported", "unrecognized")))
+    ):
+        return ErrorClassification(
+            error_type="INVALID_PROPERTY",
+            summary="Tool or command rejected an invalid configuration property",
+            remedy_hint=(
+                "An invalid property or setting name was used. Inspect the error details or available properties/schema, "
+                "select a valid property name, and retry with corrected parameters."
+            ),
+            allowed_actions=[tool_name] if tool_name else ["execute_command"],
+        )
+
+    # 12d. Invalid command-line option / argument syntax (recoverable by inspecting help/usage)
+    if (
+        structured_type in ("INVALID_ARGUMENTS", "INVALID_ARGUMENT", "INVALID_OPTION", "USAGE_ERROR")
+        or "invalid argument" in combined
+        or "invalid option" in combined
+        or "unknown option" in combined
+        or "unrecognized option" in combined
+        or "unrecognized arguments" in combined
+        or "missing required argument" in combined
+        or "argument error" in combined
+        or "bad option" in combined
+        or ("usage:" in combined and exit_code not in (None, 0))
+    ):
+        return ErrorClassification(
+            error_type="INVALID_ARGUMENTS",
+            summary="Tool or command rejected invalid arguments or syntax",
+            remedy_hint=(
+                "Command or tool arguments were rejected. Inspect the returned error or command usage/help, "
+                "meaningfully correct the syntax or arguments, and retry."
+            ),
+            allowed_actions=[tool_name] if tool_name else ["execute_command"],
         )
 
     # 13. Port in use

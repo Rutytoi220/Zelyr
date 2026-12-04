@@ -3,9 +3,11 @@
 
 Automatically detects the host's Tailscale mesh IP and binds the FastAPI
 server exclusively to it, making the node invisible to the public internet.
-Falls back to 0.0.0.0 (all interfaces) if Tailscale is unavailable.
+Falls back to 127.0.0.1 (loopback only) when Tailscale is unavailable; LAN
+exposure requires an explicit ``--no-tailscale`` or ``--bind`` choice.
 """
 import argparse
+import ipaddress
 import subprocess
 import sys
 
@@ -86,6 +88,39 @@ def get_tailscale_hostname() -> str | None:
     return None
 
 
+def select_bind_address(
+    *,
+    explicit_bind: str | None = None,
+    no_tailscale: bool = False,
+    tailscale_ip: str | None = None,
+) -> str:
+    """Choose a safe default bind address.
+
+    Tailscale mesh IPs are preferred; without Tailscale the default is loopback
+    rather than all interfaces.  LAN exposure now requires an explicit
+    ``--no-tailscale`` or ``--bind`` choice so a missing Tailscale daemon cannot
+    silently expose the unauthenticated health/websocket surface to the network.
+    """
+    if explicit_bind:
+        return explicit_bind
+    if no_tailscale:
+        return "0.0.0.0"
+    if tailscale_ip:
+        return tailscale_ip
+    return "127.0.0.1"
+
+
+def is_loopback_bind(bind_addr: str) -> bool:
+    """Return True only for an explicitly loopback bind address."""
+    host = str(bind_addr).split("%", 1)[0].strip()
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ #
 #  Main                                                                    #
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ #
@@ -110,21 +145,17 @@ def main():
     # ── Network detection ─────────────────────────────────────────── #
     ts_ip = None
     ts_hostname = None
-    bind_addr = "0.0.0.0"
 
     if args.bind:
-        bind_addr = args.bind
+        bind_addr = select_bind_address(explicit_bind=args.bind)
         print(f"  {BOLD}[🔧 MANUAL BIND]{RESET}  Using explicit address: {BOLD}{bind_addr}{RESET}")
     elif args.no_tailscale:
-        bind_addr = "0.0.0.0"
+        bind_addr = select_bind_address(no_tailscale=True)
         print(f"  {BOLD}[⚡ LAN MODE]{RESET}     Binding to all interfaces ({bind_addr})")
     else:
         ts_ip = get_tailscale_ip()
         ts_hostname = get_tailscale_hostname()
-        if ts_ip:
-            bind_addr = ts_ip
-        else:
-            bind_addr = "0.0.0.0"
+        bind_addr = select_bind_address(tailscale_ip=ts_ip)
 
     print()
 
@@ -147,18 +178,34 @@ def main():
         print(f"  {CYAN}│{RESET}                                                  {CYAN}│{RESET}")
         print(f"  {CYAN}╰──────────────────────────────────────────────────╯{RESET}")
     else:
-        print(f"  {YELLOW}{BOLD}[⚠️  LOCAL / LAN MODE]{RESET}")
-        print()
-        print(f"  {YELLOW}[!]{RESET} Tailscale not detected — binding to {BOLD}{bind_addr}{RESET}")
-        print(f"  {DIM}    Install Tailscale for zero-trust encrypted mesh networking.{RESET}")
-        print(f"  {DIM}    https://tailscale.com/download{RESET}")
+        if is_loopback_bind(bind_addr):
+            print(f"  {YELLOW}{BOLD}[⚠️  LOOPBACK-ONLY MODE]{RESET}")
+            print()
+            print(f"  {YELLOW}[!]{RESET} Tailscale not detected — binding to {BOLD}{bind_addr}{RESET}")
+            print(f"  {DIM}    Use --no-tailscale for an explicit 0.0.0.0 LAN bind, or{RESET}")
+            print(f"  {DIM}    --bind <addr> to choose an interface.{RESET}")
+            print(f"  {DIM}    Install Tailscale for zero-trust encrypted mesh networking.{RESET}")
+            print(f"  {DIM}    https://tailscale.com/download{RESET}")
+        else:
+            print(f"  {YELLOW}{BOLD}[⚠️  LOCAL / LAN MODE]{RESET}")
+            print()
+            print(f"  {YELLOW}[!]{RESET} Tailscale not detected — binding to {BOLD}{bind_addr}{RESET}")
+            print(f"  {DIM}    Install Tailscale for zero-trust encrypted mesh networking.{RESET}")
+            print(f"  {DIM}    https://tailscale.com/download{RESET}")
         print()
         print(f"  {CYAN}╭──────────────────────────────────────────────────╮{RESET}")
-        print(f"  {CYAN}│{RESET}  {BOLD}Connect from your Zelyr Desktop on this LAN:{RESET}   {CYAN}│{RESET}")
+        print(f"  {CYAN}│{RESET}  {BOLD}Connect from your Zelyr Desktop:{RESET}              {CYAN}│{RESET}")
         print(f"  {CYAN}│{RESET}                                                  {CYAN}│{RESET}")
         print(f"  {CYAN}│{RESET}     {YELLOW}{BOLD}{bind_addr}:{args.port}{RESET}{''.ljust(37 - len(f'{bind_addr}:{args.port}'))}{CYAN}│{RESET}")
         print(f"  {CYAN}│{RESET}                                                  {CYAN}│{RESET}")
         print(f"  {CYAN}╰──────────────────────────────────────────────────╯{RESET}")
+
+    if not is_loopback_bind(bind_addr):
+        print()
+        print(f"  {RED}{BOLD}[SECURITY]{RESET} This listener serves plain HTTP without TLS.")
+        print(f"  {DIM}    Remote shell clients are limited to loopback, RFC1918 LAN, or{RESET}")
+        print(f"  {DIM}    Tailscale 100.64.0.0/10. Do not expose this port through a reverse{RESET}")
+        print(f"  {DIM}    proxy: proxy traffic appears to originate from localhost.{RESET}")
 
     print()
     print(f"  {DIM}───────────────────────────────────────────────────────{RESET}")
