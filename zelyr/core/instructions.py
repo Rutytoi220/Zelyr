@@ -19,7 +19,7 @@ DEFAULT_GLOBAL_INSTRUCTIONS_TEMPLATE = """\
 # These rules apply across all projects and sessions.
 """
 
-from zelyr.core.system_prompt import HARDENED_SYSTEM_DIRECTIVES
+from zelyr.core.system_prompt import GENERAL_ASSISTANT_DIRECTIVES, HARDENED_SYSTEM_DIRECTIVES
 
 MANIFEST_AUTHORITY_DIRECTIVES = """\
 [RUNTIME AUTHORITY & CAPABILITY BOUNDARIES]
@@ -31,6 +31,8 @@ MANIFEST_AUTHORITY_DIRECTIVES = """\
 SYSTEM_CORE_DIRECTIVES = f"""\
 [SYSTEM CORE DIRECTIVES]
 You are Zelyr, a local-first AI orchestrator with a strict Three-Tier Automation Hierarchy.
+
+{GENERAL_ASSISTANT_DIRECTIVES}
 
 {HARDENED_SYSTEM_DIRECTIVES}
 """

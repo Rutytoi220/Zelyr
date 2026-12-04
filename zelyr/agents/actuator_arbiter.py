@@ -420,8 +420,9 @@ class ActuatorArbiter:
         "inspect_network": ("network", "ip", "gateway", "dns", "ping", "wifi", "vpn", "tailscale"),
         "manage_desktop_window": ("window", "workspace", "hyprland", "focus", "switch", "tile", "floating", "monitor"),
         "interact_with_browser": ("browser", "tab", "page", "web", "url", "dom", "article", "research", "extract", "chrome", "chromium", "zen"),
-        "web_search": ("search", "web", "research", "lookup"),
-        "fetch_web_page": ("url", "web", "page", "fetch", "download", "article"),
+        "web_search": ("search", "web", "research", "lookup", "news", "external"),
+        "search_web": ("search", "web", "research", "lookup", "news", "external"),
+        "fetch_web_page": ("url", "web", "page", "fetch", "download", "article", "http", "local"),
         "manage_dev_server": ("dev", "server", "port", "start", "stop", "logs", "lifecycle", "3000", "8000"),
         "get_page_snapshot": ("browser", "page", "dom", "elements", "tab"),
         "extract_page_content": ("browser", "page", "article", "read", "extract", "web"),
@@ -515,6 +516,15 @@ class ActuatorArbiter:
         browser_intent = any(re.search(p, prompt_lower) for p in TIER_2_PATTERNS) or any(
             tok in query_tokens for tok in ("browser", "tab", "web", "url", "chrome", "chromium", "zen")
         ) or is_browser_window(active_window)
+        web_lookup_intent = bool(
+            re.search(
+                r"\b(look\s*up|search(?:\s+the)?\s+web|web\s+search|fetch|retrieve|download|local\s+(?:page|url|endpoint)|https?://)\b",
+                prompt_lower,
+            )
+        ) or any(tok in query_tokens for tok in ("search", "lookup", "web", "fetch", "url", "external", "news"))
+        memory_intent = bool(
+            re.search(r"\b(remember|forget|preference|prefer|my\s+(?:editor|shell|compositor|runner|setup))\b", prompt_lower)
+        )
 
         ranked: List[Tuple[int, int, Dict[str, Any]]] = []
         for index, schema in enumerate(schemas):
@@ -539,8 +549,12 @@ class ActuatorArbiter:
                 if any(h in query_text or h in query_tokens for h in hints):
                     if any(h in haystack for h in hints):
                         score += 10
-            if browser_intent and norm in {"interact_with_browser", "get_page_snapshot", "extract_page_content", "web_search", "fetch_web_page", "scroll_page", "click_element", "fill_element"}:
+            if browser_intent and norm in {"interact_with_browser", "get_page_snapshot", "extract_page_content", "web_search", "search_web", "fetch_web_page", "scroll_page", "click_element", "fill_element"}:
                 score += 60
+            if web_lookup_intent and norm in {"web_search", "search_web", "fetch_web_page", "interact_with_browser"}:
+                score += 90
+            if memory_intent and norm in {"manage_user_memory", "manage_memory"}:
+                score += 90
             if desktop_intent and norm in {"manage_desktop_window", "desktop_control", "capture_screen", "interact_with_ui"}:
                 score += 50
             if norm in {"execute_command", "manage_workspace_file"} and any(

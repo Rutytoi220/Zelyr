@@ -195,7 +195,9 @@ class UserMemory:
             "[USER MEMORY - PROFILE & MACHINE CONTEXT]\n"
             "<user_memory>\n"
             f"{memory}\n"
-            "</user_memory>"
+            "</user_memory>\n"
+            "Answer questions about saved preferences or machine facts directly from this block; "
+            "only call a memory tool when the requested fact is absent or must be updated."
         )
 
 

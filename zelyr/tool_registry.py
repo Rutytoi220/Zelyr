@@ -1263,6 +1263,18 @@ BUILTIN_TOOLS: Dict[str, BuiltinToolDef] = {
         module_path="zelyr.tools.dev_server",
         class_name="ManageDevServerTool",
     ),
+    "web_search": BuiltinToolDef(
+        tool_id="web_search",
+        description="Search the web for current information and return ranked result snippets.",
+        module_path="zelyr.tools.web_search",
+        class_name="WebSearchTool",
+    ),
+    "fetch_web_page": BuiltinToolDef(
+        tool_id="fetch_web_page",
+        description="Fetch and extract clean readable text from a web page URL with SSRF protection.",
+        module_path="zelyr.tools.web_search",
+        class_name="FetchWebPageTool",
+    ),
 }
 
 SWARM_TOOLS: Dict[str, BuiltinToolDef] = {

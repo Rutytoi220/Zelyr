@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import os
 import socket
 import urllib.parse
 from typing import Any, Dict, List, Optional
@@ -27,10 +28,18 @@ DISALLOWED_NETWORKS = (
 )
 
 
+def _loopback_fetch_allowed() -> bool:
+    """Explicit operator opt-in for local endpoint fetches (default: disabled)."""
+    return os.environ.get("ZELYR_ALLOW_LOOPBACK_FETCH", "").strip().lower() in {"1", "true", "yes"}
+
+
 def is_safe_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     """Determine whether an IP address is safe and not in private/reserved ranges."""
     if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
         ip_obj = ip_obj.ipv4_mapped
+
+    if ip_obj.is_loopback and _loopback_fetch_allowed():
+        return True
 
     if (
         ip_obj.is_loopback
