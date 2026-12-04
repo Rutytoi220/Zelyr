@@ -19,6 +19,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Optional
 
 import httpx
@@ -458,6 +459,8 @@ PROMPT_HISTORY_STRINGS: list[str] = []
 PROMPT_HISTORY_INDEX: int = 0
 AUTO_SCROLL: bool = True
 MOUSE_CAPTURE: bool = True
+SETTINGS_INDEX: int = 0
+SETTINGS_EDITING: bool = False
 CONVERSATIONS: list[dict[str, Any]] = []
 CONVERSATION_INDEX: int = 0
 CONVERSATION_FILTER: str = ""
@@ -480,6 +483,7 @@ if not TOOL_STATE_MAP:
     TOOL_STATE_MAP = {"default": "Working..."}
 
 COMMAND_REGISTRY: dict[str, str] = {
+    "/settings": "Open the interactive settings menu",
     "/model": "Switch model",
     "/context": "Show or set context size",
     "/ollama": "Show or set the Ollama server (local or remote PC)",
@@ -487,6 +491,7 @@ COMMAND_REGISTRY: dict[str, str] = {
     "/provider": "Set cloud provider (ollama/openrouter/openai/anthropic/custom)",
     "/key": "Store an API key for a cloud provider",
     "/mouse": "Toggle terminal mouse capture for native drag selection",
+    "/vim": "Toggle Vim keybindings (on/off)",
     "/skills": "List installed PC skill playbooks",
     "/status": "Live runtime status",
     "/progress": "Multi-step plan progress",
@@ -519,6 +524,7 @@ COMMAND_REGISTRY: dict[str, str] = {
 SLASH_PALETTE: tuple[tuple[str, str], ...] = tuple(
     (cmd, COMMAND_REGISTRY[cmd])
     for cmd in (
+        "/settings",
         "/model",
         "/context",
         "/ollama",
@@ -731,10 +737,94 @@ def _relative_timestamp(value: Any) -> str:
     return f"{delta // 86400}d ago"
 
 
+def _settings_rows() -> list[tuple[str, str]]:
+    cfg = get_config()
+    host = cfg.get_effective_ollama_base_url()
+    host_label = "local" if "127.0.0.1:11434" in host else host.replace("http://", "").replace("https://", "")
+    return [
+        ("Keybindings", "Alt+HJKL" if getattr(cfg, "vim_mode", False) else "Standard"),
+        ("Policy Mode", str(getattr(cfg, "execution_policy_mode", "conservative") or "conservative")),
+        ("Thinking Mode", "on" if THINKING_ENABLED else "off"),
+        ("Thought Blocks", "expanded" if THINKING_EXPANDED else "collapsed"),
+        ("Context Window", format_num_ctx_short(cfg.get_effective_num_ctx())),
+        ("Provider", str(getattr(cfg, "provider", "ollama") or "ollama")),
+        ("Model", str(getattr(cfg, "ollama_model", "unknown"))),
+        ("Ollama Host", host_label),
+        ("Mouse Capture", "on" if MOUSE_CAPTURE else "off"),
+    ]
+
+
+def _apply_settings_toggle(direction: int = 1) -> None:
+    global THINKING_ENABLED, THINKING_EXPANDED, CURRENT_NUM_CTX, MOUSE_CAPTURE, SETTINGS_INDEX, SETTINGS_EDITING
+    cfg = get_config()
+    row = SETTINGS_INDEX % len(_settings_rows())
+    if row == 0:
+        cfg.vim_mode = not bool(getattr(cfg, "vim_mode", False))
+    elif row == 1:
+        modes = ["conservative", "balanced", "autopilot"]
+        cur = str(getattr(cfg, "execution_policy_mode", "conservative") or "conservative").lower()
+        idx = modes.index(cur) if cur in modes else 0
+        cfg.execution_policy_mode = modes[(idx + direction) % len(modes)]
+    elif row == 2:
+        THINKING_ENABLED = not THINKING_ENABLED
+        cfg.show_thinking = THINKING_ENABLED
+    elif row == 3:
+        THINKING_EXPANDED = not THINKING_EXPANDED
+    elif row == 4:
+        sizes = [16384, 32768, 65536, 131072]
+        current = int(cfg.get_effective_num_ctx())
+        idx = min(range(len(sizes)), key=lambda i: abs(sizes[i] - current))
+        current = sizes[(idx + direction) % len(sizes)]
+        cfg.ollama_num_ctx = current
+        CURRENT_NUM_CTX = current
+    elif row == 5:
+        providers = ["ollama", "openrouter", "openai", "anthropic", "custom"]
+        cur = str(getattr(cfg, "provider", "ollama") or "ollama").lower()
+        idx = providers.index(cur) if cur in providers else 0
+        cfg.provider = providers[(idx + direction) % len(providers)]
+    elif row == 6:
+        models = list(dict.fromkeys(
+            [str(getattr(cfg, "ollama_model", ""))]
+            + list(getattr(cfg, "model_usage_counts", {}) or {})
+        ))
+        models = [m for m in models if m]
+        if models:
+            idx = models.index(cfg.ollama_model) if cfg.ollama_model in models else 0
+            cfg.ollama_model = models[(idx + direction) % len(models)]
+    elif row == 7:
+        SETTINGS_EDITING = True
+    elif row == 8:
+        MOUSE_CAPTURE = not MOUSE_CAPTURE
+        try:
+            get_app().mouse_support = MOUSE_CAPTURE
+        except Exception:
+            pass
+    try:
+        cfg.save()
+    except Exception:
+        pass
+
+
+def _render_settings_modal_content() -> FormattedText:
+    rows = _settings_rows()
+    lines: list[Any] = ["\n ⚙ Settings\n\n"]
+    for i, (label, value) in enumerate(rows):
+        selected = i == SETTINGS_INDEX % len(rows)
+        prefix = "  ▶ " if selected else "     "
+        style = "class:input-field" if selected else "class:modal-text"
+        lines.append((style, f"{prefix}{label:<18} {value}\n"))
+    lines.append(("class:reasoning", "\n  ↑/↓ or Alt+J/K navigate · ←/→ or Alt+H/L toggle · Esc save\n"))
+    if SETTINGS_EDITING:
+        lines.append(("class:system-alert", "  Editing Ollama Host above — type local or host:port, Enter applies.\n"))
+    return FormattedText(lines)
+
+
 def get_modal_title() -> str:
     """Return the title for the active modal."""
     if active_modal == "model":
         return "Model & Effort Selection"
+    if active_modal == "settings":
+        return "Settings"
     if active_modal == "effort":
         return "Effort & Cognitive Mode"
     if active_modal == "agents":
@@ -752,6 +842,8 @@ def get_modal_content() -> Any:
     """Return the content for the active modal."""
     if active_modal == "model":
         return render_model_modal_content()
+    elif active_modal == "settings":
+        return _render_settings_modal_content()
     elif active_modal == "effort":
         return render_effort_modal_content()
     elif active_modal == "agents":
@@ -1495,7 +1587,7 @@ def create_tui_app() -> Application[None]:
 
     # 3. TextArea (Input field for user prompt)
     def handle_accept(buff: Any) -> bool:
-        global CURRENT_SESSION_ID, CURRENT_SESSION_TITLE, CURRENT_NUM_CTX, last_ai_response, CURRENT_EFFORT, CURRENT_COGNITIVE_MODE, active_modal, effort_index, MODAL_VISIBLE, CONVERSATION_INDEX
+        global CURRENT_SESSION_ID, CURRENT_SESSION_TITLE, CURRENT_NUM_CTX, last_ai_response, CURRENT_EFFORT, CURRENT_COGNITIVE_MODE, active_modal, effort_index, MODAL_VISIBLE, CONVERSATION_INDEX, SETTINGS_INDEX, SETTINGS_EDITING
         text = buff.text.strip()
         if not text:
             return False
@@ -1885,6 +1977,36 @@ def create_tui_app() -> Application[None]:
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 app.invalidate()
                 return False
+            if cmd == "/settings":
+                SETTINGS_INDEX = 0
+                SETTINGS_EDITING = False
+                active_modal = "settings"
+                MODAL_VISIBLE = True
+                input_field.read_only = True
+                modal_search_field.text = ""
+                modal_search_field.read_only = True
+                modal_search_field.prompt = "  Navigate: "
+                app = get_app()
+                try:
+                    app.layout.focus(modal_search_field)
+                except Exception:
+                    pass
+                app.invalidate()
+                return False
+            if cmd == "/vim":
+                cfg = get_config()
+                if len(parts) > 1:
+                    cfg.vim_mode = parts[1].lower() in {"on", "true", "1", "enable", "enabled"}
+                else:
+                    cfg.vim_mode = not bool(getattr(cfg, "vim_mode", False))
+                cfg.save()
+                app = get_app()
+                chat_history.text += (
+                    f"\n[Keybindings] Alt+HJKL navigation {'on' if cfg.vim_mode else 'off'}.\n"
+                )
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                app.invalidate()
+                return False
             if cmd == "/model":
                 if len(parts) > 1:
                     cfg = get_config()
@@ -2052,6 +2174,8 @@ def create_tui_app() -> Application[None]:
         elif active_modal == "conversations":
             CONVERSATION_FILTER = query
             CONVERSATION_INDEX = 0
+        elif active_modal == "settings" and SETTINGS_EDITING:
+            pass
         get_app().invalidate()
 
     modal_search_field = TextArea(
@@ -2070,6 +2194,9 @@ def create_tui_app() -> Application[None]:
         global model_index, CONVERSATION_INDEX
         if active_modal == "conversations":
             CONVERSATION_INDEX = max(0, CONVERSATION_INDEX - 1)
+        elif active_modal == "settings":
+            global SETTINGS_INDEX
+            SETTINGS_INDEX = max(0, SETTINGS_INDEX - 1)
         else:
             model_index = max(0, model_index - 1)
         event.app.invalidate()
@@ -2086,25 +2213,83 @@ def create_tui_app() -> Application[None]:
                 or query in str(item.get("id") or "").lower()
             ]
             CONVERSATION_INDEX = min(max(0, len(visible) - 1), CONVERSATION_INDEX + 1)
+        elif active_modal == "settings":
+            global SETTINGS_INDEX
+            SETTINGS_INDEX = min(len(_settings_rows()) - 1, SETTINGS_INDEX + 1)
         else:
             model_index = min(len(filtered_model_list) - 1, model_index + 1)
         event.app.invalidate()
         
+    @modal_kb.add("escape", "j")
+    @modal_kb.add("escape", "J")
+    def _modal_alt_j(event: Any) -> None:
+        _modal_nav_down()
+        event.app.invalidate()
+
+    @modal_kb.add("escape", "k")
+    @modal_kb.add("escape", "K")
+    def _modal_alt_k(event: Any) -> None:
+        _modal_nav_up()
+        event.app.invalidate()
+
+    @modal_kb.add("escape", "h")
+    @modal_kb.add("escape", "H")
+    def _modal_alt_h(event: Any) -> None:
+        if active_modal == "settings":
+            _apply_settings_toggle(-1)
+        event.app.invalidate()
+
+    @modal_kb.add("escape", "l")
+    @modal_kb.add("escape", "L")
+    def _modal_alt_l(event: Any) -> None:
+        if active_modal == "settings":
+            _apply_settings_toggle(1)
+        event.app.invalidate()
+
     @modal_kb.add("left")
     def _model_effort_left(event: Any) -> None:
         global effort_index
+        if active_modal == "settings":
+            _apply_settings_toggle(-1)
+            event.app.invalidate()
+            return
         effort_index = max(0, effort_index - 1)
         event.app.invalidate()
 
     @modal_kb.add("right")
     def _model_effort_right(event: Any) -> None:
         global effort_index
+        if active_modal == "settings":
+            _apply_settings_toggle(1)
+            event.app.invalidate()
+            return
         effort_index = min(len(EFFORT_TIERS) - 1, effort_index + 1)
         event.app.invalidate()
         
     @modal_kb.add("enter")
     def _model_confirm(event: Any) -> None:
-        global CURRENT_EFFORT, CURRENT_COGNITIVE_MODE, MODAL_VISIBLE, active_modal, CONVERSATION_INDEX, CONVERSATION_RENAMING, CURRENT_SESSION_TITLE
+        global CURRENT_EFFORT, CURRENT_COGNITIVE_MODE, MODAL_VISIBLE, active_modal, CONVERSATION_INDEX, CONVERSATION_RENAMING, CURRENT_SESSION_TITLE, SETTINGS_EDITING
+        if active_modal == "settings":
+            if SETTINGS_EDITING:
+                cfg = get_config()
+                cfg.ollama_base_url = normalize_ollama_url(modal_search_field.text)
+                cfg.save()
+                SETTINGS_EDITING = False
+                modal_search_field.text = ""
+                modal_search_field.read_only = True
+                modal_search_field.prompt = "  Navigate: "
+                return
+            if SETTINGS_INDEX == 7:
+                SETTINGS_EDITING = True
+                modal_search_field.read_only = False
+                modal_search_field.text = get_config().get_effective_ollama_base_url()
+                modal_search_field.prompt = "  Host: "
+                event.app.layout.focus(modal_search_field)
+                event.app.invalidate()
+                return
+            _apply_settings_toggle(1)
+            event.app.invalidate()
+            return
         if active_modal == "conversations":
             query = CONVERSATION_FILTER.strip().lower()
             visible = [
@@ -2135,12 +2320,16 @@ def create_tui_app() -> Application[None]:
             event.app.invalidate()
             return
         if active_modal == "commands":
+            candidate = modal_search_field.text.strip()
             MODAL_VISIBLE = False
             active_modal = None
             modal_search_field.text = ""
             input_field.read_only = False
             event.app.layout.focus(input_field)
             event.app.invalidate()
+            if candidate in COMMAND_REGISTRY:
+                fake = SimpleNamespace(text=candidate, append_to_history=lambda: None)
+                handle_accept(fake)
             return
         if filtered_model_list and model_index < len(filtered_model_list):
             selected_model = filtered_model_list[model_index]
@@ -2217,10 +2406,17 @@ def create_tui_app() -> Application[None]:
 
     @modal_kb.add("escape", eager=True)
     def _model_escape(event: Any) -> None:
-        global MODAL_VISIBLE, active_modal
+        global MODAL_VISIBLE, active_modal, SETTINGS_EDITING
+        if active_modal == "settings":
+            try:
+                get_config().save()
+            except Exception:
+                pass
+        SETTINGS_EDITING = False
         MODAL_VISIBLE = False
         active_modal = None
         modal_search_field.text = ""
+        modal_search_field.read_only = False
         modal_search_field.prompt = "  Search: "
         input_field.read_only = False
         event.app.layout.focus(input_field)
@@ -2248,7 +2444,7 @@ def create_tui_app() -> Application[None]:
         body=HSplit([
             ConditionalContainer(
                 modal_search_field,
-                filter=Condition(lambda: active_modal in ("model", "commands", "conversations")),
+                filter=Condition(lambda: active_modal in ("model", "commands", "conversations", "settings")),
             ),
             ConditionalContainer(Window(content=FormattedTextControl(get_modal_content)), filter=Condition(lambda: active_modal != "trace")),
             ConditionalContainer(trace_field, filter=Condition(lambda: active_modal == "trace"))
@@ -2342,9 +2538,9 @@ def create_tui_app() -> Application[None]:
         if state.get("generating"):
             right = "esc / ctrl+c stop"
         elif cols >= 110:
-            right = "ctrl+p shortcuts · ctrl+h conversations · ctrl+o thinking"
+            right = "ctrl+p shortcuts · ctrl+g conversations · ctrl+o thinking"
         elif cols >= 78:
-            right = "ctrl+p · ctrl+h · ctrl+o"
+            right = "ctrl+p · ctrl+g · ctrl+o"
         elif cols >= 58:
             right = "ctrl+p shortcuts"
         elif cols >= 44:
@@ -2462,34 +2658,139 @@ def create_tui_app() -> Application[None]:
         if AUTO_SCROLL:
             chat_history.buffer.cursor_position = len(chat_history.text)
 
+    def _modal_nav_up() -> None:
+        global SETTINGS_INDEX, CONVERSATION_INDEX, model_index, effort_index
+        if active_modal == "settings":
+            SETTINGS_INDEX = max(0, SETTINGS_INDEX - 1)
+        elif active_modal == "conversations":
+            CONVERSATION_INDEX = max(0, CONVERSATION_INDEX - 1)
+        elif active_modal == "model":
+            model_index = max(0, model_index - 1)
+        elif active_modal == "effort":
+            effort_index = max(0, effort_index - 1)
+
+    def _modal_nav_down() -> None:
+        global SETTINGS_INDEX, CONVERSATION_INDEX, model_index, effort_index
+        if active_modal == "settings":
+            SETTINGS_INDEX = min(len(_settings_rows()) - 1, SETTINGS_INDEX + 1)
+        elif active_modal == "conversations":
+            query = CONVERSATION_FILTER.strip().lower()
+            visible = [
+                item for item in CONVERSATIONS
+                if not query
+                or query in str(item.get("title") or "").lower()
+                or query in str(item.get("id") or "").lower()
+            ]
+            CONVERSATION_INDEX = min(max(0, len(visible) - 1), CONVERSATION_INDEX + 1)
+        elif active_modal == "model":
+            model_index = min(max(0, len(filtered_model_list) - 1), model_index + 1)
+        elif active_modal == "effort":
+            effort_index = min(len(EFFORT_TIERS) - 1, effort_index + 1)
+
+    def _nav_up(event: Any) -> None:
+        global PROMPT_HISTORY_INDEX
+        if active_modal is not None:
+            _modal_nav_up()
+            event.app.invalidate()
+            return
+        if input_field.buffer.complete_state is not None:
+            input_field.buffer.complete_previous()
+            event.app.invalidate()
+            return
+        doc = input_field.buffer.document
+        if doc.line_count > 1 and doc.cursor_position_row > 0:
+            input_field.buffer.cursor_up()
+        else:
+            if PROMPT_HISTORY_STRINGS:
+                PROMPT_HISTORY_INDEX = max(0, min(PROMPT_HISTORY_INDEX, len(PROMPT_HISTORY_STRINGS)) - 1)
+                input_field.text = PROMPT_HISTORY_STRINGS[PROMPT_HISTORY_INDEX]
+                input_field.buffer.cursor_position = len(input_field.text)
+        event.app.invalidate()
+
+    def _nav_down(event: Any) -> None:
+        global PROMPT_HISTORY_INDEX
+        if active_modal is not None:
+            _modal_nav_down()
+            event.app.invalidate()
+            return
+        if input_field.buffer.complete_state is not None:
+            input_field.buffer.complete_next()
+            event.app.invalidate()
+            return
+        doc = input_field.buffer.document
+        if doc.line_count > 1 and doc.cursor_position_row < doc.line_count - 1:
+            input_field.buffer.cursor_down()
+        else:
+            if PROMPT_HISTORY_STRINGS:
+                if PROMPT_HISTORY_INDEX < len(PROMPT_HISTORY_STRINGS) - 1:
+                    PROMPT_HISTORY_INDEX += 1
+                    input_field.text = PROMPT_HISTORY_STRINGS[PROMPT_HISTORY_INDEX]
+                else:
+                    PROMPT_HISTORY_INDEX = len(PROMPT_HISTORY_STRINGS)
+                    input_field.text = ""
+                input_field.buffer.cursor_position = len(input_field.text)
+        event.app.invalidate()
+
+    def _nav_left(event: Any) -> None:
+        global effort_index
+        if active_modal == "settings":
+            _apply_settings_toggle(-1)
+        elif active_modal == "effort":
+            effort_index = max(0, effort_index - 1)
+        else:
+            input_field.buffer.cursor_left()
+        event.app.invalidate()
+
+    def _nav_right(event: Any) -> None:
+        global effort_index
+        if active_modal == "settings":
+            _apply_settings_toggle(1)
+        elif active_modal == "effort":
+            effort_index = min(len(EFFORT_TIERS) - 1, effort_index + 1)
+        else:
+            input_field.buffer.cursor_right()
+        event.app.invalidate()
+
     # -----------------------------------------------------------------------
     # Keybindings
     # -----------------------------------------------------------------------
     kb = KeyBindings()
 
-    @kb.add("up", filter=Condition(_history_up_allowed))
+    @kb.add("up")
     def _history_up_key(event: Any) -> None:
-        global PROMPT_HISTORY_INDEX
-        if not PROMPT_HISTORY_STRINGS:
-            return
-        PROMPT_HISTORY_INDEX = max(0, min(PROMPT_HISTORY_INDEX, len(PROMPT_HISTORY_STRINGS)) - 1)
-        input_field.text = PROMPT_HISTORY_STRINGS[PROMPT_HISTORY_INDEX]
-        input_field.buffer.cursor_position = len(input_field.text)
-        event.app.invalidate()
+        _nav_up(event)
 
-    @kb.add("down", filter=Condition(_history_down_allowed))
+    @kb.add("down")
     def _history_down_key(event: Any) -> None:
-        global PROMPT_HISTORY_INDEX
-        if not PROMPT_HISTORY_STRINGS:
-            return
-        if PROMPT_HISTORY_INDEX < len(PROMPT_HISTORY_STRINGS) - 1:
-            PROMPT_HISTORY_INDEX += 1
-            input_field.text = PROMPT_HISTORY_STRINGS[PROMPT_HISTORY_INDEX]
-        else:
-            PROMPT_HISTORY_INDEX = len(PROMPT_HISTORY_STRINGS)
-            input_field.text = ""
-        input_field.buffer.cursor_position = len(input_field.text)
-        event.app.invalidate()
+        _nav_down(event)
+
+    @kb.add("escape", "h")
+    @kb.add("escape", "H")
+    def _alt_h_nav(event: Any) -> None:
+        _nav_left(event)
+
+    @kb.add("escape", "l")
+    @kb.add("escape", "L")
+    def _alt_l_nav(event: Any) -> None:
+        _nav_right(event)
+
+    @kb.add("escape", "j")
+    @kb.add("escape", "J")
+    def _alt_j_nav(event: Any) -> None:
+        _nav_down(event)
+
+    @kb.add("escape", "k")
+    @kb.add("escape", "K")
+    def _alt_k_nav(event: Any) -> None:
+        _nav_up(event)
+
+    @kb.add("left")
+    def _left_nav(event: Any) -> None:
+        _nav_left(event)
+
+    @kb.add("right")
+    def _right_nav(event: Any) -> None:
+        _nav_right(event)
 
     @kb.add("c-y")
     def _copy_last_response_key(event: Any) -> None:
@@ -2675,7 +2976,7 @@ def create_tui_app() -> Application[None]:
         event.app.layout.focus(input_field)
         event.app.invalidate()
 
-    @kb.add("c-h")
+    @kb.add("c-g")
     def _conversations_key(event: Any) -> None:
         global active_modal, MODAL_VISIBLE, CONVERSATION_INDEX, CONVERSATION_RENAMING
         _refresh_conversations()
@@ -2688,10 +2989,6 @@ def create_tui_app() -> Application[None]:
         modal_search_field.prompt = "  Search: "
         event.app.layout.focus(modal_search_field)
         event.app.invalidate()
-
-    @kb.add("c-g")
-    def _conversations_key_alt(event: Any) -> None:
-        _conversations_key(event)
 
     @kb.add("c-l")
     def _clear_view_key(event: Any) -> None:
@@ -2863,6 +3160,11 @@ def create_tui_app() -> Application[None]:
         mouse_support=True,
     )
     
+    try:
+        app.ttimeoutlen = 0.05
+    except Exception:
+        pass
+
     async def listen_to_bus():
         from zelyr.core.ipc import SYSTEM_BUS
         while True:

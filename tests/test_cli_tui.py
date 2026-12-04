@@ -366,6 +366,7 @@ def test_tui_command_palette_order_and_obsidian_style(monkeypatch: pytest.Monkey
     style = app.style
 
     expected = (
+        "/settings",
         "/model",
         "/context",
         "/ollama",
@@ -589,7 +590,7 @@ def test_tui_required_keyboard_shortcuts_are_bound(
     fake_app = _FakeApp()
     monkeypatch.setattr(tui_mod, "get_app", lambda: fake_app)
     keys = {str(binding.keys) for binding in app.key_bindings.bindings}
-    for expected in ("c-n", "c-h", "c-g", "c-t", "c-o", "c-p", "c-l", "c-m", "c-d", "c-y", "f2", "pageup", "pagedown"):
+    for expected in ("c-n", "c-g", "c-t", "c-o", "c-p", "c-l", "c-m", "c-d", "c-y", "f2", "pageup", "pagedown"):
         assert any(expected in key for key in keys), (expected, keys)
 
 
@@ -758,3 +759,130 @@ def test_tui_auto_scroll_history_copy_and_mouse_toggle(
     c_y_binding = next(b for b in app.key_bindings.bindings if "c-y" in str(b.keys))
     c_y_binding.handler(SimpleNamespace(app=fake_app))
     assert "Copied via test-clipboard" in history.content.buffer.text
+
+
+def test_tui_backspace_is_not_conversations_hotkey(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config" / "zelyr"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+    from zelyr.config import ZelyrConfig
+
+    cfg = ZelyrConfig()
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+    app = create_tui_app()
+    keys = {str(binding.keys) for binding in app.key_bindings.bindings}
+    assert not any("ControlH" in key or "c-h" in key for key in keys)
+    assert any("c-g" in key for key in keys)
+
+    input_buffer = app.current_buffer
+    input_buffer.text = "abc"
+    input_buffer.cursor_position = len(input_buffer.text)
+    input_buffer.delete_before_cursor()
+    assert input_buffer.text == "ab"
+    assert tui_mod.active_modal != "conversations"
+
+
+def test_tui_settings_modal_alt_hjkl_navigation_and_modeless_emacs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config" / "zelyr"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+    monkeypatch.setattr(tui_mod, "SETTINGS_INDEX", 0)
+    from zelyr.config import ZelyrConfig
+    from prompt_toolkit.enums import EditingMode
+    from prompt_toolkit.keys import Keys
+
+    cfg = ZelyrConfig()
+    cfg.vim_mode = False
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+    app = create_tui_app()
+    assert app.editing_mode == EditingMode.EMACS
+    main_body = app.layout.container.content
+    composer = main_body.children[2]
+    subbar = composer.children[3]
+
+    accept = app.current_buffer.accept_handler
+    fake_app = _FakeApp()
+    monkeypatch.setattr(tui_mod, "get_app", lambda: fake_app)
+    accept(SimpleNamespace(text="/settings"))
+    assert tui_mod.active_modal == "settings"
+    assert "Settings" in str(tui_mod.get_modal_title())
+    subbar_text = "".join(text for _, text in subbar.content.text())
+    assert "[INSERT]" not in subbar_text
+    assert "[NORMAL]" not in subbar_text
+
+    modal_control = next(
+        control for control in app.layout.find_all_controls()
+        if getattr(control, "key_bindings", None) is not None
+        and any("Keys.Escape" in str(b.keys) for b in control.key_bindings.bindings)
+    )
+    bindings = modal_control.key_bindings.bindings
+
+    def _modal_key(letter: str):
+        return next(b for b in bindings if b.keys == (Keys.Escape, letter.lower()))
+
+    tui_mod.SETTINGS_INDEX = 0
+    _modal_key("J").handler(SimpleNamespace(app=fake_app))
+    assert tui_mod.SETTINGS_INDEX == 1
+    _modal_key("K").handler(SimpleNamespace(app=fake_app))
+    assert tui_mod.SETTINGS_INDEX == 0
+
+    _modal_key("L").handler(SimpleNamespace(app=fake_app))
+    assert cfg.vim_mode is True
+    assert app.editing_mode == EditingMode.EMACS
+    saved_cfg = (tmp_path / "config" / "zelyr" / "config.json").read_text(encoding="utf-8")
+    assert '"vim_mode": true' in saved_cfg
+    _modal_key("H").handler(SimpleNamespace(app=fake_app))
+    assert cfg.vim_mode is False
+
+    # Esc closes the modal cleanly and never traps the composer in NORMAL mode.
+    esc_binding = next(
+        b for b in bindings
+        if b.handler.__name__ == "_model_escape"
+    )
+    esc_binding.handler(SimpleNamespace(app=fake_app))
+    assert tui_mod.active_modal is None
+
+
+def test_tui_alt_hjkl_composer_cursor_and_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config" / "zelyr"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+    from zelyr.config import ZelyrConfig
+    from prompt_toolkit.keys import Keys
+
+    cfg = ZelyrConfig()
+    cfg.vim_mode = True
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+    app = create_tui_app()
+    fake_app = _FakeApp()
+    monkeypatch.setattr(tui_mod, "get_app", lambda: fake_app)
+    buf = app.current_buffer
+    bindings = app.key_bindings.bindings
+
+    def _key(letter: str):
+        return next(b for b in bindings if b.keys == (Keys.Escape, letter.lower()))
+
+    buf.text = "abc"
+    buf.cursor_position = len(buf.text)
+    _key("H").handler(SimpleNamespace(app=fake_app))
+    assert buf.cursor_position == 2
+    _key("L").handler(SimpleNamespace(app=fake_app))
+    assert buf.cursor_position == 3
+
+    tui_mod.PROMPT_HISTORY_STRINGS[:] = ["first prompt"]
+    tui_mod.PROMPT_HISTORY_INDEX = 1
+    buf.text = "draft"
+    _key("K").handler(SimpleNamespace(app=fake_app))
+    assert buf.text == "first prompt"
+    _key("J").handler(SimpleNamespace(app=fake_app))
+    assert buf.text == ""
