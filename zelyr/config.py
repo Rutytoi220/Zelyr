@@ -10,6 +10,85 @@ from zelyr.compat import config_dir, config_file, data_dir, get_env
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_NUM_CTX = 32768
+MIN_NUM_CTX = 1024
+MAX_NUM_CTX = 2_097_152
+
+
+def _upgrade_legacy_num_ctx_payload(data: dict) -> None:
+    """Upgrade the legacy in-memory 8K config ceiling unless env pins 8192.
+
+    Older releases wrote ``num_ctx``/``ollama_num_ctx`` as 8192 to persist the
+    historic hardcoded default. Treat that value as a legacy ceiling and lift it
+    to 32K, while still honoring an explicit ``ZELYR_NUM_CTX=8192`` selection.
+    """
+    env_val = get_env("NUM_CTX")
+    if env_val is not None and str(env_val).strip() == "8192":
+        return
+    for key in ("ollama_num_ctx", "num_ctx", "max_context_tokens"):
+        if key not in data or isinstance(data[key], bool):
+            continue
+        try:
+            if int(data[key]) == 8192:
+                data[key] = DEFAULT_NUM_CTX
+        except (TypeError, ValueError):
+            continue
+
+
+def parse_num_ctx_value(value: Any) -> Optional[int]:
+    """Parse a context size from ints or shorthand strings such as ``32k``.
+
+    Returns ``None`` for booleans, non-numeric values, zero/negatives, and
+    out-of-range sizes so slash-command callers can show usage instead of
+    silently mutating configuration.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        parsed = int(value)
+    else:
+        raw = str(value).strip().lower().replace(",", "").replace("_", "")
+        if not raw:
+            return None
+        multiplier = 1
+        for suffix, factor in (("k", 1024), ("m", 1024 * 1024)):
+            if raw.endswith(suffix):
+                raw = raw[: -len(suffix)].strip()
+                multiplier = factor
+                break
+        try:
+            parsed = int(float(raw) * multiplier)
+        except (TypeError, ValueError):
+            return None
+    if parsed < MIN_NUM_CTX or parsed > MAX_NUM_CTX:
+        return None
+    return parsed
+
+
+def format_num_ctx(tokens: Any) -> str:
+    """Format a context size as ``32,768 tokens (32k)``."""
+    try:
+        value = int(tokens)
+    except (TypeError, ValueError):
+        return "unknown"
+    if value % 1024 == 0:
+        short = f"{value // 1024}k"
+    else:
+        short = f"{value / 1024:.1f}".rstrip("0").rstrip(".") + "k"
+    return f"{value:,} tokens ({short})"
+
+
+def format_num_ctx_short(tokens: Any) -> str:
+    """Format a context size compactly as ``32k`` for TUI status chrome."""
+    try:
+        value = int(tokens)
+    except (TypeError, ValueError):
+        return "?"
+    if value % 1024 == 0:
+        return f"{value // 1024}k"
+    return f"{value / 1024:.1f}".rstrip("0").rstrip(".") + "k"
+
+
 def get_config_dir() -> Path:
     """Return the config directory, preferring Zelyr and reading legacy AXIOM."""
     return config_dir()
@@ -41,25 +120,29 @@ def initialize_directories(config_dir: Optional[Path] = None) -> None:
 initialize_directories()
 
 def validate_and_clamp_num_ctx(val: Any) -> int:
-    """Validate and clamp context length.
+    """Validate the context length while honoring any explicit user size.
 
-    Valid range: 1024 to 65536.
-    Invalid values (non-integers, strings, negatives, out-of-range) log a warning and fall back to 8192.
+    Valid range: 1024 to 2,097,152 tokens. Invalid values log a warning and
+    fall back to the 32K system default; valid explicit values such as 8192,
+    16384, 65536, or 131072 are preserved exactly.
     """
     if val is None:
-        return 8192
+        return DEFAULT_NUM_CTX
     try:
         if isinstance(val, bool):
-            logger.warning(f"Invalid context length boolean: {val}. Falling back to 8192.")
-            return 8192
+            logger.warning(f"Invalid context length boolean: {val}. Falling back to {DEFAULT_NUM_CTX}.")
+            return DEFAULT_NUM_CTX
         int_val = int(val)
     except (ValueError, TypeError):
-        logger.warning(f"Invalid context length value: {val}. Falling back to 8192.")
-        return 8192
+        logger.warning(f"Invalid context length value: {val}. Falling back to {DEFAULT_NUM_CTX}.")
+        return DEFAULT_NUM_CTX
 
-    if int_val < 1024 or int_val > 65536:
-        logger.warning(f"Context length {int_val} out of valid range [1024, 65536]. Falling back to 8192.")
-        return 8192
+    if int_val < MIN_NUM_CTX or int_val > MAX_NUM_CTX:
+        logger.warning(
+            f"Context length {int_val} out of valid range "
+            f"[{MIN_NUM_CTX}, {MAX_NUM_CTX}]. Falling back to {DEFAULT_NUM_CTX}."
+        )
+        return DEFAULT_NUM_CTX
 
     return int_val
 
@@ -111,7 +194,7 @@ Returns:
             self.behavior = BehaviorConfig()
     ollama_base_url: str = 'http://127.0.0.1:11434'
     ollama_model: str = 'qwen3:8b'
-    ollama_num_ctx: int = 8192
+    ollama_num_ctx: int = DEFAULT_NUM_CTX
     ollama_keep_alive: str = '5m'
     ollama_read_timeout: float = 300.0
     power_saving_model: str = 'qwen2.5:1.5b'
@@ -191,10 +274,18 @@ Returns:
     @classmethod
     def from_dict(cls, config_dict: dict) -> 'ZelyrConfig':
         """Create config from dictionary."""
-        legacy_migration_keys = {'persona_tone', 'persona_complexity', 'special_instructions'}
+        legacy_migration_keys = {
+            'persona_tone',
+            'persona_complexity',
+            'special_instructions',
+            'num_ctx',
+        }
+        source = dict(config_dict)
+        if 'num_ctx' in source and 'ollama_num_ctx' not in source:
+            source['ollama_num_ctx'] = source['num_ctx']
         filtered = {
             k: v
-            for k, v in config_dict.items()
+            for k, v in source.items()
             if k in cls.__dataclass_fields__ and not str(k).startswith("_")
         }
         explicit_fields = set(filtered.keys())
@@ -367,7 +458,7 @@ Returns:
         1. Caller/Task override (explicitly passed options in payload)
         2. Environment variable ZELYR_NUM_CTX (parsed as int, clamped)
         3. Config file setting 'ollama_num_ctx' in ~/.config/zelyr/config.json
-        4. System default: 8192
+        4. System default: 32768
         """
         if caller_override is not None:
             return validate_and_clamp_num_ctx(caller_override)
@@ -379,7 +470,7 @@ Returns:
         if hasattr(self, "ollama_num_ctx") and self.ollama_num_ctx is not None:
             return validate_and_clamp_num_ctx(self.ollama_num_ctx)
 
-        return 8192
+        return DEFAULT_NUM_CTX
 
     def resolve_local_model(self, tier: Any) -> str:
         """Resolve an opt-in local model for a routing tier.
@@ -536,6 +627,7 @@ Returns:
                 data = json.load(f)
             if not isinstance(data, dict):
                 raise ValueError(f"Expected JSON object in config file '{config_path}'")
+            _upgrade_legacy_num_ctx_payload(data)
             cfg = cls.from_dict(data)
             cfg._config_source_path = str(config_path)
             return cfg
@@ -556,6 +648,7 @@ Returns:
                     if 'oobe_completed' not in data:
                         legacy_ui_config = config_path.parent / "ui_config.json"
                         data['oobe_completed'] = legacy_ui_config.exists()
+                    _upgrade_legacy_num_ctx_payload(data)
                     cfg = cls.from_dict(data)
                     cfg._config_source_path = str(config_path)
                     return cfg

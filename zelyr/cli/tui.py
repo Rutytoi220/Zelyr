@@ -18,19 +18,20 @@ import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import httpx
 from prompt_toolkit.application import Application
 from prompt_toolkit.application.current import get_app
 from prompt_toolkit.filters import Condition
-from prompt_toolkit.formatted_text import HTML, FormattedText
+from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.layout.containers import (
     ConditionalContainer,
     Float,
     FloatContainer,
     HSplit,
+    VSplit,
     Window,
 )
 from prompt_toolkit.layout.menus import CompletionsMenu
@@ -39,10 +40,16 @@ from prompt_toolkit.layout.layout import Layout
 from prompt_toolkit.styles import Style
 from prompt_toolkit.widgets import Frame, TextArea
 import re
-from prompt_toolkit.layout.margins import ScrollbarMargin
+from prompt_toolkit.layout.margins import Margin, ScrollbarMargin
 from prompt_toolkit.lexers import Lexer
 from prompt_toolkit.completion import Completer, Completion
-from zelyr.config import get_config
+from zelyr.config import (
+    DEFAULT_NUM_CTX,
+    format_num_ctx,
+    format_num_ctx_short,
+    get_config,
+    parse_num_ctx_value,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +113,124 @@ def strip_xml_tags(text: str) -> str:
         return text
     return TAG_REGEX.sub('', text)
 
+
+def _compact_args(arguments: Any, max_chars: int = 64) -> str:
+    """Render a compact one-line tool argument summary without dumping large JSON."""
+    if isinstance(arguments, str):
+        raw = arguments.strip()
+    elif isinstance(arguments, dict):
+        try:
+            raw = json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
+        except Exception:
+            raw = str(arguments)
+    else:
+        raw = str(arguments or "")
+    raw = raw.replace("\n", " ").strip()
+    if len(raw) > max_chars:
+        raw = raw[: max(0, max_chars - 1)].rstrip() + "…"
+    return raw
+
+
+def format_you_turn(text: str) -> str:
+    """Render a website-style user turn: ``you ›``."""
+    return f"\n  you ›  {str(text or '').strip()}\n"
+
+
+def format_zelyr_turn(text: str) -> str:
+    """Render a website-style assistant turn: ``zelyr. ›``."""
+    return f"\n  zelyr. ›  {str(text or '').strip()}\n"
+
+
+def format_tool_strip(
+    tool_name: str,
+    arguments: Any = None,
+    *,
+    status: str = "running",
+    duration_ms: Optional[float] = None,
+) -> str:
+    """Render a single-line execution-tree tool row with status glyph and duration."""
+    glyph = {"running": "⟳", "success": "✓", "error": "✗"}.get(status, "⟳")
+    args = _compact_args(arguments)
+    suffix = f"{args}  " if args else ""
+    timing = f" {int(duration_ms)}ms" if duration_ms is not None else ""
+    return f"\n  ├ tool  {tool_name}  {suffix}({glyph}{timing})"
+
+
+def format_tool_done(tool_count: int) -> str:
+    """Render the closing branch for a completed execution tree."""
+    return f"\n  └ done  ({int(tool_count)} tool call{'s' if int(tool_count) != 1 else ''})"
+
+
+class OverflowOnlyScrollbarMargin(ScrollbarMargin):
+    """Show a scrollbar only when the wrapped content exceeds the viewport height."""
+
+    def create_margin(self, window_render_info: Any, width: int, height: int) -> Any:
+        try:
+            if window_render_info.content_height <= window_render_info.window_height:
+                return []
+        except Exception:
+            pass
+        return super().create_margin(window_render_info, width, height)
+
+
+class PaddingMargin(Margin):
+    """Reserve a fixed number of blank columns without drawing extra glyphs."""
+
+    def __init__(self, width: int = 1) -> None:
+        self.width = max(0, int(width))
+
+    def get_width(self, get_ui_content: Any) -> int:
+        return self.width
+
+    def create_margin(self, window_render_info: Any, width: int, height: int) -> Any:
+        return [("", " " * width)] * height
+
+
+def toggle_thinking_display() -> bool:
+    """Toggle compact vs expanded reasoning display for the current TUI session."""
+    global THINKING_EXPANDED
+    THINKING_EXPANDED = not THINKING_EXPANDED
+    return THINKING_EXPANDED
+
+
+def confirm_policy_decision_ui(
+    policy_decision: Any,
+    *,
+    session_allowlist: set[str] | None = None,
+    input_fn: Any = None,
+    isatty_fn: Any = None,
+) -> bool:
+    """Prompt for a REQUIRE_CONFIRMATION decision before tool dispatch.
+
+    Returns True for ``y``/``a`` and False for ``n``, Esc, EOF, or non-TTY.
+    ``a`` adds the tool to the session-scoped allowlist.
+    """
+    tool_id = str(getattr(policy_decision, "tool_id", "") or "")
+    if session_allowlist is not None and tool_id in session_allowlist:
+        return True
+    tty_check = isatty_fn if isatty_fn is not None else (lambda: sys.stdin.isatty())
+    try:
+        if not tty_check():
+            return False
+    except Exception:
+        return False
+    from zelyr.cli.repl import format_policy_confirmation
+
+    print(f"\n[Policy confirmation] {format_policy_confirmation(policy_decision)}")
+    print("  [y]es approve once · [a]lways allow this tool for this session · [n]o deny")
+    ask = input_fn if input_fn is not None else input
+    try:
+        ans = str(ask("  Approve exact action? [y/a/N]: ") or "").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    if ans in ("y", "yes", "approve"):
+        return True
+    if ans in ("a", "always", "session", "allow"):
+        if session_allowlist is not None and tool_id:
+            session_allowlist.add(tool_id)
+        return True
+    return False
+
 # ---------------------------------------------------------------------------
 
 class CognitiveLexer(Lexer):
@@ -117,6 +242,49 @@ class CognitiveLexer(Lexer):
         for line in lines:
             fragments = []
             rest = line
+            stripped = line.strip()
+            leading = line[: len(line) - len(line.lstrip())]
+
+            # Website-style transcript prefixes and execution tree rows.
+            if stripped.startswith("you ›"):
+                fragments.append(("", leading))
+                fragments.append(("class:user_accent", "you ›"))
+                fragments.append(("class:text", stripped[len("you ›"):]))
+                line_styles.append(fragments)
+                continue
+            if stripped.startswith("zelyr. ›"):
+                fragments.append(("", leading))
+                fragments.append(("class:assistant_name", "zelyr"))
+                fragments.append(("class:assistant_dot", "."))
+                fragments.append(("class:assistant_name", " ›"))
+                fragments.append(("class:content", stripped[len("zelyr. ›"):]))
+                line_styles.append(fragments)
+                continue
+            if stripped.startswith("Zelyr."):
+                fragments.append(("", leading))
+                fragments.append(("class:hero_text", "Zelyr"))
+                fragments.append(("class:hero_dot", "."))
+                fragments.append(("class:text", stripped[len("Zelyr."):]))
+                line_styles.append(fragments)
+                continue
+            if stripped.startswith("Your AI."):
+                fragments.append(("", leading))
+                fragments.append(("class:hero_text", "Your AI."))
+                fragments.append(("class:text", " Your machine. "))
+                fragments.append(("class:hero_dot", "Your rules."))
+                line_styles.append(fragments)
+                continue
+            if stripped.startswith("/model · /context"):
+                fragments.append(("", leading))
+                fragments.append(("class:muted", stripped))
+                line_styles.append(fragments)
+                continue
+            if stripped.startswith(("├", "└", "│")):
+                fragments.append(("", leading))
+                fragments.append(("class:tree", stripped))
+                line_styles.append(fragments)
+                continue
+
             while True:
                 if "🚨 **[Homelab Alert]**" in rest or "🚨 [Homelab Alert]" in rest or "Homelab Alert" in rest:
                     fragments.append(("class:critical-alert", rest))
@@ -176,6 +344,20 @@ filtered_model_list: list[str] = []
 model_index: int = 0
 
 CURRENT_SESSION_ID: str = ""
+THINKING_EXPANDED: bool = False
+THOUGHT_START: float = 0.0
+ACTIVE_PROGRESS: Any = None
+CURRENT_NUM_CTX: Optional[int] = None
+
+
+def get_display_num_ctx() -> int:
+    """Return the active display context, honoring an in-session /context override."""
+    if CURRENT_NUM_CTX is not None:
+        return int(CURRENT_NUM_CTX)
+    try:
+        return get_config().get_effective_num_ctx()
+    except Exception:
+        return DEFAULT_NUM_CTX
 
 from zelyr.core.plugins import get_tui_hints
 TOOL_STATE_MAP = get_tui_hints()
@@ -183,20 +365,45 @@ if not TOOL_STATE_MAP:
     TOOL_STATE_MAP = {"default": "Working..."}
 
 COMMAND_REGISTRY: dict[str, str] = {
-    "/help": "Show this help message.",
-    "/clear": "Clear the chat history.",
-    "/new": "Start a new conversation session.",
-    "/session": "Switch to or create a session (Usage: /session <name>).",
-    "/resume": "Reload the full chat history of the current session.",
-    "/quit": "Exit Zelyr TUI.",
-    "/exit": "Exit Zelyr TUI.",
-    "/cwd": "Print the current working directory.",
-    "/ver": "Print the Zelyr version.",
-    "/copy": "Copy the last AI response to the clipboard.",
-    "/effort": "Open effort modal or set effort tier (Usage: /effort <tier>)",
-    "/model": "Open model selection modal",
-    "/mode": "Cycle cognitive mode.",
+    "/model": "Switch model",
+    "/context": "Show or set context size",
+    "/status": "Live runtime status",
+    "/progress": "Multi-step plan progress",
+    "/policy": "Execution policy status",
+    "/undo": "Rollback last file edit",
+    "/doctor": "Run readiness diagnostics",
+    "/clear": "Clear the screen",
+    "/resume": "Reload session history",
+    "/help": "List commands",
+    "/exit": "Quit Zelyr",
+    "/new": "Start a new conversation session",
+    "/session": "Switch or create a session (Usage: /session <name>)",
+    "/quit": "Exit Zelyr TUI",
+    "/cwd": "Print the current working directory",
+    "/ver": "Print the Zelyr version",
+    "/copy": "Copy the last AI response to the clipboard",
+    "/effort": "Adjust reasoning effort tier",
+    "/mode": "Cycle cognitive mode",
 }
+
+# Curated order for the slash palette. Internal/debug commands remain
+# executable but stay out of the top-level autocomplete surface.
+SLASH_PALETTE: tuple[tuple[str, str], ...] = tuple(
+    (cmd, COMMAND_REGISTRY[cmd])
+    for cmd in (
+        "/model",
+        "/context",
+        "/status",
+        "/progress",
+        "/policy",
+        "/undo",
+        "/doctor",
+        "/clear",
+        "/resume",
+        "/help",
+        "/exit",
+    )
+)
 
 AGENT_REGISTRY: dict[str, str] = {
     "MiMo-V2.6": "Local vision & system automation (Active)",
@@ -287,7 +494,7 @@ def render_effort_modal_content() -> FormattedText:
                         elif i > 4:
                             fg = "fg:#ffff00 bold"
                         else:
-                            fg = "fg:#00ffff bold"
+                            fg = "fg:#a78bfa bold"
                     else:
                         fg = "fg:#666666"
 
@@ -312,8 +519,9 @@ class SlashCommandCompleter(Completer):
         text = document.text_before_cursor
         word = text.split()[-1] if text.split() else text
         if word.startswith('/'):
-            for cmd, desc in COMMAND_REGISTRY.items():
-                if cmd.startswith(word):
+            query = word.lower()
+            for cmd, desc in SLASH_PALETTE:
+                if cmd.startswith(query):
                     yield Completion(
                         cmd,
                         start_position=-len(word),
@@ -414,6 +622,17 @@ def create_tui_app() -> Application[None]:
             break
 
     COMPUTE_NODE_STATUS = "[🔴 Offline]"
+    try:
+        _branch_proc = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=str(Path.cwd()),
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+        )
+        BRANCH_NAME = _branch_proc.stdout.strip() if _branch_proc.returncode == 0 else ""
+    except Exception:
+        BRANCH_NAME = ""
 
     async def poll_compute_node(app: Application[None]) -> None:
         nonlocal COMPUTE_NODE_STATUS
@@ -432,24 +651,69 @@ def create_tui_app() -> Application[None]:
                 pass
             await asyncio.sleep(1.0)
 
-    # 1. Window (Header)
-    def get_header_text() -> HTML:
-        return HTML(
-            "<ansibrightcyan><b>"
-            "  ██████╗  ██╗  ██╗ ██╗  ██████╗  ███╗   ███╗\n"
-            " ██╔══██╗  ╚██╗██╔╝ ██║ ██╔═══██╗ ████╗ ████║\n"
-            " ███████║   ╚███╔╝  ██║ ██║   ██║ ██╔████╔██║\n"
-            " ██╔══██║   ██╔██╗  ██║ ██║   ██║ ██║╚██╔╝██║\n"
-            " ██║  ██║  ██╔╝ ██╗ ██║ ╚██████╔╝ ██║ ╚═╝ ██║\n"
-            " ╚═╝  ╚═╝  ╚═╝  ╚═╝ ╚═╝  ╚═════╝  ╚═╝     ╚═╝\n"
-            "</b></ansibrightcyan>"
-            f"  <ansicyan>Local-First  ·  AI Orchestration Framework  ·  {COMPUTE_NODE_STATUS}</ansicyan>"
-        )
+    # 1. Window (single-line zelyr.org top bar)
+    def get_header_text() -> FormattedText:
+        cfg = get_config()
+        try:
+            cols = max(40, int(get_app().output.get_size().columns))
+        except Exception:
+            cols = 80
+        available = max(0, cols - 1)
+        session_short = (CURRENT_SESSION_ID or "session")[:20]
+        model = str(getattr(cfg, "ollama_model", "unknown"))
+        ctx_k = format_num_ctx_short(get_display_num_ctx())
+        thinking_on = bool(THINKING_EXPANDED or bool(getattr(cfg, "show_thinking", True)))
+
+        progress = ""
+        tracker = ACTIVE_PROGRESS
+        if tracker is not None:
+            try:
+                counts = tracker.summary()
+                if counts.get("total", 0):
+                    progress = f"{counts.get('completed', 0)}/{counts.get('total')}"
+            except Exception:
+                pass
+
+        def _width(frags: list[tuple[str, str]]) -> int:
+            return sum(len(text) for _, text in frags)
+
+        left: list[tuple[str, str]] = [
+            ("class:brand", "  Z"),
+            ("class:brand_dot", "."),
+            ("class:brand", " zelyr"),
+            ("class:muted", "  "),
+            ("class:text", session_short),
+        ]
+        milestone = [("class:muted", "  ·  "), ("class:accent", progress)] if progress else []
+        right: list[tuple[str, str]] = [
+            ("class:text", model),
+            ("class:muted", " · "),
+            ("class:text", ctx_k),
+        ]
+        thinking = [("class:muted", " · "), ("class:accent", "thinking")] if thinking_on else []
+
+        if _width(left) + _width(milestone) + 1 + _width(right) + _width(thinking) > available:
+            milestone = []
+        if _width(left) + _width(milestone) + 1 + _width(right) + _width(thinking) > available:
+            thinking = []
+        if _width(left) + _width(milestone) + 1 + _width(right) > available and len(session_short) > 16:
+            left[-1] = ("class:text", session_short[:16])
+        if _width(left) + _width(milestone) + 1 + _width(right) > available:
+            right = [("class:text", ctx_k)]
+
+        left = left + milestone
+        right = right + thinking
+        gap = available - _width(left) - _width(right)
+        if gap < 1:
+            plain = "".join(text for _, text in left + right)
+            return FormattedText([("class:text", plain[:available])])
+        return FormattedText(left + [("", " " * gap)] + right)
 
     header_window = Window(
         content=FormattedTextControl(get_header_text),
-        height=8,
+        height=1,
         dont_extend_height=True,
+        wrap_lines=False,
         style="class:header",
     )
 
@@ -470,34 +734,60 @@ def create_tui_app() -> Application[None]:
             create_session(CURRENT_SESSION_ID, title="Default Session")
 
     historical = get_session_messages(CURRENT_SESSION_ID)
+    EMPTY_STATE_TEXT = ""
     if historical:
         chat_lines = [f"[Resumed session {CURRENT_SESSION_ID[:8]} with {len(historical)} messages]\n"]
         for msg in historical:
             role = msg["role"]
             content = msg["content"]
             if role == "user":
-                chat_lines.append(f"\n❯ User:\n{content}\n")
+                chat_lines.append(format_you_turn(content))
             elif role == "assistant":
-                chat_lines.append(f"\n◈ Zelyr:\n{content}\n")
+                chat_lines.append(format_zelyr_turn(content))
             elif role == "system":
-                chat_lines.append(f"\n[System]\n{content}\n")
+                chat_lines.append(f"\n  │ system  {content}\n")
         initial_chat_text = "".join(chat_lines) + "\n"
     else:
-        initial_chat_text = "Welcome to Zelyr. Ask anything, or type /help for commands.\n"
+        term = shutil.get_terminal_size((80, 24))
+        width = max(40, term.columns)
+        height = max(16, term.lines)
+
+        def _center(text: str) -> str:
+            return " " * max(0, (width - len(text)) // 2) + text
+
+        empty_lines = [""] * max(1, (height - 8) // 2)
+        empty_lines.extend([
+            _center("Zelyr."),
+            _center("Your AI. Your machine. Your rules."),
+            "",
+            _center("/model · /context · /help · ctrl+o thinking"),
+        ])
+        initial_chat_text = "\n".join(empty_lines) + "\n"
+        EMPTY_STATE_TEXT = initial_chat_text
 
     # 2. TextArea (Scrollable chat history block)
     chat_history = TextArea(
         text=initial_chat_text,
         read_only=True,
         scrollbar=True,
-        wrap_lines=False,
+        wrap_lines=True,
         style="class:chat-history",
         lexer=CognitiveLexer(),
     )
-    chat_history.window.right_margins = [ScrollbarMargin(display_arrows=True)]
+    chat_history.window.right_margins = [OverflowOnlyScrollbarMargin(display_arrows=True)]
+    chat_history.window.left_margins = [PaddingMargin(1)]
     chat_history.buffer.cursor_position = len(initial_chat_text)
 
     # Forward declaration for background sender
+    state: dict[str, Any] = {"orchestrator": None, "session_allowed": set()}
+
+    def _tui_confirm_policy(pol_d: Any) -> bool:
+        """Inline confirmation prompt for ExecutionPolicyEngine REQUIRE_CONFIRMATION."""
+        return confirm_policy_decision_ui(
+            pol_d,
+            session_allowlist=state["session_allowed"],
+        )
+
     async def send_to_backend(content_payload: str, app: Application[None]) -> None:
         global CURRENT_SESSION_ID, last_ai_response, current_tool_status
         system_messages = []
@@ -512,7 +802,7 @@ def create_tui_app() -> Application[None]:
 
         payload = {
             "messages": system_messages + [{"role": "user", "content": content_payload}],
-            "model": "MiMo-V2.6",
+            "model": getattr(get_config(), "ollama_model", "qwen3.5:4b"),
             "stream": True,
             "session_id": CURRENT_SESSION_ID,
         }
@@ -553,6 +843,15 @@ def create_tui_app() -> Application[None]:
             
             payload["tools"] = get_tool_schemas(0)
             orchestrator = NativeOrchestrator()
+            orchestrator.confirm_callback = _tui_confirm_policy
+            state["orchestrator"] = orchestrator
+            if state["session_allowed"]:
+                try:
+                    orchestrator.allowed_tools = list(
+                        dict.fromkeys(list(orchestrator.allowed_tools or []) + sorted(state["session_allowed"]))
+                    )
+                except Exception:
+                    pass
             
             tool_chunk_counter = 0
             tag_filter = StreamingTagFilter()
@@ -585,7 +884,7 @@ def create_tui_app() -> Application[None]:
                         is_loading = False
                         spinner_task.cancel()
                         clean_spinner()
-                        chat_history.text += "\n[🧠 Generating tool payload]"
+                        chat_history.text += "\n  │ planning tool calls"
                         chat_history.buffer.cursor_position = len(chat_history.text)
                         app.invalidate()
                         
@@ -603,7 +902,7 @@ def create_tui_app() -> Application[None]:
                             if tc["function"].get("name"):
                                 func_name = tc["function"]["name"]
                                 execution_trace[idx]["name"] = func_name
-                                chat_history.text += f"\n[🛠️ Executing tool: {func_name}...]\n"
+                                chat_history.text += format_tool_strip(func_name, {}, status="running")
                                 chat_history.buffer.cursor_position = len(chat_history.text)
                                 app.invalidate()
                             if tc["function"].get("arguments"):
@@ -616,11 +915,14 @@ def create_tui_app() -> Application[None]:
                         clean_spinner()
                     if not IN_THOUGHT:
                         IN_THOUGHT = True
-                        pending_text += "\u200b"
+                        global THOUGHT_START
+                        THOUGHT_START = time.monotonic()
+                        pending_text += "\u200b  │ think  "
                     
                     r_text = delta["reasoning"]
                     full_response += r_text
-                    pending_text += r_text
+                    if THINKING_EXPANDED:
+                        pending_text += r_text
                     token_counter += 1
                     await flush_ui(force=False)
 
@@ -632,7 +934,8 @@ def create_tui_app() -> Application[None]:
                     
                     if IN_THOUGHT and "reasoning" not in delta and "<think>" not in delta["content"]:
                         IN_THOUGHT = False
-                        pending_text += "\u200c\n\n───\n\n"
+                        elapsed = time.monotonic() - THOUGHT_START if THOUGHT_START else 0.0
+                        pending_text += f" ({elapsed:.2f}s)\u200c\n\n───\n\n"
                         await flush_ui(force=True)
                         
                     current_tool_status = ""
@@ -667,6 +970,11 @@ def create_tui_app() -> Application[None]:
 
             await flush_ui(force=True)
 
+            if execution_trace:
+                chat_history.text += format_tool_done(len(execution_trace)) + "\n"
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                app.invalidate()
+
             last_ai_response = strip_xml_tags(full_response)
             
             tool_calls_for_db = []
@@ -682,6 +990,14 @@ def create_tui_app() -> Application[None]:
                     })
             from zelyr.db.memory import add_message
             add_message(CURRENT_SESSION_ID, "assistant", full_response, tool_calls_for_db if tool_calls_for_db else None)
+
+            try:
+                current = getattr(orchestrator, "current_ledger", None)
+                if current is not None and hasattr(current, "get_task_progress"):
+                    global ACTIVE_PROGRESS
+                    ACTIVE_PROGRESS = current.get_task_progress()
+            except Exception:
+                pass
 
             chat_history.text += "\n"
             chat_history.buffer.cursor_position = len(chat_history.text)
@@ -706,7 +1022,7 @@ def create_tui_app() -> Application[None]:
 
     # 3. TextArea (Input field for user prompt)
     def handle_accept(buff: Any) -> bool:
-        global CURRENT_SESSION_ID, last_ai_response, CURRENT_EFFORT, CURRENT_COGNITIVE_MODE, active_modal, effort_index, MODAL_VISIBLE
+        global CURRENT_SESSION_ID, CURRENT_NUM_CTX, last_ai_response, CURRENT_EFFORT, CURRENT_COGNITIVE_MODE, active_modal, effort_index, MODAL_VISIBLE
         text = buff.text.strip()
         buff.text = ""
         if not text:
@@ -739,6 +1055,38 @@ def create_tui_app() -> Application[None]:
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 get_app().invalidate()
                 return False
+            if cmd == "/context":
+                cfg = get_config()
+                if len(parts) > 1:
+                    parsed = parse_num_ctx_value(parts[1])
+                    if parsed is None:
+                        chat_history.text += (
+                            "\n[Context] Usage: /context <tokens|16k|32k|64k|128k> "
+                            f"(range 1024..{2_097_152:,})\n"
+                        )
+                    else:
+                        CURRENT_NUM_CTX = parsed
+                        cfg.ollama_num_ctx = parsed
+                        cfg.save()
+                        orchestrator = state.get("orchestrator")
+                        if orchestrator is not None:
+                            try:
+                                orchestrator.max_context_tokens = parsed
+                            except Exception:
+                                pass
+                        chat_history.text += f"\n[Context] {format_num_ctx(parsed)}\n"
+                else:
+                    orchestrator = state.get("orchestrator")
+                    current = get_display_num_ctx()
+                    if orchestrator is not None and hasattr(orchestrator, "max_context_tokens"):
+                        try:
+                            current = int(orchestrator.max_context_tokens)
+                        except Exception:
+                            pass
+                    chat_history.text += f"\n[Context] {format_num_ctx(current)}\n"
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                get_app().invalidate()
+                return False
             if cmd == "/resume":
                 from zelyr.db.memory import get_session_messages
                 historical = get_session_messages(CURRENT_SESSION_ID)
@@ -748,19 +1096,19 @@ def create_tui_app() -> Application[None]:
                         role = msg["role"]
                         content = msg.get("content", "")
                         if role == "user":
-                            chat_lines.append(f"\n❯ User:\n{content}\n")
+                            chat_lines.append(format_you_turn(content))
                         elif role == "assistant":
-                            chat_lines.append(f"\n◈ Zelyr:\n{content}\n")
+                            chat_lines.append(format_zelyr_turn(content))
                             if msg.get("tool_calls"):
                                 try:
                                     tc_list = json.loads(msg["tool_calls"]) if isinstance(msg["tool_calls"], str) else msg["tool_calls"]
                                     for tc in tc_list:
                                         fname = tc.get("function", {}).get("name", "")
-                                        chat_lines.append(f"[🛠️ Executing tool: {fname}...]\n")
+                                        chat_lines.append(format_tool_strip(str(fname), {}, status="success") + "\n")
                                 except:
                                     pass
                         elif role == "system":
-                            chat_lines.append(f"\n[System]\n{content}\n")
+                            chat_lines.append(f"\n  │ system  {content}\n")
                     chat_history.text = "".join(chat_lines) + "\n"
                 else:
                     chat_history.text += f"\n[Resume] No history found for session '{CURRENT_SESSION_ID}'.\n"
@@ -769,6 +1117,102 @@ def create_tui_app() -> Application[None]:
                 return False
             if cmd == "/cwd":
                 chat_history.text += f"\n[CWD] {Path.cwd()}\n"
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                return False
+            if cmd == "/status":
+                from zelyr.core.ipc import ACTIVE_DAEMONS
+
+                cfg = get_config()
+                budget = getattr(state.get("orchestrator"), "last_budget", None)
+                budget_line = budget.to_dict() if hasattr(budget, "to_dict") else "not started"
+                tracker = ACTIVE_PROGRESS
+                progress_line = tracker.progress_line() if tracker is not None else "no active plan"
+                num_daemons = len(ACTIVE_DAEMONS)
+                cron_count, cron_ok = get_scheduler_job_count()
+                chat_history.text += (
+                    "\n[Status]\n"
+                    f"  model={getattr(cfg, 'ollama_model', 'unknown')}  "
+                    f"policy={getattr(cfg, 'execution_policy_mode', None) or 'conservative'}  "
+                    f"thinking={'On' if THINKING_EXPANDED else 'Off'}\n"
+                    f"  session={CURRENT_SESSION_ID[:10]}  cwd={Path.cwd()}\n"
+                    f"  daemons={num_daemons}  cron={cron_count if cron_ok else 'unavailable'}\n"
+                    f"  {progress_line}\n"
+                    f"  budget={budget_line}\n"
+                )
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                return False
+            if cmd == "/progress":
+                tracker = ACTIVE_PROGRESS
+                if tracker is None or not tracker.get_milestones():
+                    chat_history.text += "\n[Progress] No active milestones recorded.\n"
+                else:
+                    chat_history.text += "\n[Progress]\n" + tracker.format_prompt_block() + "\n"
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                return False
+            if cmd == "/policy":
+                from zelyr.engine.execution_policy import ExecutionPolicyEngine, ExecutionPolicyConfig
+
+                cfg = get_config()
+                policy_mode = getattr(cfg, "execution_policy_mode", None) or "conservative"
+                pol_engine = ExecutionPolicyEngine(
+                    config=ExecutionPolicyConfig(
+                        policy_mode=policy_mode,
+                        risk_defaults=dict(getattr(cfg, "execution_policy_risk_defaults", {}) or {}),
+                        tool_overrides=dict(getattr(cfg, "execution_policy_tool_overrides", {}) or {}),
+                    )
+                )
+                chat_history.text += (
+                    f"\n[Policy] mode={policy_mode}  caller_ring={getattr(state.get('orchestrator'), 'caller_ring', 'n/a')}\n"
+                    f"  allowed_tools={getattr(state.get('orchestrator'), 'allowed_tools', None)}\n"
+                    f"  risk_defaults={pol_engine.config.risk_defaults or 'default'}\n"
+                )
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                return False
+            if cmd == "/undo":
+                from zelyr.tools.workspace_file import ManageWorkspaceFileTool, get_last_modified_file
+
+                target = get_last_modified_file()
+                if target is None:
+                    chat_history.text += "\n[Undo] No recently modified workspace file to roll back.\n"
+                    chat_history.buffer.cursor_position = len(chat_history.text)
+                    return False
+
+                async def _undo_file() -> None:
+                    tool = ManageWorkspaceFileTool()
+                    res = await tool.execute({"action": "rollback", "path": str(target)})
+                    chat_history.text += (
+                        f"\n[Undo] {'✓' if res.success else '✗'} {target}"
+                        + (f" — {res.error}" if not res.success and res.error else "") + "\n"
+                    )
+                    chat_history.buffer.cursor_position = len(chat_history.text)
+                    get_app().invalidate()
+
+                get_app().create_background_task(_undo_file())
+                return False
+            if cmd == "/doctor":
+                from zelyr.core.ipc import ACTIVE_DAEMONS
+                from zelyr.tools.browser_extension import get_bridge
+
+                cfg = get_config()
+                bridge = get_bridge()
+                cron_count, cron_ok = get_scheduler_job_count()
+                ollama_ok = False
+                try:
+                    import urllib.request
+
+                    base = getattr(cfg, "ollama_base_url", "http://127.0.0.1:11434").rstrip("/")
+                    with urllib.request.urlopen(f"{base}/api/tags", timeout=1.5) as resp:
+                        ollama_ok = int(getattr(resp, "status", 200)) == 200
+                except Exception:
+                    pass
+                chat_history.text += (
+                    "\n[Doctor]\n"
+                    f"  python=PASS  ollama={'PASS' if ollama_ok else 'FAIL'}  "
+                    f"browser_bridge={'PASS' if bridge.is_connected() or bridge.server is not None else 'FAIL'}\n"
+                    f"  chromium={'PASS' if shutil.which('chromium') else 'FAIL'}  "
+                    f"daemons={len(ACTIVE_DAEMONS)}  cron={cron_count if cron_ok else 'unavailable'}\n"
+                    f"  ledger={getattr(cfg, 'db_path', 'zelyr.db')}\n"
+                )
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 return False
             if cmd == "/ver":
@@ -851,7 +1295,9 @@ def create_tui_app() -> Application[None]:
             chat_history.buffer.cursor_position = len(chat_history.text)
             return False
 
-        chat_history.text += f"\n❯ User:\n{text}\n\n◈ Zelyr:\n"
+        if chat_history.text == EMPTY_STATE_TEXT:
+            chat_history.text = ""
+        chat_history.text += format_you_turn(text) + "\n  zelyr. ›  "
         chat_history.buffer.cursor_position = len(chat_history.text)
         from zelyr.db.memory import add_message
         add_message(CURRENT_SESSION_ID, "user", text)
@@ -871,41 +1317,35 @@ def create_tui_app() -> Application[None]:
     )
 
     # 4. Window (Footer/Status bar)
-    def get_footer_text() -> HTML:
-        from zelyr.core.ipc import ACTIVE_DAEMONS
-        cwd = str(Path.cwd())
-        tool_status = f"  <ansiyellow>{current_tool_status}</ansiyellow>" if current_tool_status else ""
-        num_daemons = len(ACTIVE_DAEMONS)
-        daemon_str = f"<ansidarkgray>|</ansidarkgray>  <ansibrightcyan>Daemons:</ansibrightcyan> <ansibrightred>{num_daemons}</ansibrightred>  " if num_daemons > 0 else f"<ansidarkgray>|</ansidarkgray>  <ansibrightcyan>Daemons:</ansibrightcyan> <ansigray>0</ansigray>  "
-        num_cron, cron_available = get_scheduler_job_count()
-        if not cron_available:
-            cron_str = f"<ansidarkgray>|</ansidarkgray>  <ansibrightcyan>Cron:</ansibrightcyan> <ansired>unavailable</ansired>  "
-        elif num_cron > 0:
-            cron_str = f"<ansidarkgray>|</ansidarkgray>  <ansibrightcyan>Cron:</ansibrightcyan> <ansimagenta>{num_cron}</ansimagenta>  "
+    def get_footer_text() -> FormattedText:
+        try:
+            cols = max(40, int(get_app().output.get_size().columns))
+        except Exception:
+            cols = 80
+        orch_obj = state.get("orchestrator")
+        ledger = getattr(orch_obj, "current_ledger", None) if orch_obj is not None else None
+        report = ledger.get_budget_report() if ledger is not None and hasattr(ledger, "get_budget_report") else {}
+        usage = report.get("usage", {}) or {}
+        limits = report.get("configured_limits", {}) or {}
+        turns = usage.get("orchestration_turns", 0)
+        max_turns = limits.get("max_orchestration_turns", 15)
+        tools = usage.get("tool_calls", 0)
+        max_tools = limits.get("max_tool_calls", 25)
+        left = f" ChienGPT:{BRANCH_NAME or 'main'}"
+        right = f"t:{turns}/{max_turns} · tool:{tools}/{max_tools}"
+        available = max(0, cols - 1)
+        gap = available - len(left) - len(right)
+        if gap >= 1:
+            line = left + " " * gap + right
+        elif len(left) <= available:
+            line = left
         else:
-            cron_str = f"<ansidarkgray>|</ansidarkgray>  <ansibrightcyan>Cron:</ansibrightcyan> <ansigray>0</ansigray>  "
-        status_line = (
-            f" <ansigray>{cwd}</ansigray>  "
-            f"<ansidarkgray>|</ansidarkgray>  <ansibrightcyan>Session:</ansibrightcyan> <ansigreen>{CURRENT_SESSION_ID[:8]}</ansigreen>  "
-            f"<ansidarkgray>|</ansidarkgray>  <ansibrightcyan>Mode:</ansibrightcyan> <ansiwarning>{CURRENT_COGNITIVE_MODE}</ansiwarning>  "
-            f"<ansidarkgray>|</ansidarkgray>  <ansibrightcyan>Compute:</ansibrightcyan> <ansimagenta>{CURRENT_EFFORT}</ansimagenta>  "
-            f"{daemon_str}"
-            f"{cron_str}"
-            f"<ansidarkgray>|</ansidarkgray>  <ansidarkgray>{VERSION}</ansidarkgray>{tool_status}"
-        )
-        hotkeys_line = (
-            " <ansidarkgray>[tab]</ansidarkgray> <ansibrightwhite>agents</ansibrightwhite>   "
-            "<ansidarkgray>[ctrl+p]</ansidarkgray> <ansibrightwhite>commands</ansibrightwhite>   "
-            "<ansidarkgray>[ctrl+m]</ansidarkgray> <ansibrightwhite>mode</ansibrightwhite>   "
-            "<ansidarkgray>[ctrl+e]</ansidarkgray> <ansibrightwhite>effort</ansibrightwhite>   "
-            "<ansidarkgray>[ctrl+o]</ansidarkgray> <ansibrightwhite>trace</ansibrightwhite>   "
-            "<ansidarkgray>[ctrl+c]</ansidarkgray> <ansibrightwhite>quit</ansibrightwhite>"
-        )
-        return HTML(f"{hotkeys_line}\n{status_line}")
+            line = left[:available]
+        return FormattedText([("class:muted", line)])
 
     footer_window = Window(
         content=FormattedTextControl(get_footer_text),
-        height=2,
+        height=1,
         dont_extend_height=True,
         style="class:footer",
     )
@@ -1096,22 +1536,104 @@ def create_tui_app() -> Application[None]:
         content=ConditionalContainer(ask_human_frame, filter=is_ask_human_open),
     )
 
+    def _composer_cols() -> int:
+        try:
+            return max(40, int(get_app().output.get_size().columns))
+        except Exception:
+            return 80
+
+    def _composer_top_text() -> FormattedText:
+        cols = _composer_cols()
+        return FormattedText([("class:border", "╭" + "─" * max(0, cols - 2) + "╮")])
+
+    def _composer_bottom_text() -> FormattedText:
+        cols = _composer_cols()
+        return FormattedText([("class:border", "╰" + "─" * max(0, cols - 2) + "╯")])
+
+    def _composer_subbar_text() -> FormattedText:
+        cols = _composer_cols()
+        cfg = get_config()
+        model = str(getattr(cfg, "ollama_model", "unknown"))
+        thinking = "on" if (THINKING_EXPANDED or bool(getattr(cfg, "show_thinking", True))) else "off"
+        ctx_k = format_num_ctx_short(get_display_num_ctx())
+        left = f"{model} · {ctx_k} · thinking: {thinking}"
+        right = "enter send"
+        line = f" {left}"
+        if cols >= 72:
+            line += " " * max(1, cols - len(line) - len(right) - 2) + right
+        if len(line) > cols - 1:
+            line = line[: max(0, cols - 2)].rstrip() + "…"
+        return FormattedText([("class:muted", line)])
+
+    def _composer_border_style() -> str:
+        try:
+            focused = get_app().current_buffer is input_field.buffer
+        except Exception:
+            focused = False
+        return "class:border_focused" if focused else "class:border"
+
+    composer_top = Window(
+        content=FormattedTextControl(_composer_top_text),
+        height=1,
+        dont_extend_height=True,
+        wrap_lines=False,
+        style=_composer_border_style,
+    )
+    composer_row = VSplit(
+        [
+            Window(width=1, char="│", style=_composer_border_style),
+            Window(width=1),
+            input_field,
+            Window(width=1, char="│", style=_composer_border_style),
+        ],
+        height=1,
+        align="LEFT",
+        style="class:composer",
+    )
+    composer_bottom = Window(
+        content=FormattedTextControl(_composer_bottom_text),
+        height=1,
+        dont_extend_height=True,
+        wrap_lines=False,
+        style=_composer_border_style,
+    )
+    composer_subbar = Window(
+        content=FormattedTextControl(_composer_subbar_text),
+        height=1,
+        dont_extend_height=True,
+        wrap_lines=False,
+        style="class:muted",
+    )
+    composer_frame = HSplit(
+        [composer_top, composer_row, composer_bottom, composer_subbar],
+        height=4,
+        style="class:composer",
+    )
+
     # -----------------------------------------------------------------------
     # Root FloatContainer & Main Body HSplit
     # -----------------------------------------------------------------------
     main_body = HSplit([
         header_window,
         chat_history,
-        input_field,
+        composer_frame,
         footer_window,
-    ])
+    ], style="class:canvas")
 
     root_container = FloatContainer(
         content=main_body,
         floats=[
             modal_float, 
             ask_human_float,
-            Float(xcursor=True, ycursor=True, content=CompletionsMenu(max_height=10, scroll_offset=1))
+            Float(
+                xcursor=True,
+                ycursor=True,
+                content=CompletionsMenu(
+                    max_height=6,
+                    scroll_offset=1,
+                    display_arrows=False,
+                ),
+            )
         ],
     )
 
@@ -1144,18 +1666,11 @@ def create_tui_app() -> Application[None]:
 
     @kb.add("c-o")
     def _trace_key(event: Any) -> None:
-        global active_modal, MODAL_VISIBLE
-        if active_modal == "trace":
-            active_modal = None
-            MODAL_VISIBLE = False
-            event.app.layout.focus(input_field)
-        else:
-            active_modal = "trace"
-            MODAL_VISIBLE = True
-            import json
-            trace_str = json.dumps(execution_trace, indent=2) if execution_trace else "No tools executed yet."
-            trace_field.text = trace_str
-            event.app.layout.focus(trace_field)
+        expanded = toggle_thinking_display()
+        chat_history.text += (
+            f"\n[Thinking] Display {'expanded' if expanded else 'collapsed'}.\n"
+        )
+        chat_history.buffer.cursor_position = len(chat_history.text)
         event.app.invalidate()
 
     @kb.add("q", filter=Condition(lambda: active_modal == "trace"), eager=True)
@@ -1265,20 +1780,51 @@ def create_tui_app() -> Application[None]:
     # Styling
     # -----------------------------------------------------------------------
     style = Style.from_dict({
-        "header": "#00ffff",
-        "chat-history": "#ffffff",
-        "input-field": "#ffffff bold",
-        "footer": "#888888",
-        "modal": "bg:#0d0d1a #ffffff",
-        "modal-frame": "#ff00ff",
-        "modal-text": "#ffffff",
-        "reasoning": "ansigray italic",
-        "system-alert": "ansibrightcyan bold",
-        "pipeline-step": "ansicyan",
-        "cron-alert": "ansimagenta bold",
-        "critical-alert": "ansired bold",
-
-        "content": "default",
+        "": "bg:#11121a #e6e6f0",
+        "canvas": "bg:#11121a #e6e6f0",
+        "header": "bg:#11121a #e6e6f0",
+        "brand": "#e6e6f0 bold",
+        "brand_dot": "#a78bfa bold",
+        "accent": "#a78bfa bold",
+        "text": "#e6e6f0",
+        "body": "#d4d4dc",
+        "muted": "#9a9ab2",
+        "border": "#33364d",
+        "border_focused": "#a78bfa",
+        "composer.focused": "bg:#191a26 #a78bfa",
+        "surface": "bg:#191a26 #e6e6f0",
+        "pill": "bg:#191a26 #e6e6f0",
+        "pill_border": "#33364d",
+        "status_ok": "#34d399",
+        "warning": "#fbbf24",
+        "error": "#f87171",
+        "hero_text": "#e6e6f0 bold",
+        "hero_dot": "#a78bfa bold",
+        "user_accent": "#a78bfa bold",
+        "assistant_name": "#e6e6f0 bold",
+        "assistant_dot": "#a78bfa bold",
+        "tree": "#9a9ab2",
+        "chat-history": "bg:#11121a #d4d4dc",
+        "input-field": "bg:#191a26 #e6e6f0 bold",
+        "footer": "bg:#11121a #9a9ab2",
+        "composer": "bg:#191a26 #a78bfa",
+        "modal": "bg:#191a26 #d4d4dc",
+        "modal-frame": "#33364d",
+        "modal-text": "#d4d4dc",
+        "reasoning": "#9a9ab2 italic",
+        "system-alert": "#a78bfa bold",
+        "pipeline-step": "#a78bfa",
+        "cron-alert": "#fbbf24 bold",
+        "critical-alert": "#f87171 bold",
+        "content": "#d4d4dc",
+        # Sleek obsidian command palette.
+        "completion-menu": "bg:#191a26 #e6e6f0",
+        "completion-menu.completion": "bg:#191a26 #9a9ab2",
+        "completion-menu.completion.current": "bg:#26233a #a78bfa bold",
+        "completion-menu.meta.completion": "bg:#191a26 #71718a",
+        "completion-menu.meta.completion.current": "bg:#26233a #c4b5fd",
+        "scrollbar.background": "bg:#191a26",
+        "scrollbar.button": "bg:#33364d",
     })
 
     layout = Layout(root_container, focused_element=input_field)
@@ -1373,8 +1919,11 @@ async def async_run_tui() -> None:
     await app.run_async()
 
 
-def run_tui() -> None:
+def run_tui(session_id: Optional[str] = None) -> None:
     """Entry point — block on the asynchronous full-screen TUI application."""
+    global CURRENT_SESSION_ID
+    if session_id:
+        CURRENT_SESSION_ID = session_id
     asyncio.run(async_run_tui())
 
 
