@@ -322,8 +322,16 @@ class TestVLATier3Integration(unittest.IsolatedAsyncioTestCase):
                 patch("asyncio.create_subprocess_shell", AsyncMock(return_value=mock_proc)),
                 patch("httpx.AsyncClient"),
                 patch("asyncio.sleep", AsyncMock()),
+                patch(
+                    "zelyr.perception.unified_observer._read_desktop",
+                    AsyncMock(return_value=({}, [], [])),
+                ),
                 trusted_ui_execution_context(caller_ring=0, allowed_tools=["interact_with_ui"]),
             ):
+                from zelyr.perception.unified_observer import capture_unified_observation
+
+                # Coordinate clicks require a fresh unified observation (STALE_OBSERVATION guard)
+                await capture_unified_observation(browser_probe=AsyncMock(return_value=None))
                 res = await tool.execute({"instruction": "Click OK"})
 
             self.assertTrue(res.success)

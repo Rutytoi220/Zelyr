@@ -58,6 +58,34 @@ TOOL_SCHEMA: Dict[str, Any] = {
                     "type": "string",
                     "description": "Optional working directory to execute verification checks against.",
                 },
+                "tab_id": {
+                    "type": "integer",
+                    "description": "Optional browser tab ID for read-only browser DOM/URL verification.",
+                },
+                "expected_url": {
+                    "type": "string",
+                    "description": "Optional expected browser page URL for context validation.",
+                },
+                "expected_origin": {
+                    "type": "string",
+                    "description": "Optional expected browser origin (scheme://host[:port]) for context validation.",
+                },
+                "url_prefix": {
+                    "type": "string",
+                    "description": "Optional expected browser URL prefix for context validation.",
+                },
+                "match": {
+                    "type": "string",
+                    "description": "Optional match mode ('exact', 'contains', 'prefix') for browser checks.",
+                },
+                "visible_only": {
+                    "type": "boolean",
+                    "description": "When true, browser element presence checks require visibility.",
+                },
+                "timeout": {
+                    "type": "number",
+                    "description": "Optional verification timeout in seconds.",
+                },
             },
             "required": ["check", "target"],
         },
@@ -77,8 +105,9 @@ class VerifyOutcomeTool(BaseTool):
             tool_id="verify_outcome",
             name="verify_outcome",
             description=(
-                "Deterministically verify an expected system or filesystem state outcome "
-                "(files, contents, checksums, JSON, running processes, listening ports, command outputs)."
+                "Deterministically verify an expected system, filesystem, browser, or desktop state outcome "
+                "(files, contents, checksums, JSON, processes, listening ports, command outputs, "
+                "read-only browser DOM/URL checks, and read-only desktop compositor/accessibility checks)."
             ),
             tier=1,
             is_core=True,
@@ -87,7 +116,11 @@ class VerifyOutcomeTool(BaseTool):
             ToolParameter(
                 name="check",
                 type="string",
-                description="Verification check type: file_exists, file_contains, file_checksum, file_json, process_running, port_listening, command_output.",
+                description=(
+                    "Verification check type (e.g., file_exists, file_contains, file_checksum, file_json, "
+                    "process_running, port_listening, command_output, browser_url, browser_title, "
+                    "browser_element_present, browser_visible_text, desktop_window_exists, desktop_visible_text)."
+                ),
                 required=True,
             ),
             ToolParameter(
@@ -121,6 +154,55 @@ class VerifyOutcomeTool(BaseTool):
                 name="cwd",
                 type="string",
                 description="Optional working directory to execute verification checks against.",
+                required=False,
+                default=None,
+            ),
+            ToolParameter(
+                name="tab_id",
+                type="integer",
+                description="Optional browser tab ID for browser DOM/URL verification.",
+                required=False,
+                default=None,
+            ),
+            ToolParameter(
+                name="expected_url",
+                type="string",
+                description="Optional expected browser page URL for context validation.",
+                required=False,
+                default=None,
+            ),
+            ToolParameter(
+                name="expected_origin",
+                type="string",
+                description="Optional expected browser origin for context validation.",
+                required=False,
+                default=None,
+            ),
+            ToolParameter(
+                name="url_prefix",
+                type="string",
+                description="Optional expected browser URL prefix for context validation.",
+                required=False,
+                default=None,
+            ),
+            ToolParameter(
+                name="match",
+                type="string",
+                description="Optional match mode ('exact', 'contains', 'prefix').",
+                required=False,
+                default=None,
+            ),
+            ToolParameter(
+                name="visible_only",
+                type="boolean",
+                description="Require element visibility for browser element presence checks.",
+                required=False,
+                default=None,
+            ),
+            ToolParameter(
+                name="timeout",
+                type="number",
+                description="Optional verification timeout in seconds.",
                 required=False,
                 default=None,
             ),

@@ -135,6 +135,8 @@ STRICT_ENV_ALLOWLIST: Set[str] = {
 
 BROWSER_VERIFICATION_CHECKS: Set[str] = {
     "browser_url",
+    "browser_url_contains",
+    "browser_dom_contains",
     "browser_navigation",
     "browser_origin",
     "browser_title",
@@ -149,6 +151,7 @@ DESKTOP_COMPOSITOR_CHECKS: Set[str] = {
     "desktop_window_exists",
     "desktop_window_title",
     "desktop_active_window",
+    "window_active",
 }
 
 DESKTOP_ACCESSIBILITY_CHECKS: Set[str] = {
@@ -213,6 +216,8 @@ _EVIDENCE_SOURCE_BY_CHECK: Dict[str, str] = {
     "command": "command_execution",
     "cmd": "command_execution",
     "browser_url": "browser_native_messaging",
+    "browser_url_contains": "browser_native_messaging",
+    "browser_dom_contains": "browser_native_messaging",
     "browser_navigation": "browser_native_messaging",
     "browser_origin": "browser_native_messaging",
     "browser_title": "browser_native_messaging",
@@ -224,6 +229,7 @@ _EVIDENCE_SOURCE_BY_CHECK: Dict[str, str] = {
     "desktop_window_exists": "hyprland_ipc",
     "desktop_window_title": "hyprland_ipc",
     "desktop_active_window": "hyprland_ipc",
+    "window_active": "hyprland_ipc",
     "desktop_visible_text": "desktop_accessibility",
     "desktop_widget_state": "desktop_accessibility",
     "desktop_text": "desktop_accessibility",
@@ -2031,6 +2037,14 @@ def _validate_browser_params(
                 return None, _invalid("Incomplete verification specification: 'browser_field_value' requires an expected value.")
             eff_expected = str(expected)
             mode = "field_value"
+    elif canon_check in ("browser_url_contains", "browser_dom_contains"):
+        needle = str(expected).strip() if (expected is not None and str(expected).strip() != "") else (
+            target_val if target_val.lower() not in ("", "active", "current") and not target_val.lower().startswith("tab:") else ""
+        )
+        if not needle:
+            return None, _invalid(f"Incomplete verification specification: '{canon_check}' requires a non-empty expected substring.")
+        eff_expected = needle
+        mode = "url_contains" if canon_check == "browser_url_contains" else "dom_contains"
     else:
         return None, _invalid(f"Unknown browser verification check '{norm_check}'.")
 
@@ -2088,36 +2102,125 @@ async def verify_browser_outcome_async(
     criterion_obj = validated["criterion_obj"]
 
     client = kwargs.get("browser_client")
+    if canon_check in ("browser_url_contains", "browser_dom_contains"):
+        want_dom = canon_check == "browser_dom_contains"
+        probe_fn = kwargs.get("browser_probe") or ctx.get("browser_probe")
+        obs_data: Optional[Dict[str, Any]] = None
+        ev_source = "browser_native_messaging"
+        if callable(probe_fn):
+            res_p = probe_fn(want_dom)
+            obs_data = await res_p if asyncio.iscoroutine(res_p) else res_p
+            ev_source = "browser_probe"
+        elif client is not None:
+            act_cmd = "get_page_snapshot" if want_dom else "get_active_tab"
+            raw_c = await client.send_command(act_cmd, timeout=timeout)
+            if isinstance(raw_c, dict) and raw_c.get("success", True) is not False:
+                tab_d = raw_c.get("tab") if isinstance(raw_c.get("tab"), dict) else {}
+                obs_data = {
+                    "url": str(raw_c.get("url") or tab_d.get("url") or ""),
+                    "title": str(raw_c.get("title") or tab_d.get("title") or ""),
+                    "dom_summary": str(raw_c.get("summary") or raw_c.get("snapshot") or raw_c.get("content") or ""),
+                }
+        if obs_data is None:
+            from zelyr.perception.unified_observer import _default_browser_probe, get_latest_observation
+
+            obs_data = await _default_browser_probe(want_dom)
+            if obs_data is None:
+                latest_obs = get_latest_observation()
+                if latest_obs is not None and (latest_obs.tab_url or latest_obs.dom_summary):
+                    obs_data = {
+                        "url": latest_obs.tab_url,
+                        "title": latest_obs.tab_title,
+                        "dom_summary": latest_obs.dom_summary,
+                    }
+                    ev_source = "unified_observer"
+
+        if obs_data is None:
+            return VerificationResult(
+                success=False,
+                check=canon_check,
+                target=target_val or "active",
+                observed={"unverified": True, "evidence_collected": False, "error_type": "EXTENSION_UNAVAILABLE"},
+                error=f"Unable to collect browser state for '{canon_check}'.",
+                result=VERDICT_UNVERIFIED,
+                evidence_source=ev_source,
+                expected=eff_expected,
+                evidence_collected=False,
+                criterion=criterion_obj,
+            )
+
+        needle_s = str(eff_expected)
+        obs_u = str(obs_data.get("url") or "")
+        obs_t = str(obs_data.get("title") or "")
+        obs_dom = str(obs_data.get("dom_summary") or "")
+        haystack = obs_u if canon_check == "browser_url_contains" else obs_dom
+        matched = needle_s in haystack
+        err_msg = (
+            None
+            if matched
+            else (
+                f"Expected browser URL containing '{needle_s}', observed '{obs_u}'."
+                if canon_check == "browser_url_contains"
+                else f"Expected browser DOM containing '{needle_s}', not found in snapshot."
+            )
+        )
+        return VerificationResult(
+            success=matched,
+            check=canon_check,
+            target=target_val or "active",
+            observed={"url": obs_u, "title": obs_t, "matched": matched, "dom_length": len(obs_dom)},
+            error=err_msg,
+            result=VERDICT_PASS if matched else VERDICT_FAIL,
+            evidence_source=ev_source,
+            expected=needle_s,
+            evidence_collected=True,
+            criterion=criterion_obj,
+        )
+
     if client is None:
         sock_override = kwargs.get("browser_socket_path")
         env_sock = os.environ.get("ZELYR_BROWSER_NATIVE_SOCKET", "").strip()
-        if not sock_override and not env_sock:
-            return VerificationResult(
-                success=False,
-                check=canon_check,
-                target=target_val,
-                observed={"unverified": True, "evidence_collected": False, "error_type": "EXTENSION_DISCONNECTED"},
-                error="Browser verification failed closed: Chromium Native Messaging socket is not configured (ZELYR_BROWSER_NATIVE_SOCKET unset).",
-                result=VERDICT_UNVERIFIED,
-                evidence_source="browser_native_messaging",
-                expected=eff_expected,
-                evidence_collected=False,
-                criterion=criterion_obj,
-            )
-        client = NativeBrowserClient(socket_path=sock_override or env_sock)
-        if not client.is_socket_present():
-            return VerificationResult(
-                success=False,
-                check=canon_check,
-                target=target_val,
-                observed={"unverified": True, "evidence_collected": False, "error_type": "EXTENSION_DISCONNECTED"},
-                error=f"Browser extension disconnected: Native Messaging socket not found ({client.socket_path}).",
-                result=VERDICT_UNVERIFIED,
-                evidence_source="browser_native_messaging",
-                expected=eff_expected,
-                evidence_collected=False,
-                criterion=criterion_obj,
-            )
+        if sock_override or env_sock:
+            client = NativeBrowserClient(socket_path=sock_override or env_sock)
+            if not client.is_socket_present():
+                return VerificationResult(
+                    success=False,
+                    check=canon_check,
+                    target=target_val,
+                    observed={"unverified": True, "evidence_collected": False, "error_type": "EXTENSION_DISCONNECTED"},
+                    error=f"Browser extension disconnected: Native Messaging socket not found ({client.socket_path}).",
+                    result=VERDICT_UNVERIFIED,
+                    evidence_source="browser_native_messaging",
+                    expected=eff_expected,
+                    evidence_collected=False,
+                    criterion=criterion_obj,
+                )
+        else:
+            # Prefer user-private AF_UNIX Native Messaging host first, then authenticated WS bridge
+            default_client = NativeBrowserClient()
+            if default_client.is_socket_present():
+                client = default_client
+            if client is None:
+                try:
+                    from zelyr.tools.browser_extension import get_bridge
+                    bridge = get_bridge()
+                    if bridge.is_connected():
+                        client = bridge
+                except Exception:
+                    pass
+            if client is None:
+                return VerificationResult(
+                    success=False,
+                    check=canon_check,
+                    target=target_val,
+                    observed={"unverified": True, "evidence_collected": False, "error_type": "EXTENSION_DISCONNECTED"},
+                    error="Browser verification failed closed: no browser extension bridge or Native Messaging socket is connected (ZELYR_BROWSER_NATIVE_SOCKET unset).",
+                    result=VERDICT_UNVERIFIED,
+                    evidence_source="browser_native_messaging",
+                    expected=eff_expected,
+                    evidence_collected=False,
+                    criterion=criterion_obj,
+                )
 
     cmd_params: Dict[str, Any] = {"mode": mode}
     if selector is not None:
@@ -2132,7 +2235,15 @@ async def verify_browser_outcome_async(
         cmd_params["url_prefix"] = url_prefix
 
     native_res = await client.send_command("verify_dom_state", timeout=timeout, **cmd_params)
-    resp = native_res.output if isinstance(native_res.output, dict) else {}
+    resp = (
+        dict(native_res)
+        if isinstance(native_res, dict)
+        else (
+            native_res.output
+            if hasattr(native_res, "output") and isinstance(native_res.output, dict)
+            else {}
+        )
+    )
 
     if not native_res.success:
         if resp.get("invalid_selector"):
@@ -2513,6 +2624,23 @@ def _validate_desktop_params(
         return None, _invalid("Invalid desktop verification specification: null byte is not permitted.")
 
     if norm_check in DESKTOP_COMPOSITOR_CHECKS:
+        if norm_check == "window_active":
+            win_needle = str(expected).strip() if (expected is not None and str(expected).strip() != "") else (
+                target_val if target_val.lower() not in ("", "active", "current") else ""
+            )
+            if not win_needle:
+                return None, _invalid(
+                    "Incomplete verification specification: 'window_active' requires a non-empty target or expected window identifier."
+                )
+            return {
+                "norm_check": norm_check,
+                "window_target": win_needle,
+                "selector": None,
+                "parsed_state": None,
+                "eff_expected": win_needle,
+                "criterion_obj": criterion_obj,
+                "match_mode": str(kwargs.get("match") or ctx.get("match") or "").strip().lower(),
+            }, None
         if not target_val:
             return None, _invalid(
                 f"Incomplete verification specification: '{norm_check}' requires a non-empty target window identifier."
@@ -2881,12 +3009,33 @@ async def verify_desktop_outcome_async(
     match_mode = validated["match_mode"]
     criterion_obj = validated["criterion_obj"]
 
-    hypr = kwargs.get("hyprland_client")
+    hypr = kwargs.get("hyprland_client") or kwargs.get("hypr_client")
+    explicit_hypr = hypr is not None
     if hypr is None:
         hypr = HyprlandIPCClient(socket_path=kwargs.get("hyprland_socket_path"))
 
     can_conn = getattr(hypr, "can_connect", None)
     if callable(can_conn) and not can_conn():
+        if norm_check == "window_active" and not explicit_hypr:
+            from zelyr.perception.unified_observer import get_latest_observation
+
+            latest_obs = get_latest_observation()
+            if latest_obs is not None and latest_obs.active_window:
+                win_needle = str(validated["window_target"])
+                matched_obs = HyprlandIPCClient._match_client([latest_obs.active_window], win_needle)
+                ok_obs = matched_obs is not None
+                return VerificationResult(
+                    success=ok_obs,
+                    check=norm_check,
+                    target=target_val or "active",
+                    observed={"active_matches_target": ok_obs, "window": dict(latest_obs.active_window)},
+                    error=None if ok_obs else f"Focused window does not match '{win_needle}'.",
+                    result=VERDICT_PASS if ok_obs else VERDICT_FAIL,
+                    evidence_source="unified_observer",
+                    expected=win_needle,
+                    evidence_collected=True,
+                    criterion=criterion_obj,
+                )
         return VerificationResult(
             success=False,
             check=norm_check,
@@ -2901,41 +3050,42 @@ async def verify_desktop_outcome_async(
         )
 
     try:
-        if norm_check == "desktop_active_window":
+        if norm_check in ("desktop_active_window", "window_active"):
+            win_target = str(validated["window_target"])
             active_win = await hypr.get_active_window()
             if not isinstance(active_win, dict) or not active_win:
                 return VerificationResult(
                     success=False,
                     check=norm_check,
-                    target=target_val,
+                    target=target_val or win_target,
                     observed={
                         "active_matches_target": False,
                         "focus_only": True,
                         "semantic_outcome_verified": False,
                     },
-                    error=f"No focused window is active; expected '{target_val}'.",
+                    error=f"No focused window is active; expected '{win_target}'.",
                     result=VERDICT_FAIL,
                     evidence_source="hyprland_ipc",
-                    expected=target_val,
+                    expected=win_target,
                     evidence_collected=True,
                     criterion=criterion_obj,
                 )
-            matched = HyprlandIPCClient._match_client([active_win], target_val)
+            matched = HyprlandIPCClient._match_client([active_win], win_target)
             if matched is None:
                 # Privacy guard: do not dump arbitrary unrelated private user window titles.
                 return VerificationResult(
                     success=False,
                     check=norm_check,
-                    target=target_val,
+                    target=target_val or win_target,
                     observed={
                         "active_matches_target": False,
                         "focus_only": True,
                         "semantic_outcome_verified": False,
                     },
-                    error=f"Focused compositor window does not match target '{target_val}'.",
+                    error=f"Focused compositor window does not match target '{win_target}'.",
                     result=VERDICT_FAIL,
                     evidence_source="hyprland_ipc",
-                    expected=target_val,
+                    expected=win_target,
                     evidence_collected=True,
                     criterion=criterion_obj,
                 )
@@ -2943,7 +3093,7 @@ async def verify_desktop_outcome_async(
             return VerificationResult(
                 success=True,
                 check=norm_check,
-                target=target_val,
+                target=target_val or win_target,
                 observed={
                     "active_matches_target": True,
                     "focus_only": True,
@@ -2958,7 +3108,7 @@ async def verify_desktop_outcome_async(
                 error=None,
                 result=VERDICT_PASS,
                 evidence_source="hyprland_ipc",
-                expected=target_val,
+                expected=win_target,
                 evidence_collected=True,
                 criterion=criterion_obj,
             )
@@ -3202,10 +3352,13 @@ def _validate_base_dispatch_args(check: str, target: str) -> Optional[Verificati
             observed={"invalid_spec": True},
             error="Incomplete verification specification: 'check' must be a non-empty check name.",
         )
+    norm_chk = check.strip().lower()
+    if target is None and norm_chk in ("window_active", "browser_url_contains", "browser_dom_contains"):
+        return None
     if target is None or not isinstance(target, (str, Path)):
         return VerificationResult(
             success=False,
-            check=check.strip().lower(),
+            check=norm_chk,
             target="" if target is None else str(target),
             observed={"invalid_spec": True},
             error="Invalid verification specification: 'target' must be a string or Path.",

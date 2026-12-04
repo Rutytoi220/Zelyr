@@ -10,6 +10,7 @@ import asyncio
 import base64
 import json
 import logging
+import re
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -130,7 +131,7 @@ class InteractWithBrowserTool(BaseTool):
                 description=(
                     "The browser action: 'navigate_url', 'capture_tab_screenshot', 'evaluate_script', 'get_page_snapshot', 'click_element', "
                     "'fill_element', 'scroll_page', 'extract_page_content', 'switch_tab', 'open_tab', 'close_tab', 'duplicate_tab', "
-                    "'reload_tab', 'pin_tab', 'get_active_tab', 'list_tabs', 'click', 'type', 'get_dom'."
+                    "'reload_tab', 'pin_tab', 'get_active_tab', 'list_tabs', 'wait_for_selector', 'wait_for_navigation', 'click', 'type', 'get_dom'."
                 ),
                 required=True,
             ),
@@ -214,9 +215,51 @@ class InteractWithBrowserTool(BaseTool):
             ToolParameter(
                 name="tab_id",
                 type="string",
-                description="Optional tab ID or URL filter to select a specific browser tab.",
+                description="Optional integer tab ID (or URL filter for CDP) to select a specific browser tab.",
                 required=False,
                 default="",
+            ),
+            ToolParameter(
+                name="backend",
+                type="string",
+                description="Explicit browser backend: 'extension' (default: browser extension WS/Native Messaging), 'native_host', or 'cdp' (explicit opt-in only).",
+                required=False,
+                default="extension",
+            ),
+            ToolParameter(
+                name="wait_timeout_ms",
+                type="integer",
+                description="Maximum wait time in milliseconds for wait_for_selector / wait_for_navigation (default: 4000).",
+                required=False,
+                default=None,
+            ),
+            ToolParameter(
+                name="expected_url",
+                type="string",
+                description="Optional expected destination URL for wait_for_navigation.",
+                required=False,
+                default="",
+            ),
+            ToolParameter(
+                name="url_prefix",
+                type="string",
+                description="Optional expected destination URL prefix for wait_for_navigation.",
+                required=False,
+                default="",
+            ),
+            ToolParameter(
+                name="max_chars",
+                type="integer",
+                description="Optional maximum character limit for extract_page_content.",
+                required=False,
+                default=None,
+            ),
+            ToolParameter(
+                name="timeout",
+                type="number",
+                description="Optional command timeout in seconds (default: 8.5).",
+                required=False,
+                default=None,
             ),
         ]
 
@@ -338,7 +381,52 @@ class InteractWithBrowserTool(BaseTool):
             metadata={"open_tabs": res_dict.get("open_tabs", [])} if "open_tabs" in res_dict else None,
         )
 
+    @staticmethod
+    def _attach_browser_delta(action: str, before_obs: Any, result: ToolResult) -> ToolResult:
+        """Attach a structured before -> after state_delta to mutating browser action results."""
+        if not result.success or action in (
+            "get_page_snapshot",
+            "snapshot",
+            "list_tabs",
+            "tabs",
+            "get_active_tab",
+            "extract_page_content",
+            "get_dom",
+            "content",
+            "capture_tab_screenshot",
+            "screenshot",
+        ):
+            return result
+        try:
+            from zelyr.perception.unified_observer import record_state_delta
+
+            out_d = result.output if isinstance(result.output, dict) else {}
+            before_url = getattr(before_obs, "tab_url", "") if before_obs else ""
+            before_title = getattr(before_obs, "tab_title", "") if before_obs else ""
+            after_url = str(out_d.get("url") or (out_d.get("tab") or {}).get("url") or before_url)
+            after_title = str(out_d.get("title") or (out_d.get("tab") or {}).get("title") or before_title)
+            delta = record_state_delta({
+                "action": action,
+                "before": {"tab_url": before_url, "tab_title": before_title},
+                "after": {"tab_url": after_url, "tab_title": after_title},
+                "changed": {"url_changed": before_url != after_url, "title_changed": before_title != after_title},
+            })
+            result.metadata["state_delta"] = delta
+            if isinstance(result.output, dict) and "state_delta" not in result.output:
+                result.output["state_delta"] = delta
+        except Exception:
+            pass
+        return result
+
     async def execute(self, params: Optional[Dict[str, Any]] = None, **kwargs: Any) -> ToolResult:
+        from zelyr.perception.unified_observer import get_latest_observation
+
+        before_obs = get_latest_observation()
+        res = await self._execute_browser_action(params, **kwargs)
+        act = str((params or {}).get("action") or kwargs.get("action") or "").strip().lower()
+        return self._attach_browser_delta(act, before_obs, res)
+
+    async def _execute_browser_action(self, params: Optional[Dict[str, Any]] = None, **kwargs: Any) -> ToolResult:
         if params is None:
             params = {}
         if kwargs:
@@ -362,39 +450,74 @@ class InteractWithBrowserTool(BaseTool):
                         output={"status": "error", "error_type": "POLICY_DENIED", "error": url_reason},
                     )
 
-        # Only route to legacy CDP if explicitly requested by unit test fixtures via internal keyword argument _force_cdp=True
-        force_cdp = bool(params.get("_force_cdp", False))
+        # Only route to CDP when explicitly opted in via backend='cdp', _force_cdp=True, or an injected cdp_client.
+        requested_backend = str(params.get("backend") or "extension").strip().lower()
+        force_cdp = (
+            bool(params.get("_force_cdp", False))
+            or requested_backend == "cdp"
+            or (self.cdp_client is not None)
+            or os.environ.get("ZELYR_FORCE_CDP", "").strip() == "1"
+        )
 
-        # Tier 2 WebExtension Bridge / Native Messaging is primary for browser automation.
+        # Tier 2 WebExtension Bridge / Native Messaging is the primary browser automation surface.
         if not force_cdp:
-            ext_params = {k: v for k, v in params.items() if k not in ("action", "_force_cdp")}
+            ext_params = {
+                k: v for k, v in params.items()
+                if k not in ("action", "_force_cdp", "backend", "port") and v is not None
+            }
+            # Normalize tab_id: strip empty string and coerce integer IDs cleanly
+            raw_tid = ext_params.get("tab_id")
+            if raw_tid == "":
+                ext_params.pop("tab_id", None)
+            elif isinstance(raw_tid, str) and raw_tid.strip().isdigit():
+                ext_params["tab_id"] = int(raw_tid.strip())
+            # Strip empty optional string fields that would trigger unused validation
+            for opt_key in ("expected_url", "url_prefix"):
+                if opt_key in ext_params and str(ext_params[opt_key]).strip() == "":
+                    ext_params.pop(opt_key, None)
+
             explicit_native_socket = bool(os.environ.get("ZELYR_BROWSER_NATIVE_SOCKET", "").strip())
 
-            # When isolated Native Messaging socket is explicitly configured, use it exclusively
-            # before touching the global WebSocket bridge (127.0.0.1:41144) so external browser
-            # sessions never hijack isolated runs.
-            if explicit_native_socket:
+            # When isolated Native Messaging socket is explicitly configured, or backend='native_host',
+            # use Native Messaging exclusively without touching the global WebSocket bridge.
+            if explicit_native_socket or requested_backend == "native_host":
                 try:
                     from zelyr.tools.browser_native_host import NativeBrowserClient
                     native_client = NativeBrowserClient()
                     if native_client.is_socket_present() and await native_client.is_available():
                         native_res = await native_client.send_command(action, **ext_params)
                         return self._format_extension_result(action, params, native_res)
+                except asyncio.CancelledError:
+                    raise
                 except Exception:
                     pass
+                sock_desc = os.environ.get("ZELYR_BROWSER_NATIVE_SOCKET") or "default Native Messaging socket"
                 base_err = (
                     f"No browser extension connected for action '{action}' "
-                    f"(isolated Native Messaging socket '{os.environ.get('ZELYR_BROWSER_NATIVE_SOCKET')}' unavailable)."
+                    f"(Native Messaging socket '{sock_desc}' unavailable)."
                 )
                 return ToolResult(
                     False,
                     error=base_err,
-                    remedy_hint="Ensure the isolated browser Native Messaging host is connected.",
+                    remedy_hint="Ensure the browser Native Messaging host is connected.",
                     allowed_actions=["interact_with_browser", "execute_command"],
                     output={"status": "error", "error_type": "BROWSER_UNAVAILABLE", "error": base_err},
                 )
 
             try:
+                # Primary extension transport: least-privilege Native Messaging over user-private 0600 AF_UNIX IPC
+                try:
+                    from zelyr.tools.browser_native_host import NativeBrowserClient
+                    native_client = NativeBrowserClient()
+                    if native_client.is_socket_present() and await native_client.is_available():
+                        native_res = await native_client.send_command(action, **ext_params)
+                        return self._format_extension_result(action, params, native_res)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+
+                # Secondary extension transport: authenticated loopback WebSocket bridge (e.g. Firefox/Zen fallback)
                 from zelyr.tools.browser_extension import get_bridge
                 bridge = get_bridge()
                 if bridge.server is None:
@@ -407,31 +530,7 @@ class InteractWithBrowserTool(BaseTool):
                     ext_res = await bridge.send_command(action, **ext_params)
                     return self._format_extension_result(action, params, ext_res)
 
-                # Fallback 1: Chromium/Chrome Native Messaging host over user-private AF_UNIX IPC
-                try:
-                    from zelyr.tools.browser_native_host import NativeBrowserClient
-                    native_client = NativeBrowserClient()
-                    if native_client.is_socket_present() and await native_client.is_available():
-                        native_res = await native_client.send_command(action, **ext_params)
-                        return self._format_extension_result(action, params, native_res)
-                except Exception:
-                    pass
-
-                # Fallback 2: Direct CDP if available or injected
-                port = int(params.get("port") or 9222)
-                cdp = self.cdp_client or CDPBrowserClient(port=port)
-                cdp_ready = False
-                if self.cdp_client is not None:
-                    cdp_ready = True
-                else:
-                    try:
-                        cdp_ready = await cdp.is_available()
-                    except Exception:
-                        cdp_ready = False
-
-                if cdp_ready:
-                    return await self._execute_cdp(cdp, action, params, selector, text, expression, tab_id)
-
+                # Never silently replace the browser extension with CDP.
                 target_url = params.get("query") or params.get("url") or "<url>"
                 base_err = (
                     f"No browser extension connected on ws://{bridge.host}:{bridge.port} "
@@ -503,7 +602,8 @@ class InteractWithBrowserTool(BaseTool):
                 )
 
         # Legacy or explicit CDP path (_force_cdp=True)
-        port = int(params.get("port") or 9222)
+        env_port = os.environ.get("ZELYR_CDP_PORT", "").strip()
+        port = int(params.get("port") or env_port or 9222)
         cdp = self.cdp_client or CDPBrowserClient(port=port)
         return await self._execute_cdp(cdp, action, params, selector, text, expression, tab_id)
 
@@ -584,10 +684,29 @@ class InteractWithBrowserTool(BaseTool):
                 expr = expression or str(params.get("expression", "") or "")
                 if not expr:
                     return ToolResult(False, error="JavaScript expression is required for 'evaluate_script' action.")
-                eval_val = await cdp.evaluate_script(expr)
+                try:
+                    eval_val = await cdp.evaluate_user_script(expr)
+                except RuntimeError as js_err:
+                    if "JavaScript evaluation exception" not in str(js_err):
+                        raise
+                    desc = re.search(r"'description': '([^']{0,200})", str(js_err))
+                    msg = desc.group(1) if desc else "JavaScript evaluation failed"
+                    return ToolResult(
+                        False,
+                        error=f"SCRIPT_ERROR: {msg}",
+                        error_type="SCRIPT_ERROR",
+                        remedy_hint=(
+                            "Fix the JavaScript syntax and retry. To read visible page text without writing JS, "
+                            "use action='extract_page_content'."
+                        ),
+                        allowed_actions=["interact_with_browser"],
+                        output={"status": "error", "error_type": "SCRIPT_ERROR", "error": msg},
+                    )
                 res = {"status": "success", "result": eval_val}
             elif action in ("extract_page_content", "get_dom", "content"):
                 res = await cdp.get_page_snapshot()
+                if isinstance(res, dict) and res.get("status") == "success":
+                    res["page_text"] = await cdp.get_page_text()
             elif action in ("get_active_tab",):
                 tabs = await cdp.list_tabs()
                 active = tabs[0] if tabs else {}

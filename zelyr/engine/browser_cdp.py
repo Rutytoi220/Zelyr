@@ -13,6 +13,7 @@ import asyncio
 import base64
 import json
 import logging
+import re
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -223,6 +224,25 @@ class CDPBrowserClient:
         if res.get("exceptionDetails"):
             raise RuntimeError(f"JavaScript evaluation exception: {res.get('exceptionDetails')}")
         return result_obj.get("value")
+
+    async def evaluate_user_script(self, expression: str, timeout: float = 5.0) -> Any:
+        """Evaluate model-authored JS, tolerating `return` statements and function-literal expressions."""
+        expr = str(expression or "").strip()
+        if re.match(r"^(async\s+)?(function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)", expr):
+            expr = f"({expr})()"
+        try:
+            return await self.evaluate_script(expr, timeout=timeout)
+        except RuntimeError as exc:
+            if "Illegal return statement" in str(exc):
+                return await self.evaluate_script(f"(async () => {{ {expr} }})()", timeout=timeout)
+            raise
+
+    async def get_page_text(self, max_chars: int = 2000) -> str:
+        """Return bounded visible page text (document.body.innerText)."""
+        val = await self.evaluate_script(
+            f"(document.body && document.body.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, {int(max_chars)})"
+        )
+        return str(val or "")
 
     async def navigate(self, url: str) -> Dict[str, Any]:
         """Navigate the active tab to a URL."""
