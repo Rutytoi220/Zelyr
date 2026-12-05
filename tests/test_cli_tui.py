@@ -373,6 +373,8 @@ def test_tui_command_palette_order_and_obsidian_style(monkeypatch: pytest.Monkey
         "/provider",
         "/key",
         "/skills",
+        "/learn",
+        "/mcp",
         "/status",
         "/progress",
         "/policy",

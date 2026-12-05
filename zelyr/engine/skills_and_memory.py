@@ -15,7 +15,7 @@ import logging
 import os
 from pathlib import Path
 import re
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from zelyr.compat import get_env
 from zelyr.tools.core import BaseTool, ToolParameter, ToolResult
@@ -447,6 +447,265 @@ SkillRegistry = SkillEngine
 SkillStore = SkillEngine
 
 
+_STOPWORDS = frozenset(
+    {
+        "a", "an", "the", "and", "or", "but", "to", "of", "in", "on", "for", "with",
+        "is", "are", "be", "this", "that", "these", "those", "it", "its", "as", "at",
+        "by", "from", "into", "please", "can", "you", "i", "we", "me", "my", "our",
+        "do", "does", "did", "how", "what", "when", "where", "why", "then", "than",
+        "so", "if", "not", "no", "yes", "all", "any", "some", "just", "also", "use",
+        "using", "make", "get", "got", "let", "lets", "need", "want", "would", "should",
+        "could", "will", "work", "working", "now", "up", "out", "via", "run", "running",
+    }
+)
+
+
+def _kebab_case(value: Any, *, max_len: int = 48) -> str:
+    """Convert arbitrary text into a filesystem-safe kebab-case skill name."""
+    text = str(value or "").strip().lower()
+    text = re.sub(r"[^a-z0-9]+", "-", text)
+    text = re.sub(r"-{2,}", "-", text).strip("-")
+    if len(text) > max_len:
+        text = text[:max_len].rstrip("-")
+    return text or "learned-skill"
+
+
+def _format_tool_arguments(arguments: Any) -> str:
+    """Render tool arguments compactly for a numbered playbook step."""
+    if not arguments:
+        return ""
+    if isinstance(arguments, str):
+        raw = arguments.strip()
+        return raw[:160] + ("…" if len(raw) > 160 else "")
+    try:
+        import json
+
+        rendered = json.dumps(arguments, ensure_ascii=False, sort_keys=True, default=str)
+    except Exception:
+        rendered = str(arguments)
+    rendered = " ".join(rendered.split())
+    return rendered[:160] + ("…" if len(rendered) > 160 else "")
+
+
+def _tool_event_name(event: Mapping[str, Any]) -> str:
+    return str(
+        event.get("name")
+        or event.get("tool_name")
+        or event.get("tool")
+        or "tool"
+    ).strip() or "tool"
+
+
+def _derive_triggers(turns: Iterable[Mapping[str, Any]], limit: int = 6) -> Tuple[str, ...]:
+    """Derive a small, deduplicated trigger list from goals and tool names."""
+    seen: List[str] = []
+    for turn in turns:
+        goal = str(turn.get("user") or "").strip()
+        for word in re.findall(r"[A-Za-z][A-Za-z0-9_-]{2,}", goal):
+            low = word.lower()
+            if low in _STOPWORDS or low in seen:
+                continue
+            seen.append(low)
+            if len(seen) >= limit:
+                return tuple(seen)
+        for event in turn.get("tools") or ():
+            if isinstance(event, Mapping):
+                name = _tool_event_name(event).lower()
+                if name and name not in seen:
+                    seen.append(name)
+                if len(seen) >= limit:
+                    return tuple(seen)
+    return tuple(seen)
+
+
+def _default_skill_name(turns: Iterable[Mapping[str, Any]]) -> str:
+    """Build a kebab-case name from the first user goal or a timestamp."""
+    first_goal = ""
+    for turn in turns:
+        first_goal = str(turn.get("user") or "").strip()
+        if first_goal:
+            break
+    if first_goal:
+        words = [
+            w for w in re.findall(r"[A-Za-z0-9]+", first_goal.lower())
+            if w not in _STOPWORDS
+        ]
+        if words:
+            return _kebab_case("-".join(words[:5]))
+    from datetime import datetime
+
+    return _kebab_case("learned-" + datetime.now().strftime("%Y%m%d-%H%M%S"))
+
+
+def _build_trajectory_body(
+    turns: Iterable[Mapping[str, Any]],
+    *,
+    skill_name: str,
+    description: str,
+    triggers: Tuple[str, ...],
+) -> Tuple[str, int]:
+    """Render deterministic numbered steps from successful tool trajectories."""
+    turns_list = [t for t in turns if isinstance(t, Mapping)]
+    goal = ""
+    for turn in turns_list:
+        goal = str(turn.get("user") or "").strip()
+        if goal:
+            break
+    steps: List[str] = []
+    for turn in turns_list:
+        for event in turn.get("tools") or ():
+            if not isinstance(event, Mapping):
+                continue
+            name = _tool_event_name(event)
+            args = _format_tool_arguments(event.get("arguments"))
+            step = f"{len(steps) + 1}. Call `{name}`"
+            if args:
+                step += f" with `{args}`"
+            steps.append(step)
+    if not steps:
+        steps.append("1. Inspect the current state and confirm the goal before acting.")
+    if goal:
+        steps.append(f"{len(steps) + 1}. Verify the result satisfies: {goal[:180]}")
+
+    lines = [
+        f"# {skill_name.replace('-', ' ').title()}",
+        "",
+        description,
+        "",
+        "## When to use",
+        f"- {description}",
+    ]
+    if triggers:
+        lines.append("- Triggers: " + ", ".join(triggers))
+    lines.extend(["", "## Steps", *steps, ""])
+    return "\n".join(lines).strip(), len(steps)
+
+
+def _maybe_llm_refine(
+    orchestrator: Any,
+    turns: List[Mapping[str, Any]],
+    fallback_body: str,
+    *,
+    skill_name: str,
+    description: str,
+) -> Tuple[str, str]:
+    """Optionally refine the playbook through a model-connected orchestrator hook.
+
+    Orchestrators that expose a synchronous ``distill_skill_playbook`` hook can
+    provide a richer narrative. Any failure or absence silently falls back to
+    deterministic trajectory extraction so ``/learn`` always works offline.
+    """
+    if orchestrator is None:
+        return fallback_body, "trajectory"
+    hook = getattr(orchestrator, "distill_skill_playbook", None)
+    if not callable(hook):
+        return fallback_body, "trajectory"
+    try:
+        refined = hook(
+            list(turns),
+            skill_name=skill_name,
+            description=description,
+            fallback=fallback_body,
+        )
+    except Exception as exc:
+        logger.debug("LLM skill distillation hook failed: %s", exc)
+        return fallback_body, "trajectory"
+    if isinstance(refined, Mapping):
+        refined = refined.get("body") or refined.get("markdown") or ""
+    refined_text = str(refined or "").strip()
+    if len(refined_text) < 20:
+        return fallback_body, "trajectory"
+    return refined_text, "llm"
+
+
+def refresh_skill_index(orchestrator: Any = None) -> None:
+    """Invalidate cached system prompts so ``<available_skills>`` refreshes now."""
+    if orchestrator is None:
+        return
+    for method_name in ("invalidate_system_prompt_cache", "refresh_skill_index"):
+        method = getattr(orchestrator, method_name, None)
+        if callable(method):
+            try:
+                method()
+            except Exception as exc:
+                logger.debug("Could not refresh skill index via %s: %s", method_name, exc)
+
+
+def distill_session_to_skill(
+    turns: Iterable[Mapping[str, Any]],
+    skill_name: Optional[str] = None,
+    orchestrator: Any = None,
+    *,
+    config_dir: Optional[Any] = None,
+    max_turns: int = 8,
+    overwrite: bool = True,
+) -> Dict[str, Any]:
+    """Distill recent session turns into ``<config_dir>/skills/<name>/SKILL.md``.
+
+    Uses a model-connected orchestrator's optional distillation hook when
+    available and always falls back to deterministic trajectory extraction.
+    The skill index is refreshed immediately so the next turn sees the new
+    playbook without restarting Zelyr.
+    """
+    turn_list = [t for t in (turns or ()) if isinstance(t, Mapping)][-max_turns:]
+    if not turn_list:
+        raise ValueError("No session turns available to distill into a skill.")
+    name = _kebab_case(skill_name) if skill_name else _default_skill_name(turn_list)
+    if not _NAME_RE.match(name):
+        name = _kebab_case(name)
+    triggers = _derive_triggers(turn_list)
+    first_goal = ""
+    for turn in turn_list:
+        first_goal = str(turn.get("user") or "").strip()
+        if first_goal:
+            break
+    tool_names = sorted(
+        {
+            _tool_event_name(event)
+            for turn in turn_list
+            for event in (turn.get("tools") or ())
+            if isinstance(event, Mapping)
+        }
+    )
+    if first_goal:
+        description = f"Replay the multi-step workflow for: {first_goal[:140]}"
+    elif tool_names:
+        description = "Replay learned workflow using: " + ", ".join(tool_names)
+    else:
+        description = f"Reusable workflow learned from session {name}"
+
+    body, step_count = _build_trajectory_body(
+        turn_list,
+        skill_name=name,
+        description=description,
+        triggers=triggers,
+    )
+    body, source = _maybe_llm_refine(
+        orchestrator,
+        turn_list,
+        body,
+        skill_name=name,
+        description=description,
+    )
+    engine = SkillEngine(config_dir=config_dir)
+    path = engine.save_skill(
+        name,
+        description,
+        body,
+        triggers=triggers,
+        overwrite=overwrite,
+    )
+    refresh_skill_index(orchestrator)
+    return {
+        "name": name,
+        "path": str(path),
+        "description": description,
+        "triggers": list(triggers),
+        "steps": step_count,
+        "source": source,
+    }
+
+
 def build_skills_and_memory_prompt(config_dir: Optional[Any] = None) -> str:
     """Build the session-start ``<user_memory>`` + ``<available_skills>`` block."""
     chunks: List[str] = []
@@ -654,6 +913,8 @@ __all__ = [
     "SkillRegistry",
     "SkillStore",
     "build_skills_and_memory_prompt",
+    "distill_session_to_skill",
+    "refresh_skill_index",
     "register_skills_and_memory_tools",
     "ManageUserMemoryTool",
     "LoadSkillTool",

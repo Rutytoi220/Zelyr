@@ -25,6 +25,39 @@ from zelyr.tools.core import BaseTool, ToolParameter, ToolResult
 
 logger = logging.getLogger("zelyr.tools.mcp_client")
 
+# MCP protocol eras. The 2026-07-28 revision is stateless and discovered via
+# `server/discover`; older servers still require `initialize` + initialization
+# notification before tool calls.
+LEGACY_PROTOCOL_VERSION = "2024-11-05"
+STATELESS_PROTOCOL_VERSION = "2026-07-28"
+PROTOCOL_VERSION_META_KEY = "io.modelcontextprotocol/protocolVersion"
+
+
+def _protocol_meta(params: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    """Return params with the stateless protocol ``_meta`` marker attached."""
+    payload: Dict[str, Any] = dict(params or {})
+    meta = dict(payload.get("_meta") or {})
+    meta.setdefault(PROTOCOL_VERSION_META_KEY, STATELESS_PROTOCOL_VERSION)
+    payload["_meta"] = meta
+    return payload
+
+
+def _looks_like_discovery_result(result: Any) -> bool:
+    """Recognize a real ``server/discover`` payload vs. an empty fallback."""
+    if not isinstance(result, Mapping):
+        return False
+    return any(
+        key in result
+        for key in (
+            "protocolVersion",
+            "protocolVersions",
+            "serverInfo",
+            "capabilities",
+            "supportedVersions",
+            "server",
+        )
+    )
+
 
 def _safe_tool_fragment(value: Any) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_]+", "_", str(value or "").strip()).strip("_")
@@ -48,6 +81,115 @@ def _normalize_server_spec(spec: Any) -> Tuple[List[str], List[str]]:
         extra = [str(x) for x in (args if isinstance(args, (list, tuple)) else [args])]
         return cmd_argv, extra
     raise ValueError(f"Invalid MCP server config: {spec!r}")
+
+
+MCP_PRESETS: Dict[str, Dict[str, Any]] = {
+    "git": {
+        "name": "git",
+        "command": "uvx",
+        "args": ["mcp-server-git"],
+        "description": "Git repository inspection and operations via uvx.",
+    },
+    "fetch": {
+        "name": "fetch",
+        "command": "uvx",
+        "args": ["mcp-server-fetch"],
+        "description": "Fetch and convert web pages for the model via uvx.",
+    },
+    "filesystem": {
+        "name": "filesystem",
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-filesystem", "{workspace}"],
+        "description": "Scoped filesystem access for the current workspace via npx.",
+    },
+}
+
+
+def list_mcp_presets() -> List[str]:
+    """Return the curated MCP preset names."""
+    return list(MCP_PRESETS.keys())
+
+
+def resolve_mcp_preset(preset: Any, workspace: Optional[Any] = None) -> Dict[str, Any]:
+    """Resolve a curated preset name into a concrete server config entry."""
+    key = str(preset or "").strip().lower()
+    if key not in MCP_PRESETS:
+        raise KeyError(
+            f"Unknown MCP preset '{preset}'. Available: {', '.join(MCP_PRESETS)}"
+        )
+    spec = MCP_PRESETS[key]
+    root = str(workspace or Path.cwd()).strip() or str(Path.cwd())
+    args = [str(a).replace("{workspace}", root) for a in spec.get("args") or []]
+    entry: Dict[str, Any] = {
+        "command": spec["command"],
+        "args": args,
+        "preset": key,
+    }
+    return entry
+
+
+def get_mcp_servers(config: Any) -> Dict[str, Any]:
+    """Return the configured MCP server mapping from a config object/mapping."""
+    if config is None:
+        return {}
+    servers = getattr(config, "mcp_servers", None)
+    if servers is None and isinstance(config, Mapping):
+        servers = config.get("mcp_servers") or config.get("mcpServers") or {}
+    return dict(servers or {}) if isinstance(servers, Mapping) else {}
+
+
+def set_mcp_servers(config: Any, servers: Mapping[str, Any]) -> None:
+    """Assign the MCP server mapping on a config object/mapping."""
+    payload = dict(servers or {})
+    if config is None:
+        return
+    if isinstance(config, Mapping):
+        config["mcp_servers"] = payload
+    else:
+        config.mcp_servers = payload
+
+
+def save_config_secure(config: Any) -> Optional[Path]:
+    """Persist config to ``config.json`` with owner-only permissions."""
+    if config is None or not hasattr(config, "save"):
+        return None
+    config.save()
+    path = getattr(config, "_config_source_path", None)
+    return Path(path) if path else None
+
+
+def add_mcp_preset(
+    config: Any,
+    preset: Any,
+    *,
+    workspace: Optional[Any] = None,
+    server_name: Optional[str] = None,
+    persist: bool = True,
+) -> str:
+    """Add a curated MCP preset to config and optionally persist it."""
+    entry = resolve_mcp_preset(preset, workspace=workspace)
+    name = str(server_name or entry.pop("preset", None) or preset).strip()
+    servers = get_mcp_servers(config)
+    stored = dict(entry)
+    stored["preset"] = str(preset).strip().lower()
+    servers[name] = stored
+    set_mcp_servers(config, servers)
+    if persist:
+        save_config_secure(config)
+    return name
+
+
+def remove_mcp_server(config: Any, name: Any, *, persist: bool = True) -> bool:
+    """Remove a named MCP server from config and optionally persist it."""
+    target = str(name or "").strip()
+    servers = get_mcp_servers(config)
+    if target not in servers:
+        return False
+    del servers[target]
+    set_mcp_servers(config, servers)
+    if persist:
+        save_config_secure(config)
+    return True
 
 
 @dataclass
@@ -77,6 +219,8 @@ class MCPStdioClient:
         self._running = False
         self.server_info: Dict[str, Any] = {}
         self.capabilities: Dict[str, Any] = {}
+        self.protocol_version: str = LEGACY_PROTOCOL_VERSION
+        self.stateless: bool = False
 
     @property
     def argv(self) -> List[str]:
@@ -100,10 +244,38 @@ class MCPStdioClient:
             self._running = True
             self._read_task = asyncio.create_task(self._read_loop())
             self._stderr_task = asyncio.create_task(self._drain_stderr())
+
+            # Preferred: stateless 2026-07-28 discovery. Servers that do not
+            # implement `server/discover` return an error or an unrecognized
+            # payload, so we fall back to the legacy handshake below.
+            discover = await self.request(
+                "server/discover",
+                _protocol_meta({"capabilities": {}, "clientInfo": {"name": "zelyr", "version": "11.5"}}),
+                timeout=timeout,
+            )
+            discover_result = discover.get("result") if isinstance(discover, Mapping) else None
+            if "error" not in discover and _looks_like_discovery_result(discover_result):
+                result = dict(discover_result or {})
+                self.stateless = True
+                self.protocol_version = str(
+                    result.get("protocolVersion") or STATELESS_PROTOCOL_VERSION
+                )
+                self.server_info = dict(
+                    result.get("serverInfo") or result.get("server") or {}
+                )
+                self.capabilities = dict(result.get("capabilities") or {})
+                logger.info(
+                    "[%s] MCP server discovered (stateless %s)",
+                    self.name,
+                    self.protocol_version,
+                )
+                return True
+
+            # Legacy stateful handshake.
             init = await self.request(
                 "initialize",
                 {
-                    "protocolVersion": "2024-11-05",
+                    "protocolVersion": LEGACY_PROTOCOL_VERSION,
                     "capabilities": {},
                     "clientInfo": {"name": "zelyr", "version": "11.5"},
                 },
@@ -114,10 +286,12 @@ class MCPStdioClient:
                 await self.close()
                 return False
             result = init.get("result", {}) if isinstance(init.get("result"), dict) else {}
+            self.stateless = False
+            self.protocol_version = str(result.get("protocolVersion") or LEGACY_PROTOCOL_VERSION)
             self.server_info = dict(result.get("serverInfo") or {})
             self.capabilities = dict(result.get("capabilities") or {})
             await self.notify("notifications/initialized", {})
-            logger.info("[%s] MCP server initialized", self.name)
+            logger.info("[%s] MCP server initialized (legacy %s)", self.name, self.protocol_version)
             return True
         except Exception as exc:
             logger.error("[%s] Failed to connect MCP server: %s", self.name, exc)
@@ -206,7 +380,8 @@ class MCPStdioClient:
             return {"error": {"message": str(exc)}}
 
     async def list_tools(self) -> List[Dict[str, Any]]:
-        response = await self.request("tools/list", {})
+        params = _protocol_meta() if self.stateless else {}
+        response = await self.request("tools/list", params)
         if "error" in response:
             logger.error("[%s] tools/list failed: %s", self.name, response["error"])
             return []
@@ -215,9 +390,15 @@ class MCPStdioClient:
         return [dict(t) for t in tools if isinstance(t, dict)]
 
     async def call_tool(self, name: str, arguments: Optional[Dict[str, Any]] = None, *, timeout: float = 30.0) -> Dict[str, Any]:
+        params: Dict[str, Any] = {
+            "name": str(name),
+            "arguments": dict(arguments or {}),
+        }
+        if self.stateless:
+            params = _protocol_meta(params)
         response = await self.request(
             "tools/call",
-            {"name": str(name), "arguments": dict(arguments or {})},
+            params,
             timeout=timeout,
         )
         if "error" in response:
@@ -415,6 +596,8 @@ class MCPStdioBridge:
                     "name": name,
                     "transport": "stdio",
                     "command": list(client.argv),
+                    "protocol": client.protocol_version,
+                    "stateless": client.stateless,
                     "tools_count": len(self.bridged_tools.get(name, ())),
                 }
             )
@@ -440,6 +623,16 @@ async def start_mcp_servers(config: Any = None, tool_registry: Any = None, *, ev
 
 
 __all__ = [
+    "MCP_PRESETS",
+    "LEGACY_PROTOCOL_VERSION",
+    "STATELESS_PROTOCOL_VERSION",
+    "list_mcp_presets",
+    "resolve_mcp_preset",
+    "get_mcp_servers",
+    "set_mcp_servers",
+    "save_config_secure",
+    "add_mcp_preset",
+    "remove_mcp_server",
     "MCPToolInfo",
     "MCPStdioClient",
     "StdioMCPClient",
