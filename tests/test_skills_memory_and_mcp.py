@@ -21,10 +21,16 @@ from zelyr.engine.skills_and_memory import (
     SkillEngine,
     UserMemory,
     build_skills_and_memory_prompt,
+    distill_session_to_skill,
 )
 from zelyr.engine.execution_policy import ExecutionPolicyConfig, ExecutionPolicyEngine, PolicyDecisionOutcome, RiskClassifier, RiskLevel
 from zelyr.tool_registry import ToolRegistry
-from zelyr.tools.mcp_client import MCPStdioBridge
+from zelyr.tools.mcp_client import (
+    MCPStdioBridge,
+    add_mcp_preset,
+    get_mcp_servers,
+    remove_mcp_server,
+)
 
 
 def test_memory_template_cap_and_manage_tool(tmp_path: Path) -> None:
@@ -325,3 +331,285 @@ def test_mcp_stdio_bridge_registers_tools_and_policy_requires_confirmation(tmp_p
         source_type="mcp_stdio",
     )
     assert decision.outcome == PolicyDecisionOutcome.REQUIRE_CONFIRMATION
+
+
+LEARN_TURNS = [
+    {
+        "user": "Organize the downloaded PDF invoices into monthly folders",
+        "thinking": "",
+        "tools": [
+            {
+                "tool_name": "manage_workspace_file",
+                "arguments": {"action": "list", "path": "~/Downloads"},
+                "output": ["jan.pdf", "feb.pdf"],
+            },
+            {
+                "tool_name": "execute_command",
+                "arguments": {"command": "mkdir -p ~/Downloads/invoices/2026-01"},
+                "output": "",
+            },
+            {
+                "tool_name": "manage_workspace_file",
+                "arguments": {"action": "move", "source": "jan.pdf", "destination": "invoices/2026-01/"},
+                "output": "moved",
+            },
+        ],
+        "response": "Moved Jan and Feb invoices into monthly folders.",
+    },
+    {
+        "user": "Also confirm the invoices are easy to find",
+        "tools": [
+            {
+                "tool_name": "execute_command",
+                "arguments": {"command": "find ~/Downloads/invoices -name '*.pdf'"},
+                "output": "2 files",
+            }
+        ],
+        "response": "Verified both PDFs are indexed.",
+    },
+]
+
+
+def test_learn_distills_session_to_skill_and_refreshes(tmp_path: Path) -> None:
+    result = distill_session_to_skill(LEARN_TURNS, "organize-invoices", config_dir=tmp_path)
+
+    assert result["name"] == "organize-invoices"
+    assert result["source"] == "trajectory"
+    assert result["steps"] >= 4
+    skill_path = Path(result["path"])
+    assert skill_path == tmp_path / "skills" / "organize-invoices" / "SKILL.md"
+    text = skill_path.read_text(encoding="utf-8")
+    assert text.startswith("---\n")
+    assert "name: organize-invoices" in text
+    assert "description:" in text
+    assert "triggers:" in text
+    assert "1. Call `manage_workspace_file`" in text
+    assert "execute_command" in text
+
+    engine = SkillEngine(tmp_path)
+    assert "organize-invoices" in engine.names()
+    loaded = engine.load_skill("organize-invoices")
+    assert "[SKILL PLAYBOOK: organize-invoices]" in loaded
+    assert "manage_workspace_file" in loaded
+    assert "organize-invoices" in engine.format_index()
+
+
+def test_tui_learn_and_skills_commands_discover_new_skill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import zelyr.config as config_mod
+    from zelyr.cli import tui as tui_mod
+
+    monkeypatch.setattr(config_mod, "get_config_dir", lambda: tmp_path)
+
+    async def _build():
+        return tui_mod.create_tui_app()
+
+    cfg = ZelyrConfig()
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+    monkeypatch.setattr(tui_mod, "CURRENT_NUM_CTX", None)
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "session_learn0001")
+    monkeypatch.setattr(tui_mod, "TURN_TRANSCRIPTS", list(LEARN_TURNS))
+
+    app = asyncio.run(_build())
+    main_body = app.layout.container.content
+    header, history, composer, footer = main_body.children
+    history_buf = history.content.buffer
+    accept = app.current_buffer.accept_handler
+
+    class _FakeApp:
+        def __init__(self):
+            self.invalidated = 0
+            self.layout = SimpleNamespace(focus=lambda widget: None)
+
+        def invalidate(self):
+            self.invalidated += 1
+
+        def create_background_task(self, coro):
+            try:
+                coro.close()
+            except Exception:
+                pass
+
+        def exit(self):
+            pass
+
+    monkeypatch.setattr(tui_mod, "get_app", lambda: _FakeApp())
+
+    accept(SimpleNamespace(text="/learn invoice-runbook"))
+    assert "[Learn]" in history_buf.text
+    assert "invoice-runbook" in history_buf.text
+    assert (tmp_path / "skills" / "invoice-runbook" / "SKILL.md").is_file()
+
+    accept(SimpleNamespace(text="/skills"))
+    assert "invoice-runbook" in history_buf.text
+
+
+def _write_modern_mcp_server(path: Path, log_path: Path) -> None:
+    path.write_text(
+        textwrap.dedent(
+            f"""
+            from __future__ import annotations
+            import json
+            import sys
+
+            log_path = {str(log_path)!r}
+            for raw in sys.stdin:
+                if not raw.strip():
+                    continue
+                request = json.loads(raw)
+                method = request.get("method")
+                params = request.get("params") or {{}}
+                with open(log_path, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({{"method": method, "params": params}}) + "\\n")
+                req_id = request.get("id")
+                if method == "server/discover":
+                    result = {{
+                        "protocolVersion": "2026-07-28",
+                        "protocolVersions": ["2026-07-28"],
+                        "capabilities": {{"tools": {{}}}},
+                        "serverInfo": {{"name": "modern", "version": "2.0"}},
+                    }}
+                elif method == "initialize":
+                    if req_id is not None:
+                        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": req_id, "error": {{"code": -32601, "message": "initialize unsupported"}}}}) + "\\n")
+                        sys.stdout.flush()
+                    continue
+                elif method == "tools/list":
+                    result = {{
+                        "tools": [{{
+                            "name": "echo",
+                            "description": "Echo text",
+                            "inputSchema": {{"type": "object", "properties": {{"text": {{"type": "string"}}}}, "required": ["text"]}},
+                        }}]
+                    }}
+                elif method == "tools/call":
+                    result = {{"content": [{{"type": "text", "text": str(params.get("arguments", {{}}).get("text", ""))}}], "isError": False}}
+                else:
+                    result = {{}}
+                if req_id is not None:
+                    sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": result}}) + "\\n")
+                    sys.stdout.flush()
+            """
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_mcp_bridge_prefers_stateless_server_discover(tmp_path: Path) -> None:
+    server = tmp_path / "modern_mcp_server.py"
+    log_path = tmp_path / "modern_calls.jsonl"
+    _write_modern_mcp_server(server, log_path)
+
+    registry = ToolRegistry()
+    cfg = ZelyrConfig(mcp_servers={"modern": {"command": [sys.executable, str(server)], "args": []}})
+    bridge = MCPStdioBridge(config=cfg, tool_registry=registry)
+
+    async def _exercise() -> None:
+        try:
+            registered = await bridge.start_all()
+            assert registered == ["mcp_modern_echo"]
+            client = bridge.clients["modern"]
+            assert client.stateless is True
+            assert client.protocol_version == "2026-07-28"
+            tool = registry.get_tool("mcp_modern_echo")
+            result = await tool.execute({"text": "hello"})
+            assert result.success
+            assert result.output == "hello"
+        finally:
+            await bridge.stop_all()
+
+    asyncio.run(_exercise())
+
+    calls = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    methods = [c["method"] for c in calls]
+    assert methods[0] == "server/discover"
+    assert "initialize" not in methods
+    assert "notifications/initialized" not in methods
+    for call in calls:
+        if call["method"] in ("server/discover", "tools/list", "tools/call"):
+            meta = (call["params"] or {}).get("_meta") or {}
+            assert meta.get("io.modelcontextprotocol/protocolVersion") == "2026-07-28"
+
+
+def test_mcp_bridge_falls_back_to_legacy_initialize(tmp_path: Path) -> None:
+    server = tmp_path / "legacy_mcp_server.py"
+    server.write_text(
+        textwrap.dedent(
+            """
+            from __future__ import annotations
+            import json
+            import sys
+
+            for raw in sys.stdin:
+                if not raw.strip():
+                    continue
+                request = json.loads(raw)
+                method = request.get("method")
+                req_id = request.get("id")
+                if method == "initialize":
+                    result = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "legacy"}}
+                elif method == "tools/list":
+                    result = {"tools": [{"name": "ping", "description": "Ping", "inputSchema": {"type": "object", "properties": {}}}]}
+                else:
+                    result = {}
+                if req_id is not None:
+                    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": result}) + "\\n")
+                    sys.stdout.flush()
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    registry = ToolRegistry()
+    cfg = ZelyrConfig(mcp_servers={"legacy": {"command": [sys.executable, str(server)], "args": []}})
+    bridge = MCPStdioBridge(config=cfg, tool_registry=registry)
+
+    async def _exercise() -> None:
+        try:
+            registered = await bridge.start_all()
+            assert registered == ["mcp_legacy_ping"]
+            client = bridge.clients["legacy"]
+            assert client.stateless is False
+            assert client.protocol_version == "2024-11-05"
+        finally:
+            await bridge.stop_all()
+
+    asyncio.run(_exercise())
+
+
+def test_mcp_preset_add_and_remove_persist_secure_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import zelyr.config as config_mod
+    import zelyr.cli.repl as repl_mod
+
+    config_root = tmp_path / "config" / "zelyr"
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_root))
+    monkeypatch.setattr(config_mod, "get_config_dir", lambda: config_root)
+    monkeypatch.setattr(repl_mod, "get_config", lambda: cfg)
+
+    cfg = ZelyrConfig()
+    repl = repl_mod.InlineRepl.__new__(repl_mod.InlineRepl)
+    repl.config = cfg
+    repl.turn_transcripts = list(LEARN_TURNS)
+
+    assert repl.handle_command("/mcp add fetch") is True
+    assert "fetch" in get_mcp_servers(cfg)
+    config_path = config_root / "config.json"
+    assert config_path.is_file()
+    assert (config_path.stat().st_mode & 0o777) == 0o600
+    stored = json.loads(config_path.read_text(encoding="utf-8"))
+    assert stored["mcp_servers"]["fetch"]["command"] == "uvx"
+    assert stored["mcp_servers"]["fetch"]["args"] == ["mcp-server-fetch"]
+
+    assert repl.handle_command("/mcp remove fetch") is True
+    assert "fetch" not in get_mcp_servers(cfg)
+    stored = json.loads(config_path.read_text(encoding="utf-8"))
+    assert "fetch" not in stored["mcp_servers"]
+
+    # Direct helper parity for non-CLI callers.
+    name = add_mcp_preset(cfg, "git")
+    assert name == "git"
+    assert remove_mcp_server(cfg, "git") is True
+    assert "git" not in get_mcp_servers(cfg)

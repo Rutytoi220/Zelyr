@@ -75,6 +75,8 @@ COMMANDS = {
     "/provider": "Set cloud provider and optional base URL",
     "/key": "Store an API key for a cloud provider",
     "/skills": "List installed PC skill playbooks or show one (/skills <name>)",
+    "/learn": "Distill the current session into a reusable SKILL.md playbook (/learn [name])",
+    "/mcp": "Manage stdio MCP servers and curated presets (/mcp list|add <preset>|remove <name>)",
     "/session": "Display session stats or switch/create conversation sessions",
     "/conversations": "List, switch, rename, or delete saved conversations",
     "/sessions": "Alias for /conversations",
@@ -126,6 +128,10 @@ slash_completer = WordCompleter(
         "/policy show",
         "/policy explain",
         "/policy history",
+        "/learn",
+        "/mcp list",
+        "/mcp add",
+        "/mcp remove",
     ],
     meta_dict={
         **COMMANDS,
@@ -706,6 +712,73 @@ class InlineRepl:
                     table.add_row(skill.name, skill.description)
                 console.print(table)
                 console.print("[dim]Use /skills <name> or load_skill(name) for the full recipe.[/dim]\n")
+            return True
+
+        elif cmd == "/learn":
+            from zelyr.engine.skills_and_memory import distill_session_to_skill
+
+            turns = list(self.turn_transcripts[-8:])
+            skill_arg = " ".join(parts[1:]).strip() if len(parts) > 1 else None
+            try:
+                result = distill_session_to_skill(
+                    turns,
+                    skill_name=skill_arg,
+                    orchestrator=getattr(self, "orchestrator", None),
+                )
+                console.print(
+                    f"[success]✓ Skill '{result['name']}' saved[/success] "
+                    f"({result['steps']} steps, {result['source']}) -> [dim]{result['path']}[/dim]\n"
+                    "[dim]The skill index was refreshed and is available on the next turn.[/dim]\n"
+                )
+            except Exception as exc:
+                console.print(f"[warning]Could not distill the session:[/warning] {exc}\n")
+            return True
+
+        elif cmd == "/mcp":
+            from zelyr.tools.mcp_client import (
+                add_mcp_preset,
+                list_mcp_presets,
+                remove_mcp_server,
+            )
+
+            sub = parts[1].lower() if len(parts) > 1 else "list"
+            if sub == "add":
+                if len(parts) < 3:
+                    console.print("[label]Usage:[/label] /mcp add <git|fetch|filesystem>\n")
+                else:
+                    try:
+                        name = add_mcp_preset(self.config, parts[2], workspace=Path.cwd())
+                        console.print(
+                            f"[success]✓ Added MCP preset '{name}'.[/success] "
+                            "[dim]It starts on next launch.[/dim]\n"
+                        )
+                    except Exception as exc:
+                        console.print(f"[warning]{exc}[/warning]\n")
+            elif sub == "remove":
+                if len(parts) < 3:
+                    console.print("[label]Usage:[/label] /mcp remove <name>\n")
+                elif remove_mcp_server(self.config, parts[2]):
+                    console.print(f"[success]✓ Removed MCP server '{parts[2]}'.[/success]\n")
+                else:
+                    console.print(f"[warning]No configured MCP server named '{parts[2]}'.[/warning]\n")
+            else:
+                servers = dict(getattr(self.config, "mcp_servers", {}) or {})
+                table = Table(title="MCP Servers", box=rich.box.SIMPLE)
+                table.add_column("Server", style="#a78bfa")
+                table.add_column("Command", style="#d4d4dc")
+                if not servers:
+                    table.add_row("(none)", "")
+                for name, spec in servers.items():
+                    if isinstance(spec, dict):
+                        command = " ".join([str(spec.get("command", "")), *[str(a) for a in spec.get("args", [])]])
+                    else:
+                        command = str(spec)
+                    table.add_row(str(name), command)
+                console.print(table)
+                console.print(
+                    f"[dim]Presets: {', '.join(list_mcp_presets())} · "
+                    "Usage: /mcp add <preset> | /mcp remove <name>[/dim]\n"
+                )
             return True
 
         elif cmd in ("/conversations", "/sessions"):

@@ -106,6 +106,35 @@ class SettingsDialog(QDialog):
 
         self.layout.addWidget(engine_box)
 
+        # MCP Servers — curated preset toggles (policy confirmation still applies)
+        from zelyr.tools.mcp_client import list_mcp_presets
+
+        mcp_box = QFrame()
+        mcp_box.setObjectName("settings_mcp_box")
+        mcp_layout = QVBoxLayout(mcp_box)
+        mcp_layout.setContentsMargins(10, 10, 10, 10)
+        mcp_layout.setSpacing(6)
+
+        mcp_title = QLabel("🔌 MCP Servers (external tools stay confirmation-gated)")
+        mcp_title.setStyleSheet("font-weight: bold; font-size: 12px; color: #FFFFFF;")
+        mcp_layout.addWidget(mcp_title)
+
+        configured_servers = dict(getattr(config, "mcp_servers", {}) or {})
+        active_presets = {
+            str(spec.get("preset") or name).lower()
+            for name, spec in configured_servers.items()
+            if isinstance(spec, dict)
+        }
+        self.mcp_preset_checks = {}
+        for preset in list_mcp_presets():
+            checkbox = QCheckBox(preset)
+            checkbox.setObjectName(f"settings_mcp_preset_{preset}")
+            checkbox.setChecked(preset in active_presets)
+            self.mcp_preset_checks[preset] = checkbox
+            mcp_layout.addWidget(checkbox)
+
+        self.layout.addWidget(mcp_box)
+
         # Theme Builder Button
         self.theme_builder_btn = AnimatedSquircleButton("🎨 Open Sovereign Theme Builder", radius=10.0, n=3.2, duration_ms=180)
         self.theme_builder_btn.setObjectName("settings_theme_builder_btn")
@@ -142,6 +171,33 @@ class SettingsDialog(QDialog):
         _idx_to_mode = {0: "local", 1: "remote", 2: "fastapi"}
         config.engine_mode = _idx_to_mode.get(self.engine_mode_combo.currentIndex(), "local")
         config.remote_server_ip = self.server_ip_edit.text().strip() or "127.0.0.1:9412"
+
+        # Apply MCP preset toggles. Unchecking only removes preset-owned servers
+        # so user-authored MCP entries are preserved.
+        from zelyr.tools.mcp_client import (
+            add_mcp_preset,
+            get_mcp_servers,
+            list_mcp_presets,
+            set_mcp_servers,
+        )
+
+        servers = get_mcp_servers(config)
+        for preset, checkbox in getattr(self, "mcp_preset_checks", {}).items():
+            owned = {
+                name
+                for name, spec in servers.items()
+                if isinstance(spec, dict) and str(spec.get("preset") or name).lower() == preset
+            }
+            if checkbox.isChecked():
+                if not owned:
+                    add_mcp_preset(config, preset, persist=False)
+                    servers = get_mcp_servers(config)
+            else:
+                for name in owned:
+                    servers.pop(name, None)
+                set_mcp_servers(config, servers)
+        if list_mcp_presets():
+            set_mcp_servers(config, servers)
 
         config.save()
         super().accept()

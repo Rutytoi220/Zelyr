@@ -572,6 +572,8 @@ COMMAND_REGISTRY: dict[str, str] = {
     "/mouse": "Toggle terminal mouse capture for native drag selection",
     "/vim": "Toggle Vim keybindings (on/off)",
     "/skills": "List installed PC skill playbooks",
+    "/learn": "Distill the current session into a reusable SKILL.md playbook",
+    "/mcp": "Manage stdio MCP servers and curated presets",
     "/status": "Live runtime status",
     "/progress": "Multi-step plan progress",
     "/policy": "Execution policy status",
@@ -611,6 +613,8 @@ SLASH_PALETTE: tuple[tuple[str, str], ...] = tuple(
         "/provider",
         "/key",
         "/skills",
+        "/learn",
+        "/mcp",
         "/status",
         "/progress",
         "/policy",
@@ -1897,6 +1901,97 @@ def create_tui_app() -> Application[None]:
                         lines.append(f"  {skill.name:<22} {skill.description}")
                     lines.append("  Use /skills <name> or load_skill(name) for the full recipe.")
                     chat_history.text += "\n".join(lines) + "\n"
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                get_app().invalidate()
+                return False
+            if cmd == "/learn":
+                from zelyr.engine.skills_and_memory import distill_session_to_skill
+
+                turns = list(TURN_TRANSCRIPTS[-8:])
+                if not turns:
+                    try:
+                        from zelyr.db.memory import get_session_messages
+
+                        for msg in get_session_messages(CURRENT_SESSION_ID):
+                            if msg.get("role") == "user":
+                                turns.append({"user": msg.get("content", ""), "tools": [], "response": ""})
+                            elif msg.get("role") == "assistant":
+                                tools = []
+                                raw_calls = msg.get("tool_calls") or []
+                                if isinstance(raw_calls, str):
+                                    try:
+                                        raw_calls = json.loads(raw_calls)
+                                    except Exception:
+                                        raw_calls = []
+                                for tc in raw_calls:
+                                    fn = (tc or {}).get("function", {}) if isinstance(tc, dict) else {}
+                                    if fn.get("name"):
+                                        tools.append({"tool_name": fn.get("name"), "arguments": fn.get("arguments")})
+                                if turns:
+                                    turns[-1]["tools"] = tools
+                                    turns[-1]["response"] = msg.get("content", "")
+                                else:
+                                    turns.append({"user": "", "tools": tools, "response": msg.get("content", "")})
+                    except Exception:
+                        turns = []
+                skill_arg = " ".join(parts[1:]).strip() if len(parts) > 1 else None
+                try:
+                    result = distill_session_to_skill(
+                        turns,
+                        skill_name=skill_arg,
+                        orchestrator=state.get("orchestrator"),
+                    )
+                    chat_history.text += (
+                        f"\n[Learn] Saved skill '{result['name']}' ({result['steps']} steps, "
+                        f"{result['source']}) -> {result['path']}\n"
+                        "  The skill index was refreshed; it is available on the next turn.\n"
+                    )
+                except Exception as exc:
+                    chat_history.text += f"\n[Learn] Could not distill the session: {exc}\n"
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                get_app().invalidate()
+                return False
+            if cmd == "/mcp":
+                from zelyr.tools.mcp_client import (
+                    add_mcp_preset,
+                    list_mcp_presets,
+                    remove_mcp_server,
+                )
+
+                cfg = get_config()
+                sub = parts[1].lower() if len(parts) > 1 else "list"
+                if sub == "list":
+                    servers = dict(getattr(cfg, "mcp_servers", {}) or {})
+                    lines = ["\n[MCP] Configured servers:"]
+                    if not servers:
+                        lines.append("  (none)")
+                    for name, spec in servers.items():
+                        if isinstance(spec, dict):
+                            command = " ".join([str(spec.get("command", "")), *[str(a) for a in spec.get("args", [])]])
+                        else:
+                            command = str(spec)
+                        lines.append(f"  {name:<14} {command}")
+                    lines.append(f"  Presets: {', '.join(list_mcp_presets())}")
+                    lines.append("  Usage: /mcp add <preset> | /mcp remove <name>")
+                    chat_history.text += "\n".join(lines) + "\n"
+                elif sub == "add":
+                    if len(parts) < 3:
+                        chat_history.text += "\n[MCP] Usage: /mcp add <git|fetch|filesystem>\n"
+                    else:
+                        try:
+                            name = add_mcp_preset(cfg, parts[2], workspace=Path.cwd())
+                            chat_history.text += f"\n[MCP] Added preset '{name}'. It starts on next launch.\n"
+                        except Exception as exc:
+                            chat_history.text += f"\n[MCP] {exc}\n"
+                elif sub == "remove":
+                    if len(parts) < 3:
+                        chat_history.text += "\n[MCP] Usage: /mcp remove <name>\n"
+                    elif remove_mcp_server(cfg, parts[2]):
+                        chat_history.text += f"\n[MCP] Removed server '{parts[2]}'.\n"
+                    else:
+                        chat_history.text += f"\n[MCP] No configured server named '{parts[2]}'.\n"
+                else:
+                    chat_history.text += "\n[MCP] Usage: /mcp [list|add <preset>|remove <name>]\n"
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 get_app().invalidate()
                 return False
