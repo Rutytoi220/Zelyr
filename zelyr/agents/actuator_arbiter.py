@@ -568,14 +568,31 @@ class ActuatorArbiter:
         ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
         result: List[Dict[str, Any]] = []
         seen: set[str] = set()
-        for _, _, schema in ranked:
+
+        def _append(schema: Dict[str, Any]) -> bool:
             fn_obj = schema.get("function") if isinstance(schema.get("function"), dict) else {}
             name = str(fn_obj.get("name") or schema.get("name") or "")
             if name in seen:
-                continue
+                return False
             seen.add(name)
             result.append(schema)
-            if len(result) >= limit:
+            return len(result) >= limit
+
+        # Reserve slots for the essential actuators *before* filling the remaining
+        # budget from the ranked list. Otherwise the orchestrator's post-narrowing
+        # core-tool protection re-adds them and silently exceeds the hard cap.
+        # Web research turns intentionally prioritize DOM/search tools instead.
+        reserve_core = not (browser_intent or web_lookup_intent)
+        if reserve_core:
+            for _, _, schema in ranked:
+                fn_obj = schema.get("function") if isinstance(schema.get("function"), dict) else {}
+                name = str(fn_obj.get("name") or schema.get("name") or "")
+                if name in ("execute_command", "manage_workspace_file"):
+                    if _append(schema):
+                        return result
+
+        for _, _, schema in ranked:
+            if _append(schema):
                 break
         return result
 
