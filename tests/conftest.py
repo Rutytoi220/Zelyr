@@ -10,6 +10,31 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 _GLOBAL_TEST_TEMP_DIR = tempfile.TemporaryDirectory(prefix="zelyr_test_global_")
 os.environ.setdefault("ZELYR_MEMORY_DB", os.path.join(_GLOBAL_TEST_TEMP_DIR.name, "default_test_memory.db"))
 
+# ---------------------------------------------------------------------------
+# Ephemeral HOME / XDG / config isolation (runs before any ``zelyr.*`` import).
+#
+# ``zelyr.config`` and ``zelyr.core.plugins`` resolve their directories at
+# *import* time (``CONFIG_DIR = get_config_dir()``, ``TOOLS_DIR = get_tools_dir()``),
+# so a redirect installed by an autouse fixture is far too late: the developer's
+# real ``~/.config/zelyr/tools.d`` would already have been scanned, injecting
+# dynamic tools that perturb tool-schema ordering during local runs.
+# ---------------------------------------------------------------------------
+_GLOBAL_TEST_HOME_DIR = tempfile.TemporaryDirectory(prefix="zelyr_test_home_")
+_TEST_HOME = _GLOBAL_TEST_HOME_DIR.name
+
+for _env_name, _env_value in (
+    ("HOME", _TEST_HOME),
+    ("USERPROFILE", _TEST_HOME),  # Windows
+    ("XDG_CONFIG_HOME", os.path.join(_TEST_HOME, ".config")),
+    ("XDG_DATA_HOME", os.path.join(_TEST_HOME, ".local", "share")),
+    ("ZELYR_CONFIG_DIR", os.path.join(_TEST_HOME, ".config", "zelyr")),
+    ("AXIOM_CONFIG_DIR", os.path.join(_TEST_HOME, ".config", "axiom")),
+):
+    os.makedirs(_env_value, exist_ok=True)
+    os.environ[_env_name] = _env_value
+
+del _env_name, _env_value
+
 def pytest_configure(config):
     """Pytest configuration hook."""
     pass
