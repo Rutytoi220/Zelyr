@@ -1221,10 +1221,6 @@ def main():
     # Chat subcommand
     chat_parser = subparsers.add_parser('chat', help="Enter the interactive REPL")
 
-    # Package subcommand
-    package_parser = subparsers.add_parser('package', help="Package Zelyr into distribution formats")
-    package_parser.add_argument('--target', choices=['deb', 'appimage', 'rpm', 'all'], required=True, help="Target format")
-    
     # HUD subcommand
     subparsers.add_parser('hud', help="Launch the Zelyr PySide6 desktop HUD")
     
@@ -1235,9 +1231,6 @@ def main():
     # Profile subcommand
     profile_parser = subparsers.add_parser('profile', help="Run the daemon with cProfile for performance telemetry")
     profile_parser.add_argument('--duration', type=int, default=10, help="Duration in seconds to profile the engine")
-    
-    # Update subcommand
-    subparsers.add_parser('update', help="Perform an Over-The-Air (OTA) update to the latest version")
     
     # MCP server fallback
     subparsers.add_parser('mcp-server', help="Launch Zelyr as an MCP server")
@@ -1345,10 +1338,6 @@ def main():
         except KeyboardInterrupt:
             print("\nDebrief cancelled.")
             
-    elif args.command == 'package':
-        from zelyr.core.packager import build
-        build(args.target)
-        
     elif args.command == 'chat':
         run_cli()
         
@@ -1408,39 +1397,6 @@ def main():
         console.print("\n[bold green]Profiling Complete. Top time-consuming calls:[/bold green]")
         print(s.getvalue())
         
-    elif args.command == 'update':
-        from rich.console import Console
-        from zelyr.services.updater import ZelyrUpdateManager
-        import asyncio
-        
-        console = Console()
-        console.print("[bold cyan]Zelyr Over-The-Air (OTA) Updater[/bold cyan]")
-        
-        async def run_update():
-            updater = ZelyrUpdateManager()
-            
-            with console.status("[bold yellow]Checking for updates...[/bold yellow]", spinner="dots"):
-                info = await updater.check_for_updates()
-                
-            if not info.get("update_available"):
-                console.print(f"[bold green]✓ Zelyr is up to date! (Version: {info.get('current_version')})[/bold green]")
-                return
-                
-            console.print(f"[bold yellow]New version available:[/bold yellow] {info.get('current_version')} -> {info.get('latest_version')}")
-            
-            with console.status(f"[bold yellow]Downloading and installing {info.get('latest_version')}...[/bold yellow]", spinner="bouncingBar"):
-                success = await updater.perform_update()
-                
-            if success:
-                console.print(f"[bold green]✓ Successfully updated to {info.get('latest_version')}![/bold green]")
-            else:
-                console.print("[bold red]✗ Update failed. Check logs for details.[/bold red]")
-                
-        try:
-            asyncio.run(run_update())
-        except KeyboardInterrupt:
-            console.print("\n[bold red]Update cancelled by user.[/bold red]")
-            
     elif args.command == 'mcp-server':
         from zelyr.server.mcp_server import run_mcp_server
         run_mcp_server()

@@ -43,13 +43,15 @@ We maintain a rigorous regression suite. Never submit a PR without passing all t
 
 ## 📦 Packaging & Distribution
 
-Before a release, we use the automated package builder to generate artifacts for all platforms:
+Zelyr is distributed as a Python package via `uv` / `pip`:
 
 ```bash
-python3 -m zelyr.api.cli package --target all
+uv build                       # builds the sdist + wheel into dist/
+uv run twine check dist/*      # validates the published metadata
 ```
 
-This generates `.rpm`, `.deb`, `.AppImage`, and Windows `.exe` installers in the `dist/` directory.
+The desktop launchers (`zelyr` and `zelyr ui`) are installed from the wheel; no
+standalone binary bundle is required for normal use.
 
 ---
 

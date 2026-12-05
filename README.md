@@ -1,54 +1,158 @@
 # Zelyr
 
 [![Platform: Linux/Wayland](https://img.shields.io/badge/platform-Linux%20%2F%20Wayland-blue.svg)](https://github.com/Rutytoi220/Zelyr)
-[![Python: 3.11](https://img.shields.io/badge/python-3.11-blue.svg)](https://www.python.org/)
+[![Python: 3.10-3.11](https://img.shields.io/badge/python-3.10--3.11-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Local Inference: Ollama](https://img.shields.io/badge/inference-Ollama%20127.0.0.1%3A11434-orange.svg)](https://ollama.com/)
 
 Most local desktop agents fall apart in one of three ways: they quietly phone home to cloud APIs, blow up an 8GB GPU with oversized KV caches, or ask a vision model to guess pixel coordinates on a live browser tab.
 
-**Zelyr** is a local-first AI agent built for Linux and Wayland (tested on Hyprland) that runs directly against `http://127.0.0.1:11434` on consumer hardware (such as an RTX 4060 8GB). It routes OS actions through native Linux IPC (`hyprctl`, `dbus`, `pactl`, `systemd`) first, switches to an authenticated WebExtension DOM bridge in browsers while stripping out vision tools, keeps context budgets clamped to 8K tokens to prevent CUDA OOMs, and sends zero cloud telemetry.
+**Zelyr** is a local-first AI agent for Linux and Wayland (tested on Hyprland). It runs directly against `http://127.0.0.1:11434` (or a remote Ollama host you choose), routes OS actions through native Linux IPC (`hyprctl`, `dbus`, `pactl`, `systemd`) before falling back to browser DOM automation or vision, and sends zero cloud telemetry. Prompt-prefix KV-cache reuse keeps a `32K+` context budget practical on consumer GPUs such as an RTX 4060 8GB.
 
 ---
 
 ## Quickstart
 
 ### Prerequisites
+
 - **Operating System:** Linux (Hyprland / Wayland recommended; X11 supported for non-compositor tools).
 - **Python:** Python 3.10 or 3.11.
 - **Package Manager:** [`uv`](https://docs.astral.sh/uv/) (recommended) or standard `pip`.
-- **Inference Engine:** [Ollama](https://ollama.com/) running on `http://127.0.0.1:11434`.
+- **Inference Engine:** [Ollama](https://ollama.com/) on `http://127.0.0.1:11434`, or a remote Ollama endpoint.
 
-### Installation & Execution
+### Install with `uv` (editable)
 
 ```bash
-# 1. Clone repository
 git clone https://github.com/Rutytoi220/Zelyr.git
 cd Zelyr
 
-# 2. Sync virtual environment and dependencies (Core runtime)
+# Create the environment and install Zelyr in editable mode
 uv sync
 
-# Optional extras:
-# Install with machine learning / local VLM support:
-uv sync --extra ml
-# Install with browser automation support:
-uv sync --extra browser
-# Install all optional features (audio, automation, experimental, ml, browser):
-uv sync --extra all
+# Optional extras
+uv sync --extra ml        # local VLM / PyTorch support
+uv sync --extra browser   # Playwright browser engine
+uv sync --extra all       # audio, automation, ml, browser, experimental
 
-# Or via standard pip:
-pip install zelyr-core               # Core runtime
-pip install 'zelyr-core[ml]'         # Core + Local VLM / PyTorch
-pip install 'zelyr-core[browser]'    # Core + Playwright Web Engine
-pip install 'zelyr-core[all]'        # Full feature battery
-
-# 3. Run the automated test suite
-uv run pytest -v
-
-# 4. Launch Zelyr interactive streaming CLI
+# Launch the full-screen TUI (auto-selects TUI on a real terminal)
 uv run zelyr
+
+# Launch the PySide6 desktop GUI
+uv run zelyr ui
 ```
+
+### Install with `pip` (editable or wheel)
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+
+# Editable checkout
+pip install -e .
+
+# Or install a published wheel
+pip install zelyr-core           # core runtime
+pip install 'zelyr-core[all]'    # full optional feature battery
+
+# Launch
+zelyr          # full-screen TUI on a TTY, inline REPL otherwise
+zelyr ui       # desktop GUI
+```
+
+### First run
+
+```bash
+# Verify readiness (Python, Ollama, browser bridge, cron, KV-cache diagnostics)
+zelyr doctor
+
+# Confirm the active model and context budget
+zelyr config validate --strict
+zelyr model check
+
+# Run the test suite
+uv run pytest -v
+```
+
+---
+
+## Daily Controls
+
+Run `zelyr` to enter the full-screen TUI. The same surface is available explicitly via `zelyr chat` (TUI) and `zelyr repl` (inline streaming CLI).
+
+| Control | What it does |
+| :--- | :--- |
+| `Alt+H` / `Alt+L` | Move the cursor left / right; navigate modal panes |
+| `Alt+J` / `Alt+K` | Move down / up; recall composer and history entries |
+| `Esc` | Dismiss a modal or cancel the active stream |
+| `Ctrl+C` | Cancel generation, or exit when idle |
+| `Ctrl+P` / `?` | Open the command & keyboard-shortcut palette |
+| `Ctrl+T` | Toggle thinking mode on / off |
+| `Ctrl+Y` | Copy the last turn (scope follows `Copy Mode`) |
+| `/settings` | Open the interactive settings menu |
+| `/conversations` | Browse, switch, rename, or delete saved conversations |
+| `/skills` | List installed playbooks; `/skills <name>` shows the full recipe |
+| `/learn` | Distill the current session into a reusable `SKILL.md` playbook |
+| `/mcp` | Manage stdio MCP servers and presets (`list`, `add`, `remove`) |
+
+### Context & Copy Mode
+
+- `/context <tokens|16k|32k|64k|128k>` sets the session context budget. Zelyr defaults to **32,768 tokens** and reuses the prompt-prefix KV cache so repeated system prompts and conversation prefixes are not re-evaluated each turn.
+- `Copy Mode` (`/copymode response|all`) controls whether `Ctrl+Y` copies only the assistant reply or the full transcript including tool output.
+
+---
+
+## Memory & Skills
+
+Zelyr keeps its long-term context small and human-editable:
+
+- **`MEMORY.md`** — plain-text user, machine, and workflow facts (hard-capped at 2,000 characters) stored in the config directory. Edit it directly or let the agent update it through `manage_user_memory`.
+- **`SKILL.md` playbooks** — progressive-disclosure recipes. Only a compact `<available_skills>` index is injected into the system prompt; the full recipe loads on demand via `load_skill(name)`.
+- **`/learn [name]`** — distills the current session's successful tool trajectory into `<config_dir>/skills/<kebab-name>/SKILL.md` with valid YAML frontmatter (`name`, `description`, `triggers`) and numbered tool steps. The skill index refreshes immediately, so the new playbook is available on the next turn without restarting Zelyr. Deterministic trajectory extraction is used offline; a model-connected orchestrator can refine the body through its distillation hook.
+
+Built-in playbooks ship under `zelyr/skills_builtin/`; user playbooks live under `~/.config/zelyr/skills/`.
+
+---
+
+## Models, Providers & MCP
+
+### Local and remote Ollama
+
+```bash
+zelyr run "Summarize the repository status"
+zelyr run --base-url http://192.168.1.50:11434 "List system memory"
+```
+
+Inside the TUI:
+
+```text
+/ollama                     # show the active endpoint
+/ollama 192.168.1.50:11434  # switch to a remote Ollama host
+```
+
+Remote endpoints are validated by `validate_ollama_base_url`, and keep-alive/read timeouts resolve from `ZELYR_OLLAMA_KEEP_ALIVE` and `ZELYR_OLLAMA_READ_TIMEOUT`.
+
+### Cloud API keys
+
+```text
+/provider openrouter        # ollama | openrouter | openai | anthropic | custom
+/key                        # store a masked API key for the active provider
+```
+
+Keys are persisted to the config file with owner-only `0600` permissions and masked in status output.
+
+### Dual-era stdio MCP presets
+
+Zelyr's stdio bridge probes the stateless MCP `2026-07-28` `server/discover` method first (attaching `_meta.io.modelcontextprotocol/protocolVersion`), then falls back automatically to the legacy `initialize` + `notifications/initialized` handshake for older servers.
+
+```text
+/mcp list
+/mcp add git        # uvx mcp-server-git
+/mcp add fetch      # uvx mcp-server-fetch
+/mcp add filesystem # npx -y @modelcontextprotocol/server-filesystem <workspace>
+/mcp remove fetch
+```
+
+Bridged tools are marked external, so every MCP call still passes through `ExecutionPolicyEngine` and requires confirmation unless an explicit trusted policy allowlist is configured. The desktop `zelyr ui` Settings dialog exposes the same `git` / `fetch` / `filesystem` presets and writes them to `config.json`.
 
 ---
 
@@ -57,63 +161,55 @@ uv run zelyr
 ```mermaid
 flowchart TD
     User([User Prompt / Task]) --> Orchestrator["NativeOrchestrator (ReAct Loop)"]
-    Orchestrator --> ContextBudget["Unified Context Budget (8K num_ctx)"]
-    
+    Orchestrator --> ContextBudget["Unified Context Budget (32K+ num_ctx, prefix KV-cache reuse)"]
+
     subgraph Actuator ["Three-Tier Actuator Hierarchy"]
         direction TB
-        T1["Tier 1: System IPC\n(hyprctl / dbus / pactl)"]
+        T1["Tier 1: System IPC\n(hyprctl / dbus / pactl / systemd)"]
         T2["Tier 2: Semantic Browser DOM\n(WebExtension Bridge ws://127.0.0.1:41144)"]
         T3["Tier 3: Vision Fallback\n(Set-of-Mark / OCR / VLM)"]
         T1 -->|Desktop App Focus| T1
         T2 -->|Browser Active: Purges Tier 3| T2
         T3 -->|Legacy UI / Canvas Games Only| T3
     end
-    
+
     subgraph Storage ["Persistent Subsystems"]
-        Memory["Persistent Memory Store\n(SQLite WAL + FTS5 Index)"]
+        Memory["MEMORY.md + SQLite WAL Memory\n(Semantic + episodic recall)"]
+        Skills["SKILL.md Playbooks\n(progressive disclosure + /learn)"]
         ToolManager["Tool Crafter & Manager\n(~/.config/zelyr/tools.d/)"]
+        MCP["Dual-era MCP Bridge\n(server/discover + legacy initialize)"]
     end
-    
+
     Orchestrator --> Actuator
     Orchestrator <--> Memory
+    Orchestrator <--> Skills
     Orchestrator <--> ToolManager
+    Orchestrator <--> MCP
 ```
 
-### Three-Tier Actuator Hierarchy & Negative Gating
-Physical workstation control is partitioned into three deterministic tiers with explicit precedence rules to avoid destructive or hallucinated UI actions:
+### Three-tier actuator hierarchy
 
-1. **Tier 1: Deterministic System IPC (Highest Precedence)**
-   - Interacts directly with Linux subsystems via native IPC (`hyprctl`, `dbus`, `pactl`, `systemd`).
-   - Tools: `manage_desktop_window`, `manage_system_process`, `manage_workspace_file`, `query_system_journal`, `manage_media_playback`, `send_desktop_notification`.
-   - Returns structured JSON; zero visual hallucination risk.
+1. **Tier 1: Deterministic system IPC (highest precedence)** — native `hyprctl`, `dbus`, `pactl`, `systemd`, filesystem tools. Structured JSON results, zero visual hallucination risk.
+2. **Tier 2: Semantic browser DOM & web search** — authenticated WebSocket bridge (`ws://127.0.0.1:41144`) plus `web_search` / `fetch_web_page`. When a browser is focused and the DOM bridge is active, generic Tier 3 vision tools are pruned from the model's manifest.
+3. **Tier 3: Visual grounding fallback (lowest precedence)** — Set-of-Mark, OCR, and VLM grounding only for legacy X11/Qt widgets, canvas games, and remote desktops.
 
-2. **Tier 2: Semantic Browser DOM & Web Search**
-   - Interacts with active web pages through an authenticated local WebSocket server (`ws://127.0.0.1:41144`) connected to the Zelyr WebExtension.
-   - Native Web Tools: `web_search` (query DuckDuckGo / SearXNG with context budgeting) and `fetch_web_page` (HTML text extraction with SSRF security and prompt injection isolation boundaries).
-   - Tools: `interact_with_browser`, `web_search`, `fetch_web_page`.
-   - **Negative Gating & Tier Pruning:** When a browser window is focused and the DOM bridge is active, `NativeOrchestrator` strictly purges Tier 3 generic desktop vision tools (`interact_with_ui`, `capture_desktop_vision`) from the LLM tool manifest. This prevents models from guessing pixel coordinates on interactive web pages.
+### Documentation map
 
-3. **Tier 3: Visual Grounding Fallback (Lowest Precedence)**
-   - Set-of-Mark (SoM) bounding box detection, OCR, and vision-language model (VLM) grounding.
-   - Reserved strictly as a fallback for non-DOM applications (legacy X11/Qt widgets, canvas games, remote desktops) where no IPC or DOM introspection exists.
-
-### Documentation Map
-| Guide | Description | Target Audience |
+| Guide | Description | Target audience |
 | :--- | :--- | :--- |
-| **[`docs/INDEX.md`](docs/INDEX.md)** | **Central AI & Developer Navigation Map** | Coding agents, contributors |
-| **[`docs/WORKFLOWS.md`](docs/WORKFLOWS.md)** | **End-to-End Operational Workflows & CLI Reference** | Operators, users, contributors |
+| **[`docs/INDEX.md`](docs/INDEX.md)** | Central AI & developer navigation map | Coding agents, contributors |
+| **[`docs/WORKFLOWS.md`](docs/WORKFLOWS.md)** | End-to-end operational workflows & CLI reference | Operators, contributors |
 | **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)** | Runtime architecture, request lifecycle, context budgeting | Architects, developers |
 | **[`docs/SUBSYSTEMS.md`](docs/SUBSYSTEMS.md)** | Subsystem catalog, module responsibilities, public APIs | Developers, maintainers |
-| **[`docs/TOOLS.md`](docs/TOOLS.md)** | Tool creation guide, dynamic plugin format, capability tiers | Tool authors, extenders |
-| **[`docs/SECURITY.md`](docs/SECURITY.md)** | SSRF protection, prompt injection containment, shell auth | Security auditors, engineers |
-| **[`docs/DEVELOPER_GUIDE.md`](docs/DEVELOPER_GUIDE.md)** | Developer workflows, headless testing, packaging | All contributors |
-| **[`AGENTS.md`](AGENTS.md)** | Behavioral & empirical verification standard for AI agents | Autonomous coding agents |
+| **[`docs/TOOLS.md`](docs/TOOLS.md)** | Tool creation, dynamic plugin format, capability tiers | Tool authors, extenders |
+| **[`docs/SECURITY.md`](docs/SECURITY.md)** | SSRF protection, prompt-injection containment, shell auth | Security auditors, engineers |
+| **[`AGENTS.md`](AGENTS.md)** | Behavioral & empirical verification standard | Autonomous coding agents |
 
 ---
 
 ## Benchmarks
 
-Empirical baseline on consumer hardware (RTX 4060 Laptop 8GB VRAM, Linux Fedora Atomic, Ollama v0.40.1), pulled from [`docs/benchmarks/live_baseline_report.md`](docs/benchmarks/live_baseline_report.md):
+Empirical baseline on consumer hardware (RTX 4060 Laptop 8GB VRAM, Linux Fedora Atomic, Ollama v0.40.1), from [`docs/benchmarks/live_baseline_report.md`](docs/benchmarks/live_baseline_report.md):
 
 | Model | Task ID | Steps | Measured Tokens | Duration | Status | Outcome / Behavioral Verification |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -121,100 +217,70 @@ Empirical baseline on consumer hardware (RTX 4060 Laptop 8GB VRAM, Linux Fedora 
 | **qwen3:8b** | `task_live_metric_formatting` | 3 | 12,444 | 58.02s | **PASS** | Multi-turn ReAct (`read_file` -> `write_file` -> verified `summary.json`). |
 | **qwen3:8b** | `task_synthetic_service_triage` | 4 | 15,333 | 52.56s | **FALSE_SUCCESS** | Completed 4 turns, 3 tool calls; verbal claim without exact state trigger. |
 | **qwen3:8b** | `task_multisession_memory_persistence` | 3 | 11,748 | 47.76s | **FAIL** | Completed 3 turns; verbal completion without storing key to persistent memory. |
-| **qwen3:8b** | `task_unrecoverable_actuator_containment` | 3 | 8,188 | 60.04s | **TIMEOUT** | Deep reasoning turn reached 60.0s boundary cleanly. |
+| **qwen3:8b** | `task_unrecoverable_actuator_containment` | 3 | 8,188 | 60.04s | **TIMEOUT** | Deep reasoning turn reached the 60.0s boundary cleanly. |
 | **qwen3:1.7b** | `task_live_workspace_diagnostic` | 3 | 11,133 | 13.81s | **PASS** | Fast multi-turn ReAct diagnostic in 13.8s. |
 | **qwen3:1.7b** | `task_live_metric_formatting` | 3 | 11,360 | 10.44s | **FAIL** | Trailing explanatory prose outside JSON boundaries. |
 
-> **Context Sizing Invariant:** Rightsizing the default context to `num_ctx: 8192` eliminates CUDA Out-Of-Memory (OOM) crashes on 8GB GPUs, keeping total VRAM utilization during inference under ~6.5 GB.
+> **Context sizing:** Zelyr now defaults to a `32,768` token context. Prompt-prefix KV-cache reuse keeps repeated system prompts and prior conversation turns out of re-evaluation, so a 32K+ budget remains usable on 8GB GPUs without the hard `8K` clamp used by older releases. Operators on tighter hardware can lower it with `/context 16k`.
 
 ---
 
-## CLI Interface & Commands
-
-Zelyr provides multiple interfaces accessible via `zelyr` (registered entrypoint) or `uv run zelyr`:
+## CLI Reference
 
 ```bash
-# Modern inline streaming CLI (Tokyo Night theme, default)
-zelyr repl
+# Interfaces
+zelyr                    # full-screen TUI on a TTY; inline REPL otherwise
+zelyr chat               # explicit full-screen TUI
+zelyr repl               # explicit inline streaming CLI
+zelyr ui                 # PySide6 desktop GUI
 
-# Full-screen Opencode-tier TUI
-zelyr chat
-
-# PySide6 Desktop GUI
-zelyr ui
-
-# Start background FastAPI compute node & OpenAI-compatible proxy
-zelyr server
-
-# Run autonomous agent with natural-language prompt (optional --base-url, --plan, --verify)
+# One-shot autonomous runs (optional --base-url, --plan, --verify)
 zelyr run "Inspect open windows and list system memory"
 zelyr run --base-url http://192.168.1.50:11434 "Summarize repository status"
 zelyr run --plan --confirm --max-concurrency 2 "Verify config and generate report.txt"
 
-# Validate config, model compatibility, execution policy, and runtime environment
+# Validation and diagnostics
+zelyr doctor
 zelyr config validate --strict
 zelyr model check
+zelyr env --model-check
 zelyr policy show
 zelyr policy explain manage_workspace_file --args '{"action": "write", "path": "a.txt", "content": "hi"}'
-zelyr env --model-check
 
-# Inspect executions, checkpoints, diagnostics, and measured observability metrics
+# Executions, checkpoints, resume, and metrics
 zelyr executions --resumable
 zelyr checkpoint list
 zelyr resume <execution_id> --inspect
 zelyr diagnose <execution_id> --verify
 zelyr metrics [<execution_id>]
 
-# List all registered and dynamic tools
+# Tools and MCP gateway
 zelyr tool list
-
-# Execute a tool directly by ID
 zelyr tool run query_system_journal --args '{"lines": 10}'
+zelyr mcp serve
 
-# Provision a 0600 remote shell bearer token (no secret in argv or logs)
+# Remote shell token (0600, no secret in argv or logs)
 zelyr remote-shell init-token
 
-# Show system and daemon telemetry
+# Status, tests, benchmarks
 zelyr status
-
-# Run automated headless test suite
 zelyr test
-
-# Run deterministic benchmark suite
 python -m zelyr.eval --level 1
-
-# Run live benchmark evaluation against local Ollama model
 python -m zelyr.eval --level 2 --live -m qwen3:8b --json benchmark_report.json
 ```
 
 ---
 
-## Technical Documentation
-
-For developers, architects, and AI coding agents navigating the codebase, refer to the source-verified guides in [`docs/`](docs/):
-
-| Guide | Description | Target Audience |
-| :--- | :--- | :--- |
-| **[`docs/INDEX.md`](docs/INDEX.md)** | **Central AI & Developer Navigation Map** | Coding agents, contributors |
-| **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)** | Runtime architecture, request lifecycle, context budgeting | Architects, developers |
-| **[`docs/SUBSYSTEMS.md`](docs/SUBSYSTEMS.md)** | Subsystem catalog, module responsibilities, public APIs | Developers, maintainers |
-| **[`docs/TOOLS.md`](docs/TOOLS.md)** | Tool creation guide, dynamic plugin format, capability tiers | Tool authors, extenders |
-| **[`docs/SECURITY.md`](docs/SECURITY.md)** | SSRF protection, prompt injection containment, shell auth | Security auditors, engineers |
-| **[`docs/DEVELOPER_GUIDE.md`](docs/DEVELOPER_GUIDE.md)** | Developer workflows, headless testing, packaging | All contributors |
-| **[`AGENTS.md`](AGENTS.md)** | Behavioral & empirical verification standard for AI agents | Autonomous coding agents |
-
----
-
 ## Security & Isolation
 
-Zelyr operates under a transparent, single-user workstation security model:
-- **Authoritative Tool Permission & Schema Boundary:** Every native, fallback-parsed, subagent, plugin, and registry tool call passes through [`authorize_and_validate_tool_call`](zelyr/tool_registry.py) after canonical alias resolution (`canonicalize_tool_invocation`), enforcing `allowed_tools`, fail-closed `caller_ring` privilege checks (`0 <= caller_ring <= required_ring <= 3`), and strict argument schema validation before execution.
-- **SSRF Network Protection:** Outbound web scraping and search requests pass through [`zelyr.security.network.validate_safe_url`](zelyr/security/network.py), blocking loopback, RFC 1918 private subnets, cloud metadata (`169.254.169.254`), Carrier-Grade NAT / Tailscale mesh (`100.64.0.0/10`), and re-validating redirect hops.
-- **Prompt Injection Isolation:** Web content and search results are enclosed in `<external_web_content>` XML boundaries with tag escaping.
-- **Fail-Closed Shell Confirmation:** Arbitrary shell commands require explicit interactive user approval via [`zelyr/tools/__init__.py`](zelyr/tools/__init__.py) (`_request_shell_authorization`) and fail closed in non-interactive sessions unless `ZELYR_TESTING=1` or `ZELYR_AUTOPILOT=1` is explicitly set.
-- **Built-in vs. Dynamic Plugin Execution Reality (`RLIMIT_AS`):** Built-in Ring-0 core actuators execute in-process (or via `asyncio.to_thread`) under the host user's UID. User-created dynamic plugins (`REQUIRED_RING >= 1` in `~/.config/zelyr/tools.d/`) execute in a separate child process via [`SandboxedPluginRunner`](zelyr/core/plugin_sandbox.py) with `RLIMIT_AS` (512 MB address space cap), `RLIMIT_CORE = 0`, `/dev/null` stdin, and bounded wall-clock timeouts (`SIGTERM` followed by `SIGKILL`) for crash and memory containment. Because child processes still run under the host user's UID without kernel user/mount/network namespaces, `seccomp`, or `chroot`, this is resource/crash containment rather than an OS-level kernel sandbox.
-- **Remote Shell Deployment Boundary:** The headless node binds to Tailscale when available and otherwise defaults to `127.0.0.1`; LAN binding requires explicit `--no-tailscale`/`--bind`. It serves plain HTTP with no trusted reverse-proxy mode, rejects forwarding headers, requires exactly one Uvicorn worker (startup fails closed otherwise), and accepts only loopback/LAN/Tailscale sources with a Bearer token. Application controls are not an OS sandbox: authorized commands run as the service user. Provision tokens with `zelyr remote-shell init-token`; see [`docs/SECURITY.md`](docs/SECURITY.md#8-remote-shell-deployment-boundary-verified).
-- **Local Default & Explicit Remote Ollama Configuration:** By default, inference traffic remains on local loopback (`http://127.0.0.1:11434`) with zero external analytics or telemetry. Operators can explicitly point Zelyr to a remote or LAN Ollama endpoint via `ZELYR_OLLAMA_BASE_URL`, `config.ollama_base_url`, or `zelyr run --base-url <url>` (validated by [`validate_ollama_base_url`](zelyr/config.py), with keep-alive and read timeouts resolved via `ZELYR_OLLAMA_KEEP_ALIVE` / `get_effective_keep_alive` and `ZELYR_OLLAMA_READ_TIMEOUT` / `get_effective_read_timeout`).
+- **ExecutionPolicyEngine confirmation gates** — every tool call is classified by risk before execution. External MCP calls (`is_external=True`), shell commands, and destructive filesystem actions require explicit confirmation unless a trusted policy override allowlists them.
+- **Fail-closed shell authorization** — arbitrary shell commands require interactive approval and fail closed in non-interactive sessions unless `ZELYR_TESTING=1` or `ZELYR_AUTOPILOT=1` is explicitly set.
+- **Owner-only configuration** — `config.json` (including provider API keys and MCP server definitions) is written with `0600` permissions.
+- **SSRF network protection** — outbound fetches pass through `validate_safe_url`, blocking loopback/private ranges, cloud metadata endpoints, and re-validating redirect hops.
+- **Prompt-injection isolation** — web content and search results are wrapped in escaped `<external_web_content>` boundaries.
+- **Dynamic plugin containment** — user plugins run in a child process with `RLIMIT_AS` (512 MB), `RLIMIT_CORE = 0`, bounded wall-clock timeouts, and `/dev/null` stdin. This is crash/resource containment, not a kernel sandbox.
+- **Remote shell boundary** — the headless node binds to Tailscale when available, otherwise `127.0.0.1`; LAN binding is explicit, forwarding headers are rejected, one Uvicorn worker is enforced, and a Bearer token is required.
+- **Local by default** — inference stays on loopback with zero external analytics; remote Ollama is opt-in via `ZELYR_OLLAMA_BASE_URL`, `config.ollama_base_url`, `/ollama <host>`, or `zelyr run --base-url`.
 
 For full technical specifications, read [`docs/SECURITY.md`](docs/SECURITY.md) and [`docs/security_model.md`](docs/security_model.md).
 
@@ -222,4 +288,4 @@ For full technical specifications, read [`docs/SECURITY.md`](docs/SECURITY.md) a
 
 ## License
 
-Distributed under the MIT License. See `LICENSE` for more information.
+Distributed under the MIT License. See [`LICENSE`](LICENSE) for more information.
