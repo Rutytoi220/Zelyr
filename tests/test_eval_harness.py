@@ -97,7 +97,9 @@ class TestEvaluationHarness(unittest.IsolatedAsyncioTestCase):
         harness = EvaluationHarness()
 
         async def slow_fake_tool() -> dict:
-            await asyncio.sleep(0.5)
+            # Block on a fresh Event instead of asyncio.sleep so the timeout guard
+            # cannot be defeated by a leaked/replaced sleep implementation.
+            await asyncio.Event().wait()
             return {"success": True}
 
         slow_task = EvaluationTask(

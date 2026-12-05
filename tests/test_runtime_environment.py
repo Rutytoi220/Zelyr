@@ -385,6 +385,10 @@ class TestStructuredManifestSectionsAndStatusSemantics:
                 return_value=False,
             ),
             patch(
+                "zelyr.core.vision_engine.singleton._is_spotless_arms_enabled_by_env",
+                return_value=True,
+            ),
+            patch(
                 "zelyr.engine.environment._is_module_importable",
                 side_effect=lambda mod: mod in ("torch", "transformers", "playwright"),
             ),
@@ -414,6 +418,10 @@ class TestStructuredManifestSectionsAndStatusSemantics:
             patch(
                 "zelyr.core.vision_engine.singleton.is_spotless_arms_available",
                 side_effect=ModuleNotFoundError("No module named 'broken_subdep'", name="broken_subdep"),
+            ),
+            patch(
+                "zelyr.core.vision_engine.singleton._is_spotless_arms_enabled_by_env",
+                return_value=True,
             ),
             patch("zelyr.engine.environment._is_module_importable", return_value=False),
         ):

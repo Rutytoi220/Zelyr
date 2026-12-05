@@ -2648,7 +2648,7 @@ class NativeOrchestrator:
                 # the system prompt + prior conversation every turn.
                 system_prompt_content = self._session_system_prompt_cache or ""
             else:
-                system_prompt_content = self._build_system_prompt(
+                base_prompt = self._build_system_prompt(
                     caller_ring=eff_caller_ring,
                     allowed_tools=eff_allowed_tools,
                 )
@@ -2660,68 +2660,72 @@ class NativeOrchestrator:
                         from zelyr.engine.skills_and_memory import build_skills_and_memory_prompt
 
                         ma_block = build_skills_and_memory_prompt()
-                        if ma_block and ma_block not in system_prompt_content:
-                            system_prompt_content += f"\n\n{ma_block}"
+                        if ma_block and ma_block not in base_prompt:
+                            base_prompt += f"\n\n{ma_block}"
                     except Exception:
                         pass
 
-                if user_prompt and not is_retry and not is_recovery_turn:
-                    try:
-                        from zelyr.engine.memory_hydration import MemoryHydrator
-                        clean_search = re.sub(r"\[Active Window:.*?\]\n?", "", user_prompt).strip()
-                        hydrator = MemoryHydrator(db_path=eff_db_path, max_tokens=350)
-                        recalled_mems = hydrator.get_relevant_memories(clean_search)
-                        mem_block = hydrator.format_recalled_memory_block(recalled_mems)
-                        if mem_block:
-                            system_prompt_content += f"\n\n{mem_block}"
-                        elif eff_stream_provider is None:
-                            from zelyr.memory.semantic import search_memories
-                            recalled = search_memories(clean_search, top_k=3)
-                            if recalled:
-                                mem_block = (
-                                    "\n\n[Contextual Memory]:\n"
-                                    "<recalled_memory>\n"
-                                    + "\n".join(f"- {m}" for m in recalled)
-                                    + "\n</recalled_memory>"
-                                )
-                                system_prompt_content += mem_block
-                    except Exception:
-                        pass
+                # Cache only the session-stable prefix. Per-turn recalls and task
+                # progress are appended below after the cache lookup so a cached
+                # prompt can never leak a previous turn's contextual memory.
+                system_prompt_content = base_prompt
+                self._session_system_prompt_cache = base_prompt
+                self._session_system_prompt_cache_key = prefix_key
 
-                # Multi-step task progress injection ([TASK PROGRESS]) keeps the root
-                # objective and unfinished milestones visible across turns.
+            if user_prompt and not is_retry and not is_recovery_turn:
                 try:
-                    from zelyr.engine.task_progress import (
-                        TaskProgressTracker,
-                        format_task_progress_block,
-                    )
-
-                    payload_progress = payload.get("task_progress")
-                    if payload_progress and hasattr(eff_ledger, "set_task_progress"):
-                        existing = getattr(eff_ledger, "_task_progress", None)
-                        if existing is None or not getattr(existing, "get_milestones", lambda: [])():
-                            eff_ledger.set_task_progress(
-                                TaskProgressTracker.from_dict(payload_progress)
+                    from zelyr.engine.memory_hydration import MemoryHydrator
+                    clean_search = re.sub(r"\[Active Window:.*?\]\n?", "", user_prompt).strip()
+                    hydrator = MemoryHydrator(db_path=eff_db_path, max_tokens=350)
+                    recalled_mems = hydrator.get_relevant_memories(clean_search)
+                    mem_block = hydrator.format_recalled_memory_block(recalled_mems)
+                    if mem_block:
+                        system_prompt_content += f"\n\n{mem_block}"
+                    elif eff_stream_provider is None:
+                        from zelyr.memory.semantic import search_memories
+                        recalled = search_memories(clean_search, top_k=3)
+                        if recalled:
+                            mem_block = (
+                                "\n\n[Contextual Memory]:\n"
+                                "<recalled_memory>\n"
+                                + "\n".join(f"- {m}" for m in recalled)
+                                + "\n</recalled_memory>"
                             )
-                    progress_tracker = (
-                        eff_ledger.get_task_progress()
-                        if hasattr(eff_ledger, "get_task_progress")
-                        else None
-                    )
-                    if progress_tracker is not None:
-                        if not getattr(progress_tracker, "objective", "") and user_prompt:
-                            try:
-                                progress_tracker.set_objective(user_prompt)
-                            except Exception:
-                                pass
-                        progress_block = format_task_progress_block(progress_tracker)
-                        if progress_block and progress_block not in system_prompt_content:
-                            system_prompt_content += f"\n\n{progress_block}"
+                            system_prompt_content += mem_block
                 except Exception:
                     pass
 
-                self._session_system_prompt_cache = system_prompt_content
-                self._session_system_prompt_cache_key = prefix_key
+            # Multi-step task progress injection ([TASK PROGRESS]) keeps the root
+            # objective and unfinished milestones visible across turns.
+            try:
+                from zelyr.engine.task_progress import (
+                    TaskProgressTracker,
+                    format_task_progress_block,
+                )
+
+                payload_progress = payload.get("task_progress")
+                if payload_progress and hasattr(eff_ledger, "set_task_progress"):
+                    existing = getattr(eff_ledger, "_task_progress", None)
+                    if existing is None or not getattr(existing, "get_milestones", lambda: [])():
+                        eff_ledger.set_task_progress(
+                            TaskProgressTracker.from_dict(payload_progress)
+                        )
+                progress_tracker = (
+                    eff_ledger.get_task_progress()
+                    if hasattr(eff_ledger, "get_task_progress")
+                    else None
+                )
+                if progress_tracker is not None:
+                    if not getattr(progress_tracker, "objective", "") and user_prompt:
+                        try:
+                            progress_tracker.set_objective(user_prompt)
+                        except Exception:
+                            pass
+                    progress_block = format_task_progress_block(progress_tracker)
+                    if progress_block and progress_block not in system_prompt_content:
+                        system_prompt_content += f"\n\n{progress_block}"
+            except Exception:
+                pass
 
             system_prompt = {
                 "role": "system",

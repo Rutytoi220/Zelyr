@@ -33,7 +33,17 @@ jobs:
 
       - name: Install system dependencies
         run: |
-          sudo apt-get update && sudo apt-get install -y libegl1
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends \
+            libegl1 \
+            libgl1-mesa-dev \
+            libxkbcommon0 \
+            libxkbcommon-x11-0 \
+            libxcb-cursor0 \
+            libxcb-icccm4 \
+            libxcb-keysyms1 \
+            libxcb-shape0 \
+            libdbus-1-dev \
+            pkg-config
 
       - name: Install dependencies
         run: |

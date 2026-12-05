@@ -271,6 +271,10 @@ class TestVLATier3Integration(unittest.IsolatedAsyncioTestCase):
 
             with (
                 patch.object(tool, "_capture_wayland_grim", AsyncMock(return_value=fake_png)),
+                patch(
+                    "zelyr.tools.vision.shutil.which",
+                    side_effect=lambda b: "/usr/bin/grim" if b == "grim" else None,
+                ),
                 patch("zelyr.tools.vision.get_grounding_engine", return_value=mock_legacy_engine),
                 patch("httpx.AsyncClient"),
                 patch("asyncio.sleep", AsyncMock()),
@@ -317,6 +321,10 @@ class TestVLATier3Integration(unittest.IsolatedAsyncioTestCase):
 
             with (
                 patch.object(tool, "_capture_wayland_grim", AsyncMock(return_value=fake_png)),
+                patch(
+                    "zelyr.tools.vision.shutil.which",
+                    side_effect=lambda b: "/usr/bin/grim" if b == "grim" else None,
+                ),
                 patch("zelyr.tools.vision.get_grounding_engine", return_value=mock_legacy_engine),
                 patch("zelyr.tools.vision.get_hyprland_scale", AsyncMock(return_value=1.0)),
                 patch("asyncio.create_subprocess_shell", AsyncMock(return_value=mock_proc)),
@@ -544,6 +552,10 @@ class TestVLATier3Integration(unittest.IsolatedAsyncioTestCase):
 
             with (
                 patch.object(tool, "_capture_wayland_grim", AsyncMock(return_value=fake_png)),
+                patch(
+                    "zelyr.tools.vision.shutil.which",
+                    side_effect=lambda b: "/usr/bin/grim" if b == "grim" else None,
+                ),
                 patch("zelyr.tools.vision.get_grounding_engine", return_value=mock_legacy_engine),
                 patch("zelyr.tools.vision.get_hyprland_scale", AsyncMock(return_value=1.0)),
                 patch("asyncio.create_subprocess_shell", AsyncMock(return_value=mock_proc)),
