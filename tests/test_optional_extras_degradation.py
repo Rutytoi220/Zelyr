@@ -32,18 +32,37 @@ from zelyr.utils.optional_deps import (
 def mask_modules(*module_names: str) -> Generator[None, None, None]:
     """Temporarily mask specified modules in sys.modules to simulate missing dependencies."""
     saved_modules = {}
+    # Parent-package attribute bindings must be restored alongside ``sys.modules``:
+    # a fresh import during the masked block rebinds e.g.
+    # ``zelyr.core.vision_engine.singleton`` on the parent package, and leaving that
+    # rebinding in place makes ``from pkg import sub`` and
+    # ``patch("pkg.sub.attr")`` resolve to different module objects in later tests.
+    saved_attrs = {}
+    absent_attrs = set()
+
+    evicted = []
     for name in module_names:
         saved_modules[name] = sys.modules.get(name)
-        sys.modules[name] = None
         sub_prefix = f"{name}."
-        for k in list(sys.modules.keys()):
-            if k.startswith(sub_prefix):
-                saved_modules[k] = sys.modules.pop(k)
+        evicted.extend(k for k in list(sys.modules.keys()) if k.startswith(sub_prefix))
 
     # Also evict cached vision_engine modules if masking vision dependencies
-    for k in list(sys.modules.keys()):
-        if "vision_engine" in k:
-            saved_modules[k] = sys.modules.pop(k)
+    evicted.extend(k for k in list(sys.modules.keys()) if "vision_engine" in k)
+
+    for key in dict.fromkeys(evicted):
+        if key not in sys.modules:
+            continue
+        parent_name, _, attr = key.rpartition(".")
+        parent = sys.modules.get(parent_name)
+        if parent is not None:
+            if hasattr(parent, attr):
+                saved_attrs[(parent_name, attr)] = getattr(parent, attr)
+            else:
+                absent_attrs.add((parent_name, attr))
+        saved_modules[key] = sys.modules.pop(key)
+
+    for name in module_names:
+        sys.modules[name] = None
 
     try:
         yield
@@ -53,6 +72,14 @@ def mask_modules(*module_names: str) -> Generator[None, None, None]:
                 sys.modules.pop(k, None)
             else:
                 sys.modules[k] = v
+        for parent_name, attr in absent_attrs:
+            parent = sys.modules.get(parent_name)
+            if parent is not None and attr in getattr(parent, "__dict__", {}):
+                delattr(parent, attr)
+        for (parent_name, attr), value in saved_attrs.items():
+            parent = sys.modules.get(parent_name)
+            if parent is not None:
+                setattr(parent, attr, value)
 
 
 class TestMissingMLDependencies(unittest.TestCase):

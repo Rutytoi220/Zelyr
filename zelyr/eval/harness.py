@@ -452,7 +452,16 @@ class EvalHarness:
                     if c:
                         context.final_response += c
 
+            stream_deadline = time.monotonic() + float(effective_timeout)
             await asyncio.wait_for(_execute_stream(), timeout=effective_timeout)
+            # The wall-clock budget is authoritative for evaluation results: the
+            # orchestrator can absorb the cancellation raised by asyncio.wait_for
+            # (e.g. via its per-tool timeout recovery) and finish normally after
+            # the deadline, which would otherwise be misclassified as UNVERIFIED.
+            if time.monotonic() >= stream_deadline:
+                raise asyncio.TimeoutError(
+                    f"Task execution exceeded its {effective_timeout}s wall-clock budget"
+                )
 
             # Step limit enforcement
             if f"Reached maximum autonomous ReAct steps ({task.max_steps})" in context.final_response:
