@@ -25,15 +25,72 @@ class SettingsDialog(QDialog):
         title_label.setStyleSheet("font-size: 16px; font-weight: bold; color: #FFFFFF;")
         self.layout.addWidget(title_label)
         
-        # Mock Model Selector
-        self.model_combo = QComboBox()
-        self.model_combo.setObjectName("settings_model_combo")
-        self.model_combo.addItems(["qwen2.5:1.5b", "qwen3:8b", "MiMo-V2.6", "qwen3-vl:2b"])
-        self.layout.addWidget(QLabel("Default LLM Model:"))
-        self.layout.addWidget(self.model_combo)
-        
+        # Provider, model, endpoint, and context profile section.
         from zelyr.config import get_config
         config = get_config()
+
+        self._preset_names: list[str] = sorted(
+            str(name) for name in (getattr(config, "model_presets", {}) or {})
+        )
+
+        self.preset_combo = QComboBox()
+        self.preset_combo.setObjectName("settings_preset_combo")
+        for name in self._preset_names:
+            self.preset_combo.addItem(name, userData=name)
+        active_preset = str(getattr(config, "active_preset", "") or "")
+        if active_preset in self._preset_names:
+            self.preset_combo.setCurrentIndex(self._preset_names.index(active_preset))
+        self.layout.addWidget(QLabel("Model Preset:"))
+        self.layout.addWidget(self.preset_combo)
+
+        self.provider_combo = QComboBox()
+        self.provider_combo.setObjectName("settings_provider_combo")
+        self.provider_combo.addItems(["ollama", "openrouter", "openai", "anthropic", "custom"])
+        current_provider = str(getattr(config, "provider", "ollama") or "ollama").lower()
+        if self.provider_combo.findText(current_provider) < 0:
+            self.provider_combo.addItem(current_provider)
+        self.provider_combo.setCurrentText(current_provider)
+        self.layout.addWidget(QLabel("Provider:"))
+        self.layout.addWidget(self.provider_combo)
+
+        self.model_combo = QComboBox()
+        self.model_combo.setObjectName("settings_model_combo")
+        self.model_combo.setEditable(True)
+        known_models: list[str] = []
+        current_model = str(getattr(config, "ollama_model", "") or "")
+        for candidate in (
+            [current_model]
+            + [
+                str(entry.get("model") or "")
+                for entry in (getattr(config, "model_presets", {}) or {}).values()
+                if isinstance(entry, dict)
+            ]
+            + list(getattr(config, "model_usage_counts", {}) or {})
+        ):
+            candidate = str(candidate or "").strip()
+            if candidate and candidate not in known_models:
+                known_models.append(candidate)
+        if known_models:
+            self.model_combo.addItems(known_models)
+        self.model_combo.setCurrentText(current_model)
+        self.layout.addWidget(QLabel("Default LLM Model:"))
+        self.layout.addWidget(self.model_combo)
+
+        self.ollama_url_edit = QLineEdit()
+        self.ollama_url_edit.setObjectName("settings_ollama_url_input")
+        self.ollama_url_edit.setText(
+            str(getattr(config, "ollama_base_url", "http://127.0.0.1:11434") or "")
+        )
+        self.layout.addWidget(QLabel("Ollama Base URL:"))
+        self.layout.addWidget(self.ollama_url_edit)
+
+        self.context_edit = QLineEdit()
+        self.context_edit.setObjectName("settings_context_input")
+        self.context_edit.setText(str(getattr(config, "ollama_num_ctx", 32768)))
+        self.layout.addWidget(QLabel("Context Window (tokens):"))
+        self.layout.addWidget(self.context_edit)
+
+        self.preset_combo.currentIndexChanged.connect(self._on_preset_changed)
         
         self.plugins_checkbox = QCheckBox("Enable Third-Party Plugins")
         self.plugins_checkbox.setObjectName("settings_checkbox")
@@ -152,6 +209,23 @@ class SettingsDialog(QDialog):
         
         self.layout.addWidget(self.button_box)
 
+    def _on_preset_changed(self, index: int) -> None:
+        """Auto-fill provider, model, Ollama URL, and context from a saved preset."""
+        from zelyr.config import get_config
+
+        config = get_config()
+        name = self.preset_combo.itemData(index)
+        entry = (getattr(config, "model_presets", {}) or {}).get(str(name))
+        if not isinstance(entry, dict):
+            return
+        provider = str(entry.get("provider") or "ollama").lower()
+        if self.provider_combo.findText(provider) < 0:
+            self.provider_combo.addItem(provider)
+        self.provider_combo.setCurrentText(provider)
+        self.model_combo.setCurrentText(str(entry.get("model") or ""))
+        self.ollama_url_edit.setText(str(entry.get("ollama_base_url") or ""))
+        self.context_edit.setText(str(entry.get("ollama_num_ctx") or ""))
+
     def _open_theme_builder(self):
         from zelyr.gui.widgets.theme_builder_dialog import ThemeBuilderDialog
         dlg = ThemeBuilderDialog(self)
@@ -198,6 +272,50 @@ class SettingsDialog(QDialog):
                 set_mcp_servers(config, servers)
         if list_mcp_presets():
             set_mcp_servers(config, servers)
+
+        # Model preset and provider/model/endpoint/context profile.
+        from zelyr.config import parse_num_ctx_value, validate_ollama_base_url
+
+        preset_name = self.preset_combo.currentData()
+        provider = self.provider_combo.currentText().strip().lower() or "ollama"
+        model = self.model_combo.currentText().strip()
+        ollama_url = validate_ollama_base_url(self.ollama_url_edit.text())
+        parsed_ctx = parse_num_ctx_value(self.context_edit.text())
+        config.provider = provider
+        if model:
+            config.ollama_model = model
+        config.ollama_base_url = ollama_url
+        if parsed_ctx is not None:
+            config.ollama_num_ctx = parsed_ctx
+
+        def _preset_num_ctx(entry: dict) -> int:
+            try:
+                return int(entry.get("ollama_num_ctx", -1))
+            except (TypeError, ValueError):
+                return -1
+
+        if preset_name:
+            preset_key = str(preset_name)
+            existing = (getattr(config, "model_presets", {}) or {}).get(preset_key)
+            unchanged = (
+                isinstance(existing, dict)
+                and str(existing.get("provider") or "") == provider
+                and str(existing.get("model") or "") == model
+                and str(existing.get("ollama_base_url") or "") == ollama_url
+                and _preset_num_ctx(existing) == config.ollama_num_ctx
+            )
+            if unchanged:
+                config.active_preset = preset_key
+            else:
+                # Persist in-dialog edits so the selected preset reproduces them.
+                config.save_model_preset(
+                    preset_key,
+                    provider=provider,
+                    model=model,
+                    ollama_base_url=ollama_url,
+                    ollama_num_ctx=config.ollama_num_ctx,
+                    persist=False,
+                )
 
         config.save()
         super().accept()

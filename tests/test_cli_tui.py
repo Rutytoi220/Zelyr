@@ -1060,6 +1060,90 @@ def test_tui_settings_copy_mode_row_toggles_and_persists(
     assert cfg.copy_mode == "response"
 
 
+def test_tui_settings_active_preset_row_applies_and_persists(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cycling /settings → Active Preset switches model/context/URL and persists the choice."""
+    import json
+    import stat
+
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config" / "zelyr"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+    monkeypatch.setattr(tui_mod, "SETTINGS_INDEX", 0)
+    monkeypatch.setattr(tui_mod, "CURRENT_NUM_CTX", None)
+
+    from prompt_toolkit.keys import Keys
+
+    from zelyr.config import ZelyrConfig
+
+    config_path = tmp_path / "config" / "zelyr" / "config.json"
+    cfg = ZelyrConfig()
+    _orig_save = cfg.save
+    monkeypatch.setattr(cfg, "save", lambda: _orig_save(config_path))
+    cfg.ollama_model = "qwen3.5:9b"
+    cfg.ollama_base_url = "http://192.168.1.50:11434"
+    cfg.ollama_num_ctx = 65536
+    cfg.save_model_preset("lan-deep", persist=False)
+    cfg.active_preset = "fast-local"
+    cfg.ollama_model = "qwen3.5:4b"
+    cfg.ollama_base_url = "http://127.0.0.1:11434"
+    cfg.ollama_num_ctx = 32768
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+    app = create_tui_app()
+    accept = app.current_buffer.accept_handler
+    fake_app = _FakeApp()
+    monkeypatch.setattr(tui_mod, "get_app", lambda: fake_app)
+
+    accept(SimpleNamespace(text="/settings"))
+    assert tui_mod.active_modal == "settings"
+    assert "Active Preset" in str(tui_mod.get_modal_content())
+
+    modal_control = next(
+        control for control in app.layout.find_all_controls()
+        if getattr(control, "key_bindings", None) is not None
+        and any("Keys.Escape" in str(b.keys) for b in control.key_bindings.bindings)
+    )
+    l_binding = next(
+        b for b in modal_control.key_bindings.bindings
+        if b.keys == (Keys.Escape, "l")
+    )
+    h_binding = next(
+        b for b in modal_control.key_bindings.bindings
+        if b.keys == (Keys.Escape, "h")
+    )
+
+    # Cycle fast-local -> lan-deep: provider/model/context/URL all follow the preset.
+    tui_mod.SETTINGS_INDEX = 10
+    l_binding.handler(SimpleNamespace(app=fake_app))
+    assert cfg.active_preset == "lan-deep"
+    assert cfg.provider == "ollama"
+    assert cfg.ollama_model == "qwen3.5:9b"
+    assert cfg.ollama_num_ctx == 65536
+    assert cfg.ollama_base_url == "http://192.168.1.50:11434"
+    assert tui_mod.CURRENT_NUM_CTX == 65536
+    modal_text = str(tui_mod.get_modal_content())
+    assert "lan-deep" in modal_text
+    assert "qwen3.5:9b" in modal_text
+    saved_cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    assert saved_cfg["active_preset"] == "lan-deep"
+    assert saved_cfg["ollama_model"] == "qwen3.5:9b"
+    assert saved_cfg["ollama_num_ctx"] == 65536
+    assert saved_cfg["ollama_base_url"] == "http://192.168.1.50:11434"
+    assert stat.S_IMODE(config_path.stat().st_mode) == 0o600
+
+    # Cycle back: lan-deep -> fast-local restores the local 4B profile.
+    h_binding.handler(SimpleNamespace(app=fake_app))
+    assert cfg.active_preset == "fast-local"
+    assert cfg.ollama_model == "qwen3.5:4b"
+    assert cfg.ollama_num_ctx == 32768
+    assert cfg.ollama_base_url == "http://127.0.0.1:11434"
+    assert tui_mod.CURRENT_NUM_CTX == 32768
+    assert json.loads(config_path.read_text(encoding="utf-8"))["active_preset"] == "fast-local"
+
+
 def test_config_normalizes_copy_mode_aliases() -> None:
     from zelyr.config import ZelyrConfig
 

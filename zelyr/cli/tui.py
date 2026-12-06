@@ -868,6 +868,11 @@ def _settings_rows() -> list[tuple[str, str]]:
     cfg = get_config()
     host = cfg.get_effective_ollama_base_url()
     host_label = "local" if "127.0.0.1:11434" in host else host.replace("http://", "").replace("https://", "")
+    presets = getattr(cfg, "model_presets", {}) or {}
+    active_preset = str(getattr(cfg, "active_preset", "") or "")
+    preset_label = active_preset or ("custom" if presets else "none")
+    if presets:
+        preset_label = f"{preset_label} ({len(presets)} saved)"
     return [
         ("Keybindings", "Alt+HJKL" if getattr(cfg, "vim_mode", False) else "Standard"),
         ("Policy Mode", str(getattr(cfg, "execution_policy_mode", "conservative") or "conservative")),
@@ -879,10 +884,11 @@ def _settings_rows() -> list[tuple[str, str]]:
         ("Ollama Host", host_label),
         ("Mouse Capture", "on" if MOUSE_CAPTURE else "off"),
         ("Copy Mode", copy_mode_label(getattr(cfg, "copy_mode", COPY_MODE_RESPONSE))),
+        ("Active Preset", preset_label),
     ]
 
 
-def _apply_settings_toggle(direction: int = 1) -> None:
+def _apply_settings_toggle(direction: int = 1, orchestrator: Any = None) -> None:
     global THINKING_ENABLED, THINKING_EXPANDED, CURRENT_NUM_CTX, MOUSE_CAPTURE, SETTINGS_INDEX, SETTINGS_EDITING
     cfg = get_config()
     row = SETTINGS_INDEX % len(_settings_rows())
@@ -930,6 +936,17 @@ def _apply_settings_toggle(direction: int = 1) -> None:
     elif row == 9:
         current = normalize_copy_mode(getattr(cfg, "copy_mode", COPY_MODE_RESPONSE))
         cfg.copy_mode = COPY_MODE_ALL if current == COPY_MODE_RESPONSE else COPY_MODE_RESPONSE
+    elif row == 10:
+        # Cycle through saved presets and apply provider/model/context/URL atomically.
+        presets = getattr(cfg, "model_presets", {}) or {}
+        names = sorted(presets)
+        if names:
+            current = str(getattr(cfg, "active_preset", "") or "")
+            idx = names.index(current) if current in names else -1
+            target = names[(idx + direction) % len(names)]
+            applied = cfg.apply_model_preset(target, persist=False)
+            CURRENT_NUM_CTX = int(applied["ollama_num_ctx"])
+            sync_orchestrator_to_config(orchestrator, cfg)
     try:
         cfg.save()
     except Exception:
@@ -2791,21 +2808,21 @@ def create_tui_app() -> Application[None]:
     @modal_kb.add("escape", "H")
     def _modal_alt_h(event: Any) -> None:
         if active_modal == "settings":
-            _apply_settings_toggle(-1)
+            _apply_settings_toggle(-1, state.get("orchestrator"))
         event.app.invalidate()
 
     @modal_kb.add("escape", "l")
     @modal_kb.add("escape", "L")
     def _modal_alt_l(event: Any) -> None:
         if active_modal == "settings":
-            _apply_settings_toggle(1)
+            _apply_settings_toggle(1, state.get("orchestrator"))
         event.app.invalidate()
 
     @modal_kb.add("left")
     def _model_effort_left(event: Any) -> None:
         global effort_index
         if active_modal == "settings":
-            _apply_settings_toggle(-1)
+            _apply_settings_toggle(-1, state.get("orchestrator"))
             event.app.invalidate()
             return
         effort_index = max(0, effort_index - 1)
@@ -2815,7 +2832,7 @@ def create_tui_app() -> Application[None]:
     def _model_effort_right(event: Any) -> None:
         global effort_index
         if active_modal == "settings":
-            _apply_settings_toggle(1)
+            _apply_settings_toggle(1, state.get("orchestrator"))
             event.app.invalidate()
             return
         effort_index = min(len(EFFORT_TIERS) - 1, effort_index + 1)
@@ -2842,7 +2859,7 @@ def create_tui_app() -> Application[None]:
                 event.app.layout.focus(modal_search_field)
                 event.app.invalidate()
                 return
-            _apply_settings_toggle(1)
+            _apply_settings_toggle(1, state.get("orchestrator"))
             event.app.invalidate()
             return
         if active_modal == "conversations":
@@ -3301,7 +3318,7 @@ def create_tui_app() -> Application[None]:
     def _nav_left(event: Any) -> None:
         global effort_index
         if active_modal == "settings":
-            _apply_settings_toggle(-1)
+            _apply_settings_toggle(-1, state.get("orchestrator"))
         elif active_modal == "effort":
             effort_index = max(0, effort_index - 1)
         else:
@@ -3311,7 +3328,7 @@ def create_tui_app() -> Application[None]:
     def _nav_right(event: Any) -> None:
         global effort_index
         if active_modal == "settings":
-            _apply_settings_toggle(1)
+            _apply_settings_toggle(1, state.get("orchestrator"))
         elif active_modal == "effort":
             effort_index = min(len(EFFORT_TIERS) - 1, effort_index + 1)
         else:
