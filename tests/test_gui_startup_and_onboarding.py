@@ -464,3 +464,29 @@ def test_settings_dialog_edits_preset_snapshot_on_accept(
         assert saved["model_presets"][selected]["ollama_num_ctx"] == 65536
     finally:
         dialog.deleteLater()
+
+
+def test_skills_memory_drawer_memory_budget_indicator(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    """Drawer MEMORY.md tab shows usage and highlights >=85% capacity."""
+    from zelyr.gui.widgets.skills_memory_drawer import SkillsMemoryDrawer
+
+    config_root = tmp_path / "zelyr"
+    config_root.mkdir(parents=True)
+    (config_root / "MEMORY.md").write_text("x" * 640, encoding="utf-8")
+
+    drawer = SkillsMemoryDrawer(config_dir=config_root)
+    try:
+        assert drawer.memory_budget_label.text() == "Memory: 640 / 2,000 chars (32%)"
+        assert drawer.memory_budget_label.property("status") == "ok"
+
+        (config_root / "MEMORY.md").write_text("x" * 1800, encoding="utf-8")
+        drawer.open_drawer()
+        label_text = drawer.memory_budget_label.text()
+        assert "Memory: 1,800 / 2,000 chars (90%)" in label_text
+        assert "near limit" in label_text
+        assert drawer.memory_budget_label.property("status") == "danger"
+    finally:
+        drawer.deleteLater()

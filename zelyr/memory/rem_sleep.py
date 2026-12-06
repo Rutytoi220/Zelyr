@@ -124,6 +124,11 @@ class DeepMemoryConsolidation:
                 data={"surviving": len(consolidated), "pruned": pruned_count, "fused": fused_count},
             )
         )
+        # Deterministically drain coroutine subscribers before returning so
+        # callers (tests, schedulers, telemetry) observe the completion event.
+        wait_for_pending = getattr(self.event_bus, "wait_for_pending", None)
+        if callable(wait_for_pending):
+            await wait_for_pending()
 
         return consolidated
 

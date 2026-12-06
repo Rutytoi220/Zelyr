@@ -878,3 +878,30 @@ def test_build_file_edit_diff_preview_modified_new_truncation_and_guards(
         )
         is None
     )
+
+
+def test_memory_budget_stats_normal_and_near_limit(tmp_path: Path) -> None:
+    """MEMORY.md budget telemetry reports usage and flags >=85% capacity."""
+    from zelyr.engine.skills_and_memory import format_memory_budget, get_memory_budget_stats
+
+    memory = UserMemory(tmp_path)
+    memory.write("# Memory\n- editor: nvim\n")
+
+    stats = get_memory_budget_stats(tmp_path)
+    assert stats["max_chars"] == MEMORY_CHAR_LIMIT == 2000
+    assert stats["used_chars"] == len(memory.read())
+    assert stats["remaining_chars"] == 2000 - stats["used_chars"]
+    assert stats["pct_used"] < 85.0
+    assert stats["near_limit"] is False
+    assert str(stats["path"]).endswith("MEMORY.md")
+    assert format_memory_budget(stats) == (
+        f"Memory: {stats['used_chars']:,} / 2,000 chars ({stats['pct_used']:.0f}%)"
+    )
+
+    memory.write("x" * 1700)
+    near = get_memory_budget_stats(tmp_path)
+    assert near["used_chars"] == 1700
+    assert near["remaining_chars"] == 300
+    assert near["pct_used"] == 85.0
+    assert near["near_limit"] is True
+    assert format_memory_budget(near) == "Memory: 1,700 / 2,000 chars (85%) ⚠ near limit"

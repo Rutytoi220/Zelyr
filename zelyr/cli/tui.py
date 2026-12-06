@@ -609,6 +609,7 @@ COMMAND_REGISTRY: dict[str, str] = {
     "/mouse": "Toggle terminal mouse capture for native drag selection",
     "/vim": "Toggle Vim keybindings (on/off)",
     "/skills": "List installed PC skill playbooks",
+    "/memory": "Show MEMORY.md profile budget and usage",
     "/learn": "Distill the current session into a reusable SKILL.md playbook",
     "/routine": "Schedule and run SKILL.md playbooks",
     "/mcp": "Manage stdio MCP servers and curated presets",
@@ -652,6 +653,7 @@ SLASH_PALETTE: tuple[tuple[str, str], ...] = tuple(
         "/provider",
         "/key",
         "/skills",
+        "/memory",
         "/learn",
         "/routine",
         "/mcp",
@@ -2221,8 +2223,31 @@ def create_tui_app() -> Application[None]:
                 chat_history.text += f"\n[CWD] {Path.cwd()}\n"
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 return False
+            if cmd == "/memory":
+                from zelyr.engine.skills_and_memory import (
+                    format_memory_budget,
+                    get_memory_budget_stats,
+                )
+
+                try:
+                    stats = get_memory_budget_stats()
+                    memory_line = format_memory_budget(stats)
+                    chat_history.text += (
+                        f"\n[Memory] {memory_line}\n"
+                        f"  path={stats['path']}\n"
+                        f"  remaining={stats['remaining_chars']:,} chars"
+                        f"  near_limit={'yes' if stats['near_limit'] else 'no'}\n"
+                    )
+                except Exception as exc:
+                    chat_history.text += f"\n[Memory] Budget unavailable ({exc}).\n"
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                return False
             if cmd == "/status":
                 from zelyr.core.ipc import ACTIVE_DAEMONS
+                from zelyr.engine.skills_and_memory import (
+                    format_memory_budget,
+                    get_memory_budget_stats,
+                )
 
                 cfg = get_config()
                 budget = getattr(state.get("orchestrator"), "last_budget", None)
@@ -2231,6 +2256,10 @@ def create_tui_app() -> Application[None]:
                 progress_line = tracker.progress_line() if tracker is not None else "no active plan"
                 num_daemons = len(ACTIVE_DAEMONS)
                 cron_count, cron_ok = get_scheduler_job_count()
+                try:
+                    memory_line = format_memory_budget(get_memory_budget_stats())
+                except Exception:
+                    memory_line = "Memory: unavailable"
                 chat_history.text += (
                     "\n[Status]\n"
                     f"  model={getattr(cfg, 'ollama_model', 'unknown')}  "
@@ -2241,6 +2270,7 @@ def create_tui_app() -> Application[None]:
                     f"  daemons={num_daemons}  cron={cron_count if cron_ok else 'unavailable'}\n"
                     f"  {progress_line}\n"
                     f"  budget={budget_line}\n"
+                    f"  {memory_line}\n"
                 )
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 return False

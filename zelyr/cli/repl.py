@@ -1495,6 +1495,18 @@ class InlineRepl:
             return True
 
         elif cmd == "/memory":
+            from zelyr.engine.skills_and_memory import (
+                format_memory_budget,
+                get_memory_budget_stats,
+            )
+
+            try:
+                console.print(
+                    "[label]MEMORY.md Budget:[/label] "
+                    f"[value]{format_memory_budget(get_memory_budget_stats())}[/value]\n"
+                )
+            except Exception:
+                pass
             subcmd = parts[1].lower().strip() if len(parts) > 1 else "list"
             if subcmd == "list" or len(parts) == 1:
                 from zelyr.memory.semantic import get_all_memories
@@ -1817,6 +1829,18 @@ class InlineRepl:
             b_stop = budget_status.get("stop_reason") or "idle"
             b_ver = budget_status.get("verification_status") or "not_verified"
 
+            from zelyr.engine.skills_and_memory import (
+                format_memory_budget,
+                get_memory_budget_stats,
+            )
+
+            try:
+                memory_stats = get_memory_budget_stats()
+                memory_line = format_memory_budget(memory_stats)
+            except Exception:
+                memory_stats = {}
+                memory_line = "Memory: unavailable"
+
             # 1. WebSocket Extension Bridge Telemetry
             bridge = get_bridge()
             is_listening = bridge.server is not None
@@ -1891,6 +1915,7 @@ class InlineRepl:
                             "registered_tool_count": len(schemas),
                             "task_progress": tracker_obj.to_dict() if tracker_obj is not None else None,
                             "execution_budget": budget_status,
+                            "memory_budget": memory_stats,
                         },
                         indent=2,
                     )
@@ -1920,6 +1945,7 @@ class InlineRepl:
                 f"[label]Desktop Environment:[/label] {desktop_status}\n"
                 f"[label]Audio / Media (MPRIS):[/label] [value]{media_status}[/value]\n"
                 f"[label]Registered Tool Count:[/label] {tool_status}\n"
+                f"[label]MEMORY.md Budget:[/label] [value]{memory_line}[/value]\n"
                 f"[label]Task Progress:[/label] [value]{progress_line}[/value]\n"
                 f"[label]Execution Budget Limits:[/label] {budget_limits_line}\n"
                 f"[label]Execution Budget Usage:[/label] {budget_usage_line}\n"

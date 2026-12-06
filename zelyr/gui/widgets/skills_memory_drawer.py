@@ -25,6 +25,8 @@ from zelyr.engine.skills_and_memory import (
     SkillRoutineRunner,
     SkillRoutineStore,
     UserMemory,
+    format_memory_budget,
+    get_memory_budget_stats,
 )
 
 
@@ -98,6 +100,10 @@ class SkillsMemoryDrawer(QFrame):
         memory_page = QWidget()
         memory_layout = QVBoxLayout(memory_page)
         memory_layout.setContentsMargins(0, 8, 0, 0)
+        self.memory_budget_label = QLabel()
+        self.memory_budget_label.setObjectName("memoryBudgetLabel")
+        self.memory_budget_label.setWordWrap(True)
+        memory_layout.addWidget(self.memory_budget_label)
         self.memory_edit = QPlainTextEdit()
         self.memory_edit.setObjectName("memoryEditor")
         self.memory_edit.setPlainText(self.memory.read())
@@ -107,6 +113,7 @@ class SkillsMemoryDrawer(QFrame):
         save_btn.clicked.connect(self._save_memory)
         memory_layout.addWidget(save_btn)
         self.tabs.addTab(memory_page, "MEMORY.md")
+        self._refresh_memory_budget()
 
         skills_page = QWidget()
         skills_layout = QHBoxLayout(skills_page)
@@ -160,10 +167,26 @@ class SkillsMemoryDrawer(QFrame):
         self.anim.setDuration(240)
         self.anim.setEasingCurve(QEasingCurve.Type.InOutQuart)
 
+    def _refresh_memory_budget(self) -> None:
+        """Render MEMORY.md usage and highlight when the 2,000-char cap is near."""
+        try:
+            stats = get_memory_budget_stats(self.memory.config_dir)
+            text = format_memory_budget(stats)
+            near_limit = bool(stats.get("near_limit"))
+        except Exception:
+            text = "Memory: unavailable"
+            near_limit = False
+        self.memory_budget_label.setText(text)
+        self.memory_budget_label.setProperty("status", "danger" if near_limit else "ok")
+        self.memory_budget_label.setStyleSheet(
+            "color: #f7768e; font-weight: bold;" if near_limit else "color: #9ece6a;"
+        )
+
     def _save_memory(self) -> None:
         memory = self.memory_edit.toPlainText()
         self.memory.path.parent.mkdir(parents=True, exist_ok=True)
         self.memory.path.write_text(memory, encoding="utf-8")
+        self._refresh_memory_budget()
 
     def refresh_skills(self) -> None:
         self.skill_list.clear()
@@ -283,6 +306,7 @@ class SkillsMemoryDrawer(QFrame):
 
     def open_drawer(self) -> None:
         self.memory_edit.setPlainText(self.memory.read())
+        self._refresh_memory_budget()
         self.refresh_skills()
         self.refresh_routines()
         self.anim.stop()

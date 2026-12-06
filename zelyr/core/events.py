@@ -8,6 +8,8 @@ from typing import Any, Callable, Dict, List, Set
 from dataclasses import dataclass, field
 from datetime import datetime
 from fnmatch import fnmatch
+import asyncio
+import inspect
 import logging
 import uuid
 import time
@@ -52,6 +54,9 @@ Returns:
         self._in_meta_event: bool = False
         self._debounce_cache: Dict[str, float] = {}
         self._debounce_ttl: float = 2.0
+        # Async handler tasks scheduled by ``publish()`` while an event loop is
+        # running.  Tracking them lets callers await deterministic delivery.
+        self._pending_tasks: Set[asyncio.Task] = set()
 
     def subscribe(self, event_type: str, handler: Callable) -> None:
         """Subscribe to an event type or pattern."""
@@ -96,8 +101,8 @@ Returns:
             self._event_history.pop(0)
         self._published_events.add(event.event_type)
         handlers = self._matching_handlers(event.event_type)
-        
-        import asyncio
+
+        loop: asyncio.AbstractEventLoop | None
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -105,16 +110,41 @@ Returns:
 
         for handler in handlers:
             try:
-                if loop:
-                    if asyncio.iscoroutinefunction(handler):
-                        loop.create_task(handler(event))
-                    else:
-                        loop.run_in_executor(None, handler, event)
-                else:
-                    handler(event)
+                result = handler(event)
             except Exception as exc:
                 logger.error('Handler %s raised for event %s: %s', getattr(handler, '__name__', handler), event.event_type, exc, exc_info=True)
+                continue
+            if inspect.isawaitable(result):
+                if loop is not None and loop.is_running():
+                    task = loop.create_task(self._await_handler_result(result))
+                    self._pending_tasks.add(task)
+                    task.add_done_callback(self._pending_tasks.discard)
+                else:
+                    try:
+                        asyncio.run(self._await_handler_result(result))
+                    except Exception as exc:
+                        logger.error('Async handler %s raised for event %s: %s', getattr(handler, '__name__', handler), event.event_type, exc, exc_info=True)
         self._emit_meta_event(event.event_type, event.data)
+
+    @staticmethod
+    async def _await_handler_result(result: Any) -> None:
+        """Await a handler's coroutine, raising only real handler failures."""
+        await result
+
+    async def wait_for_pending(self, timeout: float | None = None) -> None:
+        """Await all handler tasks scheduled by ``publish()``.
+
+        Sync handlers already run inline (in subscription order) so a publish
+        is observable immediately; this drains only coroutine handlers.  Use it
+        from async callers/tests that need delivery guarantees before asserting.
+        """
+        pending = [task for task in list(self._pending_tasks) if not task.done()]
+        if not pending:
+            return
+        if timeout is None:
+            await asyncio.gather(*pending, return_exceptions=True)
+        else:
+            await asyncio.wait(pending, timeout=timeout)
 
     def publish_sync(self, event_name: str, data: Any=None) -> None:
         """Convenience publisher for string-based event names.

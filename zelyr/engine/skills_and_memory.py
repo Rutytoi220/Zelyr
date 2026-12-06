@@ -90,6 +90,34 @@ def _clean_bullet(text: Any) -> str:
     return raw
 
 
+def get_memory_budget_stats(config_dir: Optional[Any] = None) -> dict[str, Any]:
+    """Return MEMORY.md capacity telemetry (used/max/remaining/pct/near_limit)."""
+    memory = UserMemory(config_dir=config_dir)
+    used_chars = len(memory.read())
+    max_chars = MEMORY_CHAR_LIMIT
+    remaining_chars = max(0, max_chars - used_chars)
+    pct_used = (used_chars / max_chars * 100.0) if max_chars else 0.0
+    return {
+        "used_chars": used_chars,
+        "max_chars": max_chars,
+        "remaining_chars": remaining_chars,
+        "pct_used": round(pct_used, 1),
+        "near_limit": pct_used >= 85.0,
+        "path": str(memory.path),
+    }
+
+
+def format_memory_budget(stats: Mapping[str, Any]) -> str:
+    """Format budget telemetry as ``Memory: 640 / 2,000 chars (32%)``."""
+    used = int(stats.get("used_chars", 0) or 0)
+    maximum = int(stats.get("max_chars", MEMORY_CHAR_LIMIT) or MEMORY_CHAR_LIMIT)
+    pct = float(stats.get("pct_used", 0.0) or 0.0)
+    line = f"Memory: {used:,} / {maximum:,} chars ({pct:.0f}%)"
+    if stats.get("near_limit"):
+        line += " ⚠ near limit"
+    return line
+
+
 class UserMemory:
     """Read, inject, and update the plain-text ``MEMORY.md`` profile."""
 

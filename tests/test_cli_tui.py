@@ -374,6 +374,7 @@ def test_tui_command_palette_order_and_obsidian_style(monkeypatch: pytest.Monkey
         "/provider",
         "/key",
         "/skills",
+        "/memory",
         "/learn",
         "/routine",
         "/mcp",
@@ -1631,3 +1632,38 @@ def test_tui_policy_confirmation_renders_colorized_unified_diff_before_approval(
     )
     assert approved is True
     assert prompt_saw_diff is True
+
+
+def test_tui_status_and_memory_report_memory_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TUI /memory and /status surface MEMORY.md usage and near-limit state."""
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    config_root = tmp_path / "config" / "zelyr"
+    config_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_root))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+
+    from zelyr.config import ZelyrConfig
+
+    (config_root / "MEMORY.md").write_text("x" * 1800, encoding="utf-8")
+    cfg = ZelyrConfig()
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+    app = create_tui_app()
+    history = app.layout.container.content.children[1]
+    accept = app.current_buffer.accept_handler
+    fake_app = _FakeApp()
+    monkeypatch.setattr(tui_mod, "get_app", lambda: fake_app)
+
+    accept(SimpleNamespace(text="/memory"))
+    text = history.content.buffer.text
+    assert "Memory: 1,800 / 2,000 chars (90%)" in text
+    assert "near limit" in text
+    assert "near_limit=yes" in text
+
+    (config_root / "MEMORY.md").write_text("y" * 640, encoding="utf-8")
+    accept(SimpleNamespace(text="/status"))
+    status_text = history.content.buffer.text
+    assert "Memory: 640 / 2,000 chars (32%)" in status_text

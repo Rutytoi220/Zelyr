@@ -327,7 +327,13 @@ async def test_deep_memory_consolidation_rem_sleep_graph():
     """Verify DeepMemoryConsolidation REM sleep preserves core categories and yields execution."""
     bus = EventBus()
     completed_events = []
-    bus.subscribe("rem_sleep.completed", lambda e: completed_events.append(e.data))
+    completed_ready = asyncio.Event()
+
+    async def _record_completed(event):
+        completed_events.append(event.data)
+        completed_ready.set()
+
+    bus.subscribe("rem_sleep.completed", _record_completed)
 
     dmc = DeepMemoryConsolidation(bus)
 
@@ -348,6 +354,9 @@ async def test_deep_memory_consolidation_rem_sleep_graph():
     ]
 
     consolidated = await dmc.trigger_rem_sleep(nodes)
+    # trigger_rem_sleep drains pending coroutine subscribers; the explicit
+    # wait makes the delivery guarantee obvious and eliminates timing flakes.
+    await asyncio.wait_for(completed_ready.wait(), timeout=2.0)
 
     # n1 pruned, n5 fused into n4 -> 3 surviving nodes (n2, n3, n4)
     assert len(consolidated) == 3
