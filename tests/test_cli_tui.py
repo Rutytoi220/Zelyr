@@ -1416,3 +1416,48 @@ def test_tui_and_repl_routine_slash_commands_lifecycle(
 
     assert repl.handle_command("/routine remove daily-digest") is True
     assert "Removed routine 'daily-digest'" in buf.getvalue()
+
+
+def test_tui_policy_confirmation_renders_colorized_unified_diff_before_approval(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "config.toml"
+    target.write_text('host = "127.0.0.1"\nport = 8080\n', encoding="utf-8")
+
+    emitted: list[str] = []
+    prompt_saw_diff = False
+
+    def _ask(_prompt: str) -> str:
+        nonlocal prompt_saw_diff
+        joined = "\n".join(emitted)
+        prompt_saw_diff = (
+            "--- a/config.toml" in joined
+            and "+++ b/config.toml" in joined
+            and "\033[36m@@" in joined
+            and "\033[31m-port = 8080" in joined
+            and "\033[32m+port = 9090" in joined
+        )
+        return "y"
+
+    decision = SimpleNamespace(
+        tool_id="manage_workspace_file",
+        risk_level=SimpleNamespace(value="workspace_write"),
+        normalized_arguments={
+            "action": "patch",
+            "path": "config.toml",
+            "search_text": "port = 8080",
+            "replace_text": "port = 9090",
+        },
+        rule_ids=["risk:workspace_write"],
+        arg_digest="abcdef0123456789" * 2,
+    )
+    approved = confirm_policy_decision_ui(
+        decision,
+        session_allowlist=set(),
+        input_fn=_ask,
+        isatty_fn=lambda: True,
+        workspace_root=tmp_path,
+        output_fn=emitted.append,
+    )
+    assert approved is True
+    assert prompt_saw_diff is True

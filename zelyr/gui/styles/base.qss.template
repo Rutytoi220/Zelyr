@@ -1208,6 +1208,13 @@ QPushButton#settings_btn:pressed {
     color: #d7d7e2;
     font-size: 11px;
 }
+#policyApprovalDiff {
+    background: #0d0e14;
+    color: #d7d7e2;
+    border: 1px solid #2c2f47;
+    border-radius: 6px;
+    padding: 6px;
+}
 #policyAllowBtn {
     background: #a78bfa;
     color: #0d0e14;
@@ -1261,11 +1268,29 @@ QPushButton#settings_btn:pressed {
     border-radius: 8px;
     padding: 8px;
 }
-#skillList {
+#skillList, #routineList {
     background: #0d0e14;
     color: #f4f4f6;
     border: 1px solid #26283b;
     border-radius: 8px;
+}
+#routineStatusLabel {
+    color: #9898b0;
+    font-size: 11px;
+}
+#routineToggleBtn, #routineRunBtn {
+    background: #1c1e2e;
+    color: #f4f4f6;
+    border: 1px solid #2c2f47;
+    border-radius: 7px;
+    padding: 6px 10px;
+}
+#routineRemoveBtn {
+    background: transparent;
+    color: #f87171;
+    border: 1px solid #f87171;
+    border-radius: 7px;
+    padding: 6px 10px;
 }
 #drawerPrimaryBtn {
     background: #a78bfa;

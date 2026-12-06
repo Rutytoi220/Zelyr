@@ -9,9 +9,11 @@ Implements the modular layout:
 """
 from __future__ import annotations
 import html
+import json
 import logging
 import os
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import Any, TYPE_CHECKING
 from PySide6.QtCore import Qt, QSize, Slot, QTimer, Signal
 from PySide6.QtGui import QAction, QFont, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import QButtonGroup, QDockWidget, QFrame, QHBoxLayout, QLabel, QMainWindow, QPushButton, QScrollArea, QSizePolicy, QStatusBar, QTextEdit, QToolBar, QToolButton, QVBoxLayout, QWidget, QSystemTrayIcon, QMenu, QApplication, QSplitter, QFileDialog, QDialog
@@ -1145,8 +1147,16 @@ class MainWindow(QMainWindow):
     def _on_swarm_status_changed(self, payload: dict) -> None:
         pass
 
-    def _on_request_gui_auth(self, tool_name: str, arguments: str, ctx: dict) -> None:
-        card = self._chat_display.add_policy_approval(tool_name, str(arguments))
+    def _on_request_gui_auth(self, tool_name: str, arguments: Any, ctx: dict) -> None:
+        from zelyr.engine.execution_policy import build_file_edit_diff_preview
+
+        diff_preview = build_file_edit_diff_preview(tool_name, arguments, workspace_root=Path.cwd())
+        arg_str = arguments if isinstance(arguments, str) else json.dumps(arguments, ensure_ascii=False)
+        card = self._chat_display.add_policy_approval(
+            tool_name,
+            arg_str,
+            diff_preview=diff_preview,
+        )
 
         def _finish(decision: str) -> None:
             ctx['result']['granted'] = decision != 'deny'

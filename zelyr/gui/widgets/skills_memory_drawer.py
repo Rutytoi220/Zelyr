@@ -1,13 +1,17 @@
-"""Skills & MEMORY.md slide-over drawer for the desktop app."""
+"""Skills, MEMORY.md, and Scheduled Routines slide-over drawer for the desktop app."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import QEasingCurve, QPropertyAnimation, Qt
+import asyncio
+from typing import Any, Optional
+
+from PySide6.QtCore import QEasingCurve, QPropertyAnimation, Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
     QListWidget,
+    QListWidgetItem,
     QPlainTextEdit,
     QPushButton,
     QTabWidget,
@@ -16,17 +20,62 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from zelyr.engine.skills_and_memory import SkillEngine, UserMemory
+from zelyr.engine.skills_and_memory import (
+    SkillEngine,
+    SkillRoutineRunner,
+    SkillRoutineStore,
+    UserMemory,
+)
+
+
+class _RoutineRunWorker(QThread):
+    """Execute a scheduled SKILL.md routine off the Qt main thread."""
+
+    run_completed = Signal(dict)
+    run_failed = Signal(str)
+
+    def __init__(
+        self,
+        routine_id: str,
+        *,
+        config_dir: Optional[Any] = None,
+        orchestrator: Any = None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._routine_id = routine_id
+        self._config_dir = config_dir
+        self._orchestrator = orchestrator
+
+    def run(self) -> None:
+        try:
+            runner = SkillRoutineRunner(
+                config_dir=self._config_dir,
+                orchestrator=self._orchestrator,
+            )
+            result = asyncio.run(runner.run_routine(self._routine_id))
+            self.run_completed.emit(result)
+        except Exception as exc:
+            self.run_failed.emit(str(exc))
 
 
 class SkillsMemoryDrawer(QFrame):
-    def __init__(self, parent=None):
+    def __init__(
+        self,
+        parent: Optional[QWidget] = None,
+        *,
+        config_dir: Optional[Any] = None,
+        orchestrator: Any = None,
+    ):
         super().__init__(parent)
         self.setObjectName("skillsMemoryDrawer")
         self.setMinimumWidth(0)
         self.setMaximumWidth(0)
-        self.memory = UserMemory()
-        self.skills = SkillEngine()
+        self.memory = UserMemory(config_dir=config_dir)
+        self.skills = SkillEngine(config_dir=config_dir)
+        self.routine_store = SkillRoutineStore(config_dir=config_dir)
+        self._orchestrator = orchestrator
+        self._routine_workers: list[_RoutineRunWorker] = []
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 18, 18, 18)
@@ -71,7 +120,41 @@ class SkillsMemoryDrawer(QFrame):
         self.skill_view.setOpenExternalLinks(False)
         skills_layout.addWidget(self.skill_view, 2)
         self.tabs.addTab(skills_page, "Skills")
+
+        routines_page = QWidget()
+        routines_layout = QVBoxLayout(routines_page)
+        routines_layout.setContentsMargins(0, 8, 0, 0)
+        routines_layout.setSpacing(8)
+        self.routine_list = QListWidget()
+        self.routine_list.setObjectName("routineList")
+        self.routine_list.currentRowChanged.connect(self._on_routine_selection_changed)
+        routines_layout.addWidget(self.routine_list, 1)
+
+        self.routine_status_label = QLabel("")
+        self.routine_status_label.setObjectName("routineStatusLabel")
+        self.routine_status_label.setWordWrap(True)
+        routines_layout.addWidget(self.routine_status_label)
+
+        routine_btn_row = QHBoxLayout()
+        self.routine_toggle_btn = QPushButton("Pause")
+        self.routine_toggle_btn.setObjectName("routineToggleBtn")
+        self.routine_toggle_btn.clicked.connect(self.toggle_selected_routine)
+        routine_btn_row.addWidget(self.routine_toggle_btn)
+
+        self.routine_run_btn = QPushButton("Run Now")
+        self.routine_run_btn.setObjectName("routineRunBtn")
+        self.routine_run_btn.clicked.connect(self.run_selected_routine)
+        routine_btn_row.addWidget(self.routine_run_btn)
+
+        self.routine_remove_btn = QPushButton("Remove")
+        self.routine_remove_btn.setObjectName("routineRemoveBtn")
+        self.routine_remove_btn.clicked.connect(self.remove_selected_routine)
+        routine_btn_row.addWidget(self.routine_remove_btn)
+        routines_layout.addLayout(routine_btn_row)
+        self.tabs.addTab(routines_page, "Routines")
+
         self.refresh_skills()
+        self.refresh_routines()
 
         self.anim = QPropertyAnimation(self, b"maximumWidth")
         self.anim.setDuration(240)
@@ -93,9 +176,115 @@ class SkillsMemoryDrawer(QFrame):
         skill = self.skills.get_skill(name)
         self.skill_view.setPlainText(skill.prompt_block() if skill else "Skill not found.")
 
+    def _selected_routine_id(self) -> Optional[str]:
+        item = self.routine_list.currentItem()
+        if item is None and self.routine_list.count() > 0:
+            item = self.routine_list.item(0)
+        if item is None:
+            return None
+        rid = item.data(Qt.ItemDataRole.UserRole)
+        return str(rid) if rid else None
+
+    def refresh_routines(self, select_id: Optional[str] = None) -> None:
+        previous_id = select_id or self._selected_routine_id()
+        self.routine_list.blockSignals(True)
+        self.routine_list.clear()
+        routines = self.routine_store.list_routines(include_disabled=True)
+        target_row = 0
+        for idx, routine in enumerate(routines):
+            state_lbl = "active" if routine.enabled else "paused"
+            status_lbl = routine.last_status or "never"
+            label = f"{routine.skill_name} · {routine.schedule} · [{state_lbl}] · last: {status_lbl}"
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, routine.id)
+            self.routine_list.addItem(item)
+            if previous_id and routine.id == previous_id:
+                target_row = idx
+        if routines:
+            self.routine_list.setCurrentRow(target_row)
+        self.routine_list.blockSignals(False)
+        self._sync_routine_controls()
+
+    def _on_routine_selection_changed(self, _row: int) -> None:
+        self._sync_routine_controls()
+
+    def _sync_routine_controls(self) -> None:
+        rid = self._selected_routine_id()
+        routine = self.routine_store.get_routine(rid) if rid else None
+        has_sel = routine is not None
+        self.routine_toggle_btn.setEnabled(has_sel)
+        self.routine_run_btn.setEnabled(has_sel)
+        self.routine_remove_btn.setEnabled(has_sel)
+        if routine is None:
+            self.routine_toggle_btn.setText("Pause")
+            if self.routine_list.count() == 0:
+                self.routine_status_label.setText("No scheduled routines configured.")
+            return
+        self.routine_toggle_btn.setText("Pause" if routine.enabled else "Resume")
+        summary_part = f" — {routine.last_summary}" if routine.last_summary else ""
+        self.routine_status_label.setText(
+            f"{routine.skill_name} ({routine.schedule}) · status: {routine.last_status or 'never'}{summary_part}"
+        )
+
+    def toggle_selected_routine(self) -> Optional[bool]:
+        rid = self._selected_routine_id()
+        if not rid:
+            return None
+        current = self.routine_store.get_routine(rid)
+        if current is None:
+            return None
+        updated = self.routine_store.set_enabled(rid, enabled=not current.enabled)
+        self.refresh_routines(select_id=rid)
+        return updated.enabled if updated is not None else None
+
+    def remove_selected_routine(self) -> bool:
+        rid = self._selected_routine_id()
+        if not rid:
+            return False
+        removed = self.routine_store.remove_routine(rid)
+        self.refresh_routines()
+        return removed
+
+    def run_selected_routine(self) -> Optional[_RoutineRunWorker]:
+        rid = self._selected_routine_id()
+        if not rid:
+            return None
+        self.routine_run_btn.setEnabled(False)
+        self.routine_status_label.setText("Running routine...")
+        worker = _RoutineRunWorker(
+            rid,
+            config_dir=self.routine_store.config_dir,
+            orchestrator=self._orchestrator,
+            parent=self,
+        )
+        self._routine_workers.append(worker)
+
+        def _cleanup() -> None:
+            if worker in self._routine_workers:
+                self._routine_workers.remove(worker)
+            worker.deleteLater()
+
+        def _on_done(result: dict) -> None:
+            self.refresh_routines(select_id=rid)
+            self.routine_status_label.setText(
+                f"{result.get('skill_name', '')} -> {result.get('status', '')}: {result.get('summary', '')}"
+            )
+            _cleanup()
+
+        def _on_err(err: str) -> None:
+            self.refresh_routines(select_id=rid)
+            self.routine_status_label.setText(f"Run failed: {err}")
+            _cleanup()
+
+        worker.run_completed.connect(_on_done)
+        worker.run_failed.connect(_on_err)
+        worker.start()
+        return worker
+
     def open_drawer(self) -> None:
         self.memory_edit.setPlainText(self.memory.read())
         self.refresh_skills()
+        self.refresh_routines()
         self.anim.stop()
         self.anim.setStartValue(self.maximumWidth())
         self.anim.setEndValue(360)

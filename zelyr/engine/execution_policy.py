@@ -3342,6 +3342,221 @@ def query_policy_history(
     }
 
 
+_FILE_EDIT_PREVIEW_TOOLS = frozenset(
+    {
+        "manage_workspace_file",
+        "file_write",
+        "write_file",
+        "edit_file",
+        "patch_file",
+        "replace_in_file",
+        "file_edit",
+    }
+)
+_NON_EDIT_FILE_ACTIONS = frozenset(
+    {
+        "read",
+        "list",
+        "list_tree",
+        "mkdir",
+        "create_directory",
+        "move",
+        "copy",
+        "delete",
+        "remove",
+        "rollback",
+        "stat",
+    }
+)
+_MAX_PREVIEW_FILE_BYTES = 2 * 1024 * 1024
+
+
+def _coerce_tool_args_mapping(tool_args: Any) -> Optional[Mapping[str, Any]]:
+    if isinstance(tool_args, Mapping):
+        return tool_args
+    if isinstance(tool_args, str):
+        raw = tool_args.strip()
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, Mapping):
+                return parsed
+        except Exception:
+            pass
+        if raw.startswith("{") and raw.endswith("}"):
+            try:
+                import ast
+
+                parsed_lit = ast.literal_eval(raw)
+                if isinstance(parsed_lit, Mapping):
+                    return parsed_lit
+            except Exception:
+                pass
+    return None
+
+
+def build_file_edit_diff_preview(
+    tool_name: Any,
+    tool_args: Any,
+    workspace_root: Any = None,
+    max_lines: int = 40,
+) -> Optional[str]:
+    """Compute a compact unified diff preview for proposed file-edit/write tool calls.
+
+    Returns ``None`` for non-file tools, non-editing operations, unchanged files,
+    or unreadable/binary paths. Truncates output beyond ``max_lines`` with
+    ``... (+N more lines)``.
+    """
+    import difflib
+
+    clean_tool = str(tool_name or "").strip().lower()
+    if clean_tool not in _FILE_EDIT_PREVIEW_TOOLS:
+        return None
+
+    args = _coerce_tool_args_mapping(tool_args)
+    if args is None:
+        return None
+
+    action = str(args.get("action") or args.get("operation") or args.get("mode") or "").strip().lower()
+    if action in _NON_EDIT_FILE_ACTIONS:
+        return None
+    if not action:
+        if any(k in args for k in ("search_text", "replace_text", "old_text", "new_text")):
+            action = "patch"
+        elif "content" in args or clean_tool in {"file_write", "write_file"}:
+            action = "write"
+        elif clean_tool in {"edit_file", "patch_file", "replace_in_file", "file_edit"}:
+            action = "patch"
+        else:
+            return None
+
+    if action not in {"write", "create", "overwrite", "append", "patch", "replace", "edit"}:
+        return None
+
+    raw_path = str(
+        args.get("path")
+        or args.get("file_path")
+        or args.get("filepath")
+        or args.get("target")
+        or ""
+    ).strip()
+    if not raw_path:
+        return None
+
+    try:
+        if workspace_root is not None:
+            base_dir = Path(workspace_root).expanduser().resolve()
+        elif args.get("cwd"):
+            base_dir = Path(str(args["cwd"])).expanduser().resolve()
+        else:
+            base_dir = Path.cwd().resolve()
+
+        candidate = Path(raw_path).expanduser()
+        target_path = candidate.resolve() if candidate.is_absolute() else (base_dir / candidate).resolve()
+        if workspace_root is not None and not candidate.is_absolute():
+            if not target_path.is_relative_to(base_dir):
+                return None
+    except Exception:
+        return None
+
+    try:
+        rel_label = target_path.relative_to(base_dir).as_posix()
+    except ValueError:
+        rel_label = target_path.name or target_path.as_posix()
+
+    file_exists = False
+    old_content = ""
+    if target_path.exists():
+        if not target_path.is_file():
+            return None
+        try:
+            st = target_path.stat()
+            if st.st_size > _MAX_PREVIEW_FILE_BYTES:
+                return None
+            raw_bytes = target_path.read_bytes()
+        except Exception:
+            return None
+        if b"\x00" in raw_bytes[:8192]:
+            return None
+        try:
+            old_content = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        file_exists = True
+    elif action in {"patch", "replace", "edit"}:
+        return None
+
+    try:
+        from zelyr.tools.workspace_file import _unescape_double_escaped_text
+    except Exception:
+        _unescape_double_escaped_text = None
+
+    if action in {"write", "create", "overwrite"}:
+        raw_content = str(args.get("content") or "")
+        if _unescape_double_escaped_text is not None:
+            raw_content = _unescape_double_escaped_text(raw_content, suffix=target_path.suffix)
+        new_content = raw_content
+    elif action == "append":
+        raw_content = str(args.get("content") or "")
+        if _unescape_double_escaped_text is not None:
+            raw_content = _unescape_double_escaped_text(raw_content, suffix=target_path.suffix)
+        new_content = old_content + raw_content
+    else:
+        search_text = str(
+            args.get("search_text")
+            if args.get("search_text") is not None
+            else (args.get("old_text") or "")
+        )
+        replace_text = str(
+            args.get("replace_text")
+            if args.get("replace_text") is not None
+            else (args.get("new_text") or "")
+        )
+        if (
+            _unescape_double_escaped_text is not None
+            and "\n" in old_content
+            and "\n" not in search_text
+            and "\\n" in search_text
+        ):
+            unescaped_s = _unescape_double_escaped_text(search_text, suffix=target_path.suffix)
+            if unescaped_s in old_content:
+                search_text = unescaped_s
+                replace_text = _unescape_double_escaped_text(replace_text, suffix=target_path.suffix)
+        if not search_text or search_text not in old_content:
+            return None
+        new_content = old_content.replace(search_text, replace_text, 1)
+
+    if file_exists and new_content == old_content:
+        return None
+
+    old_lines = old_content.splitlines() if file_exists else []
+    new_lines = new_content.splitlines()
+    fromfile = f"a/{rel_label}" if file_exists else "/dev/null"
+    tofile = f"b/{rel_label}"
+
+    diff_lines = list(
+        difflib.unified_diff(
+            old_lines,
+            new_lines,
+            fromfile=fromfile,
+            tofile=tofile,
+            lineterm="",
+        )
+    )
+    if not diff_lines and not file_exists:
+        diff_lines = [f"--- {fromfile}", f"+++ {tofile}"]
+    if not diff_lines:
+        return None
+
+    cap = max(1, int(max_lines))
+    if len(diff_lines) > cap:
+        omitted = len(diff_lines) - cap
+        diff_lines = diff_lines[:cap] + [f"... (+{omitted} more lines)"]
+
+    return "\n".join(diff_lines)
+
+
 __all__ = [
     "POLICY_VERSION",
     "SUPPORTED_POLICY_VERSIONS",
@@ -3363,6 +3578,7 @@ __all__ = [
     "ExecutionPolicyEngine",
     "authorized_policy_context",
     "build_execution_policy_engine",
+    "build_file_edit_diff_preview",
     "compute_canonical_argument_digest",
     "evaluate_direct_tool_policy",
     "evaluate_direct_tool_policy_async",

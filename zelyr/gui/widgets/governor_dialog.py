@@ -103,6 +103,23 @@ class ExecutionGateDialog(QDialog):
         args_text.setObjectName("governor_args")
         args_text.setText(json.dumps(arguments, indent=2))
         layout.addWidget(args_text)
+
+        self.diff_view = None
+        try:
+            from zelyr.engine.execution_policy import build_file_edit_diff_preview
+
+            diff_preview = build_file_edit_diff_preview(tool_name, arguments)
+        except Exception:
+            diff_preview = None
+        if diff_preview:
+            layout.addWidget(QLabel("Unified Diff Preview:"))
+            diff_box = QTextEdit()
+            diff_box.setReadOnly(True)
+            diff_box.setObjectName("governor_diff")
+            diff_box.setFontFamily("monospace")
+            diff_box.setPlainText(diff_preview)
+            layout.addWidget(diff_box)
+            self.diff_view = diff_box
         
         btn_layout = QHBoxLayout()
         
