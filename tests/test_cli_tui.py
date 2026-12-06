@@ -312,9 +312,15 @@ def test_tui_zelyr_org_turn_and_execution_tree_formatting() -> None:
     assert "└ done" in format_tool_done(1)
 
 
-def test_tui_context_command_updates_active_context(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_tui_context_command_updates_active_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The /context command reports and mutates the live active context size."""
     from zelyr.config import ZelyrConfig
+
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config" / "zelyr"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
 
     cfg = ZelyrConfig()
     cfg.ollama_num_ctx = 32768
@@ -1888,3 +1894,90 @@ def test_repl_recall_searches_memory_skills_and_sessions(
     buf.truncate(0)
     assert repl.handle_command("/recall") is True
     assert "Usage: /recall <query>" in buf.getvalue()
+
+
+def test_tui_context_renders_snapshot_breakdown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TUI /context renders the context/KV-cache breakdown without an LLM call."""
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    config_root = tmp_path / "config" / "zelyr"
+    (config_root / "skills" / "arch-tune").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_root))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+    monkeypatch.setattr(tui_mod, "CURRENT_NUM_CTX", None)
+
+    from zelyr.config import ZelyrConfig
+
+    (config_root / "MEMORY.md").write_text("x" * 640, encoding="utf-8")
+    (config_root / "skills" / "arch-tune" / "SKILL.md").write_text(
+        "---\nname: arch-tune\ndescription: Diagnose zsh startup slowness\n---\n# Steps\n- profile\n",
+        encoding="utf-8",
+    )
+    cfg = ZelyrConfig()
+    cfg.mcp_servers = {"files": {"command": ["x"]}}
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+    from zelyr.engine.skills_and_memory import SkillEngine
+
+    expected_skills = len(SkillEngine(config_dir=config_root).discover())
+    app = create_tui_app()
+    history = app.layout.container.content.children[1]
+    accept = app.current_buffer.accept_handler
+    fake_app = _FakeApp()
+    monkeypatch.setattr(tui_mod, "get_app", lambda: fake_app)
+
+    accept(SimpleNamespace(text="/context"))
+    text = history.content.buffer.text
+    assert "system prompt:" in text
+    assert "cache=cold" in text
+    assert "MEMORY.md: 640 / 2,000 chars (32%)" in text
+    assert f"skills: {expected_skills} playbook(s)" in text
+    assert "MCP servers: 1" in text
+    assert "total:" in text and "remaining" in text
+
+
+def test_repl_context_json_emits_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REPL /context --json emits a parseable context snapshot."""
+    import io
+    import json
+
+    import zelyr.cli.repl as repl_mod
+    from rich.console import Console
+    from zelyr.config import ZelyrConfig
+
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config" / "zelyr"))
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    cfg = ZelyrConfig()
+    monkeypatch.setattr(cfg, "save", lambda: None)
+    repl = repl_mod.InlineRepl.__new__(repl_mod.InlineRepl)
+    repl.config = cfg
+    repl.orchestrator = None
+    repl.session_id = "session-context"
+    repl.session_mgr = SimpleNamespace(update_model_name=lambda sid, name: None)
+    monkeypatch.setattr(repl_mod, "get_config", lambda: cfg)
+    buf = io.StringIO()
+    monkeypatch.setattr(
+        repl_mod,
+        "console",
+        Console(file=buf, theme=repl_mod.TOKYO_NIGHT_THEME, highlight=False, width=120),
+    )
+
+    assert repl.handle_command("/context --json") is True
+    payload = json.loads(buf.getvalue().strip())
+    assert payload["num_ctx"] >= 1024
+    for key in ("memory", "skills", "mcp_servers", "conversation", "context", "kv_cache"):
+        assert key in payload
+    assert payload["kv_cache"]["cache_warm"] is False
+
+    buf.seek(0)
+    buf.truncate(0)
+    assert repl.handle_command("/context") is True
+    rendered = buf.getvalue()
+    assert "Context:" in rendered
+    assert "MEMORY.md:" in rendered
+    assert "cache:" in rendered

@@ -141,3 +141,50 @@ class TestSubcommandPerformance(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestContextSubcommand(unittest.TestCase):
+    """Verify the /context inspector CLI surface stays fast, isolated, and JSON-safe."""
+
+    def _env(self, root: str) -> dict:
+        env = os.environ.copy()
+        env["ZELYR_CONFIG_DIR"] = os.path.join(root, "config")
+        env["ZELYR_MEMORY_DB"] = os.path.join(root, "memory.db")
+        env["XDG_CONFIG_HOME"] = os.path.join(root, "xdg-config")
+        env["XDG_DATA_HOME"] = os.path.join(root, "xdg-data")
+        env["QT_QPA_PLATFORM"] = "offscreen"
+        env.pop("COV_CORE_SOURCE", None)
+        env.pop("COVERAGE_PROCESS_START", None)
+        return env
+
+    def test_context_json_and_text_exit_cleanly(self):
+        """zelyr context [--json] exits 0 and reports the full snapshot."""
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            json_res = subprocess.run(
+                [sys.executable, "-m", "zelyr.cli.main", "context", "--json"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=60,
+            )
+            self.assertEqual(json_res.returncode, 0, json_res.stderr)
+            payload = json.loads(json_res.stdout)
+            self.assertGreaterEqual(payload["num_ctx"], 1024)
+            for key in ("memory", "skills", "mcp_servers", "conversation", "context", "kv_cache"):
+                self.assertIn(key, payload)
+
+            text_res = subprocess.run(
+                [sys.executable, "-m", "zelyr.cli.main", "context"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=60,
+            )
+            self.assertEqual(text_res.returncode, 0, text_res.stderr)
+            self.assertIn("MEMORY.md", text_res.stdout)
+            self.assertIn("KV Cache", text_res.stdout)
+            self.assertIn("Prompt Budget", text_res.stdout)

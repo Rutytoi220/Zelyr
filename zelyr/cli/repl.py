@@ -76,7 +76,7 @@ from zelyr.db.memory import (
 COMMANDS = {
     "/help": "Show this command reference and usage guide",
     "/model": "Switch the active language or vision model",
-    "/context": "Show or set the active context size (/context <tokens|16k|32k|64k|128k>)",
+    "/context": "Inspect context window & KV-cache, or set size (/context [<size>|--json])",
     "/settings": "Open the interactive settings summary",
     "/vim": "Toggle Vim keybindings on/off",
     "/ollama": "Show or set the Ollama server (local or remote PC)",
@@ -132,6 +132,7 @@ slash_completer = WordCompleter(
         "/copy",
         "/copymode",
         "/ollama",
+        "/context --json",
         "/preset",
         "/preset list",
         "/preset save",
@@ -172,6 +173,7 @@ slash_completer = WordCompleter(
         "/copy": "Copy the last turn (scope follows /copymode)",
         "/copymode": "Set copy scope: response only or everything incl. tools",
         "/ollama": "Show or set the Ollama server host",
+        "/context --json": "Emit the full context & KV-cache snapshot as JSON",
         "/preset": "List, save, apply, or remove inference presets",
         "/preset list": "Display saved model/context presets",
         "/preset save": "Snapshot the active provider/model/context as a preset",
@@ -709,27 +711,66 @@ class InlineRepl:
             return True
 
         elif cmd == "/context":
-            if len(parts) > 1:
-                parsed = parse_num_ctx_value(parts[1])
-                if parsed is None:
-                    console.print(
-                        "[label]Usage:[/label] /context <tokens|16k|32k|64k|128k> "
-                        f"[dim](range 1024..{2_097_152:,})[/dim]\n"
+            want_json = "--json" in {part.lower() for part in parts[1:]}
+            if len(parts) == 1 or want_json:
+                from zelyr.engine.skills_and_memory import build_context_snapshot
+
+                messages = []
+                try:
+                    from zelyr.db.memory import get_session_messages
+
+                    messages = get_session_messages(self.session_id)
+                except Exception:
+                    messages = []
+                try:
+                    snapshot = build_context_snapshot(
+                        config=self.config,
+                        orchestrator=getattr(self, "orchestrator", None),
+                        session_messages=messages,
                     )
+                except Exception as exc:
+                    console.print(f"[error]Context snapshot failed: {exc}[/error]\n")
                     return True
-                self.config.ollama_num_ctx = parsed
-                self.config.save()
-                try:
-                    self.orchestrator.max_context_tokens = parsed
-                except Exception:
-                    pass
-                console.print(f"[success]✓ Context set to {format_num_ctx(parsed)}.[/success]\n")
-            else:
-                try:
-                    current = self.orchestrator.max_context_tokens
-                except Exception:
-                    current = self.config.get_effective_num_ctx()
-                console.print(f"[label]Context:[/label] [value]{format_num_ctx(current)}[/value]\n")
+                if want_json:
+                    console.print(json.dumps(snapshot, indent=2))
+                    return True
+                ctx = snapshot["context"]
+                mem = snapshot["memory"]
+                kv = snapshot["kv_cache"]
+                console.print(
+                    f"[label]Context:[/label] [value]{format_num_ctx(snapshot['num_ctx'])}[/value] "
+                    f"[dim]· {snapshot['provider']} / {snapshot['model']}[/dim]\n"
+                    f"  [label]preset:[/label] [value]{snapshot['active_preset'] or 'custom'}[/value]  "
+                    f"[label]endpoint:[/label] [value]{snapshot['ollama_base_url']}[/value]\n"
+                    f"  [label]system prompt:[/label] [value]{ctx['system_prompt_tokens']:,} tokens[/value] "
+                    f"([dim]{ctx['system_prompt_chars']:,} chars[/dim])  "
+                    f"[label]cache:[/label] [value]{'warm' if kv['cache_warm'] else 'cold'}[/value]  "
+                    f"[dim]sha={kv['prefix_hash'] or '-'}[/dim]\n"
+                    f"  [label]MEMORY.md:[/label] [value]{mem['used_chars']:,} / {mem['max_chars']:,} chars[/value] "
+                    f"({mem['pct_used']:.0f}%) [dim]· ~{mem['estimated_tokens']:,} tokens[/dim]\n"
+                    f"  [label]skills:[/label] [value]{snapshot['skills']['count']}[/value] playbook(s)  "
+                    f"[label]MCP servers:[/label] [value]{snapshot['mcp_servers']['count']}[/value]\n"
+                    f"  [label]history:[/label] [value]{snapshot['conversation']['message_count']}[/value] message(s) "
+                    f"[dim]· ~{snapshot['conversation']['estimated_tokens']:,} tokens[/dim]\n"
+                    f"  [label]total:[/label] [value]~{ctx['total_estimated_tokens']:,} / "
+                    f"{snapshot['num_ctx']:,} tokens ({ctx['pct_context_used']:.0f}%)[/value] "
+                    f"[dim]· {ctx['remaining_tokens']:,} remaining[/dim]\n"
+                )
+                return True
+            parsed = parse_num_ctx_value(parts[1])
+            if parsed is None:
+                console.print(
+                    "[label]Usage:[/label] /context [<tokens|16k|32k|64k|128k>|--json] "
+                    f"[dim](range 1024..{2_097_152:,})[/dim]\n"
+                )
+                return True
+            self.config.ollama_num_ctx = parsed
+            self.config.save()
+            try:
+                self.orchestrator.max_context_tokens = parsed
+            except Exception:
+                pass
+            console.print(f"[success]✓ Context set to {format_num_ctx(parsed)}.[/success]\n")
             return True
 
         elif cmd == "/skills":

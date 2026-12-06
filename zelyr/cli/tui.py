@@ -1959,14 +1959,56 @@ def create_tui_app() -> Application[None]:
                                 pass
                         chat_history.text += f"\n[Context] {format_num_ctx(parsed)}\n"
                 else:
+                    from zelyr.engine.skills_and_memory import build_context_snapshot
+
                     orchestrator = state.get("orchestrator")
-                    current = get_display_num_ctx()
-                    if orchestrator is not None and hasattr(orchestrator, "max_context_tokens"):
+                    messages = []
+                    if CURRENT_SESSION_ID:
                         try:
-                            current = int(orchestrator.max_context_tokens)
+                            from zelyr.db.memory import get_session_messages
+
+                            messages = get_session_messages(CURRENT_SESSION_ID)
                         except Exception:
-                            pass
-                    chat_history.text += f"\n[Context] {format_num_ctx(current)}\n"
+                            messages = []
+                    try:
+                        snapshot = build_context_snapshot(
+                            config=cfg,
+                            orchestrator=orchestrator,
+                            session_messages=messages,
+                        )
+                        display_ctx = get_display_num_ctx()
+                        if orchestrator is not None and hasattr(orchestrator, "max_context_tokens"):
+                            try:
+                                display_ctx = int(orchestrator.max_context_tokens)
+                            except Exception:
+                                pass
+                        ctx = snapshot["context"]
+                        mem = snapshot["memory"]
+                        kv = snapshot["kv_cache"]
+                        chat_history.text += (
+                            f"\n[Context] {format_num_ctx(display_ctx)} · "
+                            f"{snapshot['provider']} / {snapshot['model']}\n"
+                            f"  preset={snapshot['active_preset'] or 'custom'}  "
+                            f"endpoint={snapshot['ollama_base_url']}\n"
+                            f"  system prompt: {ctx['system_prompt_tokens']:,} tokens "
+                            f"({ctx['system_prompt_chars']:,} chars)  "
+                            f"cache={'warm' if kv['cache_warm'] else 'cold'}  "
+                            f"sha={kv['prefix_hash'] or '-'}\n"
+                            f"  MEMORY.md: {mem['used_chars']:,} / {mem['max_chars']:,} chars "
+                            f"({mem['pct_used']:.0f}%) · ~{mem['estimated_tokens']:,} tokens\n"
+                            f"  skills: {snapshot['skills']['count']} playbook(s)  "
+                            f"MCP servers: {snapshot['mcp_servers']['count']}\n"
+                            f"  history: {snapshot['conversation']['message_count']} message(s) "
+                            f"· ~{snapshot['conversation']['estimated_tokens']:,} tokens\n"
+                            f"  total: ~{ctx['total_estimated_tokens']:,} / {display_ctx:,} tokens "
+                            f"({ctx['pct_context_used']:.0f}%) · "
+                            f"{ctx['remaining_tokens']:,} remaining\n"
+                        )
+                    except Exception as exc:
+                        chat_history.text += (
+                            f"\n[Context] {format_num_ctx(get_display_num_ctx())} "
+                            f"(snapshot unavailable: {exc})\n"
+                        )
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 get_app().invalidate()
                 return False

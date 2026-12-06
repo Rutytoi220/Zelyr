@@ -11,6 +11,7 @@ This module intentionally keeps the on-wire context small:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import logging
 import os
 from pathlib import Path
@@ -572,6 +573,131 @@ def search_local_knowledge(
         )
     )
     return results[:cap]
+
+
+def _estimate_tokens(text: Any) -> int:
+    """Cheap token estimate (chars/4, min 1 for non-empty) without tokenizer deps."""
+    raw = str(text or "")
+    if not raw:
+        return 0
+    return max(1, len(raw) // 4)
+
+
+def _session_message_text(message: Any) -> str:
+    if isinstance(message, dict):
+        content = message.get("content", "")
+    else:
+        content = getattr(message, "content", message)
+    if isinstance(content, (list, tuple)):
+        return " ".join(str(part) for part in content)
+    return str(content or "")
+
+
+def build_context_snapshot(
+    config: Optional[Any] = None,
+    orchestrator: Optional[Any] = None,
+    session_messages: Optional[Iterable[Any]] = None,
+    config_dir: Optional[Any] = None,
+) -> dict[str, Any]:
+    """Describe what occupies the active context window and the KV-cache prefix.
+
+    Performs no model calls and safely degrades when optional components are
+    missing.  ``session_messages`` accepts dicts (``content`` key) or objects.
+    """
+    if config is None:
+        from zelyr.config import get_config
+
+        config = get_config()
+
+    try:
+        num_ctx = int(config.get_effective_num_ctx())
+    except Exception:
+        num_ctx = int(getattr(config, "ollama_num_ctx", 32768) or 32768)
+    try:
+        endpoint = config.get_effective_ollama_base_url()
+    except Exception:
+        endpoint = str(getattr(config, "ollama_base_url", "http://127.0.0.1:11434"))
+
+    memory_stats = get_memory_budget_stats(config_dir)
+    memory_text = UserMemory(config_dir=config_dir).read()
+
+    try:
+        skills = SkillEngine(config_dir=config_dir).discover()
+    except Exception:
+        skills = []
+    skill_names = [skill.name for skill in skills]
+    skill_index_text = "".join(f"{skill.name}: {skill.description}\n" for skill in skills)
+
+    mcp_servers = getattr(config, "mcp_servers", {}) or {}
+    mcp_names = sorted(str(name) for name in mcp_servers) if isinstance(mcp_servers, Mapping) else []
+
+    messages = list(session_messages or [])
+    history_tokens = 0
+    for message in messages:
+        history_tokens += _estimate_tokens(_session_message_text(message)) + 4
+
+    prefix = ""
+    cache_warm = False
+    if orchestrator is not None:
+        prefix = str(getattr(orchestrator, "_session_system_prompt_cache", "") or "")
+        cache_warm = bool(prefix) and (
+            getattr(orchestrator, "_session_system_prompt_cache_key", None) is not None
+        )
+        if not prefix:
+            builder = getattr(orchestrator, "_build_system_prompt", None)
+            if callable(builder):
+                try:
+                    prefix = str(builder() or "")
+                except Exception:
+                    prefix = ""
+
+    prefix_hash = hashlib.sha256(prefix.encode("utf-8")).hexdigest()[:12] if prefix else ""
+
+    system_prompt_tokens = _estimate_tokens(prefix)
+    memory_tokens = _estimate_tokens(memory_text)
+    skill_index_tokens = _estimate_tokens(skill_index_text)
+    if prefix:
+        # The cached prompt already includes the MEMORY.md/skill-index blocks.
+        total_tokens = system_prompt_tokens + history_tokens
+    else:
+        total_tokens = system_prompt_tokens + memory_tokens + skill_index_tokens + history_tokens
+    pct_used = round((total_tokens / num_ctx) * 100.0, 1) if num_ctx > 0 else 0.0
+
+    return {
+        "active_preset": str(getattr(config, "active_preset", "") or ""),
+        "provider": str(getattr(config, "provider", "ollama") or "ollama"),
+        "model": str(getattr(config, "ollama_model", "") or ""),
+        "ollama_base_url": endpoint,
+        "num_ctx": num_ctx,
+        "memory": {
+            "used_chars": int(memory_stats.get("used_chars", 0)),
+            "max_chars": int(memory_stats.get("max_chars", MEMORY_CHAR_LIMIT)),
+            "remaining_chars": int(memory_stats.get("remaining_chars", 0)),
+            "pct_used": float(memory_stats.get("pct_used", 0.0)),
+            "near_limit": bool(memory_stats.get("near_limit", False)),
+            "estimated_tokens": memory_tokens,
+        },
+        "skills": {"count": len(skills), "names": skill_names},
+        "mcp_servers": {"count": len(mcp_names), "names": mcp_names},
+        "conversation": {
+            "message_count": len(messages),
+            "estimated_tokens": history_tokens,
+        },
+        "context": {
+            "system_prompt_chars": len(prefix),
+            "system_prompt_tokens": system_prompt_tokens,
+            "memory_tokens": memory_tokens,
+            "skill_index_tokens": skill_index_tokens,
+            "history_tokens": history_tokens,
+            "total_estimated_tokens": total_tokens,
+            "pct_context_used": pct_used,
+            "remaining_tokens": max(0, num_ctx - total_tokens),
+        },
+        "kv_cache": {
+            "prefix_hash": prefix_hash,
+            "cache_warm": cache_warm,
+        },
+    }
 
 
 class UserMemory:
@@ -2247,6 +2373,7 @@ __all__ = [
     "get_memory_budget_stats",
     "format_memory_budget",
     "search_local_knowledge",
+    "build_context_snapshot",
     "UserMemory",
     "UserMemoryStore",
     "MemoryManager",

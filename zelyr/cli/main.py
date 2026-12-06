@@ -1735,6 +1735,46 @@ def cmd_status(args: argparse.Namespace) -> None:
         _print("[yellow]  Daemon: OFFLINE[/yellow]")
 
 
+def cmd_context(args: argparse.Namespace) -> None:
+    """Inspect the active context window, knowledge layers, and KV-cache prefix."""
+    import json
+
+    from zelyr.config import get_config
+    from zelyr.engine.skills_and_memory import build_context_snapshot, format_memory_budget
+
+    snapshot = build_context_snapshot(config=get_config())
+    if bool(getattr(args, "json", False)):
+        _print(json.dumps(snapshot, indent=2))
+        return
+
+    ctx = snapshot["context"]
+    mem = snapshot["memory"]
+    kv = snapshot["kv_cache"]
+    skills = ", ".join(snapshot["skills"]["names"][:8]) or "none"
+    mcp_names = ", ".join(snapshot["mcp_servers"]["names"][:8]) or "none"
+    _panel(
+        "Zelyr Context & KV-Cache Inspector",
+        f"  [cyan]Preset:[/cyan]      {snapshot['active_preset'] or 'custom'}\n"
+        f"  [cyan]Provider:[/cyan]    {snapshot['provider']}\n"
+        f"  [cyan]Model:[/cyan]       {snapshot['model']}\n"
+        f"  [cyan]Endpoint:[/cyan]    {snapshot['ollama_base_url']}\n"
+        f"  [cyan]Context:[/cyan]     {snapshot['num_ctx']:,} tokens\n\n"
+        f"  [cyan]System Prompt:[/cyan] ~{ctx['system_prompt_tokens']:,} tokens "
+        f"({ctx['system_prompt_chars']:,} chars)\n"
+        f"  [cyan]KV Cache:[/cyan]     {'warm' if kv['cache_warm'] else 'cold'} "
+        f"(sha={kv['prefix_hash'] or '-'})\n"
+        f"  [cyan]MEMORY.md:[/cyan]    {format_memory_budget(mem)}\n"
+        f"  [cyan]SKILL.md:[/cyan]     {snapshot['skills']['count']} playbook(s): {skills}\n"
+        f"  [cyan]MCP Servers:[/cyan]  {snapshot['mcp_servers']['count']}: {mcp_names}\n"
+        f"  [cyan]History:[/cyan]      {snapshot['conversation']['message_count']} message(s), "
+        f"~{snapshot['conversation']['estimated_tokens']:,} tokens\n\n"
+        f"  [cyan]Prompt Budget:[/cyan] ~{ctx['total_estimated_tokens']:,} / "
+        f"{snapshot['num_ctx']:,} tokens ({ctx['pct_context_used']:.0f}%) · "
+        f"{ctx['remaining_tokens']:,} remaining",
+        style="bold cyan",
+    )
+
+
 def cmd_doctor(args: argparse.Namespace) -> None:
     """Run read-only everyday readiness diagnostics for local CLI/REPL surfaces."""
     import shutil
@@ -3544,6 +3584,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Skip live endpoint probes when inspecting manifest",
     )
 
+    p_context = sub.add_parser(
+        "context",
+        help="Inspect the active context window, knowledge layers, and KV-cache prefix",
+    )
+    p_context.add_argument("--json", action="store_true", default=False, help="Output structured JSON snapshot")
+
     p_doctor = sub.add_parser(
         "doctor",
         help="Run read-only everyday readiness diagnostics for CLI/REPL surfaces",
@@ -3972,6 +4018,7 @@ def main() -> None:
         "run":      cmd_run,
         "send":     cmd_send,
         "status":   cmd_status,
+        "context":  cmd_context,
         "doctor":   cmd_doctor,
         "env":      cmd_env,
         "manifest": cmd_env,

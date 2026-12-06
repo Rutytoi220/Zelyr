@@ -1029,3 +1029,75 @@ def test_search_local_knowledge_across_memory_skills_and_sessions(tmp_path: Path
     )
     assert empty == []
     assert search_local_knowledge("", config_dir=config_root, db_path=str(db_file)) == []
+
+
+def test_build_context_snapshot_reports_knowledge_and_kv_cache(tmp_path: Path) -> None:
+    """Context snapshot reports num_ctx, MEMORY.md, skills, MCP, history, and KV cache."""
+    from zelyr.config import ZelyrConfig
+    from zelyr.engine.skills_and_memory import build_context_snapshot
+
+    config_root = tmp_path / "config"
+    (config_root / "skills" / "arch-tune").mkdir(parents=True)
+    (config_root / "MEMORY.md").write_text("x" * 400, encoding="utf-8")
+    (config_root / "skills" / "arch-tune" / "SKILL.md").write_text(
+        "---\nname: arch-tune\ndescription: Diagnose zsh startup slowness\n---\n# Steps\n- profile\n",
+        encoding="utf-8",
+    )
+
+    cfg = ZelyrConfig()
+    cfg.active_preset = "deep-local"
+    cfg.provider = "ollama"
+    cfg.ollama_model = "qwen3.5:9b"
+    cfg.ollama_base_url = "http://10.0.0.2:11434"
+    cfg.ollama_num_ctx = 16384
+    cfg.mcp_servers = {
+        "files": {"command": ["x"]},
+        "github": {"command": ["y"]},
+    }
+
+    class _WarmOrchestrator:
+        _session_system_prompt_cache = "SYSTEM PROMPT " * 120
+        _session_system_prompt_cache_key = ("qwen3.5:9b", 16384)
+
+    messages = [
+        {"role": "user", "content": "u" * 400},
+        {"role": "assistant", "content": "a" * 200},
+    ]
+    snapshot = build_context_snapshot(
+        config=cfg,
+        orchestrator=_WarmOrchestrator(),
+        session_messages=messages,
+        config_dir=config_root,
+    )
+
+    assert snapshot["active_preset"] == "deep-local"
+    assert snapshot["provider"] == "ollama"
+    assert snapshot["model"] == "qwen3.5:9b"
+    assert snapshot["ollama_base_url"] == "http://10.0.0.2:11434"
+    assert snapshot["num_ctx"] == 16384
+    assert snapshot["memory"]["used_chars"] == 400
+    assert snapshot["memory"]["max_chars"] == MEMORY_CHAR_LIMIT
+    assert snapshot["memory"]["pct_used"] == 20.0
+    assert "arch-tune" in snapshot["skills"]["names"]
+    assert snapshot["mcp_servers"]["count"] == 2
+    assert snapshot["mcp_servers"]["names"] == ["files", "github"]
+    assert snapshot["conversation"]["message_count"] == 2
+    assert snapshot["conversation"]["estimated_tokens"] > 0
+    assert snapshot["kv_cache"]["cache_warm"] is True
+    assert len(snapshot["kv_cache"]["prefix_hash"]) == 12
+    int(snapshot["kv_cache"]["prefix_hash"], 16)
+
+    ctx = snapshot["context"]
+    assert ctx["system_prompt_tokens"] > 0
+    assert ctx["total_estimated_tokens"] <= 16384
+    assert ctx["remaining_tokens"] == 16384 - ctx["total_estimated_tokens"]
+    assert 0 <= ctx["pct_context_used"] <= 100
+
+    cold = build_context_snapshot(
+        config=cfg,
+        session_messages=[],
+        config_dir=config_root,
+    )
+    assert cold["kv_cache"]["cache_warm"] is False
+    assert cold["kv_cache"]["prefix_hash"] == ""
+    assert cold["conversation"]["message_count"] == 0
