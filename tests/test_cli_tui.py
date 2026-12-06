@@ -374,6 +374,7 @@ def test_tui_command_palette_order_and_obsidian_style(monkeypatch: pytest.Monkey
         "/key",
         "/skills",
         "/learn",
+        "/routine",
         "/mcp",
         "/status",
         "/progress",
@@ -395,6 +396,7 @@ def test_tui_command_palette_order_and_obsidian_style(monkeypatch: pytest.Monkey
     assert "/ver" not in {c.text for c in completions}
     assert "/copy" not in {c.text for c in completions}
     assert "/copymode" in {c.text for c in completions}
+    assert "/routine" in {c.text for c in completions}
     assert all(c.display_meta_text for c in completions)
 
     assert style.get_attrs_for_style_str("class:canvas").bgcolor == "11121a"
@@ -1300,3 +1302,117 @@ def test_tui_and_repl_proactive_learn_hint_and_no_arg_default(
     assert repl.handle_command("/learn") is True
     assert (config_root / "skills" / repl_slug / "SKILL.md").is_file()
     assert repl.last_suggested_learn_slug is None
+
+
+def test_tui_and_repl_routine_slash_commands_lifecycle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify /routine list, add, run, and remove in both TUI and REPL."""
+    config_root = tmp_path / "config" / "zelyr"
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_root))
+
+    import zelyr.cli.repl as repl_mod
+    import zelyr.config as config_mod
+    from prompt_toolkit.document import Document
+    from rich.console import Console
+    from zelyr.config import ZelyrConfig
+    from zelyr.engine.skills_and_memory import SkillEngine
+
+    monkeypatch.setattr(config_mod, "get_config_dir", lambda: config_root)
+    SkillEngine(config_root).save_skill(
+        "daily-digest",
+        "Summarize workspace status cleanly",
+        "1. Inspect status and summarize.",
+        triggers=["digest", "daily"],
+    )
+
+    class _SimpleRoutineOrch:
+        def __init__(self) -> None:
+            self.allowed_tools = None
+            self.current_ledger = None
+            self.tool_registry = None
+            self.confirm_callback = None
+
+        async def generate_stream(self, payload: dict[str, Any]):
+            assert "[SKILL PLAYBOOK: daily-digest]" in payload["messages"][0]["content"]
+            yield {"choices": [{"delta": {"content": "Digest generated ok."}}]}
+
+    cfg = ZelyrConfig()
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+
+    async def _build():
+        return create_tui_app()
+
+    app = asyncio.run(_build())
+    history_buf = app.layout.container.content.children[1].content.buffer
+    accept = app.current_buffer.accept_handler
+    monkeypatch.setattr(tui_mod, "get_app", lambda: _FakeApp())
+
+    # TUI /routine empty -> add invalid -> add valid -> list -> run -> list -> remove
+    accept(SimpleNamespace(text="/routine"))
+    assert "No scheduled routines configured" in history_buf.text
+
+    accept(SimpleNamespace(text="/routine add no-such-skill every 1h"))
+    assert "Unknown skill 'no-such-skill'" in history_buf.text
+
+    accept(SimpleNamespace(text="/routine add daily-digest daily 09:00"))
+    assert "Scheduled 'daily-digest'" in history_buf.text
+    assert ((config_root / "routines.json").stat().st_mode & 0o777) == 0o600
+
+    accept(SimpleNamespace(text="/routine list"))
+    assert "skill=daily-digest" in history_buf.text
+    assert "schedule=daily 09:00" in history_buf.text
+    assert "last=never" in history_buf.text
+
+    # Inject mock orchestrator via NativeOrchestrator fallback for unattended TUI run
+    import zelyr.agents.native_orchestrator as nat_mod
+
+    monkeypatch.setattr(nat_mod, "NativeOrchestrator", lambda *_a, **_kw: _SimpleRoutineOrch())
+    accept(SimpleNamespace(text="/routine run daily-digest"))
+    assert "success: Digest generated ok." in history_buf.text
+
+    accept(SimpleNamespace(text="/routine list"))
+    assert "last=success" in history_buf.text
+
+    accept(SimpleNamespace(text="/routine remove daily-digest"))
+    assert "Removed routine 'daily-digest'" in history_buf.text
+
+    # REPL /routine add -> list -> run --dry-run -> run -> remove + tab completer
+    repl_completions = {
+        c.text
+        for c in repl_mod.slash_completer.get_completions(
+            Document("/routine", cursor_position=len("/routine")),
+            None,
+        )
+    }
+    assert {"/routine", "/routine list", "/routine add", "/routine run", "/routine remove"}.issubset(
+        repl_completions
+    )
+
+    buf = io.StringIO()
+    test_console = Console(file=buf, theme=repl_mod.TOKYO_NIGHT_THEME, highlight=False, width=120)
+    monkeypatch.setattr(repl_mod, "console", test_console)
+    monkeypatch.setattr(repl_mod, "get_config", lambda: cfg)
+
+    repl = repl_mod.InlineRepl.__new__(repl_mod.InlineRepl)
+    repl.config = cfg
+    repl.orchestrator = _SimpleRoutineOrch()
+
+    assert repl.handle_command("/routine add daily-digest every 2h") is True
+    assert "daily-digest" in buf.getvalue()
+
+    assert repl.handle_command("/routine run daily-digest --dry-run") is True
+    assert "dry_run" in buf.getvalue()
+
+    assert repl.handle_command("/routine run daily-digest") is True
+    assert "Digest generated ok." in buf.getvalue()
+
+    assert repl.handle_command("/routine list") is True
+    assert "every 2h" in buf.getvalue()
+    assert "success" in buf.getvalue()
+
+    assert repl.handle_command("/routine remove daily-digest") is True
+    assert "Removed routine 'daily-digest'" in buf.getvalue()
