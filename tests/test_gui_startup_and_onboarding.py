@@ -259,6 +259,113 @@ def test_inline_policy_approval_card_callbacks(qapp, tmp_path, monkeypatch):
         deny = [b for b in deny_card.findChildren(QPushButton) if b.text() == "Deny"][0]
         deny.click()
         assert window._last_policy_decision == "deny"
+        assert deny_card.diff_view is None
     finally:
         window.deleteLater()
         bridge.deleteLater()
+
+
+def test_inline_policy_approval_card_renders_monospace_diff_preview(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    window, bridge, _cfg = _build_main_window(qapp, tmp_path, monkeypatch)
+    ws = tmp_path / "workspace"
+    ws.mkdir(parents=True, exist_ok=True)
+    sample = ws / "app.py"
+    sample.write_text("def version() -> int:\n    return 1\n", encoding="utf-8")
+    try:
+        card = window._chat_display.add_policy_approval(
+            "manage_workspace_file",
+            json.dumps(
+                {
+                    "action": "patch",
+                    "path": "app.py",
+                    "search_text": "    return 1",
+                    "replace_text": "    return 2",
+                }
+            ),
+            workspace_root=ws,
+        )
+        assert card.diff_view is not None
+        diff_plain = card.diff_view.toPlainText()
+        assert "--- a/app.py" in diff_plain
+        assert "+++ b/app.py" in diff_plain
+        assert "-    return 1" in diff_plain
+        assert "+    return 2" in diff_plain
+    finally:
+        window.deleteLater()
+        bridge.deleteLater()
+
+
+def test_skills_memory_drawer_routines_pause_resume_run_now_and_remove(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    from zelyr.engine.skills_and_memory import SkillEngine, SkillRoutineStore
+    from zelyr.gui.widgets.skills_memory_drawer import SkillsMemoryDrawer
+
+    config_root = tmp_path / "config" / "zelyr"
+    SkillEngine(config_root).save_skill(
+        "nightly-audit",
+        "Check local workspace status",
+        "1. Summarize workspace status.",
+        triggers=["audit", "nightly"],
+    )
+    store = SkillRoutineStore(config_root)
+    routine = store.add_routine("nightly-audit", "daily 09:00", now=1_000_000.0)
+
+    class _DrawerOrch:
+        allowed_tools = None
+        current_ledger = None
+        tool_registry = None
+        confirm_callback = None
+
+        async def generate_stream(self, payload: dict):
+            assert "[SKILL PLAYBOOK: nightly-audit]" in payload["messages"][0]["content"]
+            yield {"choices": [{"delta": {"content": "Nightly audit green."}}]}
+
+    drawer = SkillsMemoryDrawer(config_dir=config_root, orchestrator=_DrawerOrch())
+    try:
+        tab_labels = [drawer.tabs.tabText(i) for i in range(drawer.tabs.count())]
+        assert "Routines" in tab_labels
+        assert drawer.routine_list.count() == 1
+        row_text = drawer.routine_list.item(0).text()
+        assert "nightly-audit" in row_text
+        assert "daily 09:00" in row_text
+        assert "[active]" in row_text
+        assert "last: never" in row_text
+        assert drawer.routine_toggle_btn.text() == "Pause"
+
+        # Pause -> updates store and label
+        drawer.routine_toggle_btn.click()
+        assert store.get_routine(routine.id).enabled is False
+        assert "[paused]" in drawer.routine_list.item(0).text()
+        assert drawer.routine_toggle_btn.text() == "Resume"
+
+        # Resume -> back to active
+        drawer.routine_toggle_btn.click()
+        assert store.get_routine(routine.id).enabled is True
+        assert "[active]" in drawer.routine_list.item(0).text()
+        assert drawer.routine_toggle_btn.text() == "Pause"
+
+        # Run Now -> executes off the UI thread via QThread worker and updates last_status
+        worker = drawer.run_selected_routine()
+        assert worker is not None
+        assert worker.wait(5000) is True
+        qapp.processEvents()
+        refreshed = store.get_routine(routine.id)
+        assert refreshed is not None
+        assert refreshed.last_status == "success"
+        assert "Nightly audit green." in refreshed.last_summary
+        assert "last: success" in drawer.routine_list.item(0).text()
+
+        # Remove -> deletes from store and clears list
+        drawer.routine_remove_btn.click()
+        assert drawer.routine_list.count() == 0
+        assert store.get_routine(routine.id) is None
+    finally:
+        drawer.deleteLater()

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import base64
+import html
+import json
 import subprocess
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import markdown
 from PySide6.QtCore import Qt, QTimer, Signal
@@ -276,12 +278,41 @@ class ToolStrip(QFrame):
             self.output.show()
 
 
+def _format_diff_preview_html(diff_text: str) -> str:
+    rows: list[str] = []
+    for raw_line in str(diff_text or "").splitlines():
+        esc = html.escape(raw_line)
+        if raw_line.startswith("@@"):
+            rows.append(f'<span style="color:#38bdf8;">{esc}</span>')
+        elif raw_line.startswith("+"):
+            rows.append(f'<span style="color:#4ade80;">{esc}</span>')
+        elif raw_line.startswith("-"):
+            rows.append(f'<span style="color:#f87171;">{esc}</span>')
+        elif raw_line.startswith("... (+"):
+            rows.append(f'<span style="color:#9898b0;">{esc}</span>')
+        else:
+            rows.append(f'<span style="color:#d7d7e2;">{esc}</span>')
+    body = "\n".join(rows)
+    return (
+        "<pre style=\"font-family:'JetBrains Mono','Fira Code',monospace;"
+        'font-size:11px;margin:0;white-space:pre;">'
+        f"{body}</pre>"
+    )
+
+
 class PolicyApprovalCard(QFrame):
     allow_once = Signal()
     allow_session = Signal()
     deny = Signal()
 
-    def __init__(self, tool_name: str, arguments: str):
+    def __init__(
+        self,
+        tool_name: str,
+        arguments: Any,
+        *,
+        diff_preview: Optional[str] = None,
+        workspace_root: Any = None,
+    ):
         super().__init__()
         self.setObjectName("policyApprovalCard")
         layout = QVBoxLayout(self)
@@ -290,10 +321,35 @@ class PolicyApprovalCard(QFrame):
         title = QLabel("Policy approval required")
         title.setObjectName("policyApprovalTitle")
         layout.addWidget(title)
-        detail = QLabel(f"{tool_name}\n{arguments[:240]}")
+        arg_text = arguments if isinstance(arguments, str) else json.dumps(arguments, ensure_ascii=False)
+        detail = QLabel(f"{tool_name}\n{arg_text[:240]}")
         detail.setObjectName("policyApprovalDetail")
         detail.setWordWrap(True)
         layout.addWidget(detail)
+
+        if diff_preview is None:
+            try:
+                from zelyr.engine.execution_policy import build_file_edit_diff_preview
+
+                diff_preview = build_file_edit_diff_preview(
+                    tool_name,
+                    arguments,
+                    workspace_root=workspace_root,
+                )
+            except Exception:
+                diff_preview = None
+        self.diff_preview: Optional[str] = diff_preview
+        self.diff_view: Optional[QTextBrowser] = None
+        if diff_preview:
+            diff_box = QTextBrowser()
+            diff_box.setObjectName("policyApprovalDiff")
+            diff_box.setOpenExternalLinks(False)
+            diff_box.setReadOnly(True)
+            diff_box.setMaximumHeight(220)
+            diff_box.setHtml(_format_diff_preview_html(diff_preview))
+            layout.addWidget(diff_box)
+            self.diff_view = diff_box
+
         row = QHBoxLayout()
         for text, signal in (
             ("Allow Once", self.allow_once),
@@ -475,8 +531,20 @@ class ModernChatDisplay(QWidget):
         self._insert_before_stretch(strip)
         return strip
 
-    def add_policy_approval(self, tool_name: str, arguments: str) -> PolicyApprovalCard:
-        card = PolicyApprovalCard(tool_name, arguments)
+    def add_policy_approval(
+        self,
+        tool_name: str,
+        arguments: Any,
+        *,
+        diff_preview: Optional[str] = None,
+        workspace_root: Any = None,
+    ) -> PolicyApprovalCard:
+        card = PolicyApprovalCard(
+            tool_name,
+            arguments,
+            diff_preview=diff_preview,
+            workspace_root=workspace_root,
+        )
         card.allow_once.connect(lambda: self.policy_decision.emit("allow_once"))
         card.allow_session.connect(lambda: self.policy_decision.emit("allow_session"))
         card.deny.connect(lambda: self.policy_decision.emit("deny"))

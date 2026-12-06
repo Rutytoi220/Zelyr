@@ -368,12 +368,31 @@ def toggle_thinking_display() -> bool:
     return THINKING_EXPANDED
 
 
+def format_ansi_diff_preview(diff_text: str) -> str:
+    """Colorize unified diff lines (+ green, - red, @@ cyan) for terminal policy approval."""
+    styled: list[str] = []
+    for line in str(diff_text or "").splitlines():
+        if line.startswith("@@"):
+            styled.append(f"  \033[36m{line}\033[0m")
+        elif line.startswith("+"):
+            styled.append(f"  \033[32m{line}\033[0m")
+        elif line.startswith("-"):
+            styled.append(f"  \033[31m{line}\033[0m")
+        elif line.startswith("... (+"):
+            styled.append(f"  \033[2m{line}\033[0m")
+        else:
+            styled.append(f"  {line}")
+    return "\n".join(styled)
+
+
 def confirm_policy_decision_ui(
     policy_decision: Any,
     *,
     session_allowlist: set[str] | None = None,
     input_fn: Any = None,
     isatty_fn: Any = None,
+    workspace_root: Any = None,
+    output_fn: Any = None,
 ) -> bool:
     """Prompt for a REQUIRE_CONFIRMATION decision before tool dispatch.
 
@@ -390,9 +409,23 @@ def confirm_policy_decision_ui(
     except Exception:
         return False
     from zelyr.cli.repl import format_policy_confirmation
+    from zelyr.engine.execution_policy import build_file_edit_diff_preview
 
-    print(f"\n[Policy confirmation] {format_policy_confirmation(policy_decision)}")
-    print("  [y]es approve once · [a]lways allow this tool for this session · [n]o deny")
+    emit = output_fn if output_fn is not None else print
+    emit(f"\n[Policy confirmation] {format_policy_confirmation(policy_decision)}")
+    norm_args = (
+        getattr(policy_decision, "normalized_arguments", None)
+        or getattr(policy_decision, "arguments", None)
+        or {}
+    )
+    diff_preview = build_file_edit_diff_preview(
+        tool_id,
+        norm_args,
+        workspace_root=workspace_root if workspace_root is not None else Path.cwd(),
+    )
+    if diff_preview:
+        emit(format_ansi_diff_preview(diff_preview))
+    emit("  [y]es approve once · [a]lways allow this tool for this session · [n]o deny")
     ask = input_fn if input_fn is not None else input
     try:
         ans = str(ask("  Approve exact action? [y/a/N]: ") or "").strip().lower()

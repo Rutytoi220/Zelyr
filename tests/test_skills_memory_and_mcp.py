@@ -803,3 +803,78 @@ def test_skill_routine_runner_due_evaluation_and_policy_blocks_destructive_steps
     assert blocked_rec.last_status == "blocked"
     assert "Blocked unapproved action" in blocked_rec.last_summary
     assert blocked_rec.next_run_at == 1_007_201.0
+
+
+def test_build_file_edit_diff_preview_modified_new_truncation_and_guards(
+    tmp_path: Path,
+) -> None:
+    from zelyr.engine.execution_policy import build_file_edit_diff_preview
+
+    target = tmp_path / "service.py"
+    target.write_text("def port() -> int:\n    return 8000\n", encoding="utf-8")
+
+    # 1. Existing-file patch modification
+    patch_diff = build_file_edit_diff_preview(
+        "manage_workspace_file",
+        {
+            "action": "patch",
+            "path": "service.py",
+            "search_text": "    return 8000",
+            "replace_text": "    return 9000",
+        },
+        workspace_root=tmp_path,
+    )
+    assert patch_diff is not None
+    assert "--- a/service.py" in patch_diff
+    assert "+++ b/service.py" in patch_diff
+    assert "-    return 8000" in patch_diff
+    assert "+    return 9000" in patch_diff
+
+    # 2. New-file creation uses --- /dev/null
+    new_diff = build_file_edit_diff_preview(
+        "manage_workspace_file",
+        {
+            "action": "write",
+            "path": "nested/new_helper.py",
+            "content": "def ok() -> bool:\n    return True\n",
+        },
+        workspace_root=tmp_path,
+    )
+    assert new_diff is not None
+    assert "--- /dev/null" in new_diff
+    assert "+++ b/nested/new_helper.py" in new_diff
+    assert "+def ok() -> bool:" in new_diff
+
+    # 3. >40-line diff truncates cleanly with ... (+N more lines)
+    long_content = "\n".join(f"line_{i} = {i}" for i in range(60)) + "\n"
+    trunc_diff = build_file_edit_diff_preview(
+        "manage_workspace_file",
+        {"action": "write", "path": "big_generated.py", "content": long_content},
+        workspace_root=tmp_path,
+        max_lines=40,
+    )
+    assert trunc_diff is not None
+    trunc_lines = trunc_diff.splitlines()
+    assert len(trunc_lines) == 41
+    assert trunc_lines[-1] == "... (+23 more lines)"
+
+    # 4. Non-file tools, read actions, and binary files return None
+    assert build_file_edit_diff_preview("execute_command", {"command": "ls"}, tmp_path) is None
+    assert (
+        build_file_edit_diff_preview(
+            "manage_workspace_file",
+            {"action": "read", "path": "service.py"},
+            workspace_root=tmp_path,
+        )
+        is None
+    )
+    bin_file = tmp_path / "blob.bin"
+    bin_file.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+    assert (
+        build_file_edit_diff_preview(
+            "manage_workspace_file",
+            {"action": "write", "path": "blob.bin", "content": "text overwrite"},
+            workspace_root=tmp_path,
+        )
+        is None
+    )
