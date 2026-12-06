@@ -574,6 +574,7 @@ COMMAND_REGISTRY: dict[str, str] = {
     "/vim": "Toggle Vim keybindings (on/off)",
     "/skills": "List installed PC skill playbooks",
     "/learn": "Distill the current session into a reusable SKILL.md playbook",
+    "/routine": "Schedule and run SKILL.md playbooks",
     "/mcp": "Manage stdio MCP servers and curated presets",
     "/status": "Live runtime status",
     "/progress": "Multi-step plan progress",
@@ -615,6 +616,7 @@ SLASH_PALETTE: tuple[tuple[str, str], ...] = tuple(
         "/key",
         "/skills",
         "/learn",
+        "/routine",
         "/mcp",
         "/status",
         "/progress",
@@ -1977,6 +1979,115 @@ def create_tui_app() -> Application[None]:
                     )
                 except Exception as exc:
                     chat_history.text += f"\n[Learn] Could not distill the session: {exc}\n"
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                get_app().invalidate()
+                return False
+            if cmd == "/routine":
+                from zelyr.engine.skills_and_memory import SkillRoutineRunner, SkillRoutineStore
+
+                store = SkillRoutineStore()
+                sub = parts[1].lower() if len(parts) > 1 else "list"
+                if sub in ("list", "ls"):
+                    routines = store.list_routines(include_disabled=True)
+                    if not routines:
+                        chat_history.text += (
+                            "\n[Routines] No scheduled routines configured. "
+                            "Usage: /routine add <skill_name> <schedule>\n"
+                        )
+                    else:
+                        lines = ["\n[Routines]"]
+                        for r in routines:
+                            state_lbl = "active" if r.enabled else "paused"
+                            status_lbl = r.last_status or "never"
+                            ran_lbl = (
+                                datetime.fromtimestamp(r.last_run_at).strftime("%Y-%m-%d %H:%M:%S")
+                                if r.last_run_at is not None
+                                else "never"
+                            )
+                            summary_sfx = f" — {r.last_summary}" if r.last_summary else ""
+                            lines.append(
+                                f"  {r.id}  [{state_lbl}]  skill={r.skill_name}  "
+                                f"schedule={r.schedule}  last={status_lbl} ({ran_lbl}){summary_sfx}"
+                            )
+                        chat_history.text += "\n".join(lines) + "\n"
+                elif sub == "add":
+                    if len(parts) < 4:
+                        chat_history.text += (
+                            "\n[Routines] Usage: /routine add <skill_name> <schedule>\n"
+                        )
+                    else:
+                        skill_name = parts[2].strip()
+                        schedule_str = " ".join(parts[3:]).strip()
+                        try:
+                            created = store.add_routine(skill_name, schedule_str)
+                            chat_history.text += (
+                                f"\n[Routines] ✓ Scheduled '{created.skill_name}' "
+                                f"({created.id}) on '{created.schedule}'.\n"
+                            )
+                        except Exception as exc:
+                            chat_history.text += f"\n[Routines] {exc}\n"
+                elif sub in ("remove", "delete", "rm"):
+                    if len(parts) < 3:
+                        chat_history.text += "\n[Routines] Usage: /routine remove <id_or_skill>\n"
+                    else:
+                        target_id = " ".join(parts[2:]).strip()
+                        if store.remove_routine(target_id):
+                            chat_history.text += f"\n[Routines] ✓ Removed routine '{target_id}'.\n"
+                        else:
+                            chat_history.text += f"\n[Routines] No routine matching '{target_id}'.\n"
+                elif sub in ("pause", "resume"):
+                    if len(parts) < 3:
+                        chat_history.text += f"\n[Routines] Usage: /routine {sub} <id_or_skill>\n"
+                    else:
+                        target_id = " ".join(parts[2:]).strip()
+                        updated = store.set_enabled(target_id, enabled=(sub == "resume"))
+                        if updated is None:
+                            chat_history.text += f"\n[Routines] No routine matching '{target_id}'.\n"
+                        else:
+                            state_lbl = "active" if updated.enabled else "paused"
+                            chat_history.text += (
+                                f"\n[Routines] ✓ Routine '{updated.skill_name}' ({updated.id}) is now {state_lbl}.\n"
+                            )
+                elif sub in ("run", "dry-run"):
+                    dry_flag = (sub == "dry-run") or any(
+                        tok.lower() in ("--dry-run", "--dry") for tok in parts[2:]
+                    )
+                    target_tokens = [
+                        tok for tok in parts[2:] if tok.lower() not in ("--dry-run", "--dry")
+                    ]
+                    target_id = " ".join(target_tokens).strip()
+                    if not target_id:
+                        chat_history.text += "\n[Routines] Usage: /routine run <id_or_skill> [--dry-run]\n"
+                    else:
+                        runner = SkillRoutineRunner(orchestrator=state.get("orchestrator"))
+
+                        async def _exec_tui_routine() -> None:
+                            try:
+                                res = await runner.run_routine(target_id, dry_run=dry_flag)
+                                rtn = res["routine"]
+                                chat_history.text += (
+                                    f"\n[Routines] Run '{rtn['skill_name']}' ({rtn['id']}) -> "
+                                    f"{res['status']}: {res['summary']}\n"
+                                )
+                            except Exception as exc:
+                                chat_history.text += f"\n[Routines] {exc}\n"
+                            chat_history.buffer.cursor_position = len(chat_history.text)
+                            get_app().invalidate()
+
+                        try:
+                            running_loop = asyncio.get_running_loop()
+                        except RuntimeError:
+                            running_loop = None
+
+                        if running_loop is not None and running_loop.is_running():
+                            get_app().create_background_task(_exec_tui_routine())
+                            return False
+                        asyncio.run(_exec_tui_routine())
+                        return False
+                else:
+                    chat_history.text += (
+                        "\n[Routines] Usage: /routine [list|add <skill> <schedule>|run <id_or_skill>|remove <id_or_skill>]\n"
+                    )
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 get_app().invalidate()
                 return False

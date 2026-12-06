@@ -23,6 +23,7 @@ from zelyr.tools.core import BaseTool, ToolParameter, ToolResult
 logger = logging.getLogger(__name__)
 
 MEMORY_FILENAME = "MEMORY.md"
+ROUTINES_FILENAME = "routines.json"
 MEMORY_CHAR_LIMIT = 2_000
 SKILL_INDEX_TOKEN_BUDGET = 300
 SKILL_INDEX_CHAR_BUDGET = SKILL_INDEX_TOKEN_BUDGET * 4
@@ -1158,6 +1159,598 @@ class SaveSkillTool(BaseTool):
             return ToolResult(False, error=str(exc), error_type="SKILL_SAVE_FAILED")
 
 
+# ── SKILL.md Scheduled Routines (<config_dir>/routines.json) ────────────────
+
+
+def _compact_routine_summary(text: Any, limit: int = 200) -> str:
+    cleaned = " ".join(str(text or "").strip().split())
+    cleaned = _redact_memory_text(cleaned, limit=limit)
+    return cleaned
+
+
+@dataclass
+class SkillRoutine:
+    """A scheduled routine bound to a SKILL.md playbook."""
+
+    id: str
+    skill_name: str
+    schedule: str
+    schedule_type: str
+    schedule_expr: str
+    enabled: bool = True
+    created_at: float = 0.0
+    updated_at: float = 0.0
+    next_run_at: Optional[float] = None
+    last_run_at: Optional[float] = None
+    last_status: Optional[str] = None
+    last_summary: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "skill_name": self.skill_name,
+            "schedule": self.schedule,
+            "schedule_type": self.schedule_type,
+            "schedule_expr": self.schedule_expr,
+            "enabled": bool(self.enabled),
+            "created_at": float(self.created_at),
+            "updated_at": float(self.updated_at),
+            "next_run_at": float(self.next_run_at) if self.next_run_at is not None else None,
+            "last_run_at": float(self.last_run_at) if self.last_run_at is not None else None,
+            "last_status": self.last_status,
+            "last_summary": self.last_summary,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SkillRoutine:
+        import time as _time
+        import uuid as _uuid
+
+        now = _time.time()
+        return cls(
+            id=str(data.get("id") or f"rtn_{_uuid.uuid4().hex[:8]}"),
+            skill_name=str(data.get("skill_name") or "").strip(),
+            schedule=str(data.get("schedule") or data.get("schedule_expr") or "").strip(),
+            schedule_type=str(data.get("schedule_type") or "interval").strip(),
+            schedule_expr=str(data.get("schedule_expr") or "").strip(),
+            enabled=bool(data.get("enabled", True)),
+            created_at=float(data.get("created_at") if data.get("created_at") is not None else now),
+            updated_at=float(data.get("updated_at") if data.get("updated_at") is not None else now),
+            next_run_at=float(data["next_run_at"]) if data.get("next_run_at") is not None else None,
+            last_run_at=float(data["last_run_at"]) if data.get("last_run_at") is not None else None,
+            last_status=str(data["last_status"]) if data.get("last_status") is not None else None,
+            last_summary=str(data.get("last_summary") or ""),
+        )
+
+
+class SkillRoutineStore:
+    """Persist and query SKILL.md routines in ``<config_dir>/routines.json`` (0o600)."""
+
+    def __init__(self, config_dir: Optional[Any] = None) -> None:
+        self.config_dir = _resolve_config_dir(config_dir)
+        self.path = self.config_dir / ROUTINES_FILENAME
+
+    def _read_all(self) -> List[SkillRoutine]:
+        if not self.path.is_file():
+            return []
+        try:
+            import json
+
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.warning("Could not parse %s: %s", self.path, exc)
+            return []
+        entries = raw.get("routines", []) if isinstance(raw, Mapping) else raw
+        if not isinstance(entries, list):
+            return []
+        routines: List[SkillRoutine] = []
+        for item in entries:
+            if isinstance(item, Mapping) and str(item.get("skill_name") or "").strip():
+                routines.append(SkillRoutine.from_dict(item))
+        return routines
+
+    def _write_all(self, routines: Iterable[SkillRoutine]) -> None:
+        import json
+        import uuid as _uuid
+
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload = (
+            json.dumps(
+                {"version": 1, "routines": [r.to_dict() for r in routines]},
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n"
+        )
+        tmp_path = self.path.parent / f".routines.{os.getpid()}.{_uuid.uuid4().hex[:8]}.tmp"
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, self.path)
+            os.chmod(self.path, 0o600)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except Exception:
+                    pass
+
+    def list_routines(self, *, include_disabled: bool = True) -> List[SkillRoutine]:
+        items = self._read_all()
+        if not include_disabled:
+            items = [r for r in items if r.enabled]
+        return items
+
+    def get_routine(self, id_or_skill: Any) -> Optional[SkillRoutine]:
+        needle = str(id_or_skill or "").strip().lower()
+        if not needle:
+            return None
+        routines = self._read_all()
+        for r in routines:
+            if r.id.lower() == needle or r.skill_name.lower() == needle:
+                return r
+        for r in routines:
+            if len(needle) >= 4 and r.id.lower().startswith(needle):
+                return r
+        return None
+
+    def add_routine(
+        self,
+        skill_name: Any,
+        schedule: Any,
+        *,
+        enabled: bool = True,
+        now: Optional[float] = None,
+    ) -> SkillRoutine:
+        import time as _time
+        import uuid as _uuid
+        from zelyr.core.routine import calculate_next_run, parse_schedule_expression
+
+        engine = SkillEngine(config_dir=self.config_dir)
+        skill = engine.get_skill(skill_name)
+        if skill is None:
+            available = ", ".join(engine.names()) or "(none)"
+            raise ValueError(f"Unknown skill '{skill_name}'. Available: {available}")
+
+        clean_sched = _strip_quotes(str(schedule or "").strip())
+        if not clean_sched:
+            raise ValueError("Routine schedule cannot be empty.")
+        stype, norm_expr = parse_schedule_expression(clean_sched)
+        ts = _time.time() if now is None else float(now)
+        next_run = calculate_next_run(stype, norm_expr, base_time=ts, now_time=ts) if enabled else None
+
+        routines = self._read_all()
+        for idx, existing in enumerate(routines):
+            if existing.skill_name.lower() == skill.name.lower():
+                updated = SkillRoutine(
+                    id=existing.id,
+                    skill_name=skill.name,
+                    schedule=clean_sched,
+                    schedule_type=stype,
+                    schedule_expr=norm_expr,
+                    enabled=bool(enabled),
+                    created_at=existing.created_at,
+                    updated_at=ts,
+                    next_run_at=next_run,
+                    last_run_at=existing.last_run_at,
+                    last_status=existing.last_status,
+                    last_summary=existing.last_summary,
+                )
+                routines[idx] = updated
+                self._write_all(routines)
+                return updated
+
+        created = SkillRoutine(
+            id=f"rtn_{_uuid.uuid4().hex[:8]}",
+            skill_name=skill.name,
+            schedule=clean_sched,
+            schedule_type=stype,
+            schedule_expr=norm_expr,
+            enabled=bool(enabled),
+            created_at=ts,
+            updated_at=ts,
+            next_run_at=next_run,
+        )
+        routines.append(created)
+        self._write_all(routines)
+        return created
+
+    def remove_routine(self, id_or_skill: Any) -> bool:
+        target = self.get_routine(id_or_skill)
+        if target is None:
+            return False
+        kept = [r for r in self._read_all() if r.id != target.id]
+        self._write_all(kept)
+        return True
+
+    def set_enabled(
+        self,
+        id_or_skill: Any,
+        enabled: bool,
+        *,
+        now: Optional[float] = None,
+    ) -> Optional[SkillRoutine]:
+        import time as _time
+        from zelyr.core.routine import calculate_next_run
+
+        target = self.get_routine(id_or_skill)
+        if target is None:
+            return None
+        ts = _time.time() if now is None else float(now)
+        routines = self._read_all()
+        for idx, r in enumerate(routines):
+            if r.id == target.id:
+                r.enabled = bool(enabled)
+                r.updated_at = ts
+                r.next_run_at = (
+                    calculate_next_run(r.schedule_type, r.schedule_expr, base_time=ts, now_time=ts)
+                    if enabled
+                    else None
+                )
+                routines[idx] = r
+                self._write_all(routines)
+                return r
+        return None
+
+    def due_routines(self, now: Optional[float] = None) -> List[SkillRoutine]:
+        import time as _time
+
+        ts = _time.time() if now is None else float(now)
+        return [
+            r
+            for r in self._read_all()
+            if r.enabled and (r.next_run_at is None or r.next_run_at <= ts)
+        ]
+
+    def record_run(
+        self,
+        routine_id: str,
+        *,
+        status: str,
+        summary: str,
+        ran_at: Optional[float] = None,
+    ) -> Optional[SkillRoutine]:
+        import time as _time
+        from zelyr.core.routine import calculate_next_run
+
+        ts = _time.time() if ran_at is None else float(ran_at)
+        routines = self._read_all()
+        for idx, r in enumerate(routines):
+            if r.id == routine_id:
+                r.last_run_at = ts
+                r.last_status = str(status)
+                r.last_summary = _compact_routine_summary(summary)
+                r.updated_at = ts
+                r.next_run_at = (
+                    calculate_next_run(r.schedule_type, r.schedule_expr, base_time=ts, now_time=ts)
+                    if r.enabled
+                    else None
+                )
+                routines[idx] = r
+                self._write_all(routines)
+                return r
+        return None
+
+
+async def execute_skill_playbook_unattended(
+    skill_name: str,
+    *,
+    orchestrator: Any = None,
+    policy_engine: Any = None,
+    config_dir: Optional[Any] = None,
+    dry_run: bool = False,
+    timeout_seconds: float = 120.0,
+) -> Dict[str, Any]:
+    """Execute a SKILL.md playbook in unattended background mode with ExecutionPolicyEngine intact.
+
+    Interactive confirmations are disabled (``confirm_callback=None``), so any
+    destructive or unapproved confirmation-gated action fails closed with status
+    ``'blocked'`` instead of bypassing policy.
+    """
+    import asyncio
+    import json
+
+    engine = SkillEngine(config_dir=config_dir)
+    skill = engine.get_skill(skill_name)
+    if skill is None:
+        return {
+            "status": "error",
+            "skill_name": str(skill_name),
+            "summary": f"Skill '{skill_name}' not found.",
+            "blocked_tools": [],
+        }
+
+    prompt_block = skill.prompt_block()
+    if dry_run:
+        return {
+            "status": "dry_run",
+            "skill_name": skill.name,
+            "summary": f"Dry run verified '{skill.name}' ({len(skill.body.splitlines())} playbook lines).",
+            "blocked_tools": [],
+        }
+
+    from zelyr.config import get_config
+    from zelyr.engine.execution_policy import (
+        authorized_policy_context,
+        build_execution_policy_engine,
+        evaluate_direct_tool_policy_async,
+    )
+    from zelyr.tool_registry import (
+        authorize_and_validate_tool_call,
+        canonicalize_tool_invocation,
+        resolve_tool_ring,
+    )
+    import zelyr.agents.native_orchestrator as nat_orch
+    from zelyr.agents.native_orchestrator import NativeOrchestrator
+    from zelyr.core.plugins import get_tool_schemas
+
+    cfg = get_config()
+    eff_pol_engine = (
+        policy_engine
+        or getattr(orchestrator, "execution_policy_engine", None)
+        or build_execution_policy_engine(zelyr_config=cfg)
+    )
+    if orchestrator is None:
+        orchestrator = NativeOrchestrator(config=cfg)
+
+    prompt = (
+        f"Execute scheduled routine for SKILL.md playbook '{skill.name}' in unattended background mode.\n"
+        "Follow its steps using safe, authorized tools and return a concise summary.\n\n"
+        f"{prompt_block}"
+    )
+
+    blocked_tools: List[str] = []
+    executed_tools: List[str] = []
+    active_schemas = list(getattr(orchestrator, "tool_schemas", None) or get_tool_schemas(0))
+
+    _sentinel = object()
+    prev_confirm = getattr(orchestrator, "confirm_callback", _sentinel)
+    prev_pol_engine = getattr(orchestrator, "execution_policy_engine", _sentinel)
+    original_native_execute = nat_orch.execute_tool
+    reg_obj = getattr(orchestrator, "tool_registry", None)
+    original_reg_execute = (
+        reg_obj.execute_async
+        if reg_obj is not None and callable(getattr(reg_obj, "execute_async", None))
+        else None
+    )
+
+    async def _policy_gate(raw_tool_name: str, raw_kwargs: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any], Any]:
+        norm_name = NativeOrchestrator.normalize_tool_name(raw_tool_name)
+        norm_name, norm_kwargs = canonicalize_tool_invocation(norm_name, dict(raw_kwargs))
+        norm_kwargs = NativeOrchestrator.normalize_tool_arguments(
+            norm_name,
+            norm_kwargs,
+            original_name=raw_tool_name,
+            active_schemas=active_schemas,
+        )
+        auth_dec = authorize_and_validate_tool_call(
+            norm_name,
+            norm_kwargs,
+            caller_ring=getattr(orchestrator, "caller_ring", None),
+            allowed_tools=getattr(orchestrator, "allowed_tools", None),
+            active_schemas=active_schemas,
+            tool_registry=reg_obj,
+            validate_schema=False,
+            argument_source="model",
+        )
+        matched_schema = next(
+            (
+                s for s in active_schemas
+                if isinstance(s, dict) and (s.get("function") or {}).get("name") == norm_name
+            ),
+            None,
+        )
+        reg_tool = (
+            reg_obj.get_tool(norm_name)
+            if reg_obj is not None and callable(getattr(reg_obj, "get_tool", None))
+            else None
+        )
+        pol_dec = await evaluate_direct_tool_policy_async(
+            norm_name,
+            norm_kwargs,
+            tool_obj=reg_tool,
+            schema=matched_schema,
+            required_ring=resolve_tool_ring(norm_name, tool=reg_tool),
+            auth_decision=auth_dec,
+            is_registered=bool(auth_dec.allowed),
+            is_external=bool(getattr(reg_tool, "is_external", False) or str(norm_name).startswith("ext__")),
+            confirm_callback=None,
+            policy_engine=eff_pol_engine,
+            zelyr_config=cfg,
+            source_surface="routine.background",
+        )
+        return bool(pol_dec.allowed), norm_name, norm_kwargs, pol_dec
+
+    async def _guarded_native_execute(tool_name: str, **tool_kwargs: Any) -> Any:
+        allowed, norm_name, norm_kwargs, pol_dec = await _policy_gate(tool_name, tool_kwargs)
+        if not allowed:
+            blocked_tools.append(f"{norm_name}: {pol_dec.reason}")
+            return json.dumps(pol_dec.to_tool_error_payload())
+        executed_tools.append(norm_name)
+        with authorized_policy_context(pol_dec):
+            res = original_native_execute(norm_name, **norm_kwargs)
+            if hasattr(res, "__await__"):
+                res = await res
+            return res
+
+    async def _guarded_reg_execute(tool_name: str, **tool_kwargs: Any) -> Any:
+        clean_kwargs = {
+            k: v for k, v in tool_kwargs.items() if k not in ("caller_ring", "allowed_tools")
+        }
+        allowed, norm_name, _norm_kwargs, pol_dec = await _policy_gate(tool_name, clean_kwargs)
+        if not allowed:
+            blocked_tools.append(f"{norm_name}: {pol_dec.reason}")
+            return ToolResult(
+                False,
+                output=pol_dec.to_tool_error_payload(),
+                error=pol_dec.reason,
+                error_type="POLICY_BLOCKED",
+            )
+        executed_tools.append(norm_name)
+        assert original_reg_execute is not None
+        with authorized_policy_context(pol_dec):
+            return await original_reg_execute(tool_name, **tool_kwargs)
+
+    collected_parts: List[str] = []
+    try:
+        try:
+            orchestrator.confirm_callback = None
+        except Exception:
+            pass
+        try:
+            orchestrator.execution_policy_engine = eff_pol_engine
+        except Exception:
+            pass
+        nat_orch.execute_tool = _guarded_native_execute
+        if reg_obj is not None and original_reg_execute is not None:
+            reg_obj.execute_async = _guarded_reg_execute
+
+        async def _drive() -> None:
+            if callable(getattr(orchestrator, "generate_stream", None)):
+                payload = {
+                    "model": getattr(cfg, "ollama_model", "qwen3.5:4b"),
+                    "stream": True,
+                    "tools": active_schemas,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "session_id": f"routine_{skill.name}",
+                }
+                async for chunk in orchestrator.generate_stream(payload):
+                    if isinstance(chunk, Mapping):
+                        choices = chunk.get("choices") or []
+                        delta = choices[0].get("delta", {}) if choices and isinstance(choices[0], Mapping) else chunk
+                        content = delta.get("content") if isinstance(delta, Mapping) else None
+                        if content:
+                            collected_parts.append(str(content))
+            elif callable(getattr(orchestrator, "run", None)):
+                run_fn = orchestrator.run
+                res = run_fn(prompt)
+                if hasattr(res, "__await__"):
+                    res = await res
+                out = getattr(res, "output", res)
+                if isinstance(out, Mapping):
+                    out = out.get("response") or json.dumps(out, default=str)
+                if out:
+                    collected_parts.append(str(out))
+            else:
+                raise RuntimeError("Configured orchestrator exposes neither generate_stream nor run.")
+
+        await asyncio.wait_for(_drive(), timeout=timeout_seconds)
+    except asyncio.TimeoutError:
+        return {
+            "status": "timeout",
+            "skill_name": skill.name,
+            "summary": f"Routine '{skill.name}' timed out after {timeout_seconds}s.",
+            "blocked_tools": blocked_tools,
+        }
+    except Exception as exc:
+        return {
+            "status": "error",
+            "skill_name": skill.name,
+            "summary": _compact_routine_summary(f"Error: {exc}"),
+            "blocked_tools": blocked_tools,
+        }
+    finally:
+        nat_orch.execute_tool = original_native_execute
+        if reg_obj is not None and original_reg_execute is not None:
+            reg_obj.execute_async = original_reg_execute
+        if prev_confirm is not _sentinel:
+            try:
+                orchestrator.confirm_callback = prev_confirm
+            except Exception:
+                pass
+        if prev_pol_engine is not _sentinel:
+            try:
+                orchestrator.execution_policy_engine = prev_pol_engine
+            except Exception:
+                pass
+
+    ledger = getattr(orchestrator, "current_ledger", None)
+    if ledger is not None and hasattr(ledger, "get_budget_report"):
+        try:
+            usage = (ledger.get_budget_report() or {}).get("usage") or {}
+            if int(usage.get("rejected_tool_calls", 0) or 0) > 0 and not blocked_tools:
+                blocked_tools.append("policy_rejected_tool_call")
+        except Exception:
+            pass
+
+    if blocked_tools:
+        return {
+            "status": "blocked",
+            "skill_name": skill.name,
+            "summary": _compact_routine_summary(f"Blocked unapproved action ({blocked_tools[0]})"),
+            "blocked_tools": blocked_tools,
+        }
+
+    text_summary = "".join(collected_parts).strip()
+    if not text_summary:
+        if executed_tools:
+            text_summary = f"Completed '{skill.name}' ({len(executed_tools)} tool call{'s' if len(executed_tools) != 1 else ''})."
+        else:
+            text_summary = f"Completed '{skill.name}'."
+    return {
+        "status": "success",
+        "skill_name": skill.name,
+        "summary": _compact_routine_summary(text_summary),
+        "blocked_tools": [],
+    }
+
+
+class SkillRoutineRunner:
+    """Evaluate due SKILL.md routines and execute them with policy gates intact."""
+
+    def __init__(
+        self,
+        *,
+        config_dir: Optional[Any] = None,
+        orchestrator: Any = None,
+        policy_engine: Any = None,
+    ) -> None:
+        self.store = SkillRoutineStore(config_dir=config_dir)
+        self.orchestrator = orchestrator
+        self.policy_engine = policy_engine
+
+    async def run_routine(
+        self,
+        id_or_skill: Any,
+        *,
+        dry_run: bool = False,
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        import time as _time
+
+        routine = self.store.get_routine(id_or_skill)
+        if routine is None:
+            raise ValueError(f"Routine '{id_or_skill}' not found.")
+        ran_at = _time.time() if now is None else float(now)
+        outcome = await execute_skill_playbook_unattended(
+            routine.skill_name,
+            orchestrator=self.orchestrator,
+            policy_engine=self.policy_engine,
+            config_dir=self.store.config_dir,
+            dry_run=dry_run,
+        )
+        updated = self.store.record_run(
+            routine.id,
+            status=outcome["status"],
+            summary=outcome["summary"],
+            ran_at=ran_at,
+        )
+        return {
+            **outcome,
+            "routine": updated.to_dict() if updated is not None else routine.to_dict(),
+        }
+
+    async def run_due(self, *, now: Optional[float] = None) -> List[Dict[str, Any]]:
+        results: List[Dict[str, Any]] = []
+        for routine in self.store.due_routines(now=now):
+            res = await self.run_routine(routine.id, now=now)
+            results.append(res)
+        return results
+
+
 __all__ = [
     "MEMORY_FILENAME",
     "MEMORY_CHAR_LIMIT",
@@ -1183,4 +1776,9 @@ __all__ = [
     "LoadSkillTool",
     "DiscoverToolsTool",
     "SaveSkillTool",
+    "ROUTINES_FILENAME",
+    "SkillRoutine",
+    "SkillRoutineStore",
+    "SkillRoutineRunner",
+    "execute_skill_playbook_unattended",
 ]

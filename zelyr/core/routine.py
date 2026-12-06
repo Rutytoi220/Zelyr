@@ -149,9 +149,31 @@ def parse_schedule_expression(
     if not cleaned:
         raise ValueError("Schedule expression cannot be empty.")
 
-    # Match natural interval syntax like 'every 3600s', 'every 10m', '3600s', '2 hours'
     import re
 
+    # Match daily HH:MM syntax (e.g. 'daily 09:00', 'daily at 9:30') and common shorthands
+    daily_match = re.match(
+        r"^daily(?:\s+at)?\s+(\d{1,2}):(\d{2})$",
+        cleaned,
+        re.IGNORECASE,
+    )
+    if (schedule_type in (None, "cron")) and daily_match:
+        hour = int(daily_match.group(1))
+        minute = int(daily_match.group(2))
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            raise ValueError(f"Invalid daily time '{cleaned}': hour must be 0..23 and minute 0..59.")
+        return "cron", f"{minute} {hour} * * *"
+
+    if schedule_type in (None, "cron"):
+        shorthand = cleaned.lower()
+        if shorthand == "hourly":
+            return "cron", "0 * * * *"
+        if shorthand == "daily":
+            return "cron", "0 0 * * *"
+        if shorthand == "weekly":
+            return "cron", "0 0 * * 0"
+
+    # Match natural interval syntax like 'every 3600s', 'every 10m', '3600s', '2 hours'
     m = re.match(
         r"^(?:every\s+)?(\d+(?:\.\d+)?)\s*(s|sec|seconds|m|min|minutes|h|hr|hours|d|days)?$",
         cleaned,
@@ -913,6 +935,15 @@ class RoutineEngine:
                     self._active_tasks.add(task)
                     task.add_done_callback(self._active_tasks.discard)
 
+                # Also evaluate due SKILL.md routines persisted in <config_dir>/routines.json
+                try:
+                    from zelyr.engine.skills_and_memory import SkillRoutineRunner
+
+                    skill_runner = SkillRoutineRunner(orchestrator=self.orchestrator)
+                    await skill_runner.run_due(now=now)
+                except Exception as sr_exc:
+                    logger.debug("SkillRoutineRunner evaluation error: %s", sr_exc)
+
             except asyncio.CancelledError:
                 break
             except Exception as e:
@@ -1037,7 +1068,24 @@ class RoutineEngine:
         if routine.action_type in ("command", "cmd", "shell"):
             return await self._dispatch_command_action(routine)
 
-        # 5. Default Prompt action
+        # 5. Skill playbook action
+        if routine.action_type == "skill":
+            from zelyr.engine.skills_and_memory import execute_skill_playbook_unattended
+
+            skill_name = (
+                routine.action_payload.get("skill_name")
+                if isinstance(routine.action_payload, dict)
+                else str(routine.action_payload or routine.name).strip()
+            )
+            outcome = await execute_skill_playbook_unattended(
+                str(skill_name or routine.name),
+                orchestrator=self.orchestrator,
+            )
+            if outcome["status"] != "success":
+                raise RuntimeError(outcome["summary"])
+            return outcome["summary"]
+
+        # 6. Default Prompt action
         return await self._dispatch_prompt_action(routine)
 
     async def _dispatch_command_action(self, routine: Routine) -> str:

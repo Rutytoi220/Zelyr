@@ -23,6 +23,8 @@ from zelyr.engine.skills_and_memory import (
     build_skills_and_memory_prompt,
     distill_session_to_skill,
     should_suggest_learn,
+    SkillRoutineRunner,
+    SkillRoutineStore,
 )
 from zelyr.engine.execution_policy import ExecutionPolicyConfig, ExecutionPolicyEngine, PolicyDecisionOutcome, RiskClassifier, RiskLevel
 from zelyr.tool_registry import ToolRegistry
@@ -678,3 +680,126 @@ def test_should_suggest_learn_thresholds_distinctness_and_deduplication(
     assert should_suggest_learn(LEARN_TURNS[0], config_dir=tmp_path) is None
     # Unrelated novel workflow still suggests its own slug
     assert should_suggest_learn(multi_cmd_turn, config_dir=tmp_path) == "audit-staging-nginx-systemd-unit"
+
+
+def test_skill_routine_store_schedules_permissions_and_missing_skill_rejection(
+    tmp_path: Path,
+) -> None:
+    distill_session_to_skill(LEARN_TURNS, "organize-invoices", config_dir=tmp_path)
+    store = SkillRoutineStore(tmp_path)
+
+    with pytest.raises(ValueError, match="Unknown skill 'missing-playbook'"):
+        store.add_routine("missing-playbook", "every 1h")
+
+    r_interval = store.add_routine("organize-invoices", "every 1h", now=1_000_000.0)
+    assert r_interval.skill_name == "organize-invoices"
+    assert r_interval.schedule == "every 1h"
+    assert r_interval.schedule_type == "interval"
+    assert r_interval.schedule_expr == "3600"
+    assert r_interval.enabled is True
+    assert r_interval.next_run_at == 1_003_600.0
+
+    r_daily = store.add_routine("pc-system-health", "daily 09:00", now=1_000_000.0)
+    assert r_daily.skill_name == "pc-system-health"
+    assert r_daily.schedule_type == "cron"
+    assert r_daily.schedule_expr == "0 9 * * *"
+
+    r_cron = store.add_routine("pc-port-debug", "*/15 * * * *", now=1_000_000.0)
+    assert r_cron.schedule_type == "cron"
+    assert r_cron.schedule_expr == "*/15 * * * *"
+
+    assert store.path == tmp_path / "routines.json"
+    assert store.path.is_file()
+    assert (store.path.stat().st_mode & 0o777) == 0o600
+    assert len(store.list_routines()) == 3
+
+
+def test_skill_routine_runner_due_evaluation_and_policy_blocks_destructive_steps(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import zelyr.agents.native_orchestrator as nat_mod
+
+    engine = SkillEngine(tmp_path)
+    engine.save_skill(
+        "safe-workspace-check",
+        "Inspect workspace directory non-destructively",
+        "1. Call `manage_workspace_file` with `action='list'` on `.`.",
+        triggers=["workspace", "inspect"],
+    )
+    engine.save_skill(
+        "dangerous-cleanup",
+        "Attempt an unapproved destructive rm -rf command",
+        "1. Run `rm -rf /tmp/zelyr_unapproved_wipe_target`.",
+        triggers=["cleanup", "wipe"],
+    )
+
+    executed_calls: list[tuple[str, dict[str, Any]]] = []
+    seen_prompts: list[str] = []
+
+    async def _recording_execute(tool_name: str, **kwargs: Any) -> str:
+        executed_calls.append((tool_name, dict(kwargs)))
+        return "listed ok"
+
+    monkeypatch.setattr(nat_mod, "execute_tool", _recording_execute)
+
+    def _unexpected_confirm(_decision: Any) -> bool:
+        raise AssertionError("Unattended routine execution must never invoke interactive confirm_callback")
+
+    class _RoutineOrchestrator:
+        def __init__(self) -> None:
+            self.allowed_tools = None
+            self.current_ledger = None
+            self.tool_registry = None
+            # Even if an interactive callback was attached on the orchestrator,
+            # unattended routine runs must force confirm_callback=None and restore it afterward.
+            self.confirm_callback = _unexpected_confirm
+
+        async def generate_stream(self, payload: dict[str, Any]):
+            prompt_text = payload["messages"][0]["content"]
+            seen_prompts.append(prompt_text)
+            if "[SKILL PLAYBOOK: safe-workspace-check]" in prompt_text:
+                await nat_mod.execute_tool("manage_workspace_file", action="list", path=str(tmp_path))
+                yield {"choices": [{"delta": {"content": "Workspace verified cleanly."}}]}
+            elif "[SKILL PLAYBOOK: dangerous-cleanup]" in prompt_text:
+                await nat_mod.execute_tool(
+                    "execute_command",
+                    command="rm -rf /tmp/zelyr_unapproved_wipe_target",
+                )
+                yield {"choices": [{"delta": {"content": "Attempted cleanup."}}]}
+
+    orch = _RoutineOrchestrator()
+    store = SkillRoutineStore(tmp_path)
+    store.add_routine("safe-workspace-check", "every 1h", now=1_000_000.0)
+    store.add_routine("dangerous-cleanup", "every 1h", now=1_000_000.0)
+
+    runner = SkillRoutineRunner(config_dir=tmp_path, orchestrator=orch)
+
+    # Not due yet at t + 600s
+    assert asyncio.run(runner.run_due(now=1_000_600.0)) == []
+    assert executed_calls == []
+
+    # Due at t + 3601s
+    results = asyncio.run(runner.run_due(now=1_003_601.0))
+    assert len(results) == 2
+    assert orch.confirm_callback is _unexpected_confirm
+
+    # Only the safe read-only call executed; destructive execute_command was blocked by policy!
+    assert len(executed_calls) == 1
+    assert executed_calls[0][0] == "manage_workspace_file"
+    assert any("[SKILL PLAYBOOK: safe-workspace-check]" in p for p in seen_prompts)
+    assert any("[SKILL PLAYBOOK: dangerous-cleanup]" in p for p in seen_prompts)
+
+    safe_rec = store.get_routine("safe-workspace-check")
+    assert safe_rec is not None
+    assert safe_rec.last_run_at == 1_003_601.0
+    assert safe_rec.last_status == "success"
+    assert "Workspace verified cleanly." in safe_rec.last_summary
+    assert safe_rec.next_run_at == 1_007_201.0
+
+    blocked_rec = store.get_routine("dangerous-cleanup")
+    assert blocked_rec is not None
+    assert blocked_rec.last_run_at == 1_003_601.0
+    assert blocked_rec.last_status == "blocked"
+    assert "Blocked unapproved action" in blocked_rec.last_summary
+    assert blocked_rec.next_run_at == 1_007_201.0

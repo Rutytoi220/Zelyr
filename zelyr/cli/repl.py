@@ -91,7 +91,7 @@ COMMANDS = {
     "/effort": "Adjust reasoning effort tier (low -> adhd)",
     "/thought": "Display the last reasoning trace (or toggle with Ctrl+O)",
     "/tools": "List active Three-Tier and built-in tools in registry",
-    "/routine": "View active scheduled background routines and next run times",
+    "/routine": "Schedule and run SKILL.md playbooks (/routine [list|add|run|remove])",
     "/memory": "Manage persistent semantic memories (/memory list, /memory add <fact>, /memory <query>)",
     "/rules": "Display active global and local project instructions",
     "/env": "Inspect the structured runtime environment and capability manifest",
@@ -129,6 +129,10 @@ slash_completer = WordCompleter(
         "/policy explain",
         "/policy history",
         "/learn",
+        "/routine list",
+        "/routine add",
+        "/routine run",
+        "/routine remove",
         "/mcp list",
         "/mcp add",
         "/mcp remove",
@@ -155,6 +159,10 @@ slash_completer = WordCompleter(
         "/policy show": "Show effective policy settings",
         "/policy explain": "Preview policy decision for a tool without executing",
         "/policy history": "List recent redacted authorization decisions from ledger",
+        "/routine list": "Display active/paused SKILL.md routines and last run status",
+        "/routine add": "Schedule a SKILL.md playbook (/routine add <skill_name> <schedule>)",
+        "/routine run": "Trigger an immediate routine execution (/routine run <id_or_skill>)",
+        "/routine remove": "Delete a scheduled routine (/routine remove <id_or_skill>)",
         "/doctor": "Run diagnostic health checks across all 6 subsystems",
         "/undo": "Rollback the last modified file to its previous state",
     },
@@ -1207,14 +1215,54 @@ class InlineRepl:
                 return True
 
         elif cmd == "/routine":
-            try:
-                from zelyr.core.routine import RoutineDatabase
+            from zelyr.engine.skills_and_memory import SkillRoutineRunner, SkillRoutineStore
 
-                rdb = RoutineDatabase()
-                routines = rdb.sync_list_routines(include_disabled=True)
-                if not routines:
-                    console.print("[dim]No scheduled background routines found.[/dim]\n")
-                else:
+            store = SkillRoutineStore()
+            sub = parts[1].lower() if len(parts) > 1 else "list"
+            if sub in ("list", "ls"):
+                skill_routines = store.list_routines(include_disabled=True)
+                legacy_routines: List[Dict[str, Any]] = []
+                if not skill_routines:
+                    try:
+                        from zelyr.core.routine import RoutineDatabase
+
+                        legacy_routines = RoutineDatabase().sync_list_routines(include_disabled=True)
+                    except Exception:
+                        legacy_routines = []
+
+                if skill_routines:
+                    import datetime
+
+                    table = Table(
+                        title="Scheduled SKILL.md Routines",
+                        box=rich.box.SIMPLE,
+                        show_header=True,
+                        header_style="bold #7aa2f7",
+                    )
+                    table.add_column("ID", style="#7dcfff")
+                    table.add_column("State", justify="center")
+                    table.add_column("Skill", style="bold #e0af68")
+                    table.add_column("Schedule", style="#bb9af7")
+                    table.add_column("Last Status", style="#9ece6a")
+                    table.add_column("Last Run / Summary", style="#c0caf5")
+                    for r in skill_routines:
+                        state_badge = "[green]active[/green]" if r.enabled else "[dim yellow]paused[/dim yellow]"
+                        last_st = r.last_status or "never"
+                        ran_str = (
+                            datetime.datetime.fromtimestamp(r.last_run_at).strftime("%Y-%m-%d %H:%M:%S")
+                            if r.last_run_at is not None
+                            else "never"
+                        )
+                        detail = f"{ran_str} — {r.last_summary}" if r.last_summary else ran_str
+                        table.add_row(r.id, state_badge, r.skill_name, r.schedule, last_st, detail)
+                    console.print()
+                    console.print(table)
+                    console.print(
+                        "[dim]Usage: /routine add <skill_name> <schedule> · /routine run <id_or_skill> · /routine remove <id_or_skill>[/dim]\n"
+                    )
+                elif legacy_routines:
+                    import datetime
+
                     table = Table(
                         title="Scheduled Autonomous Routines",
                         box=rich.box.ROUNDED,
@@ -1227,29 +1275,104 @@ class InlineRepl:
                     table.add_column("Status", justify="center")
                     table.add_column("Next Run", style="#9ece6a")
                     table.add_column("Action", style="#c0caf5")
-
-                    import datetime
-
-                    for r in routines:
-                        status_str = "[green]ENABLED[/green]" if r.get("enabled", 1) else "[dim red]DISABLED[/dim red]"
-                        next_run = r.get("next_run_at")
-                        if isinstance(next_run, (int, float)):
-                            next_run_str = datetime.datetime.fromtimestamp(next_run).strftime("%Y-%m-%d %H:%M:%S")
-                        else:
-                            next_run_str = str(next_run or "Pending")
+                    for lr in legacy_routines:
+                        status_str = "[green]ENABLED[/green]" if lr.get("enabled", 1) else "[dim red]DISABLED[/dim red]"
+                        next_run = lr.get("next_run_at")
+                        next_run_str = (
+                            datetime.datetime.fromtimestamp(next_run).strftime("%Y-%m-%d %H:%M:%S")
+                            if isinstance(next_run, (int, float))
+                            else str(next_run or "Pending")
+                        )
                         table.add_row(
-                            str(r.get("id", "")),
-                            str(r.get("name", "")),
-                            f"{r.get('schedule_type')}: {r.get('schedule_expr')}",
+                            str(lr.get("id", "")),
+                            str(lr.get("name", "")),
+                            f"{lr.get('schedule_type')}: {lr.get('schedule_expr')}",
                             status_str,
                             next_run_str,
-                            str(r.get("action_type", "")),
+                            str(lr.get("action_type", "")),
                         )
                     console.print()
                     console.print(table)
-                    console.print(f"[dim]Total: {len(routines)} scheduled routines. Manage via 'zelyr routine'.[/dim]\n")
-            except Exception as exc:
-                console.print(f"[error]Could not query routine database: {exc}[/error]\n")
+                else:
+                    console.print(
+                        "[dim]No scheduled routines configured. "
+                        "Use /routine add <skill_name> <schedule> to schedule a SKILL.md playbook.[/dim]\n"
+                    )
+            elif sub == "add":
+                if len(parts) < 4:
+                    console.print("[label]Usage:[/label] /routine add <skill_name> <schedule>\n")
+                else:
+                    skill_name = parts[2].strip()
+                    schedule_str = " ".join(parts[3:]).strip()
+                    try:
+                        created = store.add_routine(skill_name, schedule_str)
+                        console.print(
+                            f"[success]✓ Scheduled routine '{created.id}'[/success] -> "
+                            f"skill=[value]{created.skill_name}[/value] · schedule=[value]{created.schedule}[/value]\n"
+                        )
+                    except Exception as exc:
+                        console.print(f"[error]{exc}[/error]\n")
+            elif sub in ("remove", "delete", "rm"):
+                if len(parts) < 3:
+                    console.print("[label]Usage:[/label] /routine remove <id_or_skill>\n")
+                else:
+                    target_id = " ".join(parts[2:]).strip()
+                    if store.remove_routine(target_id):
+                        console.print(f"[success]✓ Removed routine '{target_id}'.[/success]\n")
+                    else:
+                        console.print(f"[error]No routine matching '{target_id}'.[/error]\n")
+            elif sub in ("pause", "resume"):
+                if len(parts) < 3:
+                    console.print(f"[label]Usage:[/label] /routine {sub} <id_or_skill>\n")
+                else:
+                    target_id = " ".join(parts[2:]).strip()
+                    updated = store.set_enabled(target_id, enabled=(sub == "resume"))
+                    if updated is None:
+                        console.print(f"[error]No routine matching '{target_id}'.[/error]\n")
+                    else:
+                        state_lbl = "active" if updated.enabled else "paused"
+                        console.print(
+                            f"[success]✓ Routine '{updated.skill_name}' ({updated.id}) is now {state_lbl}.[/success]\n"
+                        )
+            elif sub in ("run", "dry-run"):
+                dry_flag = (sub == "dry-run") or any(
+                    tok.lower() in ("--dry-run", "--dry") for tok in parts[2:]
+                )
+                target_tokens = [
+                    tok for tok in parts[2:] if tok.lower() not in ("--dry-run", "--dry")
+                ]
+                target_id = " ".join(target_tokens).strip()
+                if not target_id:
+                    console.print("[label]Usage:[/label] /routine run <id_or_skill> [--dry-run]\n")
+                else:
+                    runner = SkillRoutineRunner(orchestrator=getattr(self, "orchestrator", None))
+
+                    def _run_sync(coro: Any) -> Any:
+                        import concurrent.futures
+
+                        try:
+                            active_loop = asyncio.get_running_loop()
+                        except RuntimeError:
+                            active_loop = None
+                        if active_loop is not None and active_loop.is_running():
+                            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                                return pool.submit(asyncio.run, coro).result()
+                        return asyncio.run(coro)
+
+                    try:
+                        res = _run_sync(runner.run_routine(target_id, dry_run=dry_flag))
+                        rtn = res["routine"]
+                        badge = "[success]✓[/success]" if res["status"] in ("success", "dry_run") else "[error]✗[/error]"
+                        console.print(
+                            f"{badge} Routine [value]{rtn['skill_name']}[/value] ({rtn['id']}) "
+                            f"\\[{res['status']}]: {res['summary']}\n"
+                        )
+                    except Exception as exc:
+                        console.print(f"[error]{exc}[/error]\n")
+            else:
+                console.print(
+                    "[label]Usage:[/label] /routine [list|add <skill_name> <schedule>|run <id_or_skill>|remove <id_or_skill>]\n"
+                )
             return True
 
         elif cmd == "/memory":
