@@ -10,8 +10,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from zelyr.config import ZelyrConfig, mask_secret, normalize_ollama_url
+from zelyr.config import (
+    DEFAULT_MODEL_PRESETS,
+    ZelyrConfig,
+    mask_secret,
+    normalize_ollama_url,
+    sync_orchestrator_to_config,
+)
 from zelyr.cli import tui as tui_mod
+import zelyr.config as config_mod
 
 
 def test_normalize_ollama_url_variants() -> None:
@@ -83,6 +90,164 @@ def test_tui_ollama_and_provider_commands(tmp_path: Path, monkeypatch: pytest.Mo
     tui_mod.RESPONSE_HISTORY[:] = ["copyable answer"]
     accept(SimpleNamespace(text="/copy"))
     assert "Copied response to clipboard" in history.content.buffer.text
+
+
+def test_config_model_presets_save_apply_remove_and_private_permissions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Presets round-trip through 0600 config.json and switch provider/model/ctx/URL."""
+    config_root = tmp_path / "config" / "zelyr"
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_root))
+    monkeypatch.setattr(config_mod, "get_config_dir", lambda: config_root)
+
+    cfg = ZelyrConfig()
+    assert set(DEFAULT_MODEL_PRESETS).issubset(cfg.model_presets)
+    assert cfg.model_presets["fast-local"]["model"] == "qwen3.5:4b"
+    assert cfg.model_presets["fast-local"]["ollama_num_ctx"] == 32768
+    assert cfg.model_presets["deep-local"]["model"] == "qwen3.5:9b"
+    assert cfg.active_preset == ""
+
+    cfg.provider = "ollama"
+    cfg.ollama_model = "qwen3.5:9b"
+    cfg.ollama_base_url = "http://100.64.0.5:11434"
+    cfg.ollama_num_ctx = 65536
+    saved = cfg.save_model_preset("lan-deep")
+    assert saved == {
+        "provider": "ollama",
+        "model": "qwen3.5:9b",
+        "ollama_base_url": "http://100.64.0.5:11434",
+        "ollama_num_ctx": 65536,
+    }
+    assert cfg.active_preset == "lan-deep"
+
+    target = config_root / "config.json"
+    assert target.is_file()
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+    reloaded = ZelyrConfig.load(target)
+    assert reloaded.active_preset == "lan-deep"
+    assert reloaded.model_presets["lan-deep"] == saved
+    assert reloaded.model_presets["fast-local"]["model"] == "qwen3.5:4b"
+
+    applied = reloaded.apply_model_preset("fast-local")
+    assert applied["model"] == "qwen3.5:4b"
+    assert reloaded.provider == "ollama"
+    assert reloaded.ollama_model == "qwen3.5:4b"
+    assert reloaded.ollama_base_url == "http://127.0.0.1:11434"
+    assert reloaded.ollama_num_ctx == 32768
+    assert reloaded.active_preset == "fast-local"
+
+    # A user-customised preset survives reload instead of being reset to defaults.
+    reloaded.ollama_model = "custom-tuned:1b"
+    reloaded.save_model_preset("deep-local")
+    rereloaded = ZelyrConfig.load(target)
+    assert rereloaded.model_presets["deep-local"]["model"] == "custom-tuned:1b"
+
+    assert rereloaded.delete_model_preset("lan-deep") is True
+    assert "lan-deep" not in ZelyrConfig.load(target).model_presets
+
+    with pytest.raises(ValueError):
+        rereloaded.delete_model_preset("fast-local")
+    with pytest.raises(ValueError):
+        rereloaded.save_model_preset("bad name!")
+    with pytest.raises(KeyError):
+        rereloaded.apply_model_preset("does-not-exist")
+
+
+def test_sync_orchestrator_to_config_invalidates_kv_prefix() -> None:
+    """Applying a preset pushes the new profile to a live orchestrator and drops its cache."""
+
+    class _FakeOrchestrator:
+        model = "stale"
+        ollama_base_url = "http://stale:11434"
+        max_context_tokens = 8192
+
+        def __init__(self) -> None:
+            self.invalidations = 0
+
+        def invalidate_system_prompt_cache(self) -> None:
+            self.invalidations += 1
+
+    cfg = ZelyrConfig()
+    cfg.apply_model_preset("deep-local", persist=False)
+    orch = _FakeOrchestrator()
+    assert sync_orchestrator_to_config(orch, cfg) is True
+    assert orch.model == "qwen3.5:9b"
+    assert orch.ollama_base_url == "http://127.0.0.1:11434"
+    assert orch.max_context_tokens == 32768
+    assert orch.invalidations == 1
+    assert sync_orchestrator_to_config(None, cfg) is False
+
+
+def test_tui_preset_save_list_use_and_remove(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``/preset`` snapshots and switches the live model, context window, and Ollama host."""
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config" / "zelyr"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+    monkeypatch.setattr(tui_mod, "CURRENT_NUM_CTX", None)
+    cfg = ZelyrConfig()
+    _orig_save = cfg.save
+    monkeypatch.setattr(cfg, "save", lambda: _orig_save(tmp_path / "config" / "zelyr" / "config.json"))
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+
+    async def _build():
+        return tui_mod.create_tui_app()
+
+    app = asyncio.run(_build())
+    history = app.layout.container.content.children[1]
+    accept = app.current_buffer.accept_handler
+    monkeypatch.setattr(tui_mod, "get_app", lambda: SimpleNamespace(
+        invalidate=lambda: None,
+        exit=lambda: None,
+        layout=SimpleNamespace(focus=lambda widget: None),
+        current_buffer=app.current_buffer,
+        create_background_task=lambda coro: coro.close(),
+        output=SimpleNamespace(get_size=lambda: SimpleNamespace(columns=100, rows=30)),
+    ))
+
+    cfg.ollama_model = "qwen3.5:9b"
+    cfg.ollama_base_url = "http://100.64.0.5:11434"
+    cfg.ollama_num_ctx = 65536
+    accept(SimpleNamespace(text="/preset save lan-deep"))
+    assert cfg.model_presets["lan-deep"]["model"] == "qwen3.5:9b"
+    assert cfg.model_presets["lan-deep"]["ollama_base_url"] == "http://100.64.0.5:11434"
+    assert cfg.model_presets["lan-deep"]["ollama_num_ctx"] == 65536
+    assert cfg.active_preset == "lan-deep"
+    assert "Saved 'lan-deep'" in history.content.buffer.text
+
+    accept(SimpleNamespace(text="/preset"))
+    text = history.content.buffer.text
+    assert "· active: lan-deep" in text
+    assert "* lan-deep" in text
+    assert "fast-local" in text
+    assert "http://100.64.0.5:11434" in text
+
+    accept(SimpleNamespace(text="/preset use fast-local"))
+    assert cfg.active_preset == "fast-local"
+    assert cfg.ollama_model == "qwen3.5:4b"
+    assert cfg.ollama_num_ctx == 32768
+    assert cfg.ollama_base_url == "http://127.0.0.1:11434"
+    assert tui_mod.CURRENT_NUM_CTX == 32768
+    assert "Active 'fast-local'" in history.content.buffer.text
+
+    accept(SimpleNamespace(text="/preset lan-deep"))
+    assert cfg.active_preset == "lan-deep"
+    assert cfg.ollama_model == "qwen3.5:9b"
+    assert cfg.ollama_num_ctx == 65536
+    assert cfg.ollama_base_url == "http://100.64.0.5:11434"
+    assert tui_mod.CURRENT_NUM_CTX == 65536
+
+    accept(SimpleNamespace(text="/preset remove lan-deep"))
+    assert "lan-deep" not in cfg.model_presets
+    assert cfg.active_preset == ""
+
+    accept(SimpleNamespace(text="/preset use missing-preset"))
+    assert "Unknown preset 'missing-preset'" in history.content.buffer.text
 
 
 def test_cloud_provider_routing_uses_bearer_header(monkeypatch: pytest.MonkeyPatch) -> None:
