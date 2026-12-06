@@ -369,3 +369,98 @@ def test_skills_memory_drawer_routines_pause_resume_run_now_and_remove(
         assert store.get_routine(routine.id) is None
     finally:
         drawer.deleteLater()
+
+
+def test_settings_dialog_model_preset_applies_and_persists(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Selecting a model preset fills dialog fields and accept() persists active_preset at 0600."""
+    import json
+    import stat
+
+    from zelyr.config import ZelyrConfig, set_config
+    from zelyr.gui.widgets.settings_dialog import SettingsDialog
+
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config" / "zelyr"))
+    config_path = tmp_path / "config" / "zelyr" / "config.json"
+
+    cfg = ZelyrConfig()
+    _orig_save = cfg.save
+    monkeypatch.setattr(cfg, "save", lambda: _orig_save(config_path))
+    cfg.provider = "ollama"
+    cfg.ollama_model = "qwen3.5:4b"
+    cfg.ollama_base_url = "http://127.0.0.1:11434"
+    cfg.ollama_num_ctx = 32768
+    cfg.active_preset = "fast-local"
+    set_config(cfg)
+
+    dialog = SettingsDialog()
+    try:
+        assert dialog.preset_combo.findData("deep-local") >= 0
+        assert dialog.preset_combo.findData("fast-local") >= 0
+
+        dialog.preset_combo.setCurrentIndex(dialog.preset_combo.findData("deep-local"))
+        assert dialog.provider_combo.currentText() == "ollama"
+        assert dialog.model_combo.currentText() == "qwen3.5:9b"
+        assert dialog.ollama_url_edit.text() == "http://127.0.0.1:11434"
+        assert dialog.context_edit.text() == "32768"
+
+        dialog.accept()
+        assert cfg.active_preset == "deep-local"
+        assert cfg.provider == "ollama"
+        assert cfg.ollama_model == "qwen3.5:9b"
+        assert cfg.ollama_num_ctx == 32768
+
+        assert config_path.is_file()
+        assert stat.S_IMODE(config_path.stat().st_mode) == 0o600
+        saved = json.loads(config_path.read_text(encoding="utf-8"))
+        assert saved["active_preset"] == "deep-local"
+        assert saved["ollama_model"] == "qwen3.5:9b"
+        assert saved["ollama_base_url"] == "http://127.0.0.1:11434"
+        assert saved["ollama_num_ctx"] == 32768
+    finally:
+        dialog.deleteLater()
+
+
+def test_settings_dialog_edits_preset_snapshot_on_accept(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Field edits made after selecting a preset are written back into that preset snapshot."""
+    import json
+
+    from zelyr.config import ZelyrConfig, set_config
+    from zelyr.gui.widgets.settings_dialog import SettingsDialog
+
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config" / "zelyr"))
+    config_path = tmp_path / "config" / "zelyr" / "config.json"
+
+    cfg = ZelyrConfig()
+    _orig_save = cfg.save
+    monkeypatch.setattr(cfg, "save", lambda: _orig_save(config_path))
+    cfg.active_preset = "deep-local"
+    set_config(cfg)
+
+    dialog = SettingsDialog()
+    try:
+        dialog.preset_combo.setCurrentIndex(dialog.preset_combo.findData("deep-local"))
+        dialog.model_combo.setCurrentText("qwen3.5:14b")
+        dialog.ollama_url_edit.setText("http://100.64.0.9:11434")
+        dialog.context_edit.setText("65536")
+        dialog.accept()
+
+        selected = dialog.preset_combo.currentData()
+        assert selected == "deep-local"
+        assert cfg.active_preset == selected
+        assert cfg.ollama_model == "qwen3.5:14b"
+        assert cfg.ollama_num_ctx == 65536
+        assert cfg.ollama_base_url == "http://100.64.0.9:11434"
+        saved = json.loads(config_path.read_text(encoding="utf-8"))
+        assert saved["active_preset"] == selected
+        assert saved["model_presets"][selected]["model"] == "qwen3.5:14b"
+        assert saved["model_presets"][selected]["ollama_num_ctx"] == 65536
+    finally:
+        dialog.deleteLater()
