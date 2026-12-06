@@ -454,7 +454,7 @@ class CognitiveLexer(Lexer):
                 fragments.append(("class:hero_dot", "Your rules."))
                 line_styles.append(fragments)
                 continue
-            if stripped.startswith("/model · /context"):
+            if stripped.startswith(("/model · /context", "Tip:")):
                 fragments.append(("", leading))
                 fragments.append(("class:muted", stripped))
                 line_styles.append(fragments)
@@ -533,6 +533,7 @@ CURRENT_NUM_CTX: Optional[int] = None
 THINKING_BLOCKS: list[dict[str, Any]] = []
 RESPONSE_HISTORY: list[str] = []
 TURN_TRANSCRIPTS: list[dict[str, Any]] = []
+LAST_SUGGESTED_LEARN_SLUG: Optional[str] = None
 PROMPT_HISTORY_STRINGS: list[str] = []
 PROMPT_HISTORY_INDEX: int = 0
 PROMPT_HISTORY_DRAFT: str = ""
@@ -1290,8 +1291,9 @@ def create_tui_app() -> Application[None]:
         return True
 
     def _start_new_conversation(title: Optional[str] = None) -> None:
-        global CURRENT_SESSION_ID, CURRENT_SESSION_TITLE, ACTIVE_PROGRESS
+        global CURRENT_SESSION_ID, CURRENT_SESSION_TITLE, ACTIVE_PROGRESS, LAST_SUGGESTED_LEARN_SLUG
         _save_project_state()
+        LAST_SUGGESTED_LEARN_SLUG = None
         CURRENT_SESSION_ID = f"session_{uuid.uuid4().hex[:12]}"
         CURRENT_SESSION_TITLE = (title or "New Conversation").strip() or "New Conversation"
         create_session(CURRENT_SESSION_ID, title=CURRENT_SESSION_TITLE)
@@ -1327,7 +1329,7 @@ def create_tui_app() -> Application[None]:
         )
 
     async def send_to_backend(content_payload: str, app: Application[None]) -> None:
-        global CURRENT_SESSION_ID, last_ai_response, current_tool_status
+        global CURRENT_SESSION_ID, last_ai_response, current_tool_status, LAST_SUGGESTED_LEARN_SLUG
         system_messages = []
         if CURRENT_COGNITIVE_MODE != "Standard":
             mode_key = CURRENT_COGNITIVE_MODE.replace(" [BETA]", "").lower()
@@ -1716,6 +1718,28 @@ def create_tui_app() -> Application[None]:
             except Exception:
                 pass
 
+            clean_completed_response = "".join(turn_response_parts).strip()
+            if not clean_completed_response:
+                clean_completed_response = strip_xml_tags(full_response).strip()
+            if content_payload.strip() or turn_tool_events or clean_completed_response:
+                completed_turn_record = {
+                    "user": content_payload.strip(),
+                    "thinking": "".join(turn_thinking_parts).strip(),
+                    "tools": list(turn_tool_events),
+                    "response": clean_completed_response,
+                }
+                TURN_TRANSCRIPTS.append(completed_turn_record)
+                turn_transcript_recorded = True
+                try:
+                    from zelyr.engine.skills_and_memory import format_learn_hint, should_suggest_learn
+
+                    suggested_slug = should_suggest_learn(completed_turn_record)
+                    if suggested_slug:
+                        LAST_SUGGESTED_LEARN_SLUG = suggested_slug
+                        chat_history.text += f"\n  {format_learn_hint(suggested_slug)}"
+                except Exception:
+                    pass
+
             chat_history.text += "\n"
             chat_history.buffer.cursor_position = len(chat_history.text)
             app.invalidate()
@@ -1763,7 +1787,7 @@ def create_tui_app() -> Application[None]:
 
     # 3. TextArea (Input field for user prompt)
     def handle_accept(buff: Any) -> bool:
-        global CURRENT_SESSION_ID, CURRENT_SESSION_TITLE, CURRENT_NUM_CTX, last_ai_response, CURRENT_EFFORT, CURRENT_COGNITIVE_MODE, active_modal, effort_index, MODAL_VISIBLE, CONVERSATION_INDEX, SETTINGS_INDEX, SETTINGS_EDITING, PROMPT_HISTORY_STRINGS, PROMPT_HISTORY_INDEX, PROMPT_HISTORY_DRAFT
+        global CURRENT_SESSION_ID, CURRENT_SESSION_TITLE, CURRENT_NUM_CTX, last_ai_response, CURRENT_EFFORT, CURRENT_COGNITIVE_MODE, active_modal, effort_index, MODAL_VISIBLE, CONVERSATION_INDEX, SETTINGS_INDEX, SETTINGS_EDITING, PROMPT_HISTORY_STRINGS, PROMPT_HISTORY_INDEX, PROMPT_HISTORY_DRAFT, LAST_SUGGESTED_LEARN_SLUG
         text = buff.text.strip()
         if not text:
             return False
@@ -1905,7 +1929,7 @@ def create_tui_app() -> Application[None]:
                 get_app().invalidate()
                 return False
             if cmd == "/learn":
-                from zelyr.engine.skills_and_memory import distill_session_to_skill
+                from zelyr.engine.skills_and_memory import distill_session_to_skill, should_suggest_learn
 
                 turns = list(TURN_TRANSCRIPTS[-8:])
                 if not turns:
@@ -1935,12 +1959,17 @@ def create_tui_app() -> Application[None]:
                     except Exception:
                         turns = []
                 skill_arg = " ".join(parts[1:]).strip() if len(parts) > 1 else None
+                if not skill_arg:
+                    skill_arg = LAST_SUGGESTED_LEARN_SLUG or (
+                        should_suggest_learn(turns[-1]) if turns else None
+                    )
                 try:
                     result = distill_session_to_skill(
                         turns,
                         skill_name=skill_arg,
                         orchestrator=state.get("orchestrator"),
                     )
+                    LAST_SUGGESTED_LEARN_SLUG = None
                     chat_history.text += (
                         f"\n[Learn] Saved skill '{result['name']}' ({result['steps']} steps, "
                         f"{result['source']}) -> {result['path']}\n"

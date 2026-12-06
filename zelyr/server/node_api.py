@@ -4,6 +4,7 @@ import logging
 import json
 import asyncio
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
@@ -25,7 +26,30 @@ from zelyr.legacy_wrapper import create_legacy_tools
 logger = logging.getLogger("zelyr.node")
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 
-app = FastAPI(title="Zelyr Node API", description="Headless Distributed Swarm Node")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    run_startup = True
+    if app is globals().get("app"):
+        run_startup = (app.router.on_startup is _DEFAULT_ON_STARTUP) or bool(app.router.on_startup)
+    if run_startup:
+        await startup_event()
+    try:
+        yield
+    finally:
+        run_shutdown = True
+        if app is globals().get("app"):
+            run_shutdown = (app.router.on_shutdown is _DEFAULT_ON_SHUTDOWN) or bool(app.router.on_shutdown)
+        if run_shutdown:
+            await shutdown_event()
+
+
+app = FastAPI(
+    title="Zelyr Node API",
+    description="Headless Distributed Swarm Node",
+    lifespan=lifespan,
+)
+_DEFAULT_ON_STARTUP = app.router.on_startup
+_DEFAULT_ON_SHUTDOWN = app.router.on_shutdown
 
 # ── CORS — allow Tailscale / LAN PySide6 clients to connect cleanly ──── #
 app.add_middleware(
@@ -60,7 +84,6 @@ async def health_check():
         "engine_ready": state.engine is not None,
     })
 
-@app.on_event("startup")
 async def startup_event():
     # Deployment invariants must fail closed before any engine or tool starts.
     _validate_single_worker_configuration()
@@ -111,7 +134,6 @@ async def startup_event():
         _release_single_instance_lock()
         raise
 
-@app.on_event("shutdown")
 async def shutdown_event():
     logger.info("Shutting down Zelyr Headless Engine...")
     try:
