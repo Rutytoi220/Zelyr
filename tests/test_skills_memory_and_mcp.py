@@ -970,3 +970,62 @@ def test_memory_curation_append_remove_compact_atomic_and_budgeted(tmp_path: Pat
     assert "unique tail" in text
     assert compacted["near_limit"] is False
     assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+
+def test_search_local_knowledge_across_memory_skills_and_sessions(tmp_path: Path) -> None:
+    """Unified recall finds ranked, source-tagged hits in all three local layers."""
+    from zelyr.db.memory import add_message, create_session
+    from zelyr.engine.skills_and_memory import search_local_knowledge
+
+    config_root = tmp_path / "config"
+    (config_root / "skills" / "arch-tune").mkdir(parents=True)
+    (config_root / "MEMORY.md").write_text(
+        "# Zelyr Memory\n- User prefers zsh with tmux\n- Homelab runs ollama\n",
+        encoding="utf-8",
+    )
+    (config_root / "skills" / "arch-tune" / "SKILL.md").write_text(
+        "---\n"
+        "name: arch-tune\n"
+        "description: Diagnose zsh startup slowness on Arch\n"
+        "triggers: zsh, startup\n"
+        "---\n"
+        "# Steps\n- profile .zshrc\n",
+        encoding="utf-8",
+    )
+    db_file = tmp_path / "memory.db"
+    create_session("sess-recall", "zsh startup tuning", db_path=str(db_file))
+    add_message(
+        "sess-recall",
+        "user",
+        "How do I speed up zsh startup on Arch?",
+        db_path=str(db_file),
+    )
+
+    hits = search_local_knowledge("zsh startup", config_dir=config_root, db_path=str(db_file))
+    sources = {hit["source"] for hit in hits}
+    assert {"memory", "skill", "session"}.issubset(sources)
+    assert all(hit["snippet"] for hit in hits)
+    assert [hit["score"] for hit in hits] == sorted(
+        (hit["score"] for hit in hits), reverse=True
+    )
+    session_hit = next(hit for hit in hits if hit["source"] == "session")
+    assert session_hit["metadata"]["session_id"] == "sess-recall"
+    assert session_hit["title"] == "zsh startup tuning"
+    skill_hit = next(hit for hit in hits if hit["source"] == "skill")
+    assert skill_hit["title"] == "arch-tune"
+    assert skill_hit["location"].endswith("SKILL.md")
+
+    limited = search_local_knowledge(
+        "zsh startup", config_dir=config_root, db_path=str(db_file), limit=1
+    )
+    assert len(limited) == 1
+    assert limited[0]["score"] >= hits[1]["score"]
+
+    # Missing MEMORY.md/skills dir and missing SQLite DB degrade to empty results.
+    empty = search_local_knowledge(
+        "zsh startup",
+        config_dir=tmp_path / "empty-config",
+        db_path=tmp_path / "missing.db",
+    )
+    assert empty == []
+    assert search_local_knowledge("", config_dir=config_root, db_path=str(db_file)) == []

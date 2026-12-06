@@ -529,3 +529,52 @@ def test_skills_memory_drawer_compact_button_clears_danger(
         assert stat.S_IMODE(memory_path.stat().st_mode) == 0o600
     finally:
         drawer.deleteLater()
+
+
+def test_skills_memory_drawer_recall_search_across_sources(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The drawer recall bar live-queries MEMORY.md, SKILL.md, and session history."""
+    from zelyr.db.memory import add_message, create_session
+    from zelyr.gui.widgets.skills_memory_drawer import SkillsMemoryDrawer
+
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    config_root = tmp_path / "zelyr"
+    (config_root / "skills" / "arch-tune").mkdir(parents=True)
+    (config_root / "MEMORY.md").write_text(
+        "# Zelyr Memory\n- User prefers zsh with tmux\n", encoding="utf-8"
+    )
+    (config_root / "skills" / "arch-tune" / "SKILL.md").write_text(
+        "---\nname: arch-tune\ndescription: Diagnose zsh startup slowness on Arch\n"
+        "triggers: zsh, startup\n---\n# Steps\n- profile .zshrc\n",
+        encoding="utf-8",
+    )
+    db_file = tmp_path / "memory.db"
+    create_session("sess-recall", "zsh startup tuning", db_path=str(db_file))
+    add_message("sess-recall", "user", "How do I speed up zsh startup on Arch?", db_path=str(db_file))
+
+    drawer = SkillsMemoryDrawer(config_dir=config_root)
+    try:
+        assert drawer.recall_results.isHidden()
+
+        drawer.recall_search_input.setText("zsh startup")
+        assert not drawer.recall_results.isHidden()
+        labels = [
+            drawer.recall_results.item(index).text()
+            for index in range(drawer.recall_results.count())
+        ]
+        joined = "\n".join(labels)
+        assert "[MEMORY]" in joined
+        assert "[SKILL] arch-tune" in joined
+        assert "[SESSION] zsh startup tuning" in joined
+
+        drawer.recall_search_input.setText("")
+        assert drawer.recall_results.count() == 0
+        assert drawer.recall_results.isHidden()
+
+        drawer.recall_search_input.setText("nonexistent-zzz-query")
+        assert "No matches" in drawer.recall_results.item(0).text()
+    finally:
+        drawer.deleteLater()

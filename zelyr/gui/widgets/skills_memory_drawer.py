@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QPlainTextEdit,
@@ -28,6 +29,7 @@ from zelyr.engine.skills_and_memory import (
     compact_memory_file,
     format_memory_budget,
     get_memory_budget_stats,
+    search_local_knowledge,
 )
 
 
@@ -93,6 +95,18 @@ class SkillsMemoryDrawer(QFrame):
         close_btn.clicked.connect(self.close_drawer)
         header.addWidget(close_btn)
         layout.addLayout(header)
+
+        self.recall_search_input = QLineEdit()
+        self.recall_search_input.setObjectName("recallSearchInput")
+        self.recall_search_input.setPlaceholderText("Search MEMORY.md, skills, and past sessions…")
+        self.recall_search_input.textChanged.connect(self._run_recall_search)
+        layout.addWidget(self.recall_search_input)
+
+        self.recall_results = QListWidget()
+        self.recall_results.setObjectName("recallResultsList")
+        self.recall_results.setMaximumHeight(150)
+        self.recall_results.setVisible(False)
+        layout.addWidget(self.recall_results)
 
         self.tabs = QTabWidget()
         self.tabs.setObjectName("drawerTabs")
@@ -195,6 +209,34 @@ class SkillsMemoryDrawer(QFrame):
         self.memory.path.parent.mkdir(parents=True, exist_ok=True)
         self.memory.path.write_text(memory, encoding="utf-8")
         self._refresh_memory_budget()
+
+    def _run_recall_search(self, text: str) -> None:
+        """Live-search MEMORY.md, skills, and FTS5 sessions into the results list."""
+        query = str(text or "").strip()
+        self.recall_results.clear()
+        if not query:
+            self.recall_results.setVisible(False)
+            return
+        try:
+            hits = search_local_knowledge(
+                query,
+                config_dir=self.memory.config_dir,
+                limit=20,
+            )
+        except Exception:
+            hits = []
+        self.recall_results.setVisible(True)
+        if not hits:
+            self.recall_results.addItem(f"No matches for '{query}'")
+            return
+        for hit in hits:
+            label = (
+                f"[{str(hit.get('source', '')).upper()}] "
+                f"{hit.get('title', '')} — {hit.get('snippet', '')}"
+            )
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, hit.get("location", ""))
+            self.recall_results.addItem(item)
 
     def _compact_memory(self) -> None:
         """Compact MEMORY.md deterministically, then refresh editor and budget."""

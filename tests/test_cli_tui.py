@@ -375,6 +375,7 @@ def test_tui_command_palette_order_and_obsidian_style(monkeypatch: pytest.Monkey
         "/key",
         "/skills",
         "/memory",
+        "/recall",
         "/learn",
         "/routine",
         "/mcp",
@@ -1786,3 +1787,104 @@ def test_repl_memory_add_remove_compact_commands(
         )
     }
     assert {"/memory show", "/memory add", "/memory remove", "/memory compact"}.issubset(completions)
+
+
+def test_tui_recall_searches_memory_skills_and_sessions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TUI /recall renders source badges across MEMORY.md, SKILL.md, and FTS5 sessions."""
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    config_root = tmp_path / "config" / "zelyr"
+    (config_root / "skills" / "arch-tune").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_root))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+
+    from zelyr.config import ZelyrConfig
+    from zelyr.db.memory import add_message, create_session
+
+    (config_root / "MEMORY.md").write_text(
+        "# Zelyr Memory\n- User prefers zsh with tmux\n", encoding="utf-8"
+    )
+    (config_root / "skills" / "arch-tune" / "SKILL.md").write_text(
+        "---\nname: arch-tune\ndescription: Diagnose zsh startup slowness on Arch\n"
+        "triggers: zsh, startup\n---\n# Steps\n- profile .zshrc\n",
+        encoding="utf-8",
+    )
+    db_file = tmp_path / "memory.db"
+    create_session("sess-recall", "zsh startup tuning", db_path=str(db_file))
+    add_message("sess-recall", "user", "How do I speed up zsh startup on Arch?", db_path=str(db_file))
+
+    cfg = ZelyrConfig()
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+    app = create_tui_app()
+    history = app.layout.container.content.children[1]
+    accept = app.current_buffer.accept_handler
+    fake_app = _FakeApp()
+    monkeypatch.setattr(tui_mod, "get_app", lambda: fake_app)
+
+    accept(SimpleNamespace(text="/recall zsh startup"))
+    text = history.content.buffer.text
+    assert "[MEMORY]" in text
+    assert "[SKILL] arch-tune" in text
+    assert "[SESSION] zsh startup tuning" in text
+    assert "hit(s)" in text
+
+    accept(SimpleNamespace(text="/recall"))
+    assert "Usage: /recall <query>" in history.content.buffer.text
+
+
+def test_repl_recall_searches_memory_skills_and_sessions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REPL /recall mirrors the unified source-tagged search and empty-query help."""
+    import io
+
+    import zelyr.cli.repl as repl_mod
+    from rich.console import Console
+    from zelyr.config import ZelyrConfig
+    from zelyr.db.memory import add_message, create_session
+
+    config_root = tmp_path / "config" / "zelyr"
+    (config_root / "skills" / "arch-tune").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_root))
+    db_file = tmp_path / "memory.db"
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(db_file))
+    (config_root / "MEMORY.md").write_text(
+        "# Zelyr Memory\n- User prefers zsh with tmux\n", encoding="utf-8"
+    )
+    (config_root / "skills" / "arch-tune" / "SKILL.md").write_text(
+        "---\nname: arch-tune\ndescription: Diagnose zsh startup slowness on Arch\n"
+        "triggers: zsh, startup\n---\n# Steps\n- profile .zshrc\n",
+        encoding="utf-8",
+    )
+    create_session("sess-recall", "zsh startup tuning", db_path=str(db_file))
+    add_message("sess-recall", "user", "How do I speed up zsh startup on Arch?", db_path=str(db_file))
+
+    cfg = ZelyrConfig()
+    monkeypatch.setattr(cfg, "save", lambda: None)
+    repl = repl_mod.InlineRepl.__new__(repl_mod.InlineRepl)
+    repl.config = cfg
+    repl.orchestrator = None
+    repl.session_id = "session-recall"
+    repl.session_mgr = SimpleNamespace(update_model_name=lambda sid, name: None)
+    monkeypatch.setattr(repl_mod, "get_config", lambda: cfg)
+    buf = io.StringIO()
+    monkeypatch.setattr(
+        repl_mod,
+        "console",
+        Console(file=buf, theme=repl_mod.TOKYO_NIGHT_THEME, highlight=False, width=120),
+    )
+
+    assert repl.handle_command("/recall zsh startup") is True
+    out = buf.getvalue()
+    assert "[MEMORY]" in out
+    assert "[SKILL] arch-tune" in out
+    assert "[SESSION] zsh startup tuning" in out
+
+    buf.seek(0)
+    buf.truncate(0)
+    assert repl.handle_command("/recall") is True
+    assert "Usage: /recall <query>" in buf.getvalue()

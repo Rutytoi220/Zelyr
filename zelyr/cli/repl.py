@@ -103,6 +103,7 @@ COMMANDS = {
     "/tools": "List active Three-Tier and built-in tools in registry",
     "/routine": "Schedule and run SKILL.md playbooks (/routine [list|add|run|remove])",
     "/memory": "Manage MEMORY.md and semantic memories (/memory show|add|remove|compact|list)",
+    "/recall": "Search MEMORY.md, SKILL.md, and past sessions (/recall <query>)",
     "/rules": "Display active global and local project instructions",
     "/env": "Inspect the structured runtime environment and capability manifest",
     "/policy": "Inspect policy config, explain a tool decision, or view policy history (/policy show|explain <tool>|history)",
@@ -163,6 +164,7 @@ slash_completer = WordCompleter(
         "/memory show": "Show MEMORY.md contents and capacity",
         "/memory remove": "Remove MEMORY.md entries by query or line number",
         "/memory compact": "Deterministically compact MEMORY.md to 2,000 chars",
+        "/recall": "Search MEMORY.md, skills, and past conversation transcripts",
         "/session new": "Start a fresh conversation session",
         "/conversations": "List and switch saved conversations",
         "/settings": "Show/persist core settings",
@@ -1610,6 +1612,40 @@ class InlineRepl:
                     console.print()
             except Exception as exc:
                 console.print(f"[error]Memory search error: {exc}[/error]\n")
+            return True
+
+        elif cmd == "/recall":
+            from zelyr.engine.skills_and_memory import search_local_knowledge
+
+            query = " ".join(parts[1:]).strip()
+            if not query:
+                console.print(
+                    "[error]Usage: /recall <query>[/error] "
+                    "[dim](searches MEMORY.md, SKILL.md playbooks, and past sessions)[/dim]\n"
+                )
+                return True
+            try:
+                hits = search_local_knowledge(query, limit=10)
+            except Exception as exc:
+                console.print(f"[error]Recall failed: {exc}[/error]\n")
+                return True
+            if not hits:
+                console.print(f"[dim]No local matches for '{query}'.[/dim]\n")
+                return True
+            badges = {
+                "memory": ("[MEMORY]", "bold #9ece6a"),
+                "skill": ("[SKILL]", "bold #bb9af7"),
+                "session": ("[SESSION]", "bold #7dcfff"),
+            }
+            console.print(f"\n[title]Recall for '{query}' ({len(hits)} hit(s)):[/title]")
+            for hit in hits:
+                label, color = badges.get(str(hit.get("source")), ("[KNOWLEDGE]", "bold white"))
+                console.print(
+                    f"  [{color}]{label}[/] [value]{hit.get('title', '')}[/value] "
+                    f"[dim]· {hit.get('location', '')}[/dim]"
+                )
+                console.print(f"      [#c0caf5]{hit.get('snippet', '')}[/]")
+            console.print()
             return True
 
         elif cmd == "/rules":

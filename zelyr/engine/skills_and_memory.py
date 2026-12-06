@@ -363,6 +363,217 @@ def compact_memory_file(
     }
 
 
+def _query_tokens(query: Any) -> List[str]:
+    return [tok for tok in re.split(r"\s+", str(query or "").strip().casefold()) if tok]
+
+
+def _match_score(text: Any, tokens: List[str], phrase: str) -> float:
+    """Rank a haystack: multi-token matches beat loose ones, exact/phrase ties win."""
+    haystack = " ".join(str(text or "").casefold().split())
+    if not haystack:
+        return 0.0
+    matched = sum(1 for token in tokens if token in haystack)
+    if not matched:
+        return 0.0
+    score = float(matched * 2)
+    if phrase and phrase in haystack:
+        score += 3.0
+    if phrase and haystack == phrase:
+        score += 2.0
+    return score
+
+
+def _recall_snippet(text: Any, phrase: str, width: int = 240) -> str:
+    """Collapse whitespace and clip around the match for compact display."""
+    raw = " ".join(str(text or "").split())
+    if len(raw) <= width:
+        return raw
+    index = raw.casefold().find(phrase) if phrase else -1
+    if index < 0:
+        return raw[: width - 1].rstrip() + "…"
+    start = max(0, index - width // 3)
+    end = min(len(raw), start + width)
+    snippet = raw[start:end].strip()
+    if start > 0:
+        snippet = "…" + snippet
+    if end < len(raw):
+        snippet = snippet + "…"
+    return snippet
+
+
+def _search_session_history(
+    query: str,
+    tokens: List[str],
+    phrase: str,
+    *,
+    db_path: Optional[Any],
+    limit: int,
+) -> List[dict[str, Any]]:
+    """Query existing conversation FTS5 history read-only; never create the DB."""
+    try:
+        from zelyr.db.memory import get_db_path
+
+        path = Path(db_path or get_db_path()).expanduser()
+    except Exception:
+        return []
+    if not path.is_file():
+        return []
+
+    import sqlite3
+
+    try:
+        connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+        connection.row_factory = sqlite3.Row
+    except Exception:
+        return []
+
+    try:
+        titles: Dict[str, str] = {}
+        try:
+            for row in connection.execute("SELECT id, title FROM sessions"):
+                titles[str(row["id"])] = str(row["title"] or "")
+        except sqlite3.Error:
+            titles = {}
+
+        rows: List[Any] = []
+        try:
+            safe_phrase = phrase.replace('"', '""')
+            rows = connection.execute(
+                """
+                SELECT content, session_id, role FROM messages_fts
+                WHERE messages_fts MATCH ?
+                ORDER BY rank LIMIT ?
+                """,
+                (f'"{safe_phrase}"', limit),
+            ).fetchall()
+        except sqlite3.Error:
+            try:
+                rows = connection.execute(
+                    """
+                    SELECT content, session_id, role FROM messages
+                    WHERE content LIKE ? ORDER BY rowid DESC LIMIT ?
+                    """,
+                    (f"%{query}%", limit),
+                ).fetchall()
+            except sqlite3.Error:
+                rows = []
+
+        hits: List[dict[str, Any]] = []
+        for row in rows:
+            content = str(row["content"] or "")
+            session_id = str(row["session_id"] or "")
+            score = _match_score(content, tokens, phrase)
+            if score <= 0:
+                continue
+            title = titles.get(session_id) or session_id or "Session"
+            hits.append(
+                {
+                    "source": "session",
+                    "title": title,
+                    "location": session_id,
+                    "snippet": _recall_snippet(content, phrase),
+                    "score": score,
+                    "metadata": {"session_id": session_id, "role": str(row["role"] or "")},
+                }
+            )
+        return hits
+    finally:
+        connection.close()
+
+
+def search_local_knowledge(
+    query: str,
+    config_dir: Optional[Any] = None,
+    db_path: Optional[Any] = None,
+    limit: int = 10,
+) -> List[dict[str, Any]]:
+    """Search MEMORY.md, SKILL.md playbooks, and FTS5 conversation history locally.
+
+    Returns ranked, source-tagged hits. Missing files/database degrade to empty
+    results rather than raising.
+    """
+    tokens = _query_tokens(query)
+    phrase = " ".join(tokens)
+    if not tokens:
+        return []
+    cap = max(1, int(limit))
+    results: List[dict[str, Any]] = []
+
+    # 1. Curated MEMORY.md lines.
+    memory_path = _memory_path(config_dir)
+    if memory_path.is_file():
+        try:
+            memory_lines = _read_memory_file(memory_path).splitlines()
+        except Exception:
+            memory_lines = []
+        for index, line in enumerate(memory_lines, start=1):
+            score = _match_score(line, tokens, phrase)
+            if score <= 0:
+                continue
+            results.append(
+                {
+                    "source": "memory",
+                    "title": "MEMORY.md",
+                    "location": str(memory_path),
+                    "snippet": _recall_snippet(line, phrase),
+                    "score": score,
+                    "metadata": {"line": index},
+                }
+            )
+
+    # 2. SKILL.md playbooks (names, descriptions, body lines).
+    try:
+        skills = SkillEngine(config_dir=config_dir).discover()
+    except Exception:
+        skills = []
+    for skill in skills:
+        best_score = 0.0
+        best_snippet = ""
+        for candidate in (skill.name, skill.description, *skill.body.splitlines()):
+            score = _match_score(candidate, tokens, phrase)
+            if score > best_score:
+                best_score = score
+                best_snippet = candidate
+        if best_score <= 0:
+            continue
+        if skill.name.casefold() == phrase:
+            best_score += 5.0
+        elif phrase in skill.name.casefold():
+            best_score += 2.0
+        results.append(
+            {
+                "source": "skill",
+                "title": skill.name,
+                "location": str(skill.path),
+                "snippet": _recall_snippet(best_snippet or skill.description, phrase),
+                "score": best_score,
+                "metadata": {"source_kind": skill.source},
+            }
+        )
+
+    # 3. SQLite FTS5 past conversation transcripts.
+    results.extend(
+        _search_session_history(
+            query,
+            tokens,
+            phrase,
+            db_path=db_path,
+            limit=cap,
+        )
+    )
+
+    priority = {"memory": 0, "skill": 1, "session": 2}
+    results.sort(
+        key=lambda hit: (
+            -float(hit.get("score", 0.0)),
+            priority.get(str(hit.get("source")), 9),
+            str(hit.get("title", "")).casefold(),
+            str(hit.get("location", "")).casefold(),
+        )
+    )
+    return results[:cap]
+
+
 class UserMemory:
     """Read, inject, and update the plain-text ``MEMORY.md`` profile."""
 
@@ -2035,6 +2246,7 @@ __all__ = [
     "compact_memory_file",
     "get_memory_budget_stats",
     "format_memory_budget",
+    "search_local_knowledge",
     "UserMemory",
     "UserMemoryStore",
     "MemoryManager",

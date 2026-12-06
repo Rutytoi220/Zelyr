@@ -610,6 +610,7 @@ COMMAND_REGISTRY: dict[str, str] = {
     "/vim": "Toggle Vim keybindings (on/off)",
     "/skills": "List installed PC skill playbooks",
     "/memory": "Show MEMORY.md profile budget and usage",
+    "/recall": "Search MEMORY.md, SKILL.md playbooks, and past sessions",
     "/learn": "Distill the current session into a reusable SKILL.md playbook",
     "/routine": "Schedule and run SKILL.md playbooks",
     "/mcp": "Manage stdio MCP servers and curated presets",
@@ -654,6 +655,7 @@ SLASH_PALETTE: tuple[tuple[str, str], ...] = tuple(
         "/key",
         "/skills",
         "/memory",
+        "/recall",
         "/learn",
         "/routine",
         "/mcp",
@@ -2302,6 +2304,38 @@ def create_tui_app() -> Application[None]:
                     chat_history.text += (
                         "\n[Memory] Usage: /memory [show|add <fact>|remove <query|line>|compact]\n"
                     )
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                return False
+            if cmd == "/recall":
+                from zelyr.engine.skills_and_memory import search_local_knowledge
+
+                query = " ".join(parts[1:]).strip()
+                if not query:
+                    chat_history.text += (
+                        "\n[Recall] Usage: /recall <query> "
+                        "(searches MEMORY.md, SKILL.md, and past sessions)\n"
+                    )
+                else:
+                    try:
+                        hits = search_local_knowledge(query, limit=10)
+                    except Exception as exc:
+                        hits = []
+                        chat_history.text += f"\n[Recall] Search failed ({exc}).\n"
+                    if hits:
+                        badges = {
+                            "memory": "[MEMORY]",
+                            "skill": "[SKILL]",
+                            "session": "[SESSION]",
+                        }
+                        chat_history.text += f"\n[Recall] \"{query}\" — {len(hits)} hit(s)\n"
+                        for hit in hits:
+                            badge = badges.get(str(hit.get("source")), "[KNOWLEDGE]")
+                            chat_history.text += (
+                                f"  {badge} {hit.get('title', '')} · {hit.get('location', '')}\n"
+                                f"      {hit.get('snippet', '')}\n"
+                            )
+                    elif query:
+                        chat_history.text += f"\n[Recall] No local matches for \"{query}\".\n"
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 return False
             if cmd == "/status":
