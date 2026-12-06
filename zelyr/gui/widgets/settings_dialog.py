@@ -1,6 +1,6 @@
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QComboBox,
-    QDialogButtonBox, QCheckBox, QFrame, QLineEdit
+    QDialogButtonBox, QCheckBox, QFrame, QLineEdit, QPushButton
 )
 from PySide6.QtCore import Qt
 
@@ -42,6 +42,20 @@ class SettingsDialog(QDialog):
             self.preset_combo.setCurrentIndex(self._preset_names.index(active_preset))
         self.layout.addWidget(QLabel("Model Preset:"))
         self.layout.addWidget(self.preset_combo)
+
+        preset_save_row = QHBoxLayout()
+        self.preset_name_input = QLineEdit()
+        self.preset_name_input.setObjectName("settings_preset_name_input")
+        self.preset_name_input.setPlaceholderText("new-preset-name")
+        preset_save_row.addWidget(self.preset_name_input, 1)
+        self.save_preset_btn = QPushButton("Save As Preset")
+        self.save_preset_btn.setObjectName("settings_save_preset_btn")
+        self.save_preset_btn.clicked.connect(self._save_preset_from_fields)
+        preset_save_row.addWidget(self.save_preset_btn)
+        self.layout.addLayout(preset_save_row)
+        self.preset_status_label = QLabel("")
+        self.preset_status_label.setObjectName("settings_preset_status")
+        self.layout.addWidget(self.preset_status_label)
 
         self.provider_combo = QComboBox()
         self.provider_combo.setObjectName("settings_provider_combo")
@@ -208,6 +222,59 @@ class SettingsDialog(QDialog):
         self.button_box.rejected.connect(self.reject)
         
         self.layout.addWidget(self.button_box)
+
+    def _reload_preset_combo(self, selected: str = "") -> None:
+        """Rebuild preset choices from config after saving a new preset."""
+        from zelyr.config import get_config
+
+        config = get_config()
+        names = sorted(str(name) for name in (getattr(config, "model_presets", {}) or {}))
+        self._preset_names = names
+        self.preset_combo.blockSignals(True)
+        self.preset_combo.clear()
+        for name in names:
+            self.preset_combo.addItem(name, userData=name)
+        target = selected or str(getattr(config, "active_preset", "") or "")
+        if target in names:
+            self.preset_combo.setCurrentIndex(names.index(target))
+        self.preset_combo.blockSignals(False)
+
+    def _save_preset_from_fields(self) -> None:
+        """Snapshot the dialog's provider/model/URL/context values as a named preset."""
+        from zelyr.config import (
+            get_config,
+            normalize_model_preset_name,
+            parse_num_ctx_value,
+            validate_ollama_base_url,
+        )
+
+        name = self.preset_name_input.text().strip()
+        if not name:
+            self.preset_status_label.setText("Enter a preset name above.")
+            return
+        config = get_config()
+        parsed_ctx = parse_num_ctx_value(self.context_edit.text())
+        try:
+            saved = config.save_model_preset(
+                name,
+                provider=self.provider_combo.currentText().strip().lower() or "ollama",
+                model=self.model_combo.currentText().strip(),
+                ollama_base_url=validate_ollama_base_url(self.ollama_url_edit.text()),
+                ollama_num_ctx=(
+                    parsed_ctx
+                    if parsed_ctx is not None
+                    else int(getattr(config, "ollama_num_ctx", 32768) or 32768)
+                ),
+            )
+        except Exception as exc:
+            self.preset_status_label.setText(f"✗ {exc}")
+            return
+        normalized = normalize_model_preset_name(name)
+        self._reload_preset_combo(selected=normalized)
+        self.preset_status_label.setText(
+            f"✓ Saved '{normalized}' "
+            f"({saved['provider']} / {saved['model']} · {int(saved['ollama_num_ctx']):,} ctx)"
+        )
 
     def _on_preset_changed(self, index: int) -> None:
         """Auto-fill provider, model, Ollama URL, and context from a saved preset."""

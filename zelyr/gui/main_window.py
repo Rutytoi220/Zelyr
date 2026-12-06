@@ -492,6 +492,7 @@ class MainWindow(QMainWindow):
         self._apply_theme()
         self._theme_manager.theme_changed.connect(self._apply_theme)
         self._refresh_sidebar()
+        self._refresh_context_telemetry()
 
     def _build_workspace_bar(self) -> QFrame:
         bar = QFrame()
@@ -531,6 +532,11 @@ class MainWindow(QMainWindow):
         self.endpoint_badge = QLabel("")
         self.endpoint_badge.setObjectName("endpointBadge")
         layout.addWidget(self.endpoint_badge)
+
+        self.context_telemetry_label = QLabel("context: …")
+        self.context_telemetry_label.setObjectName("contextTelemetryLabel")
+        self.context_telemetry_label.setToolTip("Active preset, context window usage, and KV-cache state")
+        layout.addWidget(self.context_telemetry_label)
 
         layout.addStretch()
 
@@ -576,6 +582,34 @@ class MainWindow(QMainWindow):
             self.endpoint_badge.setText("")
             return
         self.endpoint_badge.setText(f"@ {url.replace('http://', '').replace('https://', '')}")
+
+    def _refresh_context_telemetry(self) -> None:
+        """Update the workspace header pill with context/KV-cache telemetry."""
+        label = getattr(self, "context_telemetry_label", None)
+        if label is None:
+            return
+        try:
+            from zelyr.engine.skills_and_memory import build_context_snapshot
+
+            snapshot = build_context_snapshot(config=get_config())
+            ctx = snapshot["context"]
+            kv = snapshot["kv_cache"]
+            preset = snapshot["active_preset"] or "custom"
+            state = "warm" if kv["cache_warm"] else "cold"
+            label.setText(
+                f"{preset} · {ctx['total_estimated_tokens']:,}/{snapshot['num_ctx']:,} tok "
+                f"({ctx['pct_context_used']:.0f}%) · KV: {state}"
+            )
+            label.setToolTip(
+                f"model={snapshot['model']} endpoint={snapshot['ollama_base_url']}\n"
+                f"MEMORY.md={snapshot['memory']['used_chars']}/{snapshot['memory']['max_chars']} chars\n"
+                f"skills={snapshot['skills']['count']} · mcp={snapshot['mcp_servers']['count']}"
+            )
+            label.setProperty("kv", state)
+            label.style().unpolish(label)
+            label.style().polish(label)
+        except Exception:
+            label.setText("context: unavailable")
 
     def _refresh_thinking_toggle(self) -> None:
         enabled = self.thinking_toggle.isChecked()
@@ -702,6 +736,7 @@ class MainWindow(QMainWindow):
         if dialog.exec():
             if self._bridge and hasattr(self._bridge, 'send_config_updated'):
                 self._bridge.send_config_updated()
+            self._refresh_context_telemetry()
 
     def _show_hub(self):
         dialog = ZelyrHubDialog(self)
@@ -1290,6 +1325,7 @@ class MainWindow(QMainWindow):
                 'role': 'assistant',
                 'content': response
             })
+        self._refresh_context_telemetry()
 
     def _on_remote_server_error(self, prompt: str, bubble, error_msg: str) -> None:
         if bubble:
@@ -1348,6 +1384,7 @@ class MainWindow(QMainWindow):
                 self._current_chat_id,
                 {'role': 'assistant', 'content': response},
             )
+        self._refresh_context_telemetry()
 
     @Slot(str)
     def _on_fastapi_error(self, error_msg: str, bubble) -> None:
@@ -1379,6 +1416,7 @@ class MainWindow(QMainWindow):
         if audio and self.settings_drawer.tts_enabled and self._bridge:
             import asyncio
             asyncio.run_coroutine_threadsafe(audio.speak(response), self._bridge._loop)
+        self._refresh_context_telemetry()
 
     @Slot(str)
     def _on_model_changed(self, model: str) -> None:
@@ -1530,6 +1568,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, '_tts') and self._tts:
             import asyncio
             asyncio.run_coroutine_threadsafe(self._tts.speak(text), self._bridge._loop)
+        self._refresh_context_telemetry()
 
     @Slot(str)
     def _on_error(self, message: str) -> None:

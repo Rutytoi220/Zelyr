@@ -1066,6 +1066,23 @@ QPushButton#settings_btn:pressed {
 #runtimeStatus[ready="true"] {
     color: #34d399;
 }
+#contextTelemetryLabel {
+    color: #9898b0;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 4px 10px;
+    border: 1px solid #26283b;
+    border-radius: 9px;
+    background: #181926;
+}
+#contextTelemetryLabel[kv="warm"] {
+    color: #34d399;
+    border-color: #1f4d40;
+}
+#contextTelemetryLabel[kv="cold"] {
+    color: #f59e0b;
+    border-color: #4d3a1f;
+}
 #workspaceBar {
     background: #13141f;
     border-bottom: 1px solid #26283b;

@@ -1981,3 +1981,39 @@ def test_repl_context_json_emits_snapshot(
     assert "Context:" in rendered
     assert "MEMORY.md:" in rendered
     assert "cache:" in rendered
+
+
+def test_tui_doctor_reports_context_and_kv_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TUI /doctor includes the context/preset/KV-cache snapshot summary."""
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    config_root = tmp_path / "config" / "zelyr"
+    config_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_root))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+
+    from zelyr.config import ZelyrConfig
+
+    (config_root / "MEMORY.md").write_text("x" * 640, encoding="utf-8")
+    cfg = ZelyrConfig()
+    cfg.active_preset = "fast-local"
+    cfg.mcp_servers = {"files": {"command": ["x"]}}
+    cfg.ollama_base_url = "http://127.0.0.1:9"
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+    app = create_tui_app()
+    history = app.layout.container.content.children[1]
+    accept = app.current_buffer.accept_handler
+    fake_app = _FakeApp()
+    monkeypatch.setattr(tui_mod, "get_app", lambda: fake_app)
+
+    accept(SimpleNamespace(text="/doctor"))
+    text = history.content.buffer.text
+    assert "[Doctor]" in text
+    assert "context: preset=fast-local" in text
+    assert "kv=cold" in text
+    assert "memory=640/2000" in text
+    assert "skills=" in text
+    assert "mcp=1" in text

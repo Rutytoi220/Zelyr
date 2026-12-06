@@ -1870,6 +1870,26 @@ def cmd_doctor(args: argparse.Namespace) -> None:
     except Exception as exc:
         _add("ollama_kv_cache", False, f"diagnostics unavailable: {exc}")
 
+    try:
+        from zelyr.engine.skills_and_memory import build_context_snapshot
+
+        snapshot = build_context_snapshot(config=cfg)
+        ctx = snapshot["context"]
+        mem = snapshot["memory"]
+        kv = snapshot["kv_cache"]
+        _add(
+            "context_kv_cache",
+            True,
+            f"preset={snapshot['active_preset'] or 'custom'} "
+            f"model={snapshot['model']} ctx={snapshot['num_ctx']:,} "
+            f"used~{ctx['total_estimated_tokens']:,} ({ctx['pct_context_used']:.0f}%) "
+            f"KV={'warm' if kv['cache_warm'] else 'cold'} "
+            f"MEMORY.md={mem['used_chars']}/{mem['max_chars']} "
+            f"skills={snapshot['skills']['count']} mcp={snapshot['mcp_servers']['count']}",
+        )
+    except Exception as exc:
+        _add("context_kv_cache", False, f"snapshot unavailable: {exc}")
+
     passed = all(c["success"] for c in checks)
     if want_json:
         print(json.dumps({"ready": passed, "checks": checks}, indent=2))

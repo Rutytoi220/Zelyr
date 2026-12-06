@@ -188,3 +188,38 @@ class TestContextSubcommand(unittest.TestCase):
             self.assertIn("MEMORY.md", text_res.stdout)
             self.assertIn("KV Cache", text_res.stdout)
             self.assertIn("Prompt Budget", text_res.stdout)
+
+
+class TestDoctorContextSummary(unittest.TestCase):
+    """Verify zelyr doctor surfaces the context/KV-cache summary."""
+
+    def test_doctor_json_includes_context_kv_cache(self):
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = os.environ.copy()
+            env["ZELYR_CONFIG_DIR"] = os.path.join(tmp, "config")
+            env["ZELYR_MEMORY_DB"] = os.path.join(tmp, "memory.db")
+            env["XDG_CONFIG_HOME"] = os.path.join(tmp, "xdg-config")
+            env["XDG_DATA_HOME"] = os.path.join(tmp, "xdg-data")
+            env["QT_QPA_PLATFORM"] = "offscreen"
+            env.pop("COV_CORE_SOURCE", None)
+            env.pop("COVERAGE_PROCESS_START", None)
+            res = subprocess.run(
+                [sys.executable, "-m", "zelyr.cli.main", "doctor", "--json"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=90,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            payload = json.loads(res.stdout)
+            checks = {c["check"]: c for c in payload["checks"]}
+            self.assertIn("context_kv_cache", checks)
+            detail = checks["context_kv_cache"]["detail"]
+            self.assertIn("preset=", detail)
+            self.assertIn("KV=", detail)
+            self.assertIn("MEMORY.md=", detail)
+            self.assertIn("skills=", detail)
+            self.assertIn("mcp=", detail)

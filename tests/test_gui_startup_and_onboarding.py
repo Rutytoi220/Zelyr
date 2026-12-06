@@ -578,3 +578,70 @@ def test_skills_memory_drawer_recall_search_across_sources(
         assert "No matches" in drawer.recall_results.item(0).text()
     finally:
         drawer.deleteLater()
+
+
+def test_mainwindow_context_telemetry_pill(qapp, tmp_path, monkeypatch):
+    """The desktop workspace header shows preset, token budget, and KV-cache state."""
+    window, bridge, cfg = _build_main_window(qapp, tmp_path, monkeypatch)
+    try:
+        cfg.active_preset = "fast-local"
+        window._refresh_context_telemetry()
+        label = window.context_telemetry_label
+        assert label.objectName() == "contextTelemetryLabel"
+        assert "fast-local" in label.text()
+        assert "tok" in label.text()
+        assert "KV: cold" in label.text()
+        assert label.property("kv") == "cold"
+
+        cfg.active_preset = "deep-local"
+        window._refresh_context_telemetry()
+        assert "deep-local" in label.text()
+        assert "MEMORY.md=" in label.toolTip()
+    finally:
+        window.deleteLater()
+        bridge.deleteLater()
+
+
+def test_settings_dialog_save_as_preset_persists_private_snapshot(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Save As Preset snapshots dialog fields into config.model_presets at 0o600."""
+    import json
+    import stat
+
+    from zelyr.config import ZelyrConfig, set_config
+    from zelyr.gui.widgets.settings_dialog import SettingsDialog
+
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config" / "zelyr"))
+    config_path = tmp_path / "config" / "zelyr" / "config.json"
+    cfg = ZelyrConfig()
+    _orig_save = cfg.save
+    monkeypatch.setattr(cfg, "save", lambda: _orig_save(config_path))
+    set_config(cfg)
+
+    dialog = SettingsDialog()
+    try:
+        dialog.preset_name_input.setText("lan-deep")
+        dialog.provider_combo.setCurrentText("ollama")
+        dialog.model_combo.setCurrentText("qwen3.5:14b")
+        dialog.ollama_url_edit.setText("http://100.64.0.9:11434")
+        dialog.context_edit.setText("65536")
+        dialog.save_preset_btn.click()
+
+        assert "lan-deep" in cfg.model_presets
+        assert cfg.model_presets["lan-deep"]["model"] == "qwen3.5:14b"
+        assert cfg.model_presets["lan-deep"]["ollama_num_ctx"] == 65536
+        assert cfg.active_preset == "lan-deep"
+        assert dialog.preset_combo.findData("lan-deep") >= 0
+        assert "Saved 'lan-deep'" in dialog.preset_status_label.text()
+
+        assert config_path.is_file()
+        assert stat.S_IMODE(config_path.stat().st_mode) == 0o600
+        saved = json.loads(config_path.read_text(encoding="utf-8"))
+        assert saved["active_preset"] == "lan-deep"
+        assert saved["model_presets"]["lan-deep"]["model"] == "qwen3.5:14b"
+        assert saved["model_presets"]["lan-deep"]["ollama_num_ctx"] == 65536
+    finally:
+        dialog.deleteLater()

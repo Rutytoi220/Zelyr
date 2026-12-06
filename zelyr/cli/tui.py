@@ -2486,6 +2486,28 @@ def create_tui_app() -> Application[None]:
                     cache_text = format_ollama_cache_diagnostics(cache_report)
                 except Exception as exc:
                     cache_text = f"Ollama KV-Cache Diagnostics:\n  unavailable ({exc})"
+                try:
+                    from zelyr.engine.skills_and_memory import build_context_snapshot
+
+                    snapshot = build_context_snapshot(
+                        config=cfg,
+                        orchestrator=state.get("orchestrator"),
+                    )
+                    cctx = snapshot["context"]
+                    cmem = snapshot["memory"]
+                    ckv = snapshot["kv_cache"]
+                    context_line = (
+                        f"  context: preset={snapshot['active_preset'] or 'custom'} "
+                        f"model={snapshot['model']} ctx={snapshot['num_ctx']:,} "
+                        f"used~{cctx['total_estimated_tokens']:,} "
+                        f"({cctx['pct_context_used']:.0f}%) "
+                        f"kv={'warm' if ckv['cache_warm'] else 'cold'} "
+                        f"memory={cmem['used_chars']}/{cmem['max_chars']} "
+                        f"skills={snapshot['skills']['count']} "
+                        f"mcp={snapshot['mcp_servers']['count']}\n"
+                    )
+                except Exception as exc:
+                    context_line = f"  context: unavailable ({exc})\n"
                 chat_history.text += (
                     "\n[Doctor]\n"
                     f"  python=PASS  ollama={'PASS' if ollama_ok else 'FAIL'}  "
@@ -2493,6 +2515,7 @@ def create_tui_app() -> Application[None]:
                     f"  chromium={'PASS' if shutil.which('chromium') else 'FAIL'}  "
                     f"daemons={len(ACTIVE_DAEMONS)}  cron={cron_count if cron_ok else 'unavailable'}\n"
                     f"  ledger={getattr(cfg, 'db_path', 'zelyr.db')}\n"
+                    f"{context_line}"
                     f"{cache_text}\n"
                 )
                 chat_history.buffer.cursor_position = len(chat_history.text)
