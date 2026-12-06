@@ -537,6 +537,259 @@ def _default_skill_name(turns: Iterable[Mapping[str, Any]]) -> str:
     return _kebab_case("learned-" + datetime.now().strftime("%Y%m%d-%H%M%S"))
 
 
+_FAILED_TOOL_STATUSES = frozenset(
+    {"error", "failed", "failure", "rejected", "denied", "timed_out", "timeout", "cancelled"}
+)
+_GENERIC_SKILL_WORDS = frozenset(
+    {
+        "skill", "skills", "workflow", "runbook", "playbook", "replay",
+        "multi", "step", "learned", "session", "custom", "local", "user",
+    }
+)
+
+
+def _stem_skill_token(token: str) -> str:
+    word = str(token or "").strip().lower()
+    if len(word) > 4 and word.endswith("ies"):
+        return word[:-3] + "y"
+    if len(word) > 4 and word.endswith("s") and not word.endswith("ss"):
+        return word[:-1]
+    return word
+
+
+def _is_successful_tool_event(event: Mapping[str, Any]) -> bool:
+    """Return True when a recorded tool trajectory event completed without error."""
+    if event.get("success") is False or bool(event.get("is_error")):
+        return False
+    status = str(event.get("status") or "").strip().lower()
+    if status in _FAILED_TOOL_STATUSES:
+        return False
+    if event.get("error") not in (None, "", False):
+        return False
+
+    output = event.get("output") if "output" in event else event.get("result")
+    if isinstance(output, Mapping):
+        if output.get("success") is False or bool(output.get("timed_out")):
+            return False
+        out_status = str(output.get("status") or "").strip().lower()
+        if out_status in _FAILED_TOOL_STATUSES:
+            return False
+        if output.get("error") not in (None, "", False) and output.get("success") is not True:
+            return False
+        return True
+
+    if isinstance(output, str):
+        stripped = output.strip()
+        if stripped.startswith(("ERROR:", "Error:", "ToolError:", "SkillError:", "ToolResult(success=False")):
+            return False
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                import json
+
+                parsed = json.loads(stripped)
+            except Exception:
+                parsed = None
+            if isinstance(parsed, Mapping):
+                if parsed.get("success") is False or bool(parsed.get("timed_out")):
+                    return False
+                parsed_status = str(parsed.get("status") or "").strip().lower()
+                if parsed_status in _FAILED_TOOL_STATUSES:
+                    return False
+                if parsed.get("error") not in (None, "", False) and parsed.get("success") is not True:
+                    return False
+    return True
+
+
+def _extract_tool_command(event: Mapping[str, Any]) -> str:
+    """Extract a normalized command string from a tool trajectory event when present."""
+    args = event.get("arguments")
+    if isinstance(args, str):
+        raw_args = args.strip()
+        if raw_args.startswith("{") and raw_args.endswith("}"):
+            try:
+                import json
+
+                args = json.loads(raw_args)
+            except Exception:
+                args = None
+    if isinstance(args, Mapping):
+        for key in ("command", "cmd"):
+            val = args.get(key)
+            if val not in (None, ""):
+                return " ".join(str(val).strip().split())
+    for key in ("command", "cmd"):
+        val = event.get(key)
+        if val not in (None, ""):
+            return " ".join(str(val).strip().split())
+    if _tool_event_name(event).lower() in {"execute_command", "shell", "bash", "run_command", "terminal"}:
+        summary = str(event.get("summary") or "").strip()
+        if summary:
+            return " ".join(summary.split())
+    return ""
+
+
+def format_learn_hint(suggested_slug: str) -> str:
+    """Format the single-line proactive /learn playbook hint."""
+    return f"Tip: reusable workflow detected — run /learn {suggested_slug} to save as a SKILL.md playbook"
+
+
+def should_suggest_learn(
+    turn_record: Any,
+    active_skills: Optional[Iterable[Any]] = None,
+    *,
+    config_dir: Optional[Any] = None,
+) -> Optional[str]:
+    """Inspect a completed turn's tool trajectory and suggest a skill slug when novel.
+
+    Returns a kebab-case skill slug (zero LLM calls) when:
+    1. The turn executed >= 3 successful tool calls with >= 2 distinct tool names or commands, AND
+    2. No existing skill in ``<config_dir>/skills/`` (or ``active_skills``) already matches it.
+    """
+    if not isinstance(turn_record, Mapping):
+        return None
+    raw_tools = turn_record.get("tools") or turn_record.get("tool_calls") or ()
+    if not isinstance(raw_tools, Iterable) or isinstance(raw_tools, (str, bytes)):
+        return None
+
+    successful_events: List[Mapping[str, Any]] = []
+    for event in raw_tools:
+        if not isinstance(event, Mapping):
+            continue
+        if not _is_successful_tool_event(event):
+            continue
+        if _tool_event_name(event).lower() == "load_skill":
+            return None
+        successful_events.append(event)
+
+    if len(successful_events) < 3:
+        return None
+
+    distinct_names: List[str] = []
+    distinct_commands: set[str] = set()
+    for event in successful_events:
+        t_name = _tool_event_name(event).lower()
+        if t_name and t_name not in distinct_names:
+            distinct_names.append(t_name)
+        cmd = _extract_tool_command(event)
+        if cmd:
+            distinct_commands.add(cmd)
+
+    if len(distinct_names) < 2 and len(distinct_commands) < 2:
+        return None
+
+    goal = str(turn_record.get("user") or "").strip()
+    goal_words = [
+        w for w in re.findall(r"[A-Za-z0-9]+", goal.lower())
+        if w not in _STOPWORDS
+    ]
+    if goal_words:
+        suggested_slug = _kebab_case("-".join(goal_words[:5]))
+    else:
+        suggested_slug = _kebab_case("-".join(distinct_names[:3]) + "-workflow")
+
+    turn_goal_stemmed = {
+        _stem_skill_token(w)
+        for w in goal_words
+        if len(w) >= 2 and w not in _GENERIC_SKILL_WORDS
+    }
+    slug_stemmed = {
+        _stem_skill_token(t)
+        for t in suggested_slug.split("-")
+        if len(t) >= 2 and t not in _STOPWORDS and t not in _GENERIC_SKILL_WORDS
+    }
+    turn_tool_set = set(distinct_names)
+    turn_all_stemmed = turn_goal_stemmed | slug_stemmed
+
+    skills_list: List[Any] = []
+    builtin_slugs: set[str] = set()
+    if active_skills is not None:
+        if isinstance(active_skills, SkillEngine):
+            skills_list = active_skills.discover()
+        else:
+            skills_list = list(active_skills)
+    else:
+        engine = SkillEngine(config_dir=config_dir)
+        for skill in engine.discover():
+            if skill.source == "user":
+                skills_list.append(skill)
+            else:
+                builtin_slugs.add(_kebab_case(skill.name))
+
+    if suggested_slug in builtin_slugs:
+        return None
+
+    for item in skills_list:
+        if isinstance(item, str):
+            s_slug = _kebab_case(item)
+            if s_slug == suggested_slug:
+                return None
+            s_tokens = {
+                _stem_skill_token(t)
+                for t in s_slug.split("-")
+                if len(t) >= 2 and t not in _STOPWORDS and t not in _GENERIC_SKILL_WORDS
+            }
+            if len(s_tokens) >= 2 and s_tokens.issubset(turn_all_stemmed):
+                return None
+            continue
+
+        if isinstance(item, SkillPlaybook):
+            s_name = item.name
+            s_desc = item.description
+            s_triggers = item.triggers
+            s_body = item.body
+            s_source = item.source
+        elif isinstance(item, Mapping):
+            s_name = str(item.get("name") or "")
+            s_desc = str(item.get("description") or "")
+            raw_trig = item.get("triggers") or ()
+            s_triggers = _parse_list_value(raw_trig) if isinstance(raw_trig, str) else tuple(raw_trig)
+            s_body = str(item.get("body") or "")
+            s_source = str(item.get("source") or "user")
+        else:
+            continue
+
+        s_slug = _kebab_case(s_name)
+        if s_slug == suggested_slug:
+            return None
+        if s_source == "builtin":
+            continue
+
+        name_tokens = {
+            _stem_skill_token(t)
+            for t in s_slug.split("-")
+            if len(t) >= 2 and t not in _STOPWORDS and t not in _GENERIC_SKILL_WORDS
+        }
+        if len(name_tokens) >= 2 and name_tokens.issubset(turn_all_stemmed):
+            return None
+
+        trig_tokens = {
+            _stem_skill_token(w)
+            for trig in s_triggers
+            for w in re.findall(r"[a-z0-9]+", str(trig).lower())
+            if len(w) >= 2 and w not in _STOPWORDS and w not in _GENERIC_SKILL_WORDS and w not in turn_tool_set
+        }
+        desc_tokens = {
+            _stem_skill_token(w)
+            for w in re.findall(r"[a-z0-9]+", s_desc.lower())
+            if len(w) >= 2 and w not in _STOPWORDS and w not in _GENERIC_SKILL_WORDS and w not in turn_tool_set
+        }
+        skill_kw = name_tokens | trig_tokens | desc_tokens
+
+        if turn_goal_stemmed and skill_kw:
+            overlap = turn_goal_stemmed & skill_kw
+            if len(overlap) >= 2 and (
+                len(overlap) / len(turn_goal_stemmed) >= 0.5
+                or (len(skill_kw) >= 2 and len(overlap) / len(skill_kw) >= 0.6)
+            ):
+                return None
+        elif not turn_goal_stemmed and len(turn_tool_set) >= 2 and s_body:
+            body_low = s_body.lower()
+            if all(t in body_low for t in turn_tool_set):
+                return None
+
+    return suggested_slug
+
+
 def _build_trajectory_body(
     turns: Iterable[Mapping[str, Any]],
     *,
@@ -650,7 +903,15 @@ def distill_session_to_skill(
     turn_list = [t for t in (turns or ()) if isinstance(t, Mapping)][-max_turns:]
     if not turn_list:
         raise ValueError("No session turns available to distill into a skill.")
-    name = _kebab_case(skill_name) if skill_name else _default_skill_name(turn_list)
+    if skill_name:
+        name = _kebab_case(skill_name)
+    else:
+        suggested = None
+        for turn in reversed(turn_list):
+            suggested = should_suggest_learn(turn, config_dir=config_dir)
+            if suggested:
+                break
+        name = suggested or _default_skill_name(turn_list)
     if not _NAME_RE.match(name):
         name = _kebab_case(name)
     triggers = _derive_triggers(turn_list)
@@ -914,6 +1175,8 @@ __all__ = [
     "SkillStore",
     "build_skills_and_memory_prompt",
     "distill_session_to_skill",
+    "format_learn_hint",
+    "should_suggest_learn",
     "refresh_skill_index",
     "register_skills_and_memory_tools",
     "ManageUserMemoryTool",

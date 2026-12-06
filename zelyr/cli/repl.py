@@ -463,6 +463,7 @@ class InlineRepl:
 
         self.last_thought: str = ""
         self.turn_transcripts: List[Dict[str, Any]] = []
+        self.last_suggested_learn_slug: Optional[str] = None
         self._current_task: Optional[asyncio.Task] = None
         self._session_approved_tools: set[str] = set()
         kb = KeyBindings()
@@ -646,6 +647,7 @@ class InlineRepl:
 
         elif cmd == "/clear":
             clear_screen()
+            self.last_suggested_learn_slug = None
             self.session_id = self.session_mgr.create_session(
                 title="CLI Session",
                 model_name=getattr(self.config, "ollama_model", "qwen2.5-coder:7b"),
@@ -715,16 +717,21 @@ class InlineRepl:
             return True
 
         elif cmd == "/learn":
-            from zelyr.engine.skills_and_memory import distill_session_to_skill
+            from zelyr.engine.skills_and_memory import distill_session_to_skill, should_suggest_learn
 
             turns = list(self.turn_transcripts[-8:])
             skill_arg = " ".join(parts[1:]).strip() if len(parts) > 1 else None
+            if not skill_arg:
+                skill_arg = getattr(self, "last_suggested_learn_slug", None) or (
+                    should_suggest_learn(turns[-1]) if turns else None
+                )
             try:
                 result = distill_session_to_skill(
                     turns,
                     skill_name=skill_arg,
                     orchestrator=getattr(self, "orchestrator", None),
                 )
+                self.last_suggested_learn_slug = None
                 console.print(
                     f"[success]✓ Skill '{result['name']}' saved[/success] "
                     f"({result['steps']} steps, {result['source']}) -> [dim]{result['path']}[/dim]\n"
@@ -2349,6 +2356,7 @@ class InlineRepl:
                                 break
             return pass_tool_calls
 
+        stream_failed = False
         try:
             active_budget = (
                 self.orchestrator.resolve_budget(payload)
@@ -2407,6 +2415,7 @@ class InlineRepl:
                 })
 
         except Exception as e:
+            stream_failed = True
             err_str = str(e)
             if "ConnectionRefused" in err_str or "11434" in err_str or "ConnectError" in err_str:
                 console.print(
@@ -2452,15 +2461,17 @@ class InlineRepl:
             )
 
         # 6b. Record structured transcript for /copy and Ctrl+Y.
+        turn_record: Optional[Dict[str, Any]] = None
         try:
-            self.turn_transcripts.append({
+            turn_record = {
                 "user": str(user_prompt or "").strip(),
                 "thinking": "".join(last_thought_buffer).strip(),
                 "tools": list(turn_tool_events),
                 "response": final_text,
-            })
+            }
+            self.turn_transcripts.append(turn_record)
         except Exception:
-            pass
+            turn_record = None
 
         self._save_project_state()
 
@@ -2478,6 +2489,17 @@ class InlineRepl:
                 f"recoveries={b_use.get('recovery_attempts', 0)}/{b_lim.get('max_recovery_attempts', 6)} · "
                 f"stop={b_stop} · verification={b_rep.get('verification_status', 'not_verified')}[/dim]\n"
             )
+
+        if not stream_failed and turn_record is not None:
+            try:
+                from zelyr.engine.skills_and_memory import format_learn_hint, should_suggest_learn
+
+                suggested_slug = should_suggest_learn(turn_record)
+                if suggested_slug:
+                    self.last_suggested_learn_slug = suggested_slug
+                    console.print(f"[dim]  {format_learn_hint(suggested_slug)}[/dim]\n", soft_wrap=True)
+            except Exception:
+                pass
 
     async def start_services(self) -> None:
         """Eagerly starts background services including WebExtension bridge."""

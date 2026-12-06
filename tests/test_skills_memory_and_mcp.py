@@ -22,6 +22,7 @@ from zelyr.engine.skills_and_memory import (
     UserMemory,
     build_skills_and_memory_prompt,
     distill_session_to_skill,
+    should_suggest_learn,
 )
 from zelyr.engine.execution_policy import ExecutionPolicyConfig, ExecutionPolicyEngine, PolicyDecisionOutcome, RiskClassifier, RiskLevel
 from zelyr.tool_registry import ToolRegistry
@@ -613,3 +614,67 @@ def test_mcp_preset_add_and_remove_persist_secure_config(
     assert name == "git"
     assert remove_mcp_server(cfg, "git") is True
     assert "git" not in get_mcp_servers(cfg)
+
+
+def test_should_suggest_learn_thresholds_distinctness_and_deduplication(
+    tmp_path: Path,
+) -> None:
+    # 1. Fewer than 3 tool calls -> None
+    assert should_suggest_learn(LEARN_TURNS[1], config_dir=tmp_path) is None
+
+    # 2. 3 tool calls, but 1 failed -> only 2 successful -> None
+    turn_with_failure = {
+        "user": "Deploy staging container and verify health",
+        "tools": [
+            {"tool_name": "execute_command", "arguments": {"command": "docker compose pull"}, "output": "pulled"},
+            {"tool_name": "execute_command", "arguments": {"command": "docker compose up -d"}, "output": "ERROR: daemon down"},
+            {"tool_name": "manage_workspace_file", "arguments": {"action": "read", "path": "compose.yml"}, "output": "services:"},
+        ],
+        "response": "Failed.",
+    }
+    assert should_suggest_learn(turn_with_failure, config_dir=tmp_path) is None
+
+    # 3. 3 successful calls, but only 1 distinct tool and <= 1 distinct command -> None
+    repeated_single_tool = {
+        "user": "Inspect config files across workspace",
+        "tools": [
+            {"tool_name": "read_file", "arguments": {"path": "a.toml"}, "output": "a"},
+            {"tool_name": "read_file", "arguments": {"path": "b.toml"}, "output": "b"},
+            {"tool_name": "read_file", "arguments": {"path": "c.toml"}, "output": "c"},
+        ],
+        "response": "Read all three.",
+    }
+    assert should_suggest_learn(repeated_single_tool, config_dir=tmp_path) is None
+
+    repeated_same_cmd = {
+        "user": "Check current directory three times",
+        "tools": [
+            {"tool_name": "execute_command", "arguments": {"command": "pwd"}, "output": "/tmp"},
+            {"tool_name": "execute_command", "arguments": {"command": "pwd"}, "output": "/tmp"},
+            {"tool_name": "execute_command", "arguments": {"command": "pwd"}, "output": "/tmp"},
+        ],
+        "response": "Checked.",
+    }
+    assert should_suggest_learn(repeated_same_cmd, config_dir=tmp_path) is None
+
+    # 4. 3 successful execute_command calls with >= 2 distinct commands -> suggests slug
+    multi_cmd_turn = {
+        "user": "Audit staging nginx systemd unit and error logs",
+        "tools": [
+            {"tool_name": "execute_command", "arguments": {"command": "systemctl status nginx --no-pager"}, "output": "active"},
+            {"tool_name": "execute_command", "arguments": {"command": "nginx -t"}, "output": "syntax is ok"},
+            {"tool_name": "execute_command", "arguments": {"command": "journalctl -u nginx -n 20 --no-pager"}, "output": "no errors"},
+        ],
+        "response": "Nginx is healthy.",
+    }
+    cmd_slug = should_suggest_learn(multi_cmd_turn, config_dir=tmp_path)
+    assert cmd_slug == "audit-staging-nginx-systemd-unit"
+
+    # 5. Novel 3-call multi-tool turn -> suggests slug; once saved in <config_dir>/skills/, returns None
+    invoice_slug = should_suggest_learn(LEARN_TURNS[0], config_dir=tmp_path)
+    assert invoice_slug == "organize-downloaded-pdf-invoices-monthly"
+
+    distill_session_to_skill(LEARN_TURNS, "invoice-runbook", config_dir=tmp_path)
+    assert should_suggest_learn(LEARN_TURNS[0], config_dir=tmp_path) is None
+    # Unrelated novel workflow still suggests its own slug
+    assert should_suggest_learn(multi_cmd_turn, config_dir=tmp_path) == "audit-staging-nginx-systemd-unit"

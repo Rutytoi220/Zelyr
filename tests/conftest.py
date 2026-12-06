@@ -35,6 +35,13 @@ for _env_name, _env_value in (
 
 del _env_name, _env_value
 
+# Scrub live desktop/compositor session variables before any ``zelyr.*`` import
+# so desktop interaction tests never probe the developer's active Hyprland/Wayland/X11 session.
+for _display_var in ("WAYLAND_DISPLAY", "DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE"):
+    os.environ.pop(_display_var, None)
+
+del _display_var
+
 def pytest_configure(config):
     """Pytest configuration hook."""
     pass

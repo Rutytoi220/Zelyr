@@ -1167,3 +1167,136 @@ def test_repl_copy_and_copymode_commands(tmp_path: Path, monkeypatch: pytest.Mon
 
     assert repl.handle_command("/copy --response") is True
     assert copied[-1] == "Plenty of space."
+
+
+def test_tui_and_repl_proactive_learn_hint_and_no_arg_default(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Novel >=3-tool turns surface the /learn tip in TUI & REPL and /learn defaults to that slug."""
+    config_root = tmp_path / "config" / "zelyr"
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_root))
+
+    import zelyr.agents.native_orchestrator as nat_mod
+    import zelyr.cli.repl as repl_mod
+    import zelyr.config as config_mod
+    from rich.console import Console
+    from zelyr.config import ZelyrConfig
+
+    monkeypatch.setattr(config_mod, "get_config_dir", lambda: config_root)
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+    monkeypatch.setattr(tui_mod, "THINKING_BLOCKS", [])
+    monkeypatch.setattr(tui_mod, "TURN_TRANSCRIPTS", [])
+    monkeypatch.setattr(tui_mod, "LAST_SUGGESTED_LEARN_SLUG", None)
+
+    async def _fake_execute(tool_name: str, **kwargs: Any) -> str:
+        return f"ok:{tool_name}"
+
+    class _MultiToolOrchestrator:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.allowed_tools = None
+            self.current_ledger = None
+            self.tool_registry = None
+            self.confirm_callback = lambda _d: True
+
+        def route_tier(self, prompt: str) -> str:
+            return "tier_1"
+
+        def get_known_tool_names(self, tools: Any = None) -> set[str]:
+            return set()
+
+        def extract_first_tool_call(self, text: str, known: Any = None) -> None:
+            return None
+
+        async def generate_stream(self, payload: dict[str, Any]):
+            await nat_mod.execute_tool("manage_workspace_file", action="list", path=".")
+            await nat_mod.execute_tool("execute_command", command="mkdir -p reports/q4")
+            await nat_mod.execute_tool("manage_workspace_file", action="move", source="q4.csv", destination="reports/q4/q4.csv")
+            yield {"choices": [{"delta": {"content": "Archived Q4 reports."}}]}
+
+    monkeypatch.setattr(nat_mod, "execute_tool", _fake_execute)
+    monkeypatch.setattr(nat_mod, "NativeOrchestrator", _MultiToolOrchestrator)
+    cfg = ZelyrConfig()
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+
+    async def _build():
+        return create_tui_app()
+
+    app = asyncio.run(_build())
+    history_buf = app.layout.container.content.children[1].content.buffer
+    accept = app.current_buffer.accept_handler
+    loop = asyncio.new_event_loop()
+    try:
+        class _LoopApp(_FakeApp):
+            def create_background_task(self, coro: Any) -> Any:
+                self.task = loop.create_task(coro)
+                return self.task
+
+        fake_app = _LoopApp()
+        monkeypatch.setattr(tui_mod, "get_app", lambda: fake_app)
+        accept(SimpleNamespace(text="Archive quarterly CSV reports into dated folders"))
+        loop.run_until_complete(asyncio.sleep(0.2))
+    finally:
+        loop.close()
+
+    expected_slug = "archive-quarterly-csv-reports-dated"
+    expected_tip = (
+        f"Tip: reusable workflow detected — run /learn {expected_slug} to save as a SKILL.md playbook"
+    )
+    assert history_buf.text.count(expected_tip) == 1
+    assert tui_mod.LAST_SUGGESTED_LEARN_SLUG == expected_slug
+
+    # Running bare /learn defaults to the suggested slug and persists SKILL.md
+    accept(SimpleNamespace(text="/learn"))
+    assert f"Saved skill '{expected_slug}'" in history_buf.text
+    assert (config_root / "skills" / expected_slug / "SKILL.md").is_file()
+    assert tui_mod.LAST_SUGGESTED_LEARN_SLUG is None
+
+    # Repeating the same workflow once saved does not re-emit the proactive tip
+    loop2 = asyncio.new_event_loop()
+    try:
+        class _LoopApp2(_FakeApp):
+            def create_background_task(self, coro: Any) -> Any:
+                self.task = loop2.create_task(coro)
+                return self.task
+
+        monkeypatch.setattr(tui_mod, "get_app", lambda: _LoopApp2())
+        accept(SimpleNamespace(text="Archive quarterly CSV reports into dated folders"))
+        loop2.run_until_complete(asyncio.sleep(0.2))
+    finally:
+        loop2.close()
+    assert history_buf.text.count(expected_tip) == 1
+
+    # Verify REPL surfaces the same single-line tip and defaults bare /learn for a novel workflow
+    buf = io.StringIO()
+    test_console = Console(file=buf, theme=repl_mod.TOKYO_NIGHT_THEME, highlight=False, width=80)
+    monkeypatch.setattr(repl_mod, "console", test_console)
+    monkeypatch.setattr(repl_mod, "ensure_ollama_running", lambda *_a, **_kw: True)
+    monkeypatch.setattr(repl_mod, "get_config", lambda: cfg)
+
+    from zelyr.memory.sessions import SessionManager
+
+    repl = repl_mod.InlineRepl.__new__(repl_mod.InlineRepl)
+    repl.config = cfg
+    repl.session_mgr = SessionManager()
+    repl.session_id = repl.session_mgr.create_session(title="CLI Session", model_name="qwen3:8b")
+    repl_mod.create_session(repl.session_id, title="CLI Session")
+    repl.orchestrator = _MultiToolOrchestrator()
+    repl.last_thought = ""
+    repl.turn_transcripts = []
+    repl.last_suggested_learn_slug = None
+    repl._current_task = None
+    repl._session_approved_tools = {"manage_workspace_file", "execute_command"}
+
+    asyncio.run(repl.stream_response("Rotate local backup tarballs and verify checksums"))
+    repl_slug = "rotate-local-backup-tarballs-verify"
+    repl_tip = (
+        f"Tip: reusable workflow detected — run /learn {repl_slug} to save as a SKILL.md playbook"
+    )
+    assert repl_tip in buf.getvalue()
+    assert repl.last_suggested_learn_slug == repl_slug
+
+    assert repl.handle_command("/learn") is True
+    assert (config_root / "skills" / repl_slug / "SKILL.md").is_file()
+    assert repl.last_suggested_learn_slug is None
