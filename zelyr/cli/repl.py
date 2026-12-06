@@ -45,7 +45,16 @@ from zelyr.cli.copy_mode import (
     format_turn_transcript,
     normalize_copy_mode,
 )
-from zelyr.config import format_num_ctx, get_config, mask_secret, normalize_ollama_url, parse_num_ctx_value
+from zelyr.config import (
+    format_num_ctx,
+    format_num_ctx_short,
+    get_config,
+    mask_secret,
+    normalize_model_preset_name,
+    normalize_ollama_url,
+    parse_num_ctx_value,
+    sync_orchestrator_to_config,
+)
 from zelyr.cli.tui import copy_text_to_clipboard
 from zelyr.core.plugins import get_tool_schemas, load_plugins
 from zelyr.db.memory import (
@@ -72,6 +81,7 @@ COMMANDS = {
     "/vim": "Toggle Vim keybindings on/off",
     "/ollama": "Show or set the Ollama server (local or remote PC)",
     "/host": "Alias for /ollama",
+    "/preset": "Save, list, or switch model and context presets (/preset [list|save|use|remove])",
     "/provider": "Set cloud provider and optional base URL",
     "/key": "Store an API key for a cloud provider",
     "/skills": "List installed PC skill playbooks or show one (/skills <name>)",
@@ -118,6 +128,11 @@ slash_completer = WordCompleter(
         "/copy",
         "/copymode",
         "/ollama",
+        "/preset",
+        "/preset list",
+        "/preset save",
+        "/preset use",
+        "/preset remove",
         "/provider",
         "/key",
         "/new",
@@ -149,6 +164,11 @@ slash_completer = WordCompleter(
         "/copy": "Copy the last turn (scope follows /copymode)",
         "/copymode": "Set copy scope: response only or everything incl. tools",
         "/ollama": "Show or set the Ollama server host",
+        "/preset": "List, save, apply, or remove inference presets",
+        "/preset list": "Display saved model/context presets",
+        "/preset save": "Snapshot the active provider/model/context as a preset",
+        "/preset use": "Switch to a saved preset instantly",
+        "/preset remove": "Delete a custom preset",
         "/provider": "Set cloud provider and optional endpoint",
         "/key": "Store a masked API key",
         "/new": "Save current work and start a new conversation",
@@ -1097,6 +1117,105 @@ class InlineRepl:
             console.print(
                 f"[label]Ollama host:[/label] [value]{current}[/value]  "
                 f"[label]status:[/label] {status}  [label]models:[/label] {len(models)}\n"
+            )
+            return True
+
+        elif cmd == "/preset":
+            args = parts[1:]
+            action = args[0].lower() if args else "list"
+
+            def _describe_preset(entry: Dict[str, Any]) -> str:
+                return (
+                    f"{entry.get('provider', 'ollama')} / {entry.get('model', '')} · "
+                    f"{format_num_ctx_short(entry.get('ollama_num_ctx'))} @ "
+                    f"{entry.get('ollama_base_url', '')}"
+                )
+
+            if not args or action in ("list", "ls"):
+                presets = self.config.model_presets or {}
+                active = getattr(self.config, "active_preset", "") or ""
+                table = Table(
+                    title="Model & Context Presets",
+                    box=rich.box.SIMPLE,
+                    show_header=True,
+                    header_style="bold #7aa2f7",
+                )
+                table.add_column("", justify="center", width=2)
+                table.add_column("Name", style="bold #e0af68")
+                table.add_column("Provider", style="#7dcfff")
+                table.add_column("Model", style="#c0caf5")
+                table.add_column("Context", justify="right", style="#bb9af7")
+                table.add_column("Endpoint", style="#9ece6a")
+                for name in sorted(presets):
+                    entry = presets[name] or {}
+                    table.add_row(
+                        "*" if name == active else "",
+                        name,
+                        str(entry.get("provider", "ollama")),
+                        str(entry.get("model", "")),
+                        format_num_ctx_short(entry.get("ollama_num_ctx")),
+                        str(entry.get("ollama_base_url", "")),
+                    )
+                console.print()
+                console.print(table)
+                console.print(
+                    "[dim]/preset save <name> · /preset use <name> · "
+                    "/preset remove <name>[/dim]\n"
+                )
+                return True
+
+            if action == "save":
+                if len(args) < 2:
+                    console.print("[label]Usage:[/label] /preset save <name>\n")
+                    return True
+                try:
+                    saved = self.config.save_model_preset(args[1])
+                except ValueError as exc:
+                    console.print(f"[error]{exc}[/error]\n")
+                    return True
+                console.print(
+                    f"[success]✓ Saved preset '{normalize_model_preset_name(args[1])}'[/success] "
+                    f"[dim]({_describe_preset(saved)})[/dim]\n"
+                )
+                return True
+
+            if action in ("remove", "delete", "rm"):
+                if len(args) < 2:
+                    console.print("[label]Usage:[/label] /preset remove <name>\n")
+                    return True
+                try:
+                    self.config.delete_model_preset(args[1])
+                except (KeyError, ValueError) as exc:
+                    detail = exc.args[0] if exc.args else str(exc)
+                    console.print(f"[error]{detail}[/error]\n")
+                    return True
+                console.print(
+                    f"[success]✓ Removed preset '{normalize_model_preset_name(args[1])}'.[/success]\n"
+                )
+                return True
+
+            # ``/preset use <name>`` and bare ``/preset <name>`` both switch.
+            if action in ("use", "switch"):
+                if len(args) < 2:
+                    console.print("[label]Usage:[/label] /preset use <name>\n")
+                    return True
+                name = args[1]
+            else:
+                name = args[0]
+            try:
+                applied = self.config.apply_model_preset(name)
+            except (KeyError, ValueError) as exc:
+                detail = exc.args[0] if exc.args else str(exc)
+                console.print(f"[error]{detail}[/error]\n")
+                return True
+            sync_orchestrator_to_config(getattr(self, "orchestrator", None), self.config)
+            try:
+                self.session_mgr.update_model_name(self.session_id, applied["model"])
+            except Exception:
+                pass
+            console.print(
+                f"[success]✓ Active preset '{normalize_model_preset_name(name)}'[/success] "
+                f"[dim]({_describe_preset(applied)})[/dim]\n"
             )
             return True
 

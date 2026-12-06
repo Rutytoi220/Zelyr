@@ -370,6 +370,7 @@ def test_tui_command_palette_order_and_obsidian_style(monkeypatch: pytest.Monkey
         "/model",
         "/context",
         "/ollama",
+        "/preset",
         "/provider",
         "/key",
         "/skills",
@@ -1169,6 +1170,91 @@ def test_repl_copy_and_copymode_commands(tmp_path: Path, monkeypatch: pytest.Mon
 
     assert repl.handle_command("/copy --response") is True
     assert copied[-1] == "Plenty of space."
+
+
+def test_repl_preset_save_list_use_and_remove(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``/preset`` in the REPL switches model, context, endpoint, and invalidates the KV prefix."""
+    import io
+
+    import zelyr.cli.repl as repl_mod
+    from rich.console import Console
+    from zelyr.config import ZelyrConfig
+
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config" / "zelyr"))
+    cfg = ZelyrConfig()
+    _orig_save = cfg.save
+    monkeypatch.setattr(
+        cfg, "save", lambda: _orig_save(tmp_path / "config" / "zelyr" / "config.json")
+    )
+
+    class _FakeOrchestrator:
+        def __init__(self) -> None:
+            self.model = "stale"
+            self.ollama_base_url = "http://stale:11434"
+            self.max_context_tokens = 8192
+            self.invalidations = 0
+
+        def invalidate_system_prompt_cache(self) -> None:
+            self.invalidations += 1
+
+    orch = _FakeOrchestrator()
+    renamed: list[tuple[str, str]] = []
+    repl = repl_mod.InlineRepl.__new__(repl_mod.InlineRepl)
+    repl.config = cfg
+    repl.orchestrator = orch
+    repl.session_id = "session-preset"
+    repl.session_mgr = SimpleNamespace(
+        update_model_name=lambda sid, name: renamed.append((sid, name))
+    )
+    monkeypatch.setattr(repl_mod, "get_config", lambda: cfg)
+    buf = io.StringIO()
+    monkeypatch.setattr(
+        repl_mod,
+        "console",
+        Console(file=buf, theme=repl_mod.TOKYO_NIGHT_THEME, highlight=False, width=120),
+    )
+
+    cfg.ollama_model = "qwen3.5:9b"
+    cfg.ollama_base_url = "http://192.168.1.50:11434"
+    cfg.ollama_num_ctx = 65536
+    assert repl.handle_command("/preset save lan-deep") is True
+    assert cfg.model_presets["lan-deep"]["model"] == "qwen3.5:9b"
+    assert cfg.model_presets["lan-deep"]["ollama_base_url"] == "http://192.168.1.50:11434"
+    assert cfg.model_presets["lan-deep"]["ollama_num_ctx"] == 65536
+    assert cfg.active_preset == "lan-deep"
+    assert "lan-deep" in buf.getvalue()
+
+    assert repl.handle_command("/preset list") is True
+    listing = buf.getvalue()
+    assert "fast-local" in listing
+    assert "http://192.168.1.50:11434" in listing
+
+    assert repl.handle_command("/preset use fast-local") is True
+    assert cfg.active_preset == "fast-local"
+    assert cfg.ollama_model == "qwen3.5:4b"
+    assert cfg.ollama_num_ctx == 32768
+    assert cfg.ollama_base_url == "http://127.0.0.1:11434"
+    assert orch.model == "qwen3.5:4b"
+    assert orch.ollama_base_url == "http://127.0.0.1:11434"
+    assert orch.max_context_tokens == 32768
+    assert orch.invalidations == 1
+    assert renamed[-1] == ("session-preset", "qwen3.5:4b")
+
+    assert repl.handle_command("/preset deep-local") is True
+    assert cfg.active_preset == "deep-local"
+    assert cfg.ollama_model == "qwen3.5:9b"
+    assert orch.model == "qwen3.5:9b"
+    assert orch.invalidations == 2
+
+    assert repl.handle_command("/preset remove lan-deep") is True
+    assert "lan-deep" not in cfg.model_presets
+    assert "lan-deep" not in cfg.to_dict()["model_presets"]
+
+    assert repl.handle_command("/preset use no-such-preset") is True
+    assert "Unknown preset 'no-such-preset'" in buf.getvalue()
 
 
 def test_tui_and_repl_proactive_learn_hint_and_no_arg_default(

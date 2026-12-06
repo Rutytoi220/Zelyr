@@ -62,8 +62,10 @@ from zelyr.config import (
     format_num_ctx_short,
     get_config,
     mask_secret,
+    normalize_model_preset_name,
     normalize_ollama_url,
     parse_num_ctx_value,
+    sync_orchestrator_to_config,
 )
 
 logger = logging.getLogger(__name__)
@@ -601,6 +603,7 @@ COMMAND_REGISTRY: dict[str, str] = {
     "/context": "Show or set context size",
     "/ollama": "Show or set the Ollama server (local or remote PC)",
     "/host": "Alias for /ollama",
+    "/preset": "Save, list, or switch model and context presets",
     "/provider": "Set cloud provider (ollama/openrouter/openai/anthropic/custom)",
     "/key": "Store an API key for a cloud provider",
     "/mouse": "Toggle terminal mouse capture for native drag selection",
@@ -645,6 +648,7 @@ SLASH_PALETTE: tuple[tuple[str, str], ...] = tuple(
         "/model",
         "/context",
         "/ollama",
+        "/preset",
         "/provider",
         "/key",
         "/skills",
@@ -2375,6 +2379,94 @@ def create_tui_app() -> Application[None]:
                         f"\n[Ollama] host={current} status={'ready' if reachable else 'unreachable'}\n"
                         f"  models={len(models)} provider={getattr(cfg, 'provider', 'ollama')}\n"
                     )
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                get_app().invalidate()
+                return False
+            if cmd == "/preset":
+                cfg = get_config()
+                args = parts[1:]
+                action = args[0].lower() if args else "list"
+
+                def _preset_line(name: str, entry: dict[str, Any], active: str) -> str:
+                    marker = "*" if name == active else " "
+                    return (
+                        f"  {marker} {name:<16} {str(entry.get('provider', 'ollama')):<10} "
+                        f"{str(entry.get('model', '')):<22} "
+                        f"{format_num_ctx_short(entry.get('ollama_num_ctx')):<7} "
+                        f"{entry.get('ollama_base_url', '')}\n"
+                    )
+
+                def _describe_preset(name: str, entry: dict[str, Any]) -> str:
+                    return (
+                        f"{entry.get('provider', 'ollama')} / {entry.get('model', '')} · "
+                        f"{format_num_ctx_short(entry.get('ollama_num_ctx'))} @ "
+                        f"{entry.get('ollama_base_url', '')}"
+                    )
+
+                if not args or action in ("list", "ls"):
+                    presets = cfg.model_presets or {}
+                    active = getattr(cfg, "active_preset", "") or ""
+                    header = f"\n[Presets] {len(presets)} saved"
+                    if active:
+                        header += f" · active: {active}"
+                    chat_history.text += header + "\n"
+                    for name in sorted(presets):
+                        chat_history.text += _preset_line(name, presets[name] or {}, active)
+                    chat_history.text += (
+                        "  /preset save <name> · /preset use <name> · /preset remove <name>\n"
+                    )
+                elif action == "save":
+                    if len(args) < 2:
+                        chat_history.text += "\n[Preset] Usage: /preset save <name>\n"
+                    else:
+                        try:
+                            saved = cfg.save_model_preset(args[1])
+                            chat_history.text += (
+                                f"\n[Preset] ✓ Saved '{normalize_model_preset_name(args[1])}' "
+                                f"({_describe_preset(args[1], saved)})\n"
+                            )
+                        except ValueError as exc:
+                            chat_history.text += f"\n[Preset] {exc}\n"
+                elif action in ("use", "switch"):
+                    if len(args) < 2:
+                        chat_history.text += "\n[Preset] Usage: /preset use <name>\n"
+                    else:
+                        try:
+                            applied = cfg.apply_model_preset(args[1])
+                            CURRENT_NUM_CTX = int(applied["ollama_num_ctx"])
+                            sync_orchestrator_to_config(state.get("orchestrator"), cfg)
+                            chat_history.text += (
+                                f"\n[Preset] ✓ Active '{normalize_model_preset_name(args[1])}' → "
+                                f"{_describe_preset(args[1], applied)}\n"
+                            )
+                        except (KeyError, ValueError) as exc:
+                            detail = exc.args[0] if exc.args else str(exc)
+                            chat_history.text += f"\n[Preset] {detail}\n"
+                elif action in ("remove", "delete", "rm"):
+                    if len(args) < 2:
+                        chat_history.text += "\n[Preset] Usage: /preset remove <name>\n"
+                    else:
+                        try:
+                            cfg.delete_model_preset(args[1])
+                            chat_history.text += (
+                                f"\n[Preset] ✓ Removed '{normalize_model_preset_name(args[1])}'.\n"
+                            )
+                        except (KeyError, ValueError) as exc:
+                            detail = exc.args[0] if exc.args else str(exc)
+                            chat_history.text += f"\n[Preset] {detail}\n"
+                else:
+                    # Bare /preset <name> is shorthand for /preset use <name>.
+                    try:
+                        applied = cfg.apply_model_preset(args[0])
+                        CURRENT_NUM_CTX = int(applied["ollama_num_ctx"])
+                        sync_orchestrator_to_config(state.get("orchestrator"), cfg)
+                        chat_history.text += (
+                            f"\n[Preset] ✓ Active '{normalize_model_preset_name(args[0])}' → "
+                            f"{_describe_preset(args[0], applied)}\n"
+                        )
+                    except (KeyError, ValueError) as exc:
+                        detail = exc.args[0] if exc.args else str(exc)
+                        chat_history.text += f"\n[Preset] {detail}\n"
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 get_app().invalidate()
                 return False

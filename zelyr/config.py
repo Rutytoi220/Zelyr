@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 import logging
 import os
+import re
 from enum import Enum
 from pathlib import Path
 from typing import Any, Optional, Union
@@ -176,6 +177,58 @@ def validate_ollama_base_url(val: Any) -> str:
         cleaned = f'http://{cleaned}'
     return cleaned.replace('localhost', '127.0.0.1').rstrip('/')
 
+
+# ---------------------------------------------------------------------------
+# One-command inference profiles (``/preset``)
+# ---------------------------------------------------------------------------
+
+MODEL_PRESET_NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+# Built-in profiles are merged into every loaded config only when the user has
+# not defined a preset with the same name, so customised entries always win.
+DEFAULT_MODEL_PRESETS: dict[str, dict[str, Any]] = {
+    "fast-local": {
+        "provider": "ollama",
+        "model": "qwen3.5:4b",
+        "ollama_base_url": "http://127.0.0.1:11434",
+        "ollama_num_ctx": 32768,
+    },
+    "deep-local": {
+        "provider": "ollama",
+        "model": "qwen3.5:9b",
+        "ollama_base_url": "http://127.0.0.1:11434",
+        "ollama_num_ctx": 32768,
+    },
+}
+
+
+def normalize_model_preset_name(name: Any) -> str:
+    """Validate and normalize a preset name to lowercase kebab/alphanumeric form."""
+    text = str(name or "").strip().lower()
+    if not MODEL_PRESET_NAME_PATTERN.fullmatch(text):
+        raise ValueError(
+            "Preset names must be 1-64 characters using letters, digits, '-' or '_'."
+        )
+    return text
+
+
+def coerce_model_preset(raw: Any) -> Optional[dict[str, Any]]:
+    """Coerce a persisted preset payload into a canonical provider/model/URL/context dict."""
+    if not isinstance(raw, dict):
+        return None
+    model = str(raw.get("model") or raw.get("ollama_model") or "").strip()
+    if not model:
+        return None
+    num_ctx = parse_num_ctx_value(raw.get("ollama_num_ctx", raw.get("num_ctx")))
+    return {
+        "provider": str(raw.get("provider") or "ollama").strip().lower() or "ollama",
+        "model": model,
+        "ollama_base_url": validate_ollama_base_url(
+            raw.get("ollama_base_url") or raw.get("base_url")
+        ),
+        "ollama_num_ctx": num_ctx if num_ctx is not None else DEFAULT_NUM_CTX,
+    }
+
 class AuthMode(Enum):
     STRICT = 'strict'
     BASIC = 'basic'
@@ -211,8 +264,17 @@ Returns:
         if self.behavior is None:
             self.behavior = BehaviorConfig()
         self.copy_mode = normalize_copy_mode(getattr(self, 'copy_mode', 'response'))
+        self.model_presets = self._normalize_model_presets(
+            getattr(self, 'model_presets', None)
+        )
+        self.active_preset = str(getattr(self, 'active_preset', '') or '').strip().lower()
+        if self.active_preset and self.active_preset not in self.model_presets:
+            self.active_preset = ''
     ollama_base_url: str = 'http://127.0.0.1:11434'
     provider: str = 'ollama'
+    # Saved one-command inference profiles and the currently applied profile.
+    model_presets: dict[str, dict[str, Any]] = field(default_factory=dict)
+    active_preset: str = ''
     vim_mode: bool = True
     # Clipboard transcript scope: 'response' (clean assistant reply) or 'all'
     # (entire turn including tool calls and shell commands).
@@ -442,6 +504,10 @@ Returns:
             'proactive_kernel': self.proactive_kernel, 
             'ollama_base_url': self.ollama_base_url, 
             'provider': self.provider,
+            'model_presets': {
+                name: dict(entry) for name, entry in (self.model_presets or {}).items()
+            },
+            'active_preset': self.active_preset,
             'vim_mode': self.vim_mode,
             'copy_mode': normalize_copy_mode(self.copy_mode),
             'provider_base_url': self.provider_base_url,
@@ -510,6 +576,89 @@ Returns:
             'react_max_recovery_attempts': self.react_max_recovery_attempts,
             'react_max_generation_chars_per_turn': self.react_max_generation_chars_per_turn,
         }
+
+    @staticmethod
+    def _normalize_model_presets(raw: Any) -> dict[str, dict[str, Any]]:
+        """Merge user presets over built-in defaults without overriding them."""
+        presets: dict[str, dict[str, Any]] = {}
+        if isinstance(raw, dict):
+            for name, entry in raw.items():
+                try:
+                    key = normalize_model_preset_name(name)
+                except ValueError:
+                    continue
+                coerced = coerce_model_preset(entry)
+                if coerced is not None:
+                    presets[key] = coerced
+        for key, entry in DEFAULT_MODEL_PRESETS.items():
+            presets.setdefault(key, coerce_model_preset(entry) or dict(entry))
+        return presets
+
+    def save_model_preset(
+        self,
+        name: Any,
+        *,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
+        ollama_base_url: Optional[str] = None,
+        ollama_num_ctx: Optional[Any] = None,
+        persist: bool = True,
+    ) -> dict[str, Any]:
+        """Snapshot inference settings under ``name`` and make it the active preset.
+
+        Omitted arguments are snapshotted from the current configuration so
+        ``/preset save <name>`` captures exactly what the user is running now.
+        """
+        key = normalize_model_preset_name(name)
+        preset = {
+            "provider": str(provider or self.provider or "ollama").strip().lower() or "ollama",
+            "model": str(model or self.ollama_model or "").strip(),
+            "ollama_base_url": validate_ollama_base_url(
+                ollama_base_url if ollama_base_url is not None else self.ollama_base_url
+            ),
+            "ollama_num_ctx": validate_and_clamp_num_ctx(
+                ollama_num_ctx if ollama_num_ctx is not None else self.ollama_num_ctx
+            ),
+        }
+        if not preset["model"]:
+            raise ValueError("Cannot save a preset without a model name.")
+        self.model_presets[key] = preset
+        self.active_preset = key
+        if persist:
+            self.save()
+        return dict(preset)
+
+    def apply_model_preset(self, name: Any, persist: bool = True) -> dict[str, Any]:
+        """Atomically activate a saved preset (provider, model, endpoint, context)."""
+        key = normalize_model_preset_name(name)
+        preset = self.model_presets.get(key)
+        if not isinstance(preset, dict):
+            raise KeyError(f"Unknown preset '{key}'.")
+        coerced = coerce_model_preset(preset)
+        if coerced is None:
+            raise KeyError(f"Preset '{key}' has no usable model.")
+        self.provider = coerced["provider"]
+        self.ollama_model = coerced["model"]
+        self.ollama_base_url = coerced["ollama_base_url"]
+        self.ollama_num_ctx = coerced["ollama_num_ctx"]
+        self.active_preset = key
+        if persist:
+            self.save()
+        return dict(coerced)
+
+    def delete_model_preset(self, name: Any, persist: bool = True) -> bool:
+        """Delete a custom preset; built-in defaults are protected."""
+        key = normalize_model_preset_name(name)
+        if key in DEFAULT_MODEL_PRESETS:
+            raise ValueError(f"Built-in preset '{key}' cannot be removed.")
+        if key not in self.model_presets:
+            raise KeyError(f"Unknown preset '{key}'.")
+        del self.model_presets[key]
+        if self.active_preset == key:
+            self.active_preset = ""
+        if persist:
+            self.save()
+        return True
 
     def get_effective_num_ctx(self, caller_override: Optional[Any] = None) -> int:
         """Resolve effective Ollama context length with strict precedence:
@@ -756,6 +905,32 @@ def set_config(config: ZelyrConfig) -> None:
     """Set global Zelyr configuration."""
     global _config
     _config = config
+
+
+def sync_orchestrator_to_config(
+    orchestrator: Any,
+    config: Optional[ZelyrConfig] = None,
+) -> bool:
+    """Push active provider/model/endpoint/context to a live orchestrator.
+
+    Also drops the session-stable system prompt cache so the next turn rebuilds
+    the KV-cacheable prefix for the newly selected profile instead of reusing a
+    prefix compiled for the previous model/context.
+    """
+    if orchestrator is None:
+        return False
+    cfg = config if config is not None else get_config()
+    try:
+        orchestrator.ollama_base_url = cfg.get_effective_ollama_base_url()
+        orchestrator.model = cfg.ollama_model
+        orchestrator.max_context_tokens = cfg.get_effective_num_ctx()
+        invalidate = getattr(orchestrator, "invalidate_system_prompt_cache", None)
+        if callable(invalidate):
+            invalidate()
+        return True
+    except Exception:
+        logger.debug("Could not sync orchestrator to config", exc_info=True)
+        return False
 
 def get_effective_num_ctx(caller_override: Optional[Any] = None) -> int:
     """Resolve effective Ollama context length using global config."""
