@@ -102,7 +102,7 @@ COMMANDS = {
     "/thought": "Display the last reasoning trace (or toggle with Ctrl+O)",
     "/tools": "List active Three-Tier and built-in tools in registry",
     "/routine": "Schedule and run SKILL.md playbooks (/routine [list|add|run|remove])",
-    "/memory": "Manage persistent semantic memories (/memory list, /memory add <fact>, /memory <query>)",
+    "/memory": "Manage MEMORY.md and semantic memories (/memory show|add|remove|compact|list)",
     "/rules": "Display active global and local project instructions",
     "/env": "Inspect the structured runtime environment and capability manifest",
     "/policy": "Inspect policy config, explain a tool decision, or view policy history (/policy show|explain <tool>|history)",
@@ -120,6 +120,9 @@ slash_completer = WordCompleter(
     + [
         "/memory list",
         "/memory add",
+        "/memory show",
+        "/memory remove",
+        "/memory compact",
         "/thought toggle",
         "/session new",
         "/conversations",
@@ -156,7 +159,10 @@ slash_completer = WordCompleter(
         **COMMANDS,
         "/thought toggle": "Toggle reasoning visibility (Expanded <-> Collapsed)",
         "/memory list": "Display all stored semantic memories",
-        "/memory add": "Store a permanent fact in semantic memory",
+        "/memory add": "Append a deduplicated fact to MEMORY.md",
+        "/memory show": "Show MEMORY.md contents and capacity",
+        "/memory remove": "Remove MEMORY.md entries by query or line number",
+        "/memory compact": "Deterministically compact MEMORY.md to 2,000 chars",
         "/session new": "Start a fresh conversation session",
         "/conversations": "List and switch saved conversations",
         "/settings": "Show/persist core settings",
@@ -1496,8 +1502,12 @@ class InlineRepl:
 
         elif cmd == "/memory":
             from zelyr.engine.skills_and_memory import (
+                UserMemory,
+                append_memory_fact,
+                compact_memory_file,
                 format_memory_budget,
                 get_memory_budget_stats,
+                remove_memory_entries,
             )
 
             try:
@@ -1507,8 +1517,8 @@ class InlineRepl:
                 )
             except Exception:
                 pass
-            subcmd = parts[1].lower().strip() if len(parts) > 1 else "list"
-            if subcmd == "list" or len(parts) == 1:
+            subcmd = parts[1].lower().strip() if len(parts) > 1 else "show"
+            if subcmd == "list":
                 from zelyr.memory.semantic import get_all_memories
 
                 mems = get_all_memories()
@@ -1523,36 +1533,84 @@ class InlineRepl:
                         console.print(f"  [value]#{mem_id}[/value] [dim]({created})[/dim]: [#c0caf5]{content}[/]")
                     console.print()
                 return True
-            elif subcmd == "add":
-                fact = cmd_text.strip().split("add", 1)[1].strip() if "add" in cmd_text else ""
+            if subcmd == "show":
+                contents = UserMemory().read()
+                console.print("[title]MEMORY.md[/title]")
+                console.print(contents if contents.strip() else "[dim](empty)[/dim]")
+                console.print()
+                return True
+            if subcmd == "add":
+                fact = " ".join(parts[2:]).strip()
                 if not fact:
                     console.print("[error]Usage: /memory add <fact to remember>[/error]\n")
                     return True
-                from zelyr.memory.semantic import add_memory
-
-                mem_id = add_memory(fact)
-                console.print(f"[success]✓ Remembered permanent fact (#{mem_id}):[/success] [value]{fact}[/value]\n")
-                return True
-            else:
-                # Query / search
-                search_q = cmd_text.strip().split(" ", 1)[1].strip()
-                if search_q.startswith("search "):
-                    search_q = search_q[len("search "):].strip()
+                # Preserve semantic-memory recall alongside the curated MEMORY.md profile.
                 try:
-                    from zelyr.db.memory import MemoryStore
+                    from zelyr.memory.semantic import add_memory
 
-                    store = MemoryStore()
-                    results = store.search(search_q, limit=10)
-                    if not results:
-                        console.print(f"[dim]No memories found matching query '{search_q}'.[/dim]\n")
-                    else:
-                        console.print(f"\n[title]Search Results for '{search_q}' ({len(results)}):[/title]")
-                        for r in results:
-                            console.print(f"  [value]#{r.get('id')}[/value] [label][{r.get('category')}][/label] [#c0caf5]{r.get('content')}[/]")
-                        console.print()
-                except Exception as exc:
-                    console.print(f"[error]Memory search error: {exc}[/error]\n")
+                    add_memory(fact)
+                except Exception:
+                    pass
+                result = append_memory_fact(fact)
+                if result.get("added"):
+                    console.print(
+                        f"[success]✓ Added to MEMORY.md:[/success] [value]- {result['fact']}[/value]\n"
+                    )
+                elif result.get("duplicate"):
+                    console.print(
+                        f"[info]Already present in MEMORY.md:[/info] [value]{result['fact']}[/value]\n"
+                    )
+                else:
+                    console.print(f"[error]{result.get('warning', 'Not added.')}[/error]\n")
+                console.print(f"[label]Memory:[/label] [value]{format_memory_budget(result)}[/value]\n")
                 return True
+            if subcmd == "remove":
+                query = " ".join(parts[2:]).strip()
+                if not query:
+                    console.print("[error]Usage: /memory remove <query|line>[/error]\n")
+                    return True
+                result = remove_memory_entries(query)
+                if result.get("removed"):
+                    removed = "; ".join(
+                        line.strip() for line in result.get("removed_lines", [])
+                    )
+                    console.print(
+                        f"[success]✓ Removed {result['removed']} line(s) from MEMORY.md:[/success] "
+                        f"[value]{removed}[/value]\n"
+                    )
+                else:
+                    console.print(f"[error]{result.get('warning', 'Nothing removed.')}[/error]\n")
+                console.print(f"[label]Memory:[/label] [value]{format_memory_budget(result)}[/value]\n")
+                return True
+            if subcmd == "compact":
+                result = compact_memory_file()
+                saved = int(result["before_chars"]) - int(result["after_chars"])
+                console.print(
+                    f"[success]✓ Compacted MEMORY.md:[/success] "
+                    f"[value]{result['before_chars']:,} -> {result['after_chars']:,} chars[/value] "
+                    f"[dim](saved {saved:,}; {result['removed_lines']} line(s) removed)[/dim]\n"
+                )
+                console.print(f"[label]Memory:[/label] [value]{format_memory_budget(result)}[/value]\n")
+                return True
+            # Query / search (an unrecognised subcommand is treated as a search).
+            search_q = " ".join(parts[1:]).strip()
+            if search_q.startswith("search "):
+                search_q = search_q[len("search "):].strip()
+            try:
+                from zelyr.db.memory import MemoryStore
+
+                store = MemoryStore()
+                results = store.search(search_q, limit=10)
+                if not results:
+                    console.print(f"[dim]No memories found matching query '{search_q}'.[/dim]\n")
+                else:
+                    console.print(f"\n[title]Search Results for '{search_q}' ({len(results)}):[/title]")
+                    for r in results:
+                        console.print(f"  [value]#{r.get('id')}[/value] [label][{r.get('category')}][/label] [#c0caf5]{r.get('content')}[/]")
+                    console.print()
+            except Exception as exc:
+                console.print(f"[error]Memory search error: {exc}[/error]\n")
+            return True
 
         elif cmd == "/rules":
             from zelyr.core.instructions import InstructionManager

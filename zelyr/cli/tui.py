@@ -2225,21 +2225,83 @@ def create_tui_app() -> Application[None]:
                 return False
             if cmd == "/memory":
                 from zelyr.engine.skills_and_memory import (
+                    UserMemory,
+                    append_memory_fact,
+                    compact_memory_file,
                     format_memory_budget,
                     get_memory_budget_stats,
+                    remove_memory_entries,
                 )
 
-                try:
-                    stats = get_memory_budget_stats()
-                    memory_line = format_memory_budget(stats)
+                sub = parts[1].lower() if len(parts) > 1 else "show"
+                if sub in ("show", "list"):
+                    try:
+                        stats = get_memory_budget_stats()
+                        memory_line = format_memory_budget(stats)
+                        contents = UserMemory().read()
+                        chat_history.text += (
+                            f"\n[Memory] {memory_line}\n"
+                            f"  path={stats['path']}\n"
+                            f"  remaining={stats['remaining_chars']:,} chars"
+                            f"  near_limit={'yes' if stats['near_limit'] else 'no'}\n"
+                            "  ---\n"
+                            + "".join(f"  {line}\n" for line in contents.splitlines())
+                        )
+                    except Exception as exc:
+                        chat_history.text += f"\n[Memory] Budget unavailable ({exc}).\n"
+                elif sub == "add":
+                    fact = " ".join(parts[2:]).strip()
+                    if not fact:
+                        chat_history.text += "\n[Memory] Usage: /memory add <fact>\n"
+                    else:
+                        try:
+                            result = append_memory_fact(fact)
+                            if result.get("added"):
+                                chat_history.text += f"\n[Memory] ✓ Added: - {result['fact']}\n"
+                            elif result.get("duplicate"):
+                                chat_history.text += (
+                                    f"\n[Memory] Already present: {result['fact']}\n"
+                                )
+                            else:
+                                chat_history.text += f"\n[Memory] ⚠ {result.get('warning', 'Not added.')}\n"
+                            chat_history.text += f"  {format_memory_budget(result)}\n"
+                        except Exception as exc:
+                            chat_history.text += f"\n[Memory] Add failed ({exc}).\n"
+                elif sub == "remove":
+                    query = " ".join(parts[2:]).strip()
+                    if not query:
+                        chat_history.text += "\n[Memory] Usage: /memory remove <query|line>\n"
+                    else:
+                        try:
+                            result = remove_memory_entries(query)
+                            if result.get("removed"):
+                                removed = "; ".join(
+                                    line.strip() for line in result.get("removed_lines", [])
+                                )
+                                chat_history.text += (
+                                    f"\n[Memory] ✓ Removed {result['removed']} line(s): {removed}\n"
+                                )
+                            else:
+                                chat_history.text += f"\n[Memory] {result.get('warning', 'Nothing removed.')}\n"
+                            chat_history.text += f"  {format_memory_budget(result)}\n"
+                        except Exception as exc:
+                            chat_history.text += f"\n[Memory] Remove failed ({exc}).\n"
+                elif sub == "compact":
+                    try:
+                        result = compact_memory_file()
+                        saved = int(result["before_chars"]) - int(result["after_chars"])
+                        chat_history.text += (
+                            f"\n[Memory] ✓ Compacted {result['before_chars']:,} -> "
+                            f"{result['after_chars']:,} chars (saved {saved:,}; "
+                            f"{result['removed_lines']} line(s) removed)\n"
+                            f"  {format_memory_budget(result)}\n"
+                        )
+                    except Exception as exc:
+                        chat_history.text += f"\n[Memory] Compaction failed ({exc}).\n"
+                else:
                     chat_history.text += (
-                        f"\n[Memory] {memory_line}\n"
-                        f"  path={stats['path']}\n"
-                        f"  remaining={stats['remaining_chars']:,} chars"
-                        f"  near_limit={'yes' if stats['near_limit'] else 'no'}\n"
+                        "\n[Memory] Usage: /memory [show|add <fact>|remove <query|line>|compact]\n"
                     )
-                except Exception as exc:
-                    chat_history.text += f"\n[Memory] Budget unavailable ({exc}).\n"
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 return False
             if cmd == "/status":

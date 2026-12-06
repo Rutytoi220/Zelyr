@@ -490,3 +490,42 @@ def test_skills_memory_drawer_memory_budget_indicator(
         assert drawer.memory_budget_label.property("status") == "danger"
     finally:
         drawer.deleteLater()
+
+
+def test_skills_memory_drawer_compact_button_clears_danger(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    """Clicking Compact shrinks an over-85% MEMORY.md and clears the danger indicator."""
+    import stat
+
+    from zelyr.gui.widgets.skills_memory_drawer import SkillsMemoryDrawer
+
+    config_root = tmp_path / "zelyr"
+    config_root.mkdir(parents=True)
+    memory_path = config_root / "MEMORY.md"
+    before = (
+        "# Zelyr Memory\n\n\n"
+        + "\n".join(["- duplicate bullet fact"] * 75)
+        + "\n- unique tail\n"
+    )
+    memory_path.write_text(before, encoding="utf-8")
+
+    drawer = SkillsMemoryDrawer(config_dir=config_root)
+    try:
+        assert drawer.memory_budget_label.property("status") == "danger"
+        assert "near limit" in drawer.memory_budget_label.text()
+
+        drawer.memory_compact_btn.click()
+
+        contents = memory_path.read_text(encoding="utf-8")
+        assert len(contents) < len(before)
+        assert contents.startswith("# Zelyr Memory")
+        assert contents.casefold().count("duplicate bullet fact") == 1
+        assert "unique tail" in contents
+        assert drawer.memory_edit.toPlainText() == contents
+        assert drawer.memory_budget_label.property("status") == "ok"
+        assert "near limit" not in drawer.memory_budget_label.text()
+        assert stat.S_IMODE(memory_path.stat().st_mode) == 0o600
+    finally:
+        drawer.deleteLater()

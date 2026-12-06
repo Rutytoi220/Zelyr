@@ -15,6 +15,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import tempfile
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from zelyr.compat import get_env
@@ -116,6 +117,250 @@ def format_memory_budget(stats: Mapping[str, Any]) -> str:
     if stats.get("near_limit"):
         line += " ⚠ near limit"
     return line
+
+
+def _scrub_memory_text(text: Any) -> str:
+    """Redact secrets without truncating (budget checks happen separately)."""
+    return _redact_memory_text(text, limit=10 ** 9)
+
+
+def _read_memory_file(path: Path) -> str:
+    """Read MEMORY.md as-is, returning an empty string when it is absent."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ""
+    except Exception as exc:
+        logger.warning("Could not read %s: %s", path, exc)
+        return ""
+
+
+def _write_private_atomic(path: Path, text: str) -> None:
+    """Atomically replace MEMORY.md with a 0o600 private file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, path)
+        os.chmod(path, 0o600)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _bullet_key(line: str) -> Optional[str]:
+    """Return a normalized dedupe key for a bullet/body line, or None."""
+    stripped = str(line or "").strip()
+    if not stripped or stripped.startswith("#"):
+        return None
+    body = stripped.lstrip("-*+ ").strip()
+    return " ".join(body.casefold().split()) or None
+
+
+def _memory_path(config_dir: Optional[Any] = None) -> Path:
+    return _resolve_config_dir(config_dir) / MEMORY_FILENAME
+
+
+def append_memory_fact(fact: str, config_dir: Optional[Any] = None) -> dict[str, Any]:
+    """Append a deduplicated bullet to MEMORY.md within the 2,000-char budget.
+
+    Returns the updated budget stats merged with ``added``/``duplicate``/
+    ``fact``/``warning`` metadata.  The file is replaced atomically with
+    ``0o600`` permissions.
+    """
+    path = _memory_path(config_dir)
+    stats = get_memory_budget_stats(config_dir)
+    cleaned = _clean_bullet(fact).lstrip("-*+ ").strip()
+    cleaned = _clean_bullet(_scrub_memory_text(cleaned))
+    if not cleaned:
+        return {
+            **stats,
+            "added": False,
+            "duplicate": False,
+            "fact": "",
+            "warning": "Empty fact; nothing appended.",
+        }
+
+    current = _read_memory_file(path)
+    new_line = f"- {cleaned}"
+    new_key = _bullet_key(new_line)
+    existing_keys = {_bullet_key(line) for line in current.splitlines()}
+    if new_key and new_key in existing_keys:
+        return {
+            **stats,
+            "added": False,
+            "duplicate": True,
+            "fact": cleaned,
+            "warning": "Fact already present; skipped duplicate.",
+        }
+
+    body = current.rstrip()
+    candidate = f"{body}\n{new_line}\n" if body else f"{new_line}\n"
+    candidate = _scrub_memory_text(candidate)
+    if len(candidate) > MEMORY_CHAR_LIMIT:
+        return {
+            **stats,
+            "added": False,
+            "duplicate": False,
+            "fact": cleaned,
+            "warning": (
+                f"Adding this fact would exceed {MEMORY_CHAR_LIMIT:,} chars "
+                "(run /memory compact first)."
+            ),
+        }
+
+    _write_private_atomic(path, candidate)
+    return {
+        **get_memory_budget_stats(config_dir),
+        "added": True,
+        "duplicate": False,
+        "fact": cleaned,
+        "warning": "",
+    }
+
+
+def remove_memory_entries(query: str, config_dir: Optional[Any] = None) -> dict[str, Any]:
+    """Remove MEMORY.md lines by 1-based index or case-insensitive substring.
+
+    Section headers (``#``) are preserved during substring removal unless a
+    line number is targeted explicitly.
+    """
+    path = _memory_path(config_dir)
+    stats = get_memory_budget_stats(config_dir)
+    target = str(query or "").strip()
+    if not target:
+        return {
+            **stats,
+            "removed": 0,
+            "removed_lines": [],
+            "warning": "Provide a query or a 1-based line number.",
+        }
+
+    lines = _read_memory_file(path).splitlines()
+    removed_lines: List[str] = []
+    if target.isdigit():
+        index = int(target)
+        if not (1 <= index <= len(lines)):
+            return {
+                **stats,
+                "removed": 0,
+                "removed_lines": [],
+                "warning": f"Line {index} is out of range (1..{len(lines)}).",
+            }
+        removed_lines = [lines[index - 1]]
+        kept = lines[: index - 1] + lines[index:]
+    else:
+        needle = target.casefold()
+        kept = []
+        for line in lines:
+            if line.strip().startswith("#"):
+                kept.append(line)
+            elif needle in line.casefold():
+                removed_lines.append(line)
+            else:
+                kept.append(line)
+
+    if not removed_lines:
+        return {
+            **stats,
+            "removed": 0,
+            "removed_lines": [],
+            "warning": f"No MEMORY.md entries matched {target!r}.",
+        }
+
+    new_text = "\n".join(kept).rstrip() + "\n"
+    _write_private_atomic(path, _scrub_memory_text(new_text))
+    return {
+        **get_memory_budget_stats(config_dir),
+        "removed": len(removed_lines),
+        "removed_lines": removed_lines,
+        "warning": "",
+    }
+
+
+def compact_memory_file(
+    config_dir: Optional[Any] = None,
+    max_chars: int = MEMORY_CHAR_LIMIT,
+) -> dict[str, Any]:
+    """Deterministically compact MEMORY.md without an external LLM call.
+
+    Collapses blank-line runs, trims redundant intra-line whitespace,
+    deduplicates case-insensitive bullet duplicates (keeping the newest
+    occurrence), and preserves section headers while dropping the oldest body
+    entries until the ``max_chars`` budget fits.
+    """
+    limit = max(1, int(max_chars))
+    path = _memory_path(config_dir)
+    raw = _read_memory_file(path)
+    before_lines = raw.splitlines()
+
+    normalized = [re.sub(r"[ \t]+", " ", line).rstrip() for line in before_lines]
+
+    # Deduplicate body lines case-insensitively, keeping the newest occurrence.
+    last_index: Dict[str, int] = {}
+    for index, line in enumerate(normalized):
+        key = _bullet_key(line)
+        if key is not None:
+            last_index[key] = index
+    deduped: List[str] = []
+    for index, line in enumerate(normalized):
+        key = _bullet_key(line)
+        if key is not None and last_index.get(key) != index:
+            continue
+        deduped.append(line)
+
+    compacted: List[str] = []
+    for line in deduped:
+        if not line:
+            if compacted and compacted[-1] != "":
+                compacted.append("")
+            continue
+        compacted.append(line)
+    while compacted and not compacted[0]:
+        compacted.pop(0)
+    while compacted and not compacted[-1]:
+        compacted.pop()
+
+    def _render(lines: Iterable[str]) -> str:
+        body = "\n".join(lines)
+        return f"{body}\n" if body else ""
+
+    text = _render(compacted)
+    if len(text) > limit:
+        headers = [line for line in compacted if line.startswith("#")]
+        body_lines = [line for line in compacted if not line.startswith("#")]
+        remaining = limit - len(_render(headers))
+        chosen: List[int] = []
+        for position in range(len(body_lines) - 1, -1, -1):
+            cost = len(body_lines[position]) + 1
+            if cost > remaining:
+                break
+            remaining -= cost
+            chosen.append(position)
+        selected = [body_lines[i] for i in sorted(chosen)]
+        if not selected and body_lines:
+            selected = [_redact_memory_text(body_lines[-1], limit)]
+        compacted = headers + selected
+        text = _render(compacted)
+
+    after_chars = len(text)
+    removed_lines = max(0, len(before_lines) - len(compacted))
+    if text != raw:
+        _write_private_atomic(path, text)
+    return {
+        **get_memory_budget_stats(config_dir),
+        "before_chars": len(raw),
+        "after_chars": after_chars,
+        "removed_lines": removed_lines,
+        "max_chars": limit,
+    }
 
 
 class UserMemory:
@@ -1785,6 +2030,11 @@ __all__ = [
     "SKILL_INDEX_TOKEN_BUDGET",
     "BUILTIN_SKILL_ORDER",
     "DEFAULT_MEMORY_TEMPLATE",
+    "append_memory_fact",
+    "remove_memory_entries",
+    "compact_memory_file",
+    "get_memory_budget_stats",
+    "format_memory_budget",
     "UserMemory",
     "UserMemoryStore",
     "MemoryManager",

@@ -25,6 +25,7 @@ from zelyr.engine.skills_and_memory import (
     SkillRoutineRunner,
     SkillRoutineStore,
     UserMemory,
+    compact_memory_file,
     format_memory_budget,
     get_memory_budget_stats,
 )
@@ -100,10 +101,17 @@ class SkillsMemoryDrawer(QFrame):
         memory_page = QWidget()
         memory_layout = QVBoxLayout(memory_page)
         memory_layout.setContentsMargins(0, 8, 0, 0)
+        budget_row = QHBoxLayout()
         self.memory_budget_label = QLabel()
         self.memory_budget_label.setObjectName("memoryBudgetLabel")
         self.memory_budget_label.setWordWrap(True)
-        memory_layout.addWidget(self.memory_budget_label)
+        budget_row.addWidget(self.memory_budget_label, 1)
+        self.memory_compact_btn = QPushButton("Compact")
+        self.memory_compact_btn.setObjectName("memoryCompactBtn")
+        self.memory_compact_btn.setToolTip("Deduplicate and trim MEMORY.md to the 2,000-char budget")
+        self.memory_compact_btn.clicked.connect(self._compact_memory)
+        budget_row.addWidget(self.memory_compact_btn)
+        memory_layout.addLayout(budget_row)
         self.memory_edit = QPlainTextEdit()
         self.memory_edit.setObjectName("memoryEditor")
         self.memory_edit.setPlainText(self.memory.read())
@@ -186,6 +194,15 @@ class SkillsMemoryDrawer(QFrame):
         memory = self.memory_edit.toPlainText()
         self.memory.path.parent.mkdir(parents=True, exist_ok=True)
         self.memory.path.write_text(memory, encoding="utf-8")
+        self._refresh_memory_budget()
+
+    def _compact_memory(self) -> None:
+        """Compact MEMORY.md deterministically, then refresh editor and budget."""
+        try:
+            compact_memory_file(self.memory.config_dir)
+        except Exception:
+            pass
+        self.memory_edit.setPlainText(self.memory.read())
         self._refresh_memory_budget()
 
     def refresh_skills(self) -> None:

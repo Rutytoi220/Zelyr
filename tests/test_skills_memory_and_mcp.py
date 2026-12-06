@@ -905,3 +905,68 @@ def test_memory_budget_stats_normal_and_near_limit(tmp_path: Path) -> None:
     assert near["pct_used"] == 85.0
     assert near["near_limit"] is True
     assert format_memory_budget(near) == "Memory: 1,700 / 2,000 chars (85%) ⚠ near limit"
+
+
+def test_memory_curation_append_remove_compact_atomic_and_budgeted(tmp_path: Path) -> None:
+    """append/remove/compact helpers dedupe, enforce budget, and write private files."""
+    import stat
+
+    from zelyr.engine.skills_and_memory import (
+        append_memory_fact,
+        compact_memory_file,
+        get_memory_budget_stats,
+        remove_memory_entries,
+    )
+
+    memory = UserMemory(tmp_path)
+    memory.write("# Zelyr Memory\n\n- Existing fact\n")
+    target = tmp_path / "MEMORY.md"
+
+    added = append_memory_fact("User prefers zsh", tmp_path)
+    assert added["added"] is True
+    assert added["duplicate"] is False
+    assert "- User prefers zsh" in target.read_text(encoding="utf-8")
+    assert added["used_chars"] == len(target.read_text(encoding="utf-8"))
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+    duplicate = append_memory_fact("  USER   prefers   ZSH  ", tmp_path)
+    assert duplicate["added"] is False
+    assert duplicate["duplicate"] is True
+    assert target.read_text(encoding="utf-8").casefold().count("user prefers zsh") == 1
+
+    memory.write("x" * 1995)
+    rejected = append_memory_fact("This will not fit", tmp_path)
+    assert rejected["added"] is False
+    assert "exceed" in rejected["warning"]
+    assert target.read_text(encoding="utf-8") == "x" * 1995
+
+    memory.write("# Zelyr Memory\n\n- Keep me\n- Remove: user prefers zsh\n- Remove: old note\n")
+    removed = remove_memory_entries("remove", tmp_path)
+    assert removed["removed"] == 2
+    assert len(removed["removed_lines"]) == 2
+    remaining = target.read_text(encoding="utf-8")
+    assert "# Zelyr Memory" in remaining
+    assert "Keep me" in remaining
+    assert "Remove:" not in remaining
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+    memory.write("# Zelyr Memory\n- first\n- second\n- third\n")
+    by_line = remove_memory_entries("3", tmp_path)
+    assert by_line["removed"] == 1
+    assert by_line["removed_lines"] == ["- second"]
+    assert "- second" not in target.read_text(encoding="utf-8")
+
+    before = "# Zelyr Memory\n\n\n" + "\n".join(["- duplicate bullet fact"] * 75) + "\n- unique tail\n"
+    memory.write(before)
+    assert get_memory_budget_stats(tmp_path)["near_limit"] is True
+    compacted = compact_memory_file(tmp_path)
+    text = target.read_text(encoding="utf-8")
+    assert compacted["before_chars"] == len(before)
+    assert compacted["after_chars"] == len(text) <= MEMORY_CHAR_LIMIT
+    assert compacted["after_chars"] < compacted["before_chars"]
+    assert compacted["removed_lines"] > 0
+    assert text.startswith("# Zelyr Memory")
+    assert text.casefold().count("duplicate bullet fact") == 1
+    assert "unique tail" in text
+    assert compacted["near_limit"] is False
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600

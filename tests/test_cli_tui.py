@@ -1667,3 +1667,122 @@ def test_tui_status_and_memory_report_memory_budget(
     accept(SimpleNamespace(text="/status"))
     status_text = history.content.buffer.text
     assert "Memory: 640 / 2,000 chars (32%)" in status_text
+
+
+def test_tui_memory_add_remove_compact_commands(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TUI /memory add/remove/compact curate MEMORY.md and report budget telemetry."""
+    import stat
+
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    config_root = tmp_path / "config" / "zelyr"
+    config_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_root))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+
+    from zelyr.config import ZelyrConfig
+
+    cfg = ZelyrConfig()
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+    app = create_tui_app()
+    history = app.layout.container.content.children[1]
+    accept = app.current_buffer.accept_handler
+    fake_app = _FakeApp()
+    monkeypatch.setattr(tui_mod, "get_app", lambda: fake_app)
+    memory_path = config_root / "MEMORY.md"
+
+    accept(SimpleNamespace(text="/memory add User prefers zsh"))
+    text = history.content.buffer.text
+    assert "✓ Added" in text
+    assert "- User prefers zsh" in memory_path.read_text(encoding="utf-8")
+    assert "Memory:" in text
+    assert stat.S_IMODE(memory_path.stat().st_mode) == 0o600
+
+    accept(SimpleNamespace(text="/memory add user   prefers   ZSH"))
+    assert "Already present" in history.content.buffer.text
+
+    accept(SimpleNamespace(text="/memory remove zsh"))
+    assert "Removed 1 line(s)" in history.content.buffer.text
+    assert "user prefers zsh" not in memory_path.read_text(encoding="utf-8").casefold()
+
+    memory_path.write_text(
+        "# Zelyr Memory\n\n\n"
+        + "\n".join(["- duplicate bullet fact"] * 75)
+        + "\n- unique tail\n",
+        encoding="utf-8",
+    )
+    accept(SimpleNamespace(text="/memory compact"))
+    compacted_text = history.content.buffer.text
+    assert "✓ Compacted" in compacted_text
+    assert "saved" in compacted_text
+    contents = memory_path.read_text(encoding="utf-8")
+    assert contents.casefold().count("duplicate bullet fact") == 1
+    assert stat.S_IMODE(memory_path.stat().st_mode) == 0o600
+
+
+def test_repl_memory_add_remove_compact_commands(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REPL /memory add/remove/compact mirror the TUI curation behavior."""
+    import io
+
+    import zelyr.cli.repl as repl_mod
+    from prompt_toolkit.document import Document
+    from rich.console import Console
+    from zelyr.config import ZelyrConfig
+
+    config_root = tmp_path / "config" / "zelyr"
+    config_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_root))
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    cfg = ZelyrConfig()
+    monkeypatch.setattr(cfg, "save", lambda: None)
+    repl = repl_mod.InlineRepl.__new__(repl_mod.InlineRepl)
+    repl.config = cfg
+    repl.orchestrator = None
+    repl.session_id = "session-memory"
+    repl.session_mgr = SimpleNamespace(update_model_name=lambda sid, name: None)
+    monkeypatch.setattr(repl_mod, "get_config", lambda: cfg)
+    buf = io.StringIO()
+    monkeypatch.setattr(
+        repl_mod,
+        "console",
+        Console(file=buf, theme=repl_mod.TOKYO_NIGHT_THEME, highlight=False, width=120),
+    )
+    memory_path = config_root / "MEMORY.md"
+
+    assert repl.handle_command("/memory add User prefers zsh") is True
+    assert "✓ Added to MEMORY.md" in buf.getvalue()
+    assert "- User prefers zsh" in memory_path.read_text(encoding="utf-8")
+
+    assert repl.handle_command("/memory show") is True
+    assert "MEMORY.md" in buf.getvalue()
+    assert "User prefers zsh" in buf.getvalue()
+
+    assert repl.handle_command("/memory remove zsh") is True
+    assert "✓ Removed 1 line(s)" in buf.getvalue()
+    assert "User prefers zsh" not in memory_path.read_text(encoding="utf-8")
+
+    memory_path.write_text(
+        "# Zelyr Memory\n\n\n"
+        + "\n".join(["- duplicate bullet fact"] * 75)
+        + "\n- unique tail\n",
+        encoding="utf-8",
+    )
+    assert repl.handle_command("/memory compact") is True
+    assert "✓ Compacted MEMORY.md" in buf.getvalue()
+    assert "saved" in buf.getvalue()
+    assert memory_path.read_text(encoding="utf-8").casefold().count("duplicate bullet fact") == 1
+
+    completions = {
+        c.text
+        for c in repl_mod.slash_completer.get_completions(
+            Document("/memory ", cursor_position=len("/memory ")),
+            None,
+        )
+    }
+    assert {"/memory show", "/memory add", "/memory remove", "/memory compact"}.issubset(completions)
