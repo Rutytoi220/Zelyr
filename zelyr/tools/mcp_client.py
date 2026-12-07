@@ -509,6 +509,105 @@ class MCPBridgedTool(BaseTool):
             return ToolResult(False, error=str(exc), error_type="MCP_TOOL_ERROR")
 
 
+def _run_coroutine_sync(coro: Any) -> Any:
+    """Run a coroutine to completion even if called from a live event loop."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if loop is not None and loop.is_running():
+        import concurrent.futures
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            return executor.submit(asyncio.run, coro).result()
+    return asyncio.run(coro)
+
+
+async def _probe_mcp_server(name: str, spec: Any, timeout: float) -> Dict[str, Any]:
+    result: Dict[str, Any] = {
+        "name": name,
+        "command": "",
+        "ok": False,
+        "protocol_version": "",
+        "stateless": False,
+        "is_external": True,
+        "tools": [],
+        "error": "",
+    }
+    try:
+        command = spec
+        extra_args: List[str] = []
+        if isinstance(spec, Mapping):
+            command = spec.get("command") or spec.get("cmd") or ""
+            extra_args = [str(a) for a in (spec.get("args") or [])]
+        client = MCPStdioClient(name, command, extra_args)
+    except Exception as exc:
+        result["error"] = f"invalid config: {exc}"
+        return result
+    result["command"] = " ".join(client.argv)
+    try:
+        connected = await asyncio.wait_for(client.connect(timeout=timeout), timeout=timeout + 1.0)
+        result["protocol_version"] = client.protocol_version
+        result["stateless"] = bool(client.stateless)
+        if not connected:
+            result["error"] = "handshake failed"
+            return result
+        tools = await asyncio.wait_for(client.list_tools(), timeout=timeout)
+        result["tools"] = [str(t.get("name")) for t in tools if isinstance(t, Mapping) and t.get("name")]
+        result["ok"] = True
+    except asyncio.TimeoutError:
+        result["error"] = f"timed out after {timeout}s"
+    except Exception as exc:
+        result["error"] = str(exc)
+    finally:
+        try:
+            await client.close()
+        except Exception:
+            pass
+    return result
+
+
+def probe_mcp_servers(
+    config: Any = None,
+    server_name: Optional[Any] = None,
+    timeout: float = 5.0,
+) -> List[Dict[str, Any]]:
+    """Spawn configured stdio MCP servers and list their discovered tools.
+
+    Supports stateless ``2026-07-28`` ``server/discover`` servers and legacy
+    ``initialize`` handshakes.  Spawn/handshake/timeout failures are reported
+    per server instead of raising.
+    """
+    from zelyr.config import get_config
+
+    cfg = config if config is not None else get_config()
+    servers = get_mcp_servers(cfg)
+    if server_name is not None:
+        needle = str(server_name).strip().lower()
+        servers = {
+            str(name): spec
+            for name, spec in servers.items()
+            if needle and str(name).lower().startswith(needle)
+        }
+        if not servers:
+            return [
+                {
+                    "name": str(server_name),
+                    "command": "",
+                    "ok": False,
+                    "protocol_version": "",
+                    "stateless": False,
+                    "is_external": True,
+                    "tools": [],
+                    "error": "No configured MCP server matched.",
+                }
+            ]
+    results: List[Dict[str, Any]] = []
+    for name, spec in servers.items():
+        results.append(_run_coroutine_sync(_probe_mcp_server(str(name), spec, max(0.5, float(timeout)))))
+    return results
+
+
 class MCPStdioBridge:
     """Start configured stdio MCP servers and register their tools."""
 
@@ -638,6 +737,7 @@ __all__ = [
     "StdioMCPClient",
     "MCPClient",
     "MCPBridgedTool",
+    "probe_mcp_servers",
     "MCPStdioBridge",
     "MCPClientBridge",
     "MCPBridge",

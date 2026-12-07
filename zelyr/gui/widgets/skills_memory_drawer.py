@@ -7,6 +7,7 @@ from typing import Any, Optional
 
 from PySide6.QtCore import QEasingCurve, QPropertyAnimation, Qt, QThread, Signal
 from PySide6.QtWidgets import (
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -154,6 +155,23 @@ class SkillsMemoryDrawer(QFrame):
         routines_layout = QVBoxLayout(routines_page)
         routines_layout.setContentsMargins(0, 8, 0, 0)
         routines_layout.setSpacing(8)
+
+        routine_create_row = QHBoxLayout()
+        routine_create_row.setSpacing(6)
+        self.routine_skill_combo = QComboBox()
+        self.routine_skill_combo.setObjectName("routineSkillCombo")
+        self.routine_skill_combo.setMinimumWidth(110)
+        routine_create_row.addWidget(self.routine_skill_combo, 1)
+        self.routine_schedule_input = QLineEdit()
+        self.routine_schedule_input.setObjectName("routineScheduleInput")
+        self.routine_schedule_input.setPlaceholderText("every 1h or daily 09:00")
+        routine_create_row.addWidget(self.routine_schedule_input, 1)
+        self.routine_add_btn = QPushButton("Add Routine")
+        self.routine_add_btn.setObjectName("routineAddBtn")
+        self.routine_add_btn.clicked.connect(self.add_routine_from_inputs)
+        routine_create_row.addWidget(self.routine_add_btn)
+        routines_layout.addLayout(routine_create_row)
+
         self.routine_list = QListWidget()
         self.routine_list.setObjectName("routineList")
         self.routine_list.currentRowChanged.connect(self._on_routine_selection_changed)
@@ -249,8 +267,21 @@ class SkillsMemoryDrawer(QFrame):
 
     def refresh_skills(self) -> None:
         self.skill_list.clear()
+        names: list[str] = []
         for skill in self.skills.list_skills():
             self.skill_list.addItem(skill.name)
+            names.append(skill.name)
+        combo = getattr(self, "routine_skill_combo", None)
+        if combo is not None:
+            previous = combo.currentText()
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItems(names)
+            if previous:
+                index = combo.findText(previous)
+                if index >= 0:
+                    combo.setCurrentIndex(index)
+            combo.blockSignals(False)
 
     def _show_skill(self, name: str) -> None:
         if not name:
@@ -266,6 +297,43 @@ class SkillsMemoryDrawer(QFrame):
             return None
         rid = item.data(Qt.ItemDataRole.UserRole)
         return str(rid) if rid else None
+
+    def add_routine_from_inputs(self) -> None:
+        """Create a SKILL.md routine from the inline creation bar."""
+        skill_name = self.routine_skill_combo.currentText().strip()
+        schedule = self.routine_schedule_input.text().strip()
+        if not skill_name:
+            self.routine_status_label.setText(
+                "No SKILL.md playbooks available. Create or install one first."
+            )
+            self.routine_status_label.setProperty("status", "danger")
+            self.routine_status_label.style().unpolish(self.routine_status_label)
+            self.routine_status_label.style().polish(self.routine_status_label)
+            return
+        if not schedule:
+            self.routine_status_label.setText(
+                "Enter a schedule, e.g. 'every 1h' or 'daily 09:00'."
+            )
+            self.routine_status_label.setProperty("status", "danger")
+            self.routine_status_label.style().unpolish(self.routine_status_label)
+            self.routine_status_label.style().polish(self.routine_status_label)
+            return
+        try:
+            routine = self.routine_store.add_routine(skill_name, schedule)
+        except Exception as exc:
+            self.routine_status_label.setText(f"✗ {exc}")
+            self.routine_status_label.setProperty("status", "danger")
+            self.routine_status_label.style().unpolish(self.routine_status_label)
+            self.routine_status_label.style().polish(self.routine_status_label)
+            return
+        self.routine_schedule_input.clear()
+        self.refresh_routines(select_id=routine.id)
+        self.routine_status_label.setProperty("status", "ok")
+        self.routine_status_label.style().unpolish(self.routine_status_label)
+        self.routine_status_label.style().polish(self.routine_status_label)
+        self.routine_status_label.setText(
+            f"✓ Scheduled '{routine.skill_name}' ({routine.schedule})"
+        )
 
     def refresh_routines(self, select_id: Optional[str] = None) -> None:
         previous_id = select_id or self._selected_routine_id()

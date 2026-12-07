@@ -645,3 +645,50 @@ def test_settings_dialog_save_as_preset_persists_private_snapshot(
         assert saved["model_presets"]["lan-deep"]["ollama_num_ctx"] == 65536
     finally:
         dialog.deleteLater()
+
+
+def test_skills_memory_drawer_add_routine_builder(qapp: QApplication, tmp_path: Path) -> None:
+    """The Routines tab inline builder schedules a SKILL.md and validates schedules."""
+    import stat
+
+    from zelyr.engine.skills_and_memory import SkillEngine, SkillRoutineStore
+    from zelyr.gui.widgets.skills_memory_drawer import SkillsMemoryDrawer
+
+    config_root = tmp_path / "zelyr"
+    SkillEngine(config_dir=config_root).save_skill(
+        "nightly-audit",
+        "Audit the machine each night",
+        "1. Check disks\n2. Check services\n",
+    )
+    drawer = SkillsMemoryDrawer(config_dir=config_root)
+    try:
+        assert drawer.routine_skill_combo.findText("nightly-audit") >= 0
+        drawer.routine_skill_combo.setCurrentText("nightly-audit")
+        drawer.routine_schedule_input.setText("daily 09:00")
+        drawer.routine_add_btn.click()
+
+        store = SkillRoutineStore(config_dir=config_root)
+        routines = store.list_routines()
+        assert len(routines) == 1
+        assert routines[0].skill_name == "nightly-audit"
+        assert routines[0].schedule == "daily 09:00"
+        assert "✓ Scheduled 'nightly-audit'" in drawer.routine_status_label.text()
+        assert drawer.routine_list.count() == 1
+        assert drawer.routine_schedule_input.text() == ""
+
+        routines_path = config_root / "routines.json"
+        assert routines_path.is_file()
+        assert stat.S_IMODE(routines_path.stat().st_mode) == 0o600
+
+        drawer.routine_schedule_input.setText("definitely-not-a-schedule")
+        drawer.routine_add_btn.click()
+        assert "✗" in drawer.routine_status_label.text()
+        assert len(store.list_routines()) == 1
+
+        drawer.routine_schedule_input.setText("")
+        drawer.routine_add_btn.click()
+        assert "Enter a schedule" in drawer.routine_status_label.text()
+        assert len(store.list_routines()) == 1
+        assert stat.S_IMODE(routines_path.stat().st_mode) == 0o600
+    finally:
+        drawer.deleteLater()

@@ -1101,3 +1101,71 @@ def test_build_context_snapshot_reports_knowledge_and_kv_cache(tmp_path: Path) -
     assert cold["kv_cache"]["cache_warm"] is False
     assert cold["kv_cache"]["prefix_hash"] == ""
     assert cold["conversation"]["message_count"] == 0
+
+
+def test_probe_mcp_servers_stateless_legacy_and_failures(tmp_path: Path) -> None:
+    """probe_mcp_servers discovers tools across both protocol eras and reports failures."""
+    from zelyr.tools.mcp_client import probe_mcp_servers
+
+    modern = tmp_path / "modern_mcp_server.py"
+    _write_modern_mcp_server(modern, tmp_path / "modern_calls.jsonl")
+
+    legacy = tmp_path / "legacy_mcp_server.py"
+    legacy.write_text(
+        textwrap.dedent(
+            """
+            from __future__ import annotations
+            import json
+            import sys
+
+            for raw in sys.stdin:
+                if not raw.strip():
+                    continue
+                request = json.loads(raw)
+                method = request.get("method")
+                req_id = request.get("id")
+                if method == "initialize":
+                    result = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "legacy"}}
+                elif method == "tools/list":
+                    result = {"tools": [{"name": "ping", "description": "Ping", "inputSchema": {"type": "object", "properties": {}}}]}
+                else:
+                    result = {}
+                if req_id is not None:
+                    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": result}) + "\\n")
+                    sys.stdout.flush()
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = ZelyrConfig(
+        mcp_servers={
+            "modern": {"command": [sys.executable, str(modern)], "args": []},
+            "legacy": {"command": [sys.executable, str(legacy)], "args": []},
+        }
+    )
+    results = {r["name"]: r for r in probe_mcp_servers(cfg, timeout=5.0)}
+    assert results["modern"]["ok"] is True
+    assert results["modern"]["protocol_version"] == "2026-07-28"
+    assert results["modern"]["stateless"] is True
+    assert results["modern"]["tools"] == ["echo"]
+    assert results["modern"]["is_external"] is True
+    assert results["legacy"]["ok"] is True
+    assert results["legacy"]["protocol_version"] == "2024-11-05"
+    assert results["legacy"]["stateless"] is False
+    assert results["legacy"]["tools"] == ["ping"]
+
+    filtered = probe_mcp_servers(cfg, server_name="leg", timeout=5.0)
+    assert [r["name"] for r in filtered] == ["legacy"]
+
+    missing = probe_mcp_servers(cfg, server_name="nope", timeout=5.0)
+    assert missing[0]["ok"] is False
+    assert "No configured MCP server matched" in missing[0]["error"]
+
+    broken_cfg = ZelyrConfig(
+        mcp_servers={"broken": {"command": ["/definitely/not/an/mcp-binary"], "args": []}}
+    )
+    broken = probe_mcp_servers(broken_cfg, timeout=5.0)
+    assert broken[0]["ok"] is False
+    assert broken[0]["tools"] == []
+    assert broken[0]["error"]

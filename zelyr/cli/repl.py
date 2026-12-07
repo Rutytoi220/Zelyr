@@ -86,7 +86,7 @@ COMMANDS = {
     "/key": "Store an API key for a cloud provider",
     "/skills": "List installed PC skill playbooks or show one (/skills <name>)",
     "/learn": "Distill the current session into a reusable SKILL.md playbook (/learn [name])",
-    "/mcp": "Manage stdio MCP servers and curated presets (/mcp list|add <preset>|remove <name>)",
+    "/mcp": "Manage stdio MCP servers and curated presets (/mcp list|add <preset>|remove <name>|probe [name])",
     "/session": "Display session stats or switch/create conversation sessions",
     "/conversations": "List, switch, rename, or delete saved conversations",
     "/sessions": "Alias for /conversations",
@@ -156,6 +156,7 @@ slash_completer = WordCompleter(
         "/mcp list",
         "/mcp add",
         "/mcp remove",
+        "/mcp probe",
     ],
     meta_dict={
         **COMMANDS,
@@ -822,10 +823,35 @@ class InlineRepl:
             from zelyr.tools.mcp_client import (
                 add_mcp_preset,
                 list_mcp_presets,
+                probe_mcp_servers,
                 remove_mcp_server,
             )
 
             sub = parts[1].lower() if len(parts) > 1 else "list"
+            if sub == "probe":
+                target = parts[2] if len(parts) > 2 else None
+                try:
+                    results = probe_mcp_servers(self.config, target)
+                except Exception as exc:
+                    console.print(f"[error]MCP probe failed: {exc}[/error]\n")
+                    return True
+                console.print("\n[title]MCP Live Probe:[/title]")
+                for result in results:
+                    if result.get("ok"):
+                        tools = ", ".join(result.get("tools") or []) or "(no tools)"
+                        console.print(
+                            f"  [success]✓[/success] [value]{result.get('name', '?')}[/value] "
+                            f"[dim]proto={result.get('protocol_version')} "
+                            f"stateless={'yes' if result.get('stateless') else 'no'}[/dim] "
+                            f"tools={tools}"
+                        )
+                    else:
+                        console.print(
+                            f"  [error]✗[/error] [value]{result.get('name', '?')}[/value] "
+                            f"[dim]{result.get('error') or 'probe failed'}[/dim]"
+                        )
+                console.print("[dim]Usage: /mcp probe [name][/dim]\n")
+                return True
             if sub == "add":
                 if len(parts) < 3:
                     console.print("[label]Usage:[/label] /mcp add <git|fetch|filesystem>\n")
@@ -861,7 +887,7 @@ class InlineRepl:
                 console.print(table)
                 console.print(
                     f"[dim]Presets: {', '.join(list_mcp_presets())} · "
-                    "Usage: /mcp add <preset> | /mcp remove <name>[/dim]\n"
+                    "Usage: /mcp add <preset> | /mcp remove <name> | /mcp probe [name][/dim]\n"
                 )
             return True
 

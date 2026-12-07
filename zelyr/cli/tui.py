@@ -2195,6 +2195,7 @@ def create_tui_app() -> Application[None]:
                 from zelyr.tools.mcp_client import (
                     add_mcp_preset,
                     list_mcp_presets,
+                    probe_mcp_servers,
                     remove_mcp_server,
                 )
 
@@ -2212,7 +2213,29 @@ def create_tui_app() -> Application[None]:
                             command = str(spec)
                         lines.append(f"  {name:<14} {command}")
                     lines.append(f"  Presets: {', '.join(list_mcp_presets())}")
-                    lines.append("  Usage: /mcp add <preset> | /mcp remove <name>")
+                    lines.append("  Usage: /mcp add <preset> | /mcp remove <name> | /mcp probe [name]")
+                    chat_history.text += "\n".join(lines) + "\n"
+                elif sub == "probe":
+                    target = parts[2] if len(parts) > 2 else None
+                    try:
+                        results = probe_mcp_servers(cfg, target)
+                    except Exception as exc:
+                        results = [{"name": target or "all", "ok": False, "error": str(exc)}]
+                    lines = ["\n[MCP] Live probe:"]
+                    for result in results:
+                        if result.get("ok"):
+                            tools = ", ".join(result.get("tools") or []) or "(no tools)"
+                            lines.append(
+                                f"  ✓ {result.get('name', '?'):<12} "
+                                f"proto={result.get('protocol_version')} "
+                                f"stateless={'yes' if result.get('stateless') else 'no'} "
+                                f"tools={tools}"
+                            )
+                        else:
+                            lines.append(
+                                f"  ✗ {result.get('name', '?'):<12} "
+                                f"{result.get('error') or 'probe failed'}"
+                            )
                     chat_history.text += "\n".join(lines) + "\n"
                 elif sub == "add":
                     if len(parts) < 3:
@@ -2231,7 +2254,9 @@ def create_tui_app() -> Application[None]:
                     else:
                         chat_history.text += f"\n[MCP] No configured server named '{parts[2]}'.\n"
                 else:
-                    chat_history.text += "\n[MCP] Usage: /mcp [list|add <preset>|remove <name>]\n"
+                    chat_history.text += (
+                        "\n[MCP] Usage: /mcp [list|add <preset>|remove <name>|probe [name]]\n"
+                    )
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 get_app().invalidate()
                 return False

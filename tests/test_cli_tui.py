@@ -2017,3 +2017,125 @@ def test_tui_doctor_reports_context_and_kv_cache(
     assert "memory=640/2000" in text
     assert "skills=" in text
     assert "mcp=1" in text
+
+
+def _write_probe_mcp_server(path: Path) -> None:
+    path.write_text(
+        "from __future__ import annotations\n"
+        "import json, sys\n"
+        "for raw in sys.stdin:\n"
+        "    if not raw.strip():\n"
+        "        continue\n"
+        "    request = json.loads(raw)\n"
+        "    method = request.get('method')\n"
+        "    req_id = request.get('id')\n"
+        "    if method == 'server/discover':\n"
+        "        result = {'protocolVersion': '2026-07-28', 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'modern'}}\n"
+        "    elif method == 'tools/list':\n"
+        "        result = {'tools': [{'name': 'echo', 'description': 'Echo', 'inputSchema': {'type': 'object', 'properties': {}}}]}\n"
+        "    else:\n"
+        "        result = {}\n"
+        "    if req_id is not None:\n"
+        "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': req_id, 'result': result}) + '\\n')\n"
+        "        sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+
+
+def test_tui_mcp_list_and_probe_discovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TUI /mcp list and /mcp probe report configured servers and live tools."""
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    config_root = tmp_path / "config" / "zelyr"
+    config_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_root))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+
+    from zelyr.config import ZelyrConfig
+
+    server = tmp_path / "modern_mcp.py"
+    _write_probe_mcp_server(server)
+    cfg = ZelyrConfig(
+        mcp_servers={
+            "modern": {"command": [sys.executable, str(server)], "args": []},
+            "broken": {"command": ["/definitely/not/an/mcp-binary"], "args": []},
+        }
+    )
+    monkeypatch.setattr(cfg, "save", lambda: None)
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+    app = create_tui_app()
+    history = app.layout.container.content.children[1]
+    accept = app.current_buffer.accept_handler
+    fake_app = _FakeApp()
+    monkeypatch.setattr(tui_mod, "get_app", lambda: fake_app)
+
+    accept(SimpleNamespace(text="/mcp list"))
+    listing = history.content.buffer.text
+    assert "modern" in listing
+    assert "Presets:" in listing
+    assert "/mcp probe" in listing
+
+    accept(SimpleNamespace(text="/mcp probe"))
+    probed = history.content.buffer.text
+    assert "✓ modern" in probed
+    assert "proto=2026-07-28" in probed
+    assert "tools=echo" in probed
+    assert "✗ broken" in probed
+
+
+def test_repl_mcp_probe_and_completion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REPL /mcp probe lists tools and the completer advertises probe/list."""
+    import io
+
+    import zelyr.cli.repl as repl_mod
+    from prompt_toolkit.document import Document
+    from rich.console import Console
+    from zelyr.config import ZelyrConfig
+
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config" / "zelyr"))
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    server = tmp_path / "modern_mcp.py"
+    _write_probe_mcp_server(server)
+    cfg = ZelyrConfig(
+        mcp_servers={"modern": {"command": [sys.executable, str(server)], "args": []}}
+    )
+    monkeypatch.setattr(cfg, "save", lambda: None)
+    repl = repl_mod.InlineRepl.__new__(repl_mod.InlineRepl)
+    repl.config = cfg
+    repl.orchestrator = None
+    repl.session_id = "session-mcp"
+    repl.session_mgr = SimpleNamespace(update_model_name=lambda sid, name: None)
+    monkeypatch.setattr(repl_mod, "get_config", lambda: cfg)
+    buf = io.StringIO()
+    monkeypatch.setattr(
+        repl_mod,
+        "console",
+        Console(file=buf, theme=repl_mod.TOKYO_NIGHT_THEME, highlight=False, width=120),
+    )
+
+    assert repl.handle_command("/mcp list") is True
+    assert "modern" in buf.getvalue()
+    assert "/mcp probe" in buf.getvalue()
+
+    buf.seek(0)
+    buf.truncate(0)
+    assert repl.handle_command("/mcp probe") is True
+    out = buf.getvalue()
+    assert "✓" in out and "modern" in out
+    assert "proto=2026-07-28" in out
+    assert "tools=echo" in out
+
+    completions = {
+        c.text
+        for c in repl_mod.slash_completer.get_completions(
+            Document("/mcp ", cursor_position=len("/mcp ")),
+            None,
+        )
+    }
+    assert {"/mcp list", "/mcp probe"}.issubset(completions)
