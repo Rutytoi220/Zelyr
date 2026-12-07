@@ -32,6 +32,7 @@ from zelyr.engine.skills_and_memory import (
     get_memory_budget_stats,
     search_local_knowledge,
 )
+from zelyr.engine.pty_sessions import get_default_pty_manager
 
 
 class _RoutineRunWorker(QThread):
@@ -72,6 +73,7 @@ class SkillsMemoryDrawer(QFrame):
         *,
         config_dir: Optional[Any] = None,
         orchestrator: Any = None,
+        pty_manager: Any = None,
     ):
         super().__init__(parent)
         self.setObjectName("skillsMemoryDrawer")
@@ -80,6 +82,7 @@ class SkillsMemoryDrawer(QFrame):
         self.memory = UserMemory(config_dir=config_dir)
         self.skills = SkillEngine(config_dir=config_dir)
         self.routine_store = SkillRoutineStore(config_dir=config_dir)
+        self._pty_manager = pty_manager if pty_manager is not None else get_default_pty_manager()
         self._orchestrator = orchestrator
         self._routine_workers: list[_RoutineRunWorker] = []
 
@@ -200,8 +203,42 @@ class SkillsMemoryDrawer(QFrame):
         routines_layout.addLayout(routine_btn_row)
         self.tabs.addTab(routines_page, "Routines")
 
+        pty_page = QWidget()
+        pty_layout = QVBoxLayout(pty_page)
+        pty_layout.setContentsMargins(0, 8, 0, 0)
+        pty_layout.setSpacing(8)
+        self.pty_session_list = QListWidget()
+        self.pty_session_list.setObjectName("ptySessionList")
+        self.pty_session_list.currentRowChanged.connect(self._on_pty_selection_changed)
+        pty_layout.addWidget(self.pty_session_list, 1)
+        self.pty_screen_preview = QPlainTextEdit()
+        self.pty_screen_preview.setObjectName("ptyScreenPreview")
+        self.pty_screen_preview.setReadOnly(True)
+        self.pty_screen_preview.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        pty_layout.addWidget(self.pty_screen_preview, 2)
+        self.pty_status_label = QLabel("")
+        self.pty_status_label.setObjectName("ptyStatusLabel")
+        self.pty_status_label.setWordWrap(True)
+        pty_layout.addWidget(self.pty_status_label)
+        pty_btn_row = QHBoxLayout()
+        self.pty_refresh_btn = QPushButton("Refresh")
+        self.pty_refresh_btn.setObjectName("ptyRefreshBtn")
+        self.pty_refresh_btn.clicked.connect(lambda _checked=False: self.refresh_pty_sessions())
+        pty_btn_row.addWidget(self.pty_refresh_btn)
+        self.pty_close_btn = QPushButton("Close Session")
+        self.pty_close_btn.setObjectName("ptyCloseBtn")
+        self.pty_close_btn.clicked.connect(lambda _checked=False: self.close_selected_pty_session())
+        pty_btn_row.addWidget(self.pty_close_btn)
+        self.pty_close_all_btn = QPushButton("Close All")
+        self.pty_close_all_btn.setObjectName("ptyCloseAllBtn")
+        self.pty_close_all_btn.clicked.connect(lambda _checked=False: self.close_all_pty_sessions())
+        pty_btn_row.addWidget(self.pty_close_all_btn)
+        pty_layout.addLayout(pty_btn_row)
+        self.tabs.addTab(pty_page, "Terminals (PTY)")
+
         self.refresh_skills()
         self.refresh_routines()
+        self.refresh_pty_sessions()
 
         self.anim = QPropertyAnimation(self, b"maximumWidth")
         self.anim.setDuration(240)
@@ -288,6 +325,87 @@ class SkillsMemoryDrawer(QFrame):
             return
         skill = self.skills.get_skill(name)
         self.skill_view.setPlainText(skill.prompt_block() if skill else "Skill not found.")
+
+    def _selected_pty_session_id(self) -> str:
+        item = self.pty_session_list.currentItem()
+        if item is None:
+            return ""
+        sid = item.data(Qt.ItemDataRole.UserRole)
+        return str(sid) if sid else ""
+
+    def _on_pty_selection_changed(self, _row: int) -> None:
+        self._update_pty_preview()
+
+    def _update_pty_preview(self) -> None:
+        sid = self._selected_pty_session_id()
+        if not sid:
+            self.pty_screen_preview.clear()
+            self.pty_status_label.setText("No active PTY sessions.")
+            return
+        try:
+            snapshot = self._pty_manager.read_sync(sid)
+        except Exception as exc:
+            self.pty_screen_preview.clear()
+            self.pty_status_label.setText(f"PTY preview unavailable: {exc}")
+            return
+        self.pty_screen_preview.setPlainText(str(snapshot.get("screen_text") or ""))
+        self.pty_status_label.setText(
+            f"{sid} · {'alive' if snapshot.get('alive') else 'exited'} · "
+            f"{snapshot.get('cols', 0)}x{snapshot.get('rows', 0)}"
+        )
+
+    def refresh_pty_sessions(self) -> None:
+        """Reload the tracked PTY session list and refresh the selected preview."""
+        if not hasattr(self, "pty_session_list"):
+            return
+        previous = self._selected_pty_session_id()
+        try:
+            sessions = self._pty_manager.list_sessions()
+        except Exception as exc:
+            sessions = []
+            self.pty_status_label.setText(f"PTY unavailable: {exc}")
+        self.pty_session_list.blockSignals(True)
+        self.pty_session_list.clear()
+        for session in sessions:
+            sid = str(session.get("session_id") or "")
+            label = (
+                f"{sid} · {session.get('command', '')} · "
+                f"{'alive' if session.get('alive') else 'exited'} · "
+                f"{session.get('cols', 0)}x{session.get('rows', 0)}"
+            )
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, sid)
+            self.pty_session_list.addItem(item)
+        self.pty_session_list.blockSignals(False)
+        if self.pty_session_list.count():
+            row = 0
+            if previous:
+                for index in range(self.pty_session_list.count()):
+                    if self.pty_session_list.item(index).data(Qt.ItemDataRole.UserRole) == previous:
+                        row = index
+                        break
+            self.pty_session_list.setCurrentRow(row)
+        self._update_pty_preview()
+
+    def close_selected_pty_session(self) -> None:
+        sid = self._selected_pty_session_id()
+        if not sid:
+            self.pty_status_label.setText("No PTY session selected.")
+            return
+        try:
+            self._pty_manager.close(sid)
+            self.pty_status_label.setText(f"Closed PTY session {sid}.")
+        except Exception as exc:
+            self.pty_status_label.setText(f"✗ {exc}")
+        self.refresh_pty_sessions()
+
+    def close_all_pty_sessions(self) -> None:
+        try:
+            closed = self._pty_manager.close_all()
+            self.pty_status_label.setText(f"Closed {closed} PTY session(s).")
+        except Exception as exc:
+            self.pty_status_label.setText(f"✗ {exc}")
+        self.refresh_pty_sessions()
 
     def _selected_routine_id(self) -> Optional[str]:
         item = self.routine_list.currentItem()
@@ -436,6 +554,7 @@ class SkillsMemoryDrawer(QFrame):
         self._refresh_memory_budget()
         self.refresh_skills()
         self.refresh_routines()
+        self.refresh_pty_sessions()
         self.anim.stop()
         self.anim.setStartValue(self.maximumWidth())
         self.anim.setEndValue(360)

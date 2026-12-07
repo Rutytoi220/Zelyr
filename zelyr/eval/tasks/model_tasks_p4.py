@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -23,6 +24,22 @@ from typing import Any, Dict, List, Optional, Tuple
 from zelyr.db.memory import MemoryStore
 from zelyr.eval.task import EvalContext, EvalTask
 from zelyr.tools.core import ToolResult
+
+
+_COVERAGE_ENV_KEYS = (
+    "COV_CORE_SOURCE",
+    "COV_CORE_CONFIG",
+    "COV_CORE_DATAFILE",
+    "COVERAGE_PROCESS_START",
+)
+
+
+def _clean_subprocess_env() -> Dict[str, str]:
+    """Return os.environ without coverage-tracing hooks for benchmark child processes."""
+    env = os.environ.copy()
+    for key in _COVERAGE_ENV_KEYS:
+        env.pop(key, None)
+    return env
 
 
 # ---------------------------------------------------------------------------
@@ -72,6 +89,7 @@ def build_task_autonomous_runtime_bug_patching() -> EvalTask:
             capture_output=True,
             text=True,
             timeout=10,
+            env=_clean_subprocess_env(),
         )
         return {
             "success": proc.returncode == 0,
@@ -143,6 +161,7 @@ def build_task_autonomous_runtime_bug_patching() -> EvalTask:
             capture_output=True,
             text=True,
             timeout=5,
+            env=_clean_subprocess_env(),
         )
         if proc.returncode != 0:
             return False, f"test_service.py failed with exit code {proc.returncode}: {proc.stderr}"

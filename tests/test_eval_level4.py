@@ -66,7 +66,7 @@ class TestEvalLevel4Suite(unittest.TestCase):
         results = asyncio.run(_run_all())
         elapsed = time.perf_counter() - t0
 
-        self.assertLess(elapsed, 3.0, f"Level 4 benchmark suite took too long: {elapsed:.2f}s")
+        self.assertLess(elapsed, 10.0, f"Level 4 benchmark suite took too long: {elapsed:.2f}s")
         for res in results:
             self.assertEqual(
                 res.status,

@@ -332,6 +332,7 @@ def test_skills_memory_drawer_routines_pause_resume_run_now_and_remove(
     try:
         tab_labels = [drawer.tabs.tabText(i) for i in range(drawer.tabs.count())]
         assert "Routines" in tab_labels
+        assert "Terminals (PTY)" in tab_labels
         assert drawer.routine_list.count() == 1
         row_text = drawer.routine_list.item(0).text()
         assert "nightly-audit" in row_text
@@ -692,3 +693,63 @@ def test_skills_memory_drawer_add_routine_builder(qapp: QApplication, tmp_path: 
         assert stat.S_IMODE(routines_path.stat().st_mode) == 0o600
     finally:
         drawer.deleteLater()
+
+
+def test_skills_memory_drawer_pty_tab_lists_previews_and_closes(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The Terminals (PTY) tab lists sessions, previews screen text, and closes cleanly."""
+    import asyncio
+    import sys
+
+    from zelyr.engine.pty_sessions import PTYSessionManager
+    from zelyr.gui.widgets.skills_memory_drawer import SkillsMemoryDrawer
+
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config" / "zelyr"))
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+
+    mgr = PTYSessionManager()
+
+    async def _open() -> dict:
+        return await mgr.open_session(
+            sys.executable,
+            args=["-u", "-c", "print('pty-ready'); import time; time.sleep(30)"],
+            cols=80,
+            rows=24,
+        )
+
+    first = asyncio.run(_open())
+    sid = first["session_id"]
+    drawer = SkillsMemoryDrawer(config_dir=tmp_path / "config" / "zelyr", pty_manager=mgr)
+    try:
+        tab_labels = [drawer.tabs.tabText(i) for i in range(drawer.tabs.count())]
+        assert "Terminals (PTY)" in tab_labels
+        assert drawer.pty_session_list.count() == 1
+        row_text = drawer.pty_session_list.item(0).text()
+        assert sid in row_text
+        assert "alive" in row_text
+        assert "80x24" in row_text
+        assert "pty-ready" in drawer.pty_screen_preview.toPlainText()
+        assert drawer.pty_screen_preview.isReadOnly()
+
+        drawer.pty_refresh_btn.click()
+        assert drawer.pty_session_list.count() == 1
+
+        drawer.pty_close_btn.click()
+        assert drawer.pty_session_list.count() == 0
+        assert mgr.list_sessions() == []
+
+        second = asyncio.run(_open())
+        drawer.refresh_pty_sessions()
+        assert drawer.pty_session_list.count() == 1
+        assert second["session_id"] in drawer.pty_session_list.item(0).text()
+        drawer.pty_close_all_btn.click()
+        assert drawer.pty_session_list.count() == 0
+        assert mgr.list_sessions() == []
+    finally:
+        drawer.deleteLater()
+        mgr.close_all()
