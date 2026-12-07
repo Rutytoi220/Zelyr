@@ -28,7 +28,9 @@ from __future__ import annotations
 import asyncio
 import atexit
 import codecs
+from collections import deque
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import errno
 import fcntl
 import importlib.util
@@ -63,6 +65,7 @@ HARD_MAX_TIMEOUT: float = 120.0
 MAX_CONCURRENT_PTY_SESSIONS: int = 8
 DEFAULT_IDLE_TTL_SECONDS: float = 900.0
 TERMINATE_GRACE_SECONDS: float = 0.4
+DEFAULT_TRANSCRIPT_MAXLEN: int = 200
 
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _RESIDUAL_ANSI_RE = re.compile(
@@ -76,8 +79,11 @@ class PTYSessionError(RuntimeError):
     """Base error raised by PTYSessionManager operations."""
 
 
-class PTYSessionNotFoundError(PTYSessionError):
+class PTYSessionNotFoundError(PTYSessionError, KeyError):
     """Raised when referencing an unknown or closed PTY session_id."""
+
+    def __str__(self) -> str:
+        return PTYSessionError.__str__(self)
 
 
 class PTYSessionLimitError(PTYSessionError):
@@ -874,7 +880,56 @@ class PTYSessionManager:
         self.idle_ttl_seconds = max(1.0, float(idle_ttl_seconds))
         self.settle_seconds = max(0.02, float(settle_seconds))
         self._sessions: Dict[str, PTYSession] = {}
+        self._transcripts: Dict[str, deque[Dict[str, Any]]] = {}
         self._lock = threading.RLock()
+
+    @staticmethod
+    def _summarize_screen(screen_text: str, *, max_lines: int = 2, max_chars: int = 160) -> str:
+        lines = [line.strip() for line in (screen_text or "").splitlines() if line.strip()]
+        if not lines:
+            return "(empty screen)"
+        tail = " | ".join(lines[-max_lines:])
+        if len(tail) > max_chars:
+            return tail[: max_chars - 1].rstrip() + "…"
+        return tail
+
+    def _record_transcript_event(
+        self,
+        session_id: str,
+        event: str,
+        *,
+        detail: str = "",
+        summary: str = "",
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        entry: Dict[str, Any] = {
+            "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "event": event,
+            "detail": detail,
+            "summary": summary,
+        }
+        if extra:
+            entry.update(extra)
+        with self._lock:
+            buf = self._transcripts.get(session_id)
+            if buf is None:
+                buf = deque(maxlen=DEFAULT_TRANSCRIPT_MAXLEN)
+                self._transcripts[session_id] = buf
+            buf.append(entry)
+
+    def get_transcript(self, session_id: str, limit: int = 50) -> List[Dict[str, Any]]:
+        """Return up to `limit` most recent transcript events for an active `session_id`."""
+        sid = str(session_id or "").strip()
+        if not sid:
+            raise PTYSessionNotFoundError("'session_id' must be a non-empty string.")
+        with self._lock:
+            if sid not in self._sessions or sid not in self._transcripts:
+                raise PTYSessionNotFoundError(f"No active PTY session found with session_id={sid!r}.")
+            entries = list(self._transcripts[sid])
+        lim = int(limit)
+        if lim <= 0:
+            return []
+        return entries[-lim:]
 
     def has_active_sessions(self) -> bool:
         with self._lock:
@@ -1049,6 +1104,7 @@ class PTYSessionManager:
         )
         with self._lock:
             self._sessions[sid] = sess
+            self._transcripts[sid] = deque(maxlen=DEFAULT_TRANSCRIPT_MAXLEN)
 
         await self._drain_until_settled(
             sess,
@@ -1062,7 +1118,15 @@ class PTYSessionManager:
                 wait_regex,
                 timeout=eff_timeout,
             )
-        return self._wait_snapshot(sess, wait_for, wait_regex)
+        snap = self._wait_snapshot(sess, wait_for, wait_regex)
+        self._record_transcript_event(
+            sid,
+            "open",
+            detail=f"command={display_cmd} size={eff_cols}x{eff_rows}",
+            summary=self._summarize_screen(snap.get("screen_text", "")),
+            extra={"command": display_cmd, "cols": eff_cols, "rows": eff_rows},
+        )
+        return snap
 
     async def send(
         self,
@@ -1108,7 +1172,29 @@ class PTYSessionManager:
                 wait_regex,
                 timeout=eff_timeout,
             )
-        return self._wait_snapshot(sess, wait_for, wait_regex)
+        snap = self._wait_snapshot(sess, wait_for, wait_regex)
+        detail_parts: List[str] = []
+        if text:
+            detail_parts.append(f"text={text!r}")
+        if keys:
+            detail_parts.append(f"keys={list(keys)}")
+        self._record_transcript_event(
+            sess.session_id,
+            "send",
+            detail=" ".join(detail_parts) or "input",
+            summary=(
+                f"exited({snap.get('exit_code')})"
+                if not snap.get("alive")
+                else self._summarize_screen(snap.get("screen_text", ""))
+            ),
+            extra={
+                "text": text,
+                "keys": list(keys) if keys is not None else None,
+                "alive": snap.get("alive"),
+                "exit_code": snap.get("exit_code"),
+            },
+        )
+        return snap
 
     async def read(
         self,
@@ -1176,7 +1262,15 @@ class PTYSessionManager:
             timeout=eff_timeout,
             wait_for_first_byte=False,
         )
-        return sess.snapshot()
+        snap = sess.snapshot()
+        self._record_transcript_event(
+            sess.session_id,
+            "resize",
+            detail=f"size={eff_cols}x{eff_rows}",
+            summary=self._summarize_screen(snap.get("screen_text", "")),
+            extra={"cols": eff_cols, "rows": eff_rows},
+        )
+        return snap
 
     def list_sessions(self) -> List[Dict[str, Any]]:
         """Return summary metadata for all tracked PTY sessions."""
@@ -1209,6 +1303,15 @@ class PTYSessionManager:
             sess = self._sessions.pop(sid, None)
         if sess is None:
             raise PTYSessionNotFoundError(f"No active PTY session found with session_id={sid!r}.")
+        self._record_transcript_event(
+            sid,
+            "close",
+            detail="session closed",
+            summary=f"exit_code={sess.exit_code}",
+            extra={"exit_code": sess.exit_code},
+        )
+        with self._lock:
+            self._transcripts.pop(sid, None)
         return self._teardown_session(sess)
 
     def close_all(self) -> int:
@@ -1216,6 +1319,7 @@ class PTYSessionManager:
         with self._lock:
             sessions = list(self._sessions.values())
             self._sessions.clear()
+            self._transcripts.clear()
         for sess in sessions:
             try:
                 self._teardown_session(sess)
@@ -1562,6 +1666,7 @@ __all__ = [
     "DEFAULT_PTY_ROWS",
     "DEFAULT_READ_TIMEOUT",
     "DEFAULT_SETTLE_SECONDS",
+    "DEFAULT_TRANSCRIPT_MAXLEN",
     "MAX_CONCURRENT_PTY_SESSIONS",
     "PTYSession",
     "PTYSessionError",

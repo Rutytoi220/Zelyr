@@ -751,3 +751,50 @@ async def test_wait_for_timeout_returns_unmatched_without_leaking_fds() -> None:
     finally:
         mgr.close_all()
     assert mgr.list_sessions() == []
+
+
+@pytest.mark.asyncio
+async def test_pty_transcript_ring_buffer_records_events_and_honors_maxlen() -> None:
+    """get_transcript records open/send/resize in order, honors limit & maxlen=200, and raises KeyError when unknown."""
+    mgr = PTYSessionManager()
+    try:
+        opened = await mgr.open_session(
+            sys.executable,
+            args=["-i", "-q"],
+            cols=90,
+            rows=25,
+        )
+        sid = opened["session_id"]
+        await mgr.send(sid, text="x = 1", keys=["Enter"])
+        await mgr.resize(sid, cols=100, rows=30)
+        await mgr.send(sid, text="print('LOG_TEST_' + str(x))", keys=["Enter"])
+
+        transcript = mgr.get_transcript(sid)
+        assert [e["event"] for e in transcript] == ["open", "send", "resize", "send"]
+        assert "cols" in transcript[0] and transcript[0]["cols"] == 90
+        assert "x = 1" in transcript[1]["detail"]
+        assert "100x30" in transcript[2]["detail"]
+        assert "LOG_TEST_1" in transcript[3]["summary"]
+        assert all("timestamp" in e for e in transcript)
+
+        # Verify limit slicing
+        last_two = mgr.get_transcript(sid, limit=2)
+        assert [e["event"] for e in last_two] == ["resize", "send"]
+
+        # Verify bounded deque(maxlen=200)
+        for i in range(210):
+            mgr._record_transcript_event(sid, "send", detail=f"ev_{i}", summary=f"sum_{i}")
+        bounded = mgr.get_transcript(sid, limit=500)
+        assert len(bounded) == 200
+        assert bounded[-1]["detail"] == "ev_209"
+        assert bounded[0]["detail"] == "ev_10"
+
+        # Unknown session raises KeyError (and PTYSessionNotFoundError)
+        with pytest.raises(KeyError):
+            mgr.get_transcript("nonexistent_pty")
+
+        mgr.close(sid)
+        with pytest.raises(KeyError):
+            mgr.get_transcript(sid)
+    finally:
+        mgr.close_all()

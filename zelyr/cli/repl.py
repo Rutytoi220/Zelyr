@@ -102,7 +102,7 @@ COMMANDS = {
     "/thought": "Display the last reasoning trace (or toggle with Ctrl+O)",
     "/tools": "List active Three-Tier and built-in tools in registry",
     "/routine": "Schedule and run SKILL.md playbooks (/routine [list|add|run|remove])",
-    "/pty": "Inspect and control active PTY terminal sessions (/pty [list|read <id>|close <id|all>])",
+    "/pty": "Inspect and control active PTY terminal sessions (/pty [list|read <id>|log <id> [limit]|close <id|all>])",
     "/memory": "Manage MEMORY.md and semantic memories (/memory show|add|remove|compact|list)",
     "/recall": "Search MEMORY.md, SKILL.md, and past sessions (/recall <query>)",
     "/rules": "Display active global and local project instructions",
@@ -161,6 +161,7 @@ slash_completer = WordCompleter(
         "/pty",
         "/pty list",
         "/pty read",
+        "/pty log",
         "/pty close",
     ],
     meta_dict={
@@ -203,6 +204,7 @@ slash_completer = WordCompleter(
         "/pty": "Inspect and control active PTY terminal sessions",
         "/pty list": "List active PTY sessions with dimensions and idle time",
         "/pty read": "Render the clean virtual screen buffer for a PTY session",
+        "/pty log": "Show recent recorded events and screen summaries for a PTY session",
         "/pty close": "Terminate a specific PTY session or all active sessions",
         "/undo": "Rollback the last modified file to its previous state",
     },
@@ -926,7 +928,37 @@ class InlineRepl:
                             str(sess.get("command", "")),
                         )
                     console.print(table)
-                console.print("[dim]Usage: /pty [list|read <session_id>|close <session_id|all>][/dim]\n")
+                console.print("[dim]Usage: /pty [list|read <session_id>|log <session_id> [limit]|close <session_id|all>][/dim]\n")
+                return True
+            if sub == "log":
+                if len(parts) < 3:
+                    console.print("[label]Usage:[/label] /pty log <session_id> [limit]\n")
+                    return True
+                limit = 50
+                if len(parts) >= 4:
+                    try:
+                        limit = max(1, int(parts[3]))
+                    except ValueError:
+                        console.print(f"[warning]Invalid limit {parts[3]!r}; expected an integer.[/warning]\n")
+                        return True
+                try:
+                    entries = mgr.get_transcript(parts[2], limit=limit)
+                except PTYSessionError as exc:
+                    console.print(f"[warning]{exc}[/warning]\n")
+                    return True
+                console.print(f"\n[title]PTY {parts[2]} Transcript[/title] [dim]({len(entries)} event(s))[/dim]")
+                if not entries:
+                    console.print("  [dim](no recorded events)[/dim]")
+                else:
+                    for ev in entries:
+                        summary = ev.get("summary") or ""
+                        summary_part = f" [dim]-> {summary}[/dim]" if summary else ""
+                        console.print(
+                            f"  [dim]{ev.get('timestamp', '')}[/dim] "
+                            f"[value]{ev.get('event', '?'):<6}[/value] "
+                            f"{ev.get('detail', '')}{summary_part}"
+                        )
+                console.print()
                 return True
             if sub == "read":
                 if len(parts) < 3:
@@ -961,7 +993,7 @@ class InlineRepl:
                 except PTYSessionError as exc:
                     console.print(f"[warning]{exc}[/warning]\n")
                 return True
-            console.print("[dim]Usage: /pty [list|read <session_id>|close <session_id|all>][/dim]\n")
+            console.print("[dim]Usage: /pty [list|read <session_id>|log <session_id> [limit]|close <session_id|all>][/dim]\n")
             return True
 
         elif cmd in ("/conversations", "/sessions"):

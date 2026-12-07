@@ -2282,8 +2282,37 @@ def create_tui_app() -> Application[None]:
                                 f"idle={sess.get('idle_seconds', 0):.1f}s "
                                 f"{sess.get('command', '')}"
                             )
-                    lines.append("  Usage: /pty [list|read <session_id>|close <session_id|all>]")
+                    lines.append("  Usage: /pty [list|read <session_id>|log <session_id> [limit]|close <session_id|all>]")
                     chat_history.text += "\n".join(lines) + "\n"
+                elif sub == "log":
+                    if len(parts) < 3:
+                        chat_history.text += "\n[PTY] Usage: /pty log <session_id> [limit]\n"
+                    else:
+                        limit = 50
+                        if len(parts) >= 4:
+                            try:
+                                limit = max(1, int(parts[3]))
+                            except ValueError:
+                                chat_history.text += f"\n[PTY] Invalid limit {parts[3]!r}; expected an integer.\n"
+                                chat_history.buffer.cursor_position = len(chat_history.text)
+                                get_app().invalidate()
+                                return False
+                        try:
+                            entries = mgr.get_transcript(parts[2], limit=limit)
+                            lines = [f"\n[PTY {parts[2]} log] ({len(entries)} event(s)):"]
+                            if not entries:
+                                lines.append("  (no recorded events)")
+                            else:
+                                for ev in entries:
+                                    summary = ev.get("summary") or ""
+                                    summary_part = f" -> {summary}" if summary else ""
+                                    lines.append(
+                                        f"  [{ev.get('timestamp', '')}] {ev.get('event', '?'):<6} "
+                                        f"{ev.get('detail', '')}{summary_part}"
+                                    )
+                            chat_history.text += "\n".join(lines) + "\n"
+                        except PTYSessionError as exc:
+                            chat_history.text += f"\n[PTY] {exc}\n"
                 elif sub == "read":
                     if len(parts) < 3:
                         chat_history.text += "\n[PTY] Usage: /pty read <session_id>\n"
@@ -2319,7 +2348,7 @@ def create_tui_app() -> Application[None]:
                         except PTYSessionError as exc:
                             chat_history.text += f"\n[PTY] {exc}\n"
                 else:
-                    chat_history.text += "\n[PTY] Usage: /pty [list|read <session_id>|close <session_id|all>]\n"
+                    chat_history.text += "\n[PTY] Usage: /pty [list|read <session_id>|log <session_id> [limit]|close <session_id|all>]\n"
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 get_app().invalidate()
                 return False

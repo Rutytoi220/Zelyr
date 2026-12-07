@@ -2247,6 +2247,14 @@ def test_tui_pty_list_read_and_close_commands(
         assert "96x28" in read_out
 
         accept(SimpleNamespace(text="/clear"))
+        accept(SimpleNamespace(text=f"/pty log {sid1} 5"))
+        log_out = history.content.buffer.text
+        assert f"[PTY {sid1} log]" in log_out
+        assert "open" in log_out
+        assert "send" in log_out
+        assert "TUI_PTY_VISIBLE" in log_out
+
+        accept(SimpleNamespace(text="/clear"))
         accept(SimpleNamespace(text=f"/pty close {sid1}"))
         close_out = history.content.buffer.text
         assert f"Closed session '{sid1}'" in close_out
@@ -2326,6 +2334,15 @@ def test_repl_pty_list_read_close_and_completion(
 
         buf.seek(0)
         buf.truncate(0)
+        assert repl.handle_command(f"/pty log {sid1} 5") is True
+        log_out = buf.getvalue()
+        assert f"PTY {sid1} Transcript" in log_out
+        assert "open" in log_out
+        assert "send" in log_out
+        assert "REPL_PTY_OK" in log_out
+
+        buf.seek(0)
+        buf.truncate(0)
         assert repl.handle_command(f"/pty close {sid1}") is True
         assert sid1 in buf.getvalue()
         with pytest.raises(OSError) as exc_info:
@@ -2345,6 +2362,6 @@ def test_repl_pty_list_read_close_and_completion(
                 None,
             )
         }
-        assert {"/pty list", "/pty read", "/pty close"}.issubset(completions)
+        assert {"/pty list", "/pty read", "/pty log", "/pty close"}.issubset(completions)
     finally:
         mgr.close_all()

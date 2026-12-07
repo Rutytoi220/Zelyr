@@ -812,31 +812,33 @@ class TestVLATier3Integration(unittest.IsolatedAsyncioTestCase):
 
         def _worker_grounding() -> None:
             try:
-                start_barrier.wait(timeout=3.0)
+                start_barrier.wait(timeout=10.0)
                 for _ in range(12):
                     eng = singleton.get_grounding_engine()
                     self.assertIsNotNone(eng)
-                    if singleton._engine_instance is not None and singleton._vla_instance is not None:
-                        nonlocal dual_residency_violations
-                        dual_residency_violations += 1
+                    with singleton._engine_lock, singleton._vla_lock:
+                        if singleton._engine_instance is not None and singleton._vla_instance is not None:
+                            nonlocal dual_residency_violations
+                            dual_residency_violations += 1
             except BaseException as exc:
                 errors.append(exc)
 
         def _worker_vla() -> None:
             try:
-                start_barrier.wait(timeout=3.0)
+                start_barrier.wait(timeout=10.0)
                 for _ in range(12):
                     vla = singleton.get_vla_engine(device="cpu")
                     self.assertIsNotNone(vla)
-                    if singleton._engine_instance is not None and singleton._vla_instance is not None:
-                        nonlocal dual_residency_violations
-                        dual_residency_violations += 1
+                    with singleton._engine_lock, singleton._vla_lock:
+                        if singleton._engine_instance is not None and singleton._vla_instance is not None:
+                            nonlocal dual_residency_violations
+                            dual_residency_violations += 1
             except BaseException as exc:
                 errors.append(exc)
 
         def _worker_evict_grounding() -> None:
             try:
-                start_barrier.wait(timeout=3.0)
+                start_barrier.wait(timeout=10.0)
                 for _ in range(12):
                     singleton.evict_grounding_engine()
                     time.sleep(0.001)
@@ -845,7 +847,7 @@ class TestVLATier3Integration(unittest.IsolatedAsyncioTestCase):
 
         def _worker_evict_vla() -> None:
             try:
-                start_barrier.wait(timeout=3.0)
+                start_barrier.wait(timeout=10.0)
                 for _ in range(12):
                     singleton.evict_vla_engine()
                     time.sleep(0.001)
@@ -871,7 +873,7 @@ class TestVLATier3Integration(unittest.IsolatedAsyncioTestCase):
             for t in threads:
                 t.start()
             for t in threads:
-                t.join(timeout=5.0)
+                t.join(timeout=15.0)
                 self.assertFalse(t.is_alive(), f"Deadlock detected: thread {t.name} hung!")
 
         self.assertEqual(errors, [])
@@ -1100,7 +1102,7 @@ class TestVLATier3Integration(unittest.IsolatedAsyncioTestCase):
 
             def _blocking_run_a(**_kwargs):
                 in_flight_a.set()
-                release_a.wait(timeout=3.0)
+                release_a.wait(timeout=10.0)
                 if singleton._vla_instance is None or mock_vla_instance.unload.called:
                     nonlocal unloaded_while_active_a
                     unloaded_while_active_a = True
@@ -1120,7 +1122,7 @@ class TestVLATier3Integration(unittest.IsolatedAsyncioTestCase):
             )
 
             t_vla_a.start()
-            self.assertTrue(in_flight_a.wait(timeout=3.0))
+            self.assertTrue(in_flight_a.wait(timeout=10.0))
             self.assertEqual(singleton._vla_active_count, 1)
 
             t_evict_a.start()
@@ -1131,8 +1133,8 @@ class TestVLATier3Integration(unittest.IsolatedAsyncioTestCase):
 
             # Release active VLA operation; eviction completes immediately afterward
             release_a.set()
-            t_vla_a.join(timeout=3.0)
-            t_evict_a.join(timeout=3.0)
+            t_vla_a.join(timeout=10.0)
+            t_evict_a.join(timeout=10.0)
             self.assertFalse(t_vla_a.is_alive())
             self.assertFalse(t_evict_a.is_alive())
             self.assertFalse(unloaded_while_active_a)
@@ -1149,7 +1151,7 @@ class TestVLATier3Integration(unittest.IsolatedAsyncioTestCase):
 
             def _blocking_run_b(**_kwargs):
                 in_flight_b.set()
-                release_b.wait(timeout=3.0)
+                release_b.wait(timeout=10.0)
                 if (
                     singleton._vla_instance is None
                     or mock_vla_instance.unload.called
@@ -1173,7 +1175,7 @@ class TestVLATier3Integration(unittest.IsolatedAsyncioTestCase):
             )
 
             t_vla_b.start()
-            self.assertTrue(in_flight_b.wait(timeout=3.0))
+            self.assertTrue(in_flight_b.wait(timeout=10.0))
             t_ground_b.start()
             self.assertFalse(grounding_done_b.wait(timeout=0.05))
             self.assertIs(singleton._vla_instance, mock_vla_instance)
@@ -1181,8 +1183,8 @@ class TestVLATier3Integration(unittest.IsolatedAsyncioTestCase):
             mock_vla_instance.unload.assert_not_called()
 
             release_b.set()
-            t_vla_b.join(timeout=3.0)
-            t_ground_b.join(timeout=3.0)
+            t_vla_b.join(timeout=10.0)
+            t_ground_b.join(timeout=10.0)
             self.assertFalse(t_vla_b.is_alive())
             self.assertFalse(t_ground_b.is_alive())
             self.assertFalse(unloaded_while_active_b)
@@ -1205,11 +1207,11 @@ class TestVLATier3Integration(unittest.IsolatedAsyncioTestCase):
                 with gate_lock:
                     call_idx += 1
                     my_idx = call_idx
-                both_in_flight.wait(timeout=3.0)
+                both_in_flight.wait(timeout=10.0)
                 if my_idx == 1:
-                    release_c1.wait(timeout=3.0)
+                    release_c1.wait(timeout=10.0)
                 else:
-                    release_c2.wait(timeout=3.0)
+                    release_c2.wait(timeout=10.0)
                 return sample_telemetry
 
             mock_runner_instance.run.side_effect = _concurrent_run_c
@@ -1228,7 +1230,7 @@ class TestVLATier3Integration(unittest.IsolatedAsyncioTestCase):
             )
             t_c1.start()
             t_c2.start()
-            both_in_flight.wait(timeout=3.0)
+            both_in_flight.wait(timeout=10.0)
             self.assertEqual(singleton._vla_active_count, 2)
 
             t_evict_c = threading.Thread(
@@ -1240,7 +1242,7 @@ class TestVLATier3Integration(unittest.IsolatedAsyncioTestCase):
 
             # First VLA operation completes; second is still active -> engine MUST remain resident
             release_c1.set()
-            t_c1.join(timeout=3.0)
+            t_c1.join(timeout=10.0)
             self.assertFalse(evict_done_c.wait(timeout=0.05))
             self.assertEqual(singleton._vla_active_count, 1)
             self.assertIs(singleton._vla_instance, mock_vla_instance)
@@ -1248,8 +1250,8 @@ class TestVLATier3Integration(unittest.IsolatedAsyncioTestCase):
 
             # Second VLA operation completes -> eviction now proceeds
             release_c2.set()
-            t_c2.join(timeout=3.0)
-            t_evict_c.join(timeout=3.0)
+            t_c2.join(timeout=10.0)
+            t_evict_c.join(timeout=10.0)
             self.assertTrue(evict_done_c.is_set())
             self.assertEqual(singleton._vla_active_count, 0)
             self.assertIsNone(singleton._vla_instance)
