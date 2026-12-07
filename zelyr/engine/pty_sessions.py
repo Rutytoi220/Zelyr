@@ -928,8 +928,11 @@ class PTYSessionManager:
         timeout: Optional[float] = None,
         session_id: Optional[str] = None,
         env: Optional[Dict[str, str]] = None,
+        wait_for: Optional[str] = None,
+        wait_regex: bool = False,
     ) -> Dict[str, Any]:
         """Spawn a persistent interactive PTY subprocess and return initial settled screen."""
+        self._validate_wait_for(wait_for, wait_regex)
         self.cleanup_idle_sessions()
 
         cmd_raw = str(command or "").strip()
@@ -1052,7 +1055,14 @@ class PTYSessionManager:
             timeout=eff_timeout,
             wait_for_first_byte=True,
         )
-        return sess.snapshot()
+        if wait_for is not None:
+            await self._wait_for_screen(
+                sess,
+                wait_for,
+                wait_regex,
+                timeout=eff_timeout,
+            )
+        return self._wait_snapshot(sess, wait_for, wait_regex)
 
     async def send(
         self,
@@ -1061,8 +1071,11 @@ class PTYSessionManager:
         text: Optional[str] = None,
         keys: Optional[Sequence[str]] = None,
         timeout: Optional[float] = None,
+        wait_for: Optional[str] = None,
+        wait_regex: bool = False,
     ) -> Dict[str, Any]:
         """Write encoded text and/or special keystrokes to `session_id` and await settled screen."""
+        self._validate_wait_for(wait_for, wait_regex)
         self.cleanup_idle_sessions()
         sess = self.get_session(session_id)
         if sess.master_closed:
@@ -1088,15 +1101,25 @@ class PTYSessionManager:
             timeout=eff_timeout,
             wait_for_first_byte=True,
         )
-        return sess.snapshot()
+        if wait_for is not None:
+            await self._wait_for_screen(
+                sess,
+                wait_for,
+                wait_regex,
+                timeout=eff_timeout,
+            )
+        return self._wait_snapshot(sess, wait_for, wait_regex)
 
     async def read(
         self,
         session_id: str,
         *,
         timeout: Optional[float] = None,
+        wait_for: Optional[str] = None,
+        wait_regex: bool = False,
     ) -> Dict[str, Any]:
         """Read current virtual terminal screen for `session_id` without sending input."""
+        self._validate_wait_for(wait_for, wait_regex)
         self.cleanup_idle_sessions()
         sess = self.get_session(session_id)
         eff_timeout = _clamp_timeout(timeout, DEFAULT_READ_TIMEOUT)
@@ -1105,8 +1128,15 @@ class PTYSessionManager:
             timeout=eff_timeout,
             wait_for_first_byte=False,
         )
+        if wait_for is not None:
+            await self._wait_for_screen(
+                sess,
+                wait_for,
+                wait_regex,
+                timeout=eff_timeout,
+            )
         sess.touch()
-        return sess.snapshot()
+        return self._wait_snapshot(sess, wait_for, wait_regex)
 
     def read_sync(self, session_id: str) -> Dict[str, Any]:
         """Synchronously drain buffered PTY output and return the current screen snapshot."""
@@ -1331,6 +1361,59 @@ class PTYSessionManager:
             total += len(chunk)
             sess.buffer.feed_bytes(chunk)
         return total
+
+    @staticmethod
+    def _validate_wait_for(wait_for: Optional[str], wait_regex: bool) -> None:
+        if wait_for is None:
+            return
+        if not isinstance(wait_for, str) or not wait_for:
+            raise PTYSessionError("'wait_for' must be a non-empty string when provided.")
+        if wait_regex:
+            try:
+                re.compile(wait_for)
+            except re.error as exc:
+                raise PTYSessionError(f"Invalid wait_regex pattern {wait_for!r}: {exc}") from exc
+
+    @staticmethod
+    def _screen_matches(sess: PTYSession, wait_for: str, wait_regex: bool) -> bool:
+        text = sess.buffer.render_text()
+        if wait_regex:
+            return re.search(wait_for, text) is not None
+        return wait_for in text
+
+    def _wait_snapshot(
+        self,
+        sess: PTYSession,
+        wait_for: Optional[str],
+        wait_regex: bool,
+    ) -> Dict[str, Any]:
+        snap = sess.snapshot()
+        if wait_for is not None:
+            snap["wait_for"] = wait_for
+            snap["matched"] = self._screen_matches(sess, wait_for, wait_regex)
+        return snap
+
+    async def _wait_for_screen(
+        self,
+        sess: PTYSession,
+        wait_for: str,
+        wait_regex: bool,
+        *,
+        timeout: float,
+    ) -> None:
+        """Poll the rendered screen until `wait_for` matches, the process exits, or timeout."""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            self._drain_available_nonblocking(sess)
+            if self._screen_matches(sess, wait_for, wait_regex):
+                return
+            if not sess.alive or sess.eof_reached or sess.master_closed:
+                await self._try_reap_process_async(sess)
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            await asyncio.sleep(min(0.02, remaining))
 
     async def _drain_until_settled(
         self,

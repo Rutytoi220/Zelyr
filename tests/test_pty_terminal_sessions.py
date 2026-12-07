@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 from typing import Any, Dict, List
 import uuid
 
@@ -627,3 +628,126 @@ async def test_get_default_pty_manager_and_isolated_orchestrator_manager() -> No
     finally:
         shared.close_all()
         isolated.close_all()
+
+
+@pytest.mark.asyncio
+async def test_wait_for_delayed_prompt_on_open_and_send() -> None:
+    """open/send block until a delayed multi-stage TUI prompt renders."""
+    mgr = PTYSessionManager()
+    tool = InteractWithTerminalTool(session_manager=mgr)
+    try:
+        script = (
+            "import sys, time\n"
+            "print('banner')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(0.25)\n"
+            "print('READY>')\n"
+            "sys.stdout.flush()\n"
+            "line = sys.stdin.readline()\n"
+            "print('GOT:' + line.strip())\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(0.25)\n"
+            "print('DONE>')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(10)\n"
+        )
+        opened = await tool.execute(
+            {
+                "action": "open",
+                "command": sys.executable,
+                "args": ["-u", "-c", script],
+                "wait_for": "READY>",
+                "timeout": 3.0,
+                "cols": 100,
+                "rows": 30,
+            }
+        )
+        assert opened.success is True, opened.error
+        assert opened.output["matched"] is True
+        assert opened.output["wait_for"] == "READY>"
+        assert "READY>" in opened.output["screen_text"]
+        sid = opened.output["session_id"]
+
+        sent = await tool.execute(
+            {
+                "action": "send",
+                "session_id": sid,
+                "text": "hello\n",
+                "wait_for": "GOT:hello",
+                "timeout": 3.0,
+            }
+        )
+        assert sent.success is True, sent.error
+        assert sent.output["matched"] is True
+        assert "GOT:hello" in sent.output["screen_text"]
+    finally:
+        mgr.close_all()
+
+
+@pytest.mark.asyncio
+async def test_wait_for_regex_dynamic_prompt_and_invalid_pattern() -> None:
+    """wait_regex matches dynamic prompts and rejects malformed patterns cleanly."""
+    mgr = PTYSessionManager()
+    tool = InteractWithTerminalTool(session_manager=mgr)
+    try:
+        opened = await tool.execute(
+            {
+                "action": "open",
+                "command": sys.executable,
+                "args": ["-u", "-c", "import time\nprint('step-7>')\ntime.sleep(10)\n"],
+                "wait_for": r"step-\d+>",
+                "wait_regex": True,
+                "timeout": 3.0,
+            }
+        )
+        assert opened.success is True, opened.error
+        assert opened.output["matched"] is True
+        assert "step-7>" in opened.output["screen_text"]
+
+        invalid = await tool.execute(
+            {
+                "action": "read",
+                "session_id": opened.output["session_id"],
+                "wait_for": "[unterminated",
+                "wait_regex": True,
+                "timeout": 0.5,
+            }
+        )
+        assert invalid.success is False
+        assert "Invalid wait_regex" in invalid.error
+    finally:
+        mgr.close_all()
+
+
+@pytest.mark.asyncio
+async def test_wait_for_timeout_returns_unmatched_without_leaking_fds() -> None:
+    """A wait_for timeout returns matched=False promptly and leaves the session usable."""
+    mgr = PTYSessionManager()
+    tool = InteractWithTerminalTool(session_manager=mgr)
+    try:
+        t0 = time.perf_counter()
+        opened = await tool.execute(
+            {
+                "action": "open",
+                "command": sys.executable,
+                "args": ["-u", "-c", "import time\nprint('booted')\ntime.sleep(10)\n"],
+                "wait_for": "NEVER-APPEARS>",
+                "timeout": 0.35,
+            }
+        )
+        elapsed = time.perf_counter() - t0
+        assert opened.success is True, opened.error
+        assert opened.output["matched"] is False
+        assert opened.output["wait_for"] == "NEVER-APPEARS>"
+        assert elapsed < 3.0
+
+        sid = opened.output["session_id"]
+        read_back = await tool.execute(
+            {"action": "read", "session_id": sid, "timeout": 0.2}
+        )
+        assert read_back.success is True, read_back.error
+        assert "booted" in read_back.output["screen_text"]
+        assert "matched" not in read_back.output
+    finally:
+        mgr.close_all()
+    assert mgr.list_sessions() == []

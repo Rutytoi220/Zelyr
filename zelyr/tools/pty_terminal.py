@@ -8,7 +8,7 @@ terminal screen buffer without raw ANSI escape clutter.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from zelyr.engine.pty_sessions import (
     DEFAULT_PTY_COLS,
@@ -42,7 +42,8 @@ class InteractWithTerminalTool(BaseTool):
                 "'send' (send text and/or special keys like Up/Down/Enter/Ctrl+C and wait for redraw), "
                 "'read' (snapshot current screen without sending input), "
                 "'resize' (update cols/rows via TIOCSWINSZ), "
-                "'list' (list active PTY sessions), 'close' (terminate session and close FDs)."
+                "'list' (list active PTY sessions), 'close' (terminate session and close FDs). "
+                "open/send/read accept wait_for/wait_regex to block until a prompt renders."
             ),
             tier=1,
             is_core=False,
@@ -122,6 +123,19 @@ class InteractWithTerminalTool(BaseTool):
                 required=False,
                 default=DEFAULT_READ_TIMEOUT,
             ),
+            ToolParameter(
+                name="wait_for",
+                type="string",
+                description="Optional screen text to wait for on open/send/read before returning a snapshot.",
+                required=False,
+            ),
+            ToolParameter(
+                name="wait_regex",
+                type="boolean",
+                description="Treat 'wait_for' as a Python regular expression (default False).",
+                required=False,
+                default=False,
+            ),
         ]
 
     @property
@@ -179,6 +193,14 @@ class InteractWithTerminalTool(BaseTool):
                 "timeout": {
                     "type": "number",
                     "description": f"Max seconds to wait for screen redraw settle (default {DEFAULT_READ_TIMEOUT}).",
+                },
+                "wait_for": {
+                    "type": "string",
+                    "description": "Optional screen text to wait for after open/send/read (substring or regex).",
+                },
+                "wait_regex": {
+                    "type": "boolean",
+                    "description": "Treat 'wait_for' as a regular expression (default False).",
                 },
             },
             "required": ["action"],
@@ -238,6 +260,26 @@ class InteractWithTerminalTool(BaseTool):
 
         return ToolResult(success=False, error=f"Unhandled action: {action!r}", error_type="INVALID_ARGUMENTS")
 
+    @staticmethod
+    def _parse_wait_args(
+        args: Dict[str, Any],
+    ) -> Tuple[Optional[str], bool, Optional[ToolResult]]:
+        wait_for = args.get("wait_for")
+        if wait_for is not None and not isinstance(wait_for, str):
+            return None, False, ToolResult(
+                success=False,
+                error="'wait_for' must be a string when provided.",
+                error_type="INVALID_ARGUMENTS",
+            )
+        wait_regex = args.get("wait_regex", False)
+        if not isinstance(wait_regex, bool):
+            return None, False, ToolResult(
+                success=False,
+                error="'wait_regex' must be a boolean.",
+                error_type="INVALID_ARGUMENTS",
+            )
+        return wait_for, wait_regex, None
+
     async def _handle_open(self, args: Dict[str, Any]) -> ToolResult:
         command = str(args.get("command") or "").strip()
         if not command:
@@ -264,6 +306,9 @@ class InteractWithTerminalTool(BaseTool):
         rows = int(args["rows"]) if args.get("rows") is not None else None
         timeout = float(args["timeout"]) if args.get("timeout") is not None else None
         req_sid = str(args["session_id"]).strip() if args.get("session_id") else None
+        wait_for, wait_regex, wait_err = self._parse_wait_args(args)
+        if wait_err is not None:
+            return wait_err
 
         snap = await self.manager.open_session(
             command,
@@ -273,6 +318,8 @@ class InteractWithTerminalTool(BaseTool):
             rows=rows,
             timeout=timeout,
             session_id=req_sid,
+            wait_for=wait_for,
+            wait_regex=wait_regex,
         )
 
         # If opened inside an authorized ExecutionPolicyEngine context, mark this
@@ -332,11 +379,16 @@ class InteractWithTerminalTool(BaseTool):
             )
 
         timeout = float(args["timeout"]) if args.get("timeout") is not None else None
+        wait_for, wait_regex, wait_err = self._parse_wait_args(args)
+        if wait_err is not None:
+            return wait_err
         snap = await self.manager.send(
             session_id,
             text=text,
             keys=keys,
             timeout=timeout,
+            wait_for=wait_for,
+            wait_regex=wait_regex,
         )
         return ToolResult(success=True, output=snap)
 
@@ -349,7 +401,15 @@ class InteractWithTerminalTool(BaseTool):
                 error_type="INVALID_ARGUMENTS",
             )
         timeout = float(args["timeout"]) if args.get("timeout") is not None else None
-        snap = await self.manager.read(session_id, timeout=timeout)
+        wait_for, wait_regex, wait_err = self._parse_wait_args(args)
+        if wait_err is not None:
+            return wait_err
+        snap = await self.manager.read(
+            session_id,
+            timeout=timeout,
+            wait_for=wait_for,
+            wait_regex=wait_regex,
+        )
         return ToolResult(success=True, output=snap)
 
     async def _handle_resize(self, args: Dict[str, Any]) -> ToolResult:
