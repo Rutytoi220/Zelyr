@@ -385,6 +385,7 @@ def test_tui_command_palette_order_and_obsidian_style(monkeypatch: pytest.Monkey
         "/learn",
         "/routine",
         "/mcp",
+        "/pty",
         "/status",
         "/progress",
         "/policy",
@@ -2184,3 +2185,166 @@ def test_tui_doctor_fix_reports_applied_repairs(
     assert "MEMORY.md" in text
     assert stat.S_IMODE(cfg_file.stat().st_mode) == 0o600
     assert (config_root / "skills").is_dir()
+
+
+def test_tui_pty_list_read_and_close_commands(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TUI /pty list, /pty read <id>, and /pty close <id|all> inspect and tear down PTY sessions."""
+    import asyncio
+    import errno
+    import os
+    import sys
+    from zelyr.engine.pty_sessions import get_default_pty_manager
+
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    config_root = tmp_path / "config" / "zelyr"
+    config_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_root))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+
+    from zelyr.config import ZelyrConfig
+
+    cfg = ZelyrConfig()
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+
+    mgr = get_default_pty_manager()
+    mgr.close_all()
+
+    async def _seed_sessions() -> tuple[str, str, int]:
+        s1 = await mgr.open_session(
+            sys.executable,
+            args=["-i", "-q"],
+            cols=96,
+            rows=28,
+        )
+        await mgr.send(s1["session_id"], text="print('TUI_PTY_VISIBLE')", keys=["Enter"])
+        fd1 = mgr.get_session(s1["session_id"]).master_fd
+        s2 = await mgr.open_session(sys.executable, args=["-i", "-q"], cols=80, rows=24)
+        return s1["session_id"], s2["session_id"], fd1
+
+    sid1, sid2, fd1 = asyncio.run(_seed_sessions())
+    try:
+        app = create_tui_app()
+        history = app.layout.container.content.children[1]
+        accept = app.current_buffer.accept_handler
+        fake_app = _FakeApp()
+        monkeypatch.setattr(tui_mod, "get_app", lambda: fake_app)
+
+        accept(SimpleNamespace(text="/pty list"))
+        list_out = history.content.buffer.text
+        assert sid1 in list_out
+        assert "96x28" in list_out
+        assert "alive" in list_out
+
+        accept(SimpleNamespace(text="/clear"))
+        accept(SimpleNamespace(text=f"/pty read {sid1}"))
+        read_out = history.content.buffer.text
+        assert f"[PTY {sid1}]" in read_out
+        assert "TUI_PTY_VISIBLE" in read_out
+        assert "96x28" in read_out
+
+        accept(SimpleNamespace(text="/clear"))
+        accept(SimpleNamespace(text=f"/pty close {sid1}"))
+        close_out = history.content.buffer.text
+        assert f"Closed session '{sid1}'" in close_out
+        with pytest.raises(OSError) as exc_info:
+            os.fstat(fd1)
+        assert exc_info.value.errno == errno.EBADF
+
+        accept(SimpleNamespace(text="/clear"))
+        accept(SimpleNamespace(text="/pty close all"))
+        close_all_out = history.content.buffer.text
+        assert "Closed 1 PTY session(s)" in close_all_out
+        assert mgr.list_sessions() == []
+
+        accept(SimpleNamespace(text="/clear"))
+        accept(SimpleNamespace(text="/pty"))
+        assert "(no active PTY sessions)" in history.content.buffer.text
+    finally:
+        mgr.close_all()
+
+
+def test_repl_pty_list_read_close_and_completion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REPL /pty list, /pty read <id>, /pty close <id|all>, and tab completion work cleanly."""
+    import asyncio
+    import errno
+    import io
+    import os
+    import sys
+    from prompt_toolkit.document import Document
+    from rich.console import Console
+    from zelyr.cli import repl as repl_mod
+    from zelyr.config import ZelyrConfig
+    from zelyr.engine.pty_sessions import get_default_pty_manager
+
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config"))
+
+    mgr = get_default_pty_manager()
+    mgr.close_all()
+
+    async def _seed() -> tuple[str, str, int]:
+        s1 = await mgr.open_session(sys.executable, args=["-i", "-q"], cols=100, rows=30)
+        await mgr.send(s1["session_id"], text="print('REPL_PTY_OK')", keys=["Enter"])
+        fd1 = mgr.get_session(s1["session_id"]).master_fd
+        s2 = await mgr.open_session(sys.executable, args=["-i", "-q"], cols=80, rows=24)
+        return s1["session_id"], s2["session_id"], fd1
+
+    sid1, sid2, fd1 = asyncio.run(_seed())
+    try:
+        cfg = ZelyrConfig()
+        repl = repl_mod.InlineRepl.__new__(repl_mod.InlineRepl)
+        repl.config = cfg
+        repl.orchestrator = None
+        repl.session_id = "session-pty"
+        repl.session_mgr = SimpleNamespace(update_model_name=lambda sid, name: None)
+        monkeypatch.setattr(repl_mod, "get_config", lambda: cfg)
+        buf = io.StringIO()
+        monkeypatch.setattr(
+            repl_mod,
+            "console",
+            Console(file=buf, theme=repl_mod.TOKYO_NIGHT_THEME, highlight=False, width=120),
+        )
+
+        assert repl.handle_command("/pty list") is True
+        list_out = buf.getvalue()
+        assert sid1 in list_out
+        assert "100x30" in list_out
+
+        buf.seek(0)
+        buf.truncate(0)
+        assert repl.handle_command(f"/pty read {sid1}") is True
+        read_out = buf.getvalue()
+        assert sid1 in read_out
+        assert "REPL_PTY_OK" in read_out
+
+        buf.seek(0)
+        buf.truncate(0)
+        assert repl.handle_command(f"/pty close {sid1}") is True
+        assert sid1 in buf.getvalue()
+        with pytest.raises(OSError) as exc_info:
+            os.fstat(fd1)
+        assert exc_info.value.errno == errno.EBADF
+
+        buf.seek(0)
+        buf.truncate(0)
+        assert repl.handle_command("/pty close all") is True
+        assert "Closed 1 PTY session(s)" in buf.getvalue()
+        assert mgr.list_sessions() == []
+
+        completions = {
+            c.text
+            for c in repl_mod.slash_completer.get_completions(
+                Document("/pty ", cursor_position=len("/pty ")),
+                None,
+            )
+        }
+        assert {"/pty list", "/pty read", "/pty close"}.issubset(completions)
+    finally:
+        mgr.close_all()

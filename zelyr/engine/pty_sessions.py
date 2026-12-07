@@ -1108,6 +1108,14 @@ class PTYSessionManager:
         sess.touch()
         return sess.snapshot()
 
+    def read_sync(self, session_id: str) -> Dict[str, Any]:
+        """Synchronously drain buffered PTY output and return the current screen snapshot."""
+        self.cleanup_idle_sessions()
+        sess = self.get_session(session_id)
+        self._drain_available_nonblocking(sess)
+        sess.touch()
+        return sess.snapshot()
+
     async def resize(
         self,
         session_id: str,
@@ -1437,7 +1445,7 @@ _DEFAULT_PTY_MANAGER: Optional[PTYSessionManager] = None
 _DEFAULT_MANAGER_LOCK = threading.Lock()
 
 
-def get_default_pty_session_manager() -> PTYSessionManager:
+def get_default_pty_manager() -> PTYSessionManager:
     """Return the process-wide singleton PTYSessionManager."""
     global _DEFAULT_PTY_MANAGER
     if _DEFAULT_PTY_MANAGER is None:
@@ -1445,6 +1453,11 @@ def get_default_pty_session_manager() -> PTYSessionManager:
             if _DEFAULT_PTY_MANAGER is None:
                 _DEFAULT_PTY_MANAGER = PTYSessionManager()
     return _DEFAULT_PTY_MANAGER
+
+
+def get_default_pty_session_manager() -> PTYSessionManager:
+    """Backwards-compatible alias for :func:`get_default_pty_manager`."""
+    return get_default_pty_manager()
 
 
 def _atexit_close_all_pty_sessions() -> None:
@@ -1474,6 +1487,7 @@ __all__ = [
     "PTYSessionNotFoundError",
     "encode_key_token",
     "encode_terminal_input",
+    "get_default_pty_manager",
     "get_default_pty_session_manager",
     "get_winsize",
 ]

@@ -102,6 +102,7 @@ COMMANDS = {
     "/thought": "Display the last reasoning trace (or toggle with Ctrl+O)",
     "/tools": "List active Three-Tier and built-in tools in registry",
     "/routine": "Schedule and run SKILL.md playbooks (/routine [list|add|run|remove])",
+    "/pty": "Inspect and control active PTY terminal sessions (/pty [list|read <id>|close <id|all>])",
     "/memory": "Manage MEMORY.md and semantic memories (/memory show|add|remove|compact|list)",
     "/recall": "Search MEMORY.md, SKILL.md, and past sessions (/recall <query>)",
     "/rules": "Display active global and local project instructions",
@@ -157,6 +158,10 @@ slash_completer = WordCompleter(
         "/mcp add",
         "/mcp remove",
         "/mcp probe",
+        "/pty",
+        "/pty list",
+        "/pty read",
+        "/pty close",
     ],
     meta_dict={
         **COMMANDS,
@@ -195,6 +200,10 @@ slash_completer = WordCompleter(
         "/routine run": "Trigger an immediate routine execution (/routine run <id_or_skill>)",
         "/routine remove": "Delete a scheduled routine (/routine remove <id_or_skill>)",
         "/doctor": "Run diagnostic health checks across all 6 subsystems",
+        "/pty": "Inspect and control active PTY terminal sessions",
+        "/pty list": "List active PTY sessions with dimensions and idle time",
+        "/pty read": "Render the clean virtual screen buffer for a PTY session",
+        "/pty close": "Terminate a specific PTY session or all active sessions",
         "/undo": "Rollback the last modified file to its previous state",
     },
     sentence=True,
@@ -889,6 +898,70 @@ class InlineRepl:
                     f"[dim]Presets: {', '.join(list_mcp_presets())} · "
                     "Usage: /mcp add <preset> | /mcp remove <name> | /mcp probe [name][/dim]\n"
                 )
+            return True
+
+        elif cmd == "/pty":
+            from zelyr.engine.pty_sessions import PTYSessionError, get_default_pty_manager
+
+            mgr = get_default_pty_manager()
+            sub = parts[1].lower() if len(parts) > 1 else "list"
+            if sub == "list":
+                sessions = mgr.list_sessions()
+                if not sessions:
+                    console.print("[dim]No active PTY sessions.[/dim]\n")
+                else:
+                    table = Table(title="Active PTY Sessions", box=rich.box.SIMPLE)
+                    table.add_column("Session ID", style="#a78bfa")
+                    table.add_column("Status", style="#9ece6a")
+                    table.add_column("Size", style="#7dcfff")
+                    table.add_column("Idle", style="#7982a9")
+                    table.add_column("Command", style="#d4d4dc")
+                    for sess in sessions:
+                        status_lbl = "alive" if sess.get("alive") else f"exited({sess.get('exit_code')})"
+                        table.add_row(
+                            str(sess.get("session_id", "?")),
+                            status_lbl,
+                            f"{sess.get('cols')}x{sess.get('rows')}",
+                            f"{sess.get('idle_seconds', 0):.1f}s",
+                            str(sess.get("command", "")),
+                        )
+                    console.print(table)
+                console.print("[dim]Usage: /pty [list|read <session_id>|close <session_id|all>][/dim]\n")
+                return True
+            if sub == "read":
+                if len(parts) < 3:
+                    console.print("[label]Usage:[/label] /pty read <session_id>\n")
+                    return True
+                try:
+                    snap = mgr.read_sync(parts[2])
+                except PTYSessionError as exc:
+                    console.print(f"[warning]{exc}[/warning]\n")
+                    return True
+                cur = snap.get("cursor") or {}
+                status_lbl = "alive" if snap.get("alive") else f"exited({snap.get('exit_code')})"
+                console.print(
+                    f"\n[title]PTY {snap.get('session_id')}[/title] "
+                    f"[dim]status={status_lbl} size={snap.get('cols')}x{snap.get('rows')} "
+                    f"cursor=({cur.get('row', 0)},{cur.get('col', 0)})[/dim]"
+                )
+                console.print(snap.get("screen_text") or "(empty screen)")
+                console.print()
+                return True
+            if sub == "close":
+                if len(parts) < 3:
+                    console.print("[label]Usage:[/label] /pty close <session_id|all>\n")
+                    return True
+                if parts[2].lower() == "all":
+                    closed_count = mgr.close_all()
+                    console.print(f"[success]✓ Closed {closed_count} PTY session(s).[/success]\n")
+                    return True
+                try:
+                    res = mgr.close(parts[2])
+                    console.print(f"[success]✓ Closed PTY session '{res.get('session_id')}'.[/success]\n")
+                except PTYSessionError as exc:
+                    console.print(f"[warning]{exc}[/warning]\n")
+                return True
+            console.print("[dim]Usage: /pty [list|read <session_id>|close <session_id|all>][/dim]\n")
             return True
 
         elif cmd in ("/conversations", "/sessions"):

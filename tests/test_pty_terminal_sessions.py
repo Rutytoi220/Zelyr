@@ -29,6 +29,7 @@ from zelyr.engine.pty_sessions import (
     PTYSessionManager,
     encode_key_token,
     encode_terminal_input,
+    get_default_pty_manager,
     get_default_pty_session_manager,
 )
 from zelyr.tool_registry import BUILTIN_TOOLS, ToolRegistry
@@ -599,3 +600,30 @@ async def test_resource_hygiene_fd_teardown_session_cap_and_orchestrator_cleanup
     assert default_mgr.has_active_sessions() is False
     _ = cancel_snap
     await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_get_default_pty_manager_and_isolated_orchestrator_manager() -> None:
+    """get_default_pty_manager returns the shared manager while custom-injected managers stay isolated."""
+    shared = get_default_pty_manager()
+    assert shared is get_default_pty_session_manager()
+
+    isolated = PTYSessionManager()
+    orch_shared = NativeOrchestrator()
+    assert orch_shared.pty_session_manager is shared
+
+    orch_custom = NativeOrchestrator(pty_session_manager=isolated)
+    assert orch_custom.pty_session_manager is isolated
+
+    shared_snap = await shared.open_session(sys.executable, args=["-i", "-q"])
+    isolated_snap = await isolated.open_session(sys.executable, args=["-i", "-q"])
+    try:
+        # Closing custom orchestrator only tears down its injected manager
+        orch_custom.close()
+        assert isolated.list_sessions() == []
+        assert len(shared.list_sessions()) == 1
+        assert shared.list_sessions()[0]["session_id"] == shared_snap["session_id"]
+        _ = isolated_snap
+    finally:
+        shared.close_all()
+        isolated.close_all()

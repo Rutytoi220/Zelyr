@@ -47,6 +47,7 @@ class NativeOrchestrator:
         authorize_extended_budget: bool = False,
         max_recovery_attempts: Optional[int] = None,
         max_generation_chars_per_turn: Optional[int] = None,
+        pty_session_manager: Optional[Any] = None,
     ):
         if not isinstance(max_concurrency, int) or isinstance(max_concurrency, bool) or max_concurrency < 1:
             raise ValueError(f"max_concurrency must be a positive integer >= 1, got {max_concurrency!r}.")
@@ -83,6 +84,12 @@ class NativeOrchestrator:
         self.last_budget: Optional[Any] = init_budget
         self._session_system_prompt_cache: Optional[str] = None
         self._session_system_prompt_cache_key: Optional[tuple[Any, ...]] = None
+        if pty_session_manager is not None:
+            self.pty_session_manager = pty_session_manager
+        else:
+            from zelyr.engine.pty_sessions import get_default_pty_manager
+
+            self.pty_session_manager = get_default_pty_manager()
 
         from zelyr.engine.budget_manager import ContextBudgetEngine
         self.budget_engine = ContextBudgetEngine(
@@ -995,14 +1002,6 @@ class NativeOrchestrator:
                 closed += int(custom_mgr.close_all() or 0)
             except Exception:
                 pass
-        try:
-            from zelyr.engine.pty_sessions import get_default_pty_session_manager
-
-            default_mgr = get_default_pty_session_manager()
-            if default_mgr is not custom_mgr:
-                closed += int(default_mgr.close_all() or 0)
-        except Exception:
-            pass
         return closed
 
     def close(self) -> None:
@@ -3047,9 +3046,12 @@ class NativeOrchestrator:
             if "interact_with_terminal" not in existing_tool_names:
                 want_pty_tool = False
                 try:
-                    from zelyr.engine.pty_sessions import get_default_pty_session_manager
+                    mgr = getattr(self, "pty_session_manager", None)
+                    if mgr is None:
+                        from zelyr.engine.pty_sessions import get_default_pty_manager
 
-                    if get_default_pty_session_manager().has_active_sessions():
+                        mgr = get_default_pty_manager()
+                    if mgr.has_active_sessions():
                         want_pty_tool = True
                 except Exception:
                     pass

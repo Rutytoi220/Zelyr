@@ -614,6 +614,7 @@ COMMAND_REGISTRY: dict[str, str] = {
     "/learn": "Distill the current session into a reusable SKILL.md playbook",
     "/routine": "Schedule and run SKILL.md playbooks",
     "/mcp": "Manage stdio MCP servers and curated presets",
+    "/pty": "Inspect and control active PTY terminal sessions",
     "/status": "Live runtime status",
     "/progress": "Multi-step plan progress",
     "/policy": "Execution policy status",
@@ -659,6 +660,7 @@ SLASH_PALETTE: tuple[tuple[str, str], ...] = tuple(
         "/learn",
         "/routine",
         "/mcp",
+        "/pty",
         "/status",
         "/progress",
         "/policy",
@@ -2257,6 +2259,67 @@ def create_tui_app() -> Application[None]:
                     chat_history.text += (
                         "\n[MCP] Usage: /mcp [list|add <preset>|remove <name>|probe [name]]\n"
                     )
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                get_app().invalidate()
+                return False
+            if cmd == "/pty":
+                from zelyr.engine.pty_sessions import PTYSessionError, get_default_pty_manager
+
+                mgr = get_default_pty_manager()
+                sub = parts[1].lower() if len(parts) > 1 else "list"
+                if sub == "list":
+                    sessions = mgr.list_sessions()
+                    lines = ["\n[PTY] Active sessions:"]
+                    if not sessions:
+                        lines.append("  (no active PTY sessions)")
+                    else:
+                        for sess in sessions:
+                            status_lbl = "alive" if sess.get("alive") else f"exited({sess.get('exit_code')})"
+                            lines.append(
+                                f"  {sess.get('session_id', '?'):<12} "
+                                f"{status_lbl:<10} "
+                                f"{sess.get('cols')}x{sess.get('rows')} "
+                                f"idle={sess.get('idle_seconds', 0):.1f}s "
+                                f"{sess.get('command', '')}"
+                            )
+                    lines.append("  Usage: /pty [list|read <session_id>|close <session_id|all>]")
+                    chat_history.text += "\n".join(lines) + "\n"
+                elif sub == "read":
+                    if len(parts) < 3:
+                        chat_history.text += "\n[PTY] Usage: /pty read <session_id>\n"
+                    else:
+                        try:
+                            snap = mgr.read_sync(parts[2])
+                            cur = snap.get("cursor") or {}
+                            status_lbl = (
+                                "alive"
+                                if snap.get("alive")
+                                else f"exited({snap.get('exit_code')})"
+                            )
+                            screen_txt = snap.get("screen_text") or "(empty screen)"
+                            chat_history.text += (
+                                f"\n[PTY {snap.get('session_id')}] "
+                                f"status={status_lbl} "
+                                f"size={snap.get('cols')}x{snap.get('rows')} "
+                                f"cursor=({cur.get('row', 0)},{cur.get('col', 0)})\n"
+                                f"{screen_txt}\n"
+                            )
+                        except PTYSessionError as exc:
+                            chat_history.text += f"\n[PTY] {exc}\n"
+                elif sub == "close":
+                    if len(parts) < 3:
+                        chat_history.text += "\n[PTY] Usage: /pty close <session_id|all>\n"
+                    elif parts[2].lower() == "all":
+                        closed_count = mgr.close_all()
+                        chat_history.text += f"\n[PTY] Closed {closed_count} PTY session(s).\n"
+                    else:
+                        try:
+                            res = mgr.close(parts[2])
+                            chat_history.text += f"\n[PTY] Closed session '{res.get('session_id')}'.\n"
+                        except PTYSessionError as exc:
+                            chat_history.text += f"\n[PTY] {exc}\n"
+                else:
+                    chat_history.text += "\n[PTY] Usage: /pty [list|read <session_id>|close <session_id|all>]\n"
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 get_app().invalidate()
                 return False
