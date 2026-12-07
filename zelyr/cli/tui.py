@@ -2489,6 +2489,18 @@ def create_tui_app() -> Application[None]:
                 from zelyr.core.ipc import ACTIVE_DAEMONS
                 from zelyr.tools.browser_extension import get_bridge
 
+                fix_text = ""
+                if len(parts) > 1 and parts[1].lower() == "fix":
+                    from zelyr.engine.skills_and_memory import run_doctor_auto_fixes
+
+                    fixes_applied = run_doctor_auto_fixes()
+                    if fixes_applied:
+                        fix_text = "  auto_fixes:\n" + "".join(
+                            f"    - {item}\n" for item in fixes_applied
+                        )
+                    else:
+                        fix_text = "  auto_fixes: none (already healthy)\n"
+
                 cfg = get_config()
                 bridge = get_bridge()
                 cron_count, cron_ok = get_scheduler_job_count()
@@ -2540,6 +2552,7 @@ def create_tui_app() -> Application[None]:
                     f"  chromium={'PASS' if shutil.which('chromium') else 'FAIL'}  "
                     f"daemons={len(ACTIVE_DAEMONS)}  cron={cron_count if cron_ok else 'unavailable'}\n"
                     f"  ledger={getattr(cfg, 'db_path', 'zelyr.db')}\n"
+                    f"{fix_text}"
                     f"{context_line}"
                     f"{cache_text}\n"
                 )

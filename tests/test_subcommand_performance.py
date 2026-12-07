@@ -223,3 +223,70 @@ class TestDoctorContextSummary(unittest.TestCase):
             self.assertIn("MEMORY.md=", detail)
             self.assertIn("skills=", detail)
             self.assertIn("mcp=", detail)
+
+    def test_doctor_fix_json_repairs_permissions_dirs_and_memory(self):
+        import json
+        import stat
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config_dir = os.path.join(tmp, "config")
+            os.makedirs(config_dir, exist_ok=True)
+            config_json = os.path.join(config_dir, "config.json")
+            routines_json = os.path.join(config_dir, "routines.json")
+            memory_md = os.path.join(config_dir, "MEMORY.md")
+
+            with open(config_json, "w", encoding="utf-8") as fh:
+                fh.write('{"active_preset": "fast-local"}\n')
+            with open(routines_json, "w", encoding="utf-8") as fh:
+                fh.write("[]\n")
+            # >= 85% of 2,000 chars with duplicate bullets so compaction shrinks it
+            repeated = "\n".join(f"- Duplicate preference entry {i % 5}" for i in range(65))
+            assert len(repeated) >= 1700
+            with open(memory_md, "w", encoding="utf-8") as fh:
+                fh.write(repeated + "\n")
+
+            for path in (config_json, routines_json, memory_md):
+                os.chmod(path, 0o644)
+
+            env = os.environ.copy()
+            env["ZELYR_CONFIG_DIR"] = config_dir
+            env["ZELYR_MEMORY_DB"] = os.path.join(tmp, "memory.db")
+            env["XDG_CONFIG_HOME"] = os.path.join(tmp, "xdg-config")
+            env["XDG_DATA_HOME"] = os.path.join(tmp, "xdg-data")
+            env["QT_QPA_PLATFORM"] = "offscreen"
+            env.pop("COV_CORE_SOURCE", None)
+            env.pop("COVERAGE_PROCESS_START", None)
+
+            res = subprocess.run(
+                [sys.executable, "-m", "zelyr.cli.main", "doctor", "--fix", "--json"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=90,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            payload = json.loads(res.stdout)
+            fixes = payload["fixes_applied"]
+            self.assertTrue(os.path.isdir(os.path.join(config_dir, "skills")))
+            self.assertEqual(stat.S_IMODE(os.stat(config_json).st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.stat(routines_json).st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.stat(memory_md).st_mode), 0o600)
+            self.assertTrue(any("skills" in item for item in fixes))
+            self.assertTrue(any("config.json" in item for item in fixes))
+            self.assertTrue(any("routines.json" in item for item in fixes))
+            self.assertTrue(any("MEMORY.md" in item and "->" in item for item in fixes))
+            with open(memory_md, "r", encoding="utf-8") as fh:
+                self.assertLess(len(fh.read()), len(repeated))
+
+            # Second run should be a clean no-op
+            res2 = subprocess.run(
+                [sys.executable, "-m", "zelyr.cli.main", "doctor", "--fix", "--json"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=90,
+            )
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            payload2 = json.loads(res2.stdout)
+            self.assertEqual(payload2["fixes_applied"], [])

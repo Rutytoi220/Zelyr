@@ -1783,6 +1783,13 @@ def cmd_doctor(args: argparse.Namespace) -> None:
     from zelyr.config import get_config
 
     want_json = bool(getattr(args, "json", False))
+    want_fix = bool(getattr(args, "fix", False))
+    fixes_applied: List[str] = []
+    if want_fix:
+        from zelyr.engine.skills_and_memory import run_doctor_auto_fixes
+
+        fixes_applied = run_doctor_auto_fixes()
+
     cfg = get_config()
     checks: List[Dict[str, Any]] = []
 
@@ -1892,7 +1899,7 @@ def cmd_doctor(args: argparse.Namespace) -> None:
 
     passed = all(c["success"] for c in checks)
     if want_json:
-        print(json.dumps({"ready": passed, "checks": checks}, indent=2))
+        print(json.dumps({"ready": passed, "checks": checks, "fixes_applied": fixes_applied}, indent=2))
         return
 
     from rich.table import Table
@@ -1912,6 +1919,14 @@ def cmd_doctor(args: argparse.Namespace) -> None:
         table.add_row(c["check"], badge, c["detail"])
     _console.print()
     _console.print(table)
+    if want_fix:
+        _console.print()
+        if fixes_applied:
+            _console.print("[#9ece6a bold]Auto-remediation applied:[/#9ece6a bold]")
+            for item in fixes_applied:
+                _console.print(f"  - {item}")
+        else:
+            _console.print("[#9ece6a]Auto-remediation: no local issues found.[/#9ece6a]")
     _console.print()
     if not passed:
         sys.exit(1)
@@ -3615,6 +3630,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Run read-only everyday readiness diagnostics for CLI/REPL surfaces",
     )
     p_doctor.add_argument("--json", action="store_true", default=False, help="Output structured JSON diagnostics")
+    p_doctor.add_argument(
+        "--fix",
+        action="store_true",
+        default=False,
+        help="Safely auto-repair common local configuration and memory budget issues",
+    )
 
     p_env = sub.add_parser(
         "env",

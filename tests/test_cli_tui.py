@@ -2139,3 +2139,48 @@ def test_repl_mcp_probe_and_completion(
         )
     }
     assert {"/mcp list", "/mcp probe"}.issubset(completions)
+
+
+def test_tui_doctor_fix_reports_applied_repairs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TUI /doctor fix repairs local permissions/dirs/budget and reports fixes."""
+    import os
+    import stat
+
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    config_root = tmp_path / "config" / "zelyr"
+    config_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_root))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+
+    cfg_file = config_root / "config.json"
+    cfg_file.write_text("{}\n", encoding="utf-8")
+    os.chmod(cfg_file, 0o644)
+
+    mem_file = config_root / "MEMORY.md"
+    mem_file.write_text("\n".join(f"- Fact {i % 3}" for i in range(130)) + "\n", encoding="utf-8")
+    os.chmod(mem_file, 0o644)
+
+    from zelyr.config import ZelyrConfig
+
+    cfg = ZelyrConfig()
+    cfg.ollama_base_url = "http://127.0.0.1:9"
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+    app = create_tui_app()
+    history = app.layout.container.content.children[1]
+    accept = app.current_buffer.accept_handler
+    fake_app = _FakeApp()
+    monkeypatch.setattr(tui_mod, "get_app", lambda: fake_app)
+
+    accept(SimpleNamespace(text="/doctor fix"))
+    text = history.content.buffer.text
+    assert "[Doctor]" in text
+    assert "auto_fixes:" in text
+    assert "skills" in text
+    assert "config.json" in text
+    assert "MEMORY.md" in text
+    assert stat.S_IMODE(cfg_file.stat().st_mode) == 0o600
+    assert (config_root / "skills").is_dir()

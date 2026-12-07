@@ -16,6 +16,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
@@ -362,6 +363,51 @@ def compact_memory_file(
         "removed_lines": removed_lines,
         "max_chars": limit,
     }
+
+
+def run_doctor_auto_fixes(config_dir: Optional[Any] = None) -> List[str]:
+    """Safely auto-repair common local config, permissions, and memory budget issues.
+
+    Repairs only local filesystem state without touching external services or
+    destructive user data:
+    - Creates missing ``<config_dir>`` and ``<config_dir>/skills`` with ``0o700``.
+    - Tightens loose permissions on ``config.json``, ``routines.json``, and
+      ``MEMORY.md`` to ``0o600``.
+    - Compacts ``MEMORY.md`` when usage reaches the ``near_limit`` threshold
+      (>= 85% of ``MEMORY_CHAR_LIMIT``).
+    """
+    root = _resolve_config_dir(config_dir)
+    fixes: List[str] = []
+
+    if not root.exists():
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(root, 0o700)
+        fixes.append(f"Created config directory {root} (mode 0o700)")
+
+    skills_dir = root / "skills"
+    if not skills_dir.exists():
+        skills_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(skills_dir, 0o700)
+        fixes.append(f"Created skills directory {skills_dir} (mode 0o700)")
+
+    for filename in ("config.json", ROUTINES_FILENAME, MEMORY_FILENAME):
+        fpath = root / filename
+        if fpath.is_file():
+            current_mode = stat.S_IMODE(fpath.stat().st_mode)
+            if current_mode != 0o600:
+                os.chmod(fpath, 0o600)
+                fixes.append(
+                    f"Tightened permissions on {fpath} ({oct(current_mode)} -> 0o600)"
+                )
+
+    stats = get_memory_budget_stats(root)
+    if stats.get("near_limit"):
+        result = compact_memory_file(root)
+        before_chars = int(result.get("before_chars", stats.get("used_chars", 0)) or 0)
+        after_chars = int(result.get("after_chars", before_chars) or 0)
+        fixes.append(f"Compacted {MEMORY_FILENAME} ({before_chars} -> {after_chars} chars)")
+
+    return fixes
 
 
 def _query_tokens(query: Any) -> List[str]:
@@ -2372,6 +2418,7 @@ __all__ = [
     "compact_memory_file",
     "get_memory_budget_stats",
     "format_memory_budget",
+    "run_doctor_auto_fixes",
     "search_local_knowledge",
     "build_context_snapshot",
     "UserMemory",
