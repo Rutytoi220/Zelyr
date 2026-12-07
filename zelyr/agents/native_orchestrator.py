@@ -980,10 +980,34 @@ class NativeOrchestrator:
         return args
 
     def cancel(self, reason: str = "task_cancelled") -> None:
-        """Cancel active orchestration and discard any pending proposals."""
+        """Cancel active orchestration, discard pending proposals, and tear down active PTY sessions."""
         self._cancelled = True
         if hasattr(self, "current_ledger") and self.current_ledger is not None:
             self.current_ledger.discard_pending_proposals(reason=reason)
+        self.cleanup_pty_sessions()
+
+    def cleanup_pty_sessions(self) -> int:
+        """Close all tracked stateful PTY sessions so no orphan PTY child processes survive."""
+        closed = 0
+        custom_mgr = getattr(self, "pty_session_manager", None)
+        if custom_mgr is not None and callable(getattr(custom_mgr, "close_all", None)):
+            try:
+                closed += int(custom_mgr.close_all() or 0)
+            except Exception:
+                pass
+        try:
+            from zelyr.engine.pty_sessions import get_default_pty_session_manager
+
+            default_mgr = get_default_pty_session_manager()
+            if default_mgr is not custom_mgr:
+                closed += int(default_mgr.close_all() or 0)
+        except Exception:
+            pass
+        return closed
+
+    def close(self) -> None:
+        """Deterministically release orchestrator-owned background PTY resources."""
+        self.cleanup_pty_sessions()
 
     @classmethod
     def _find_tool_schema(cls, tool_name: str, active_schemas: Optional[List[Dict[str, Any]]] = None) -> Optional[Dict[str, Any]]:
@@ -2339,6 +2363,13 @@ class NativeOrchestrator:
                         metadata=fin_meta,
                     )
 
+            if (
+                was_cancelled
+                or getattr(self, "_cancelled", False)
+                or (not defer_root_finalization and not payload.get("_keep_pty_sessions"))
+            ):
+                self.cleanup_pty_sessions()
+
     async def _generate_stream_core(
         self,
         payload: dict,
@@ -3010,6 +3041,33 @@ class NativeOrchestrator:
                                     payload["tools"].append(cand)
                                     existing_tool_names.add(essential)
                                 break
+
+            # Expose `interact_with_terminal` whenever an interactive TUI/REPL/SSH/PTY
+            # task is requested or an interactive PTY session is currently active.
+            if "interact_with_terminal" not in existing_tool_names:
+                want_pty_tool = False
+                try:
+                    from zelyr.engine.pty_sessions import get_default_pty_session_manager
+
+                    if get_default_pty_session_manager().has_active_sessions():
+                        want_pty_tool = True
+                except Exception:
+                    pass
+                if not want_pty_tool and user_query_for_intent:
+                    want_pty_tool = bool(
+                        re.search(
+                            r"(?i)\b(?:interact_with_terminal|tui|pty|ssh|htop|btop|vim|nvim|nano|nmtui|psql|sqlite3|mysql|redis-cli|tmux|less|gdb|pdb|repl|curses|interactive\s+(?:terminal|shell|prompt|cli|menu|session)|python3?\s+-i)\b",
+                            user_query_for_intent,
+                        )
+                    )
+                if want_pty_tool:
+                    for cand in all_registry_tools:
+                        cand_name = cand.get("function", {}).get("name") or cand.get("name")
+                        if cand_name == "interact_with_terminal":
+                            if _is_schema_tool_authorized("interact_with_terminal", [cand]):
+                                payload["tools"].append(cand)
+                                existing_tool_names.add("interact_with_terminal")
+                            break
 
         # Active tool scoping during recovery: prioritize allowed_actions + foundational diagnostic tools
         unresolved_exec_failures = [
@@ -5381,11 +5439,14 @@ class NativeOrchestrator:
                 eff_ledger.record_validated(tool_call_id)
                 eff_ledger.record_dispatched(tool_call_id)
                 timeout = float(get_tier_timeout(func_name))
-                if func_name in ("execute_command", "bash", "sh") and isinstance(func_args, dict) and func_args.get("timeout") is not None:
+                if func_name in ("execute_command", "bash", "sh", "interact_with_terminal") and isinstance(func_args, dict) and func_args.get("timeout") is not None:
                     try:
                         req_to = float(func_args["timeout"])
                         if not isinstance(func_args["timeout"], bool) and req_to > 0:
-                            timeout = max(0.1, min(req_to, 300.0))
+                            if func_name == "interact_with_terminal":
+                                timeout = max(timeout, min(req_to + 5.0, 300.0))
+                            else:
+                                timeout = max(0.1, min(req_to, 300.0))
                     except (TypeError, ValueError):
                         pass
                 rem_for_tool = task_deadline - time.monotonic()
@@ -7615,6 +7676,7 @@ class NativeOrchestrator:
             _capture_cp(ExecutionStatus.RUNNING)
         except BaseException:
             _finalize_graph_state()
+            self.cleanup_pty_sessions()
             raise
 
         try:
@@ -7993,6 +8055,7 @@ class NativeOrchestrator:
                 active_tasks.clear()
 
             _finalize_graph_state()
+            self.cleanup_pty_sessions()
 
         return {
             "execution_id": eff_exec_id,

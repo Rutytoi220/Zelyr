@@ -164,6 +164,7 @@ _PRIVILEGED_TOOL_IDS: Set[str] = {
     "playwright_web",
     "manage_system_process",
     "modify_system_settings",
+    "interact_with_terminal",
 }
 
 _IRREVERSIBLE_TOOL_IDS: Set[str] = {
@@ -260,6 +261,74 @@ _IRREVERSIBLE_SHELL_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)\b(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh)\b"),
     re.compile(r":\(\)\s*\{\s*:\|\s*:\s*&\s*\}\s*;?:?"),
 )
+
+_HIGH_RISK_PTY_INPUT_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?i)(?:^|[;&|\s])(?:sudo|doas|pkexec)\b"),
+    re.compile(r"(?i)(?:^|[;&|\s])su(?:\s+-|\s+[A-Za-z0-9_.-]+|\s*$)"),
+    re.compile(r"(?i)(?:^|[;&|\s])(?:rm|rmdir|unlink)\s+"),
+    re.compile(r"(?i)\b(?:kill\s+-9|killall|pkill)\b"),
+    re.compile(r"(?i)\bsystemctl\s+(?:stop|disable|mask|kill|poweroff|reboot)\b"),
+    re.compile(r"(?i)\b(?:chmod|chown)\s+(?:-R|--recursive|777|0?666)\b"),
+    re.compile(r"(?i)\b(?:DELETE\s+FROM|DROP\s+INDEX|ALTER\s+TABLE\s+\S+\s+DROP)\b"),
+    re.compile(r"(?i)\b(?:shutil\.rmtree|os\.(?:remove|unlink|rmdir))\s*\("),
+)
+
+_APPROVED_PTY_SESSIONS: Set[str] = set()
+_APPROVED_PTY_LOCK = threading.RLock()
+
+
+def register_approved_pty_session(session_id: str) -> None:
+    """Record a PTY session_id whose interactive open was approved by policy."""
+    sid = str(session_id or "").strip()
+    if sid:
+        with _APPROVED_PTY_LOCK:
+            _APPROVED_PTY_SESSIONS.add(sid)
+
+
+def revoke_approved_pty_session(session_id: str) -> None:
+    """Remove a closed or revoked PTY session_id from policy approvals."""
+    sid = str(session_id or "").strip()
+    if sid:
+        with _APPROVED_PTY_LOCK:
+            _APPROVED_PTY_SESSIONS.discard(sid)
+
+
+def is_pty_session_approved(session_id: str) -> bool:
+    """Return True if `session_id` has been approved for interactive navigation."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+    with _APPROVED_PTY_LOCK:
+        return sid in _APPROVED_PTY_SESSIONS
+
+
+def _extract_pty_composite_text(normalized_arguments: Mapping[str, Any]) -> str:
+    """Combine command, args, text, and multi-char keys for PTY security inspection."""
+    parts: List[str] = []
+    cmd_val = normalized_arguments.get("command") or normalized_arguments.get("cmd")
+    if isinstance(cmd_val, str) and cmd_val.strip():
+        parts.append(cmd_val.strip())
+    raw_args = normalized_arguments.get("args")
+    if isinstance(raw_args, Sequence) and not isinstance(raw_args, (str, bytes)):
+        parts.extend(str(x) for x in raw_args if str(x).strip())
+    txt_val = normalized_arguments.get("text")
+    if isinstance(txt_val, str) and txt_val:
+        parts.append(txt_val)
+    raw_keys = normalized_arguments.get("keys")
+    if isinstance(raw_keys, Sequence) and not isinstance(raw_keys, (str, bytes)):
+        # Concatenate 1-char literal keystrokes or multi-char literals to catch character-by-character smuggling
+        literal_chars: List[str] = []
+        for k in raw_keys:
+            ks = str(k)
+            if len(ks) == 1:
+                literal_chars.append(ks)
+            elif ks.strip().lower() in ("enter", "return", "cr", "lf"):
+                literal_chars.append("\n")
+            elif ks.strip().lower() == "space":
+                literal_chars.append(" ")
+        if literal_chars:
+            parts.append("".join(literal_chars))
+    return " ".join(parts).strip()
 
 _READ_ONLY_SHELL_BINARIES: Set[str] = {
     "uptime",
@@ -598,6 +667,11 @@ def extract_resource_scope(
         scopes.add("exclusive:browser")
     elif tool_id in {"shell", "execute_command", "shell_exec", "shell_command", "bash", "sh"}:
         scopes.add("exclusive:shell")
+    elif tool_id == "interact_with_terminal":
+        scopes.add("exclusive:pty_terminal")
+        pty_sid = str(normalized_arguments.get("session_id") or "").strip() if isinstance(normalized_arguments, Mapping) else ""
+        if pty_sid:
+            scopes.add(_sanitize_scope_item(f"pty_session:{pty_sid}"))
 
     return sorted(scopes)
 
@@ -1569,6 +1643,13 @@ class RiskClassifier:
                 if pat.search(cmd):
                     rules.append("risk:irreversible_shell_command")
                     return RiskLevel.IRREVERSIBLE, rules
+        if tid == "interact_with_terminal":
+            pty_composite = _extract_pty_composite_text(normalized_arguments)
+            if pty_composite:
+                for pat in _IRREVERSIBLE_SHELL_PATTERNS:
+                    if pat.search(pty_composite):
+                        rules.append("risk:irreversible_pty_command")
+                        return RiskLevel.IRREVERSIBLE, rules
         if isinstance(normalized_arguments.get("instruction"), str):
             instr = str(normalized_arguments.get("instruction"))
             for pat in _DANGEROUS_UI_INSTRUCTION_PATTERNS:
@@ -1624,7 +1705,33 @@ class RiskClassifier:
             rules.append("risk:dev_server_loopback_start")
             return RiskLevel.REVERSIBLE_WRITE, rules
 
-        # 3c. Simple read-only shell inspection commands are low-risk in balanced mode.
+        # 3c. Stateful interactive PTY sessions (`interact_with_terminal`):
+        # - read/list are READ_ONLY
+        # - resize/close are REVERSIBLE_WRITE
+        # - open and high-risk destructive send inputs are PRIVILEGED (require confirmation)
+        # - send with safe navigation/interactive input is PRIVILEGED by baseline and unlocked
+        #   by ExecutionPolicyEngine once the target session_id has been approved.
+        if tid == "interact_with_terminal":
+            if action in {"read", "list"}:
+                rules.append(f"risk:pty_read_only:{action}")
+                return RiskLevel.READ_ONLY, rules
+            if action in {"resize", "close"}:
+                rules.append(f"risk:pty_session_lifecycle:{action}")
+                return RiskLevel.REVERSIBLE_WRITE, rules
+            if action == "open":
+                rules.append("risk:pty_open_session")
+                return RiskLevel.PRIVILEGED, rules
+            if action == "send":
+                pty_composite = _extract_pty_composite_text(normalized_arguments)
+                if pty_composite and any(p.search(pty_composite) for p in _HIGH_RISK_PTY_INPUT_PATTERNS):
+                    rules.append("risk:pty_high_risk_input")
+                    return RiskLevel.PRIVILEGED, rules
+                rules.append("risk:pty_session_input")
+                return RiskLevel.PRIVILEGED, rules
+            rules.append(f"risk:pty_unknown_action:{action or 'missing'}")
+            return RiskLevel.PRIVILEGED, rules
+
+        # 3d. Simple read-only shell inspection commands are low-risk in balanced mode.
         # Mutating commands, redirection, sudo, find actions, and unknown binaries
         # deliberately fall through to the privileged shell classification below.
         if tid in {"shell", "execute_command", "shell_exec", "shell_command", "bash", "sh"} and cmd:
@@ -1798,6 +1905,28 @@ class ExecutionPolicyEngine:
     ) -> None:
         self.config = config or ExecutionPolicyConfig()
         self.confirmation_store = confirmation_store or get_default_confirmation_store()
+        self._approved_pty_sessions: Set[str] = set()
+
+    def approve_pty_session(self, session_id: str) -> None:
+        """Mark a PTY `session_id` approved for subsequent safe navigation keystrokes."""
+        sid = str(session_id or "").strip()
+        if sid:
+            self._approved_pty_sessions.add(sid)
+            register_approved_pty_session(sid)
+
+    def revoke_pty_session(self, session_id: str) -> None:
+        """Revoke PTY `session_id` navigation approval."""
+        sid = str(session_id or "").strip()
+        if sid:
+            self._approved_pty_sessions.discard(sid)
+            revoke_approved_pty_session(sid)
+
+    def is_pty_session_approved(self, session_id: str) -> bool:
+        """Return True when `session_id` was approved on this engine or globally."""
+        sid = str(session_id or "").strip()
+        if not sid:
+            return False
+        return sid in self._approved_pty_sessions or is_pty_session_approved(sid)
 
     def evaluate(
         self,
@@ -1950,6 +2079,12 @@ class ExecutionPolicyEngine:
                 auth_error_type=auth_error_type,
                 confirmation_wait_ms=eff_wait_ms,
             )
+            if (not preview) and outcome == PolicyDecisionOutcome.ALLOW and tid == "interact_with_terminal":
+                pty_sid_fin = str(eff_args.get("session_id") or "").strip()
+                if action == "open" and pty_sid_fin:
+                    self.approve_pty_session(pty_sid_fin)
+                elif action == "close" and pty_sid_fin:
+                    self.revoke_pty_session(pty_sid_fin)
             if (not preview) and record_to_ledger and central_ledger is not None and execution_id:
                 self._record_decision_to_ledger(
                     central_ledger,
@@ -1983,6 +2118,10 @@ class ExecutionPolicyEngine:
 
         raw_paths = _extract_raw_paths(eff_args, ws_path)
         cmd_str = str(eff_args.get("command") or eff_args.get("cmd") or "").strip().lower()
+        if tid == "interact_with_terminal":
+            pty_comp_low = _extract_pty_composite_text(eff_args).lower()
+            if pty_comp_low:
+                cmd_str = f"{cmd_str} {pty_comp_low}".strip()
         action = str(eff_args.get("action") or "").strip().lower()
         is_mutating_action = risk_level not in (RiskLevel.READ_ONLY,)
 
@@ -2247,8 +2386,12 @@ class ExecutionPolicyEngine:
                 ),
             )
 
-        # Sensitive browser/desktop actions ALWAYS require explicit confirmation (except explicit autopilot/override).
-        has_sensitive_ui_rule = any(r.startswith("risk:sensitive_") for r in rule_ids)
+        # Sensitive browser/desktop actions and interactive PTY opens / high-risk PTY inputs
+        # ALWAYS require explicit confirmation (except explicit autopilot/override).
+        has_sensitive_ui_rule = any(
+            r.startswith("risk:sensitive_") or r in ("risk:pty_open_session", "risk:pty_high_risk_input")
+            for r in rule_ids
+        )
         if (
             has_sensitive_ui_rule
             and base_outcome == PolicyDecisionOutcome.ALLOW
@@ -2261,6 +2404,25 @@ class ExecutionPolicyEngine:
             baseline_stage = "rule5:risk_policy"
             baseline_rule_id = sens_rule_id
             baseline_reason_code = "sensitive_action_requires_confirmation"
+
+        # Approved PTY session fast-path: once a PTY session_id has been opened with
+        # user confirmation, subsequent safe navigation keystrokes, resizes, and closes
+        # inside that session proceed without nagging on every arrow/Enter press.
+        if (
+            tid == "interact_with_terminal"
+            and action in ("send", "resize", "close")
+            and "risk:pty_high_risk_input" not in rule_ids
+            and base_outcome == PolicyDecisionOutcome.REQUIRE_CONFIRMATION
+            and not (override and "outcome" in override)
+        ):
+            target_pty_sid = str(eff_args.get("session_id") or "").strip()
+            if target_pty_sid and self.is_pty_session_approved(target_pty_sid):
+                base_outcome = PolicyDecisionOutcome.ALLOW
+                nav_rule_id = "rule5:pty_approved_session_navigation"
+                rule_ids.append(nav_rule_id)
+                baseline_stage = "rule5:risk_policy"
+                baseline_rule_id = nav_rule_id
+                baseline_reason_code = "pty_approved_session_allow"
 
         if base_outcome == PolicyDecisionOutcome.ALLOW:
             return _finalize(
@@ -3592,5 +3754,8 @@ __all__ = [
     "matches_active_policy_decision",
     "preview_tool_policy",
     "query_policy_history",
+    "register_approved_pty_session",
+    "revoke_approved_pty_session",
+    "is_pty_session_approved",
     "sanitize_policy_metadata",
 ]

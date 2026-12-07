@@ -1331,7 +1331,7 @@ async def execute_tool(
     confirm_callback: Optional[Any] = None,
     **kwargs,
 ) -> str:
-    from zelyr.tool_registry import authorize_and_validate_tool_call, get_active_task_local_scope
+    from zelyr.tool_registry import BUILTIN_TOOLS, authorize_and_validate_tool_call, get_active_task_local_scope
     from zelyr.engine.execution_policy import (
         UNTRUSTED_POLICY_OVERRIDE_KEYS,
         authorized_policy_context,
@@ -1402,7 +1402,7 @@ async def execute_tool(
             policy_config=policy_config,
             zelyr_config=zelyr_config,
         )
-        is_reg = (name in _executors) or (name in _rings) or (matched_schema is not None)
+        is_reg = (name in _executors) or (name in _rings) or (matched_schema is not None) or (name in BUILTIN_TOOLS)
         pol_dec = await pol_engine.evaluate_async(
             name,
             kwargs,

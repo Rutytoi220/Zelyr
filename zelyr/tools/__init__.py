@@ -64,6 +64,7 @@ __all__ = [
     'WebSearchTool',
     'FetchWebPageTool',
     'fetch_web_page',
+    'InteractWithTerminalTool',
 ]
 
 from .core import BaseTool, ToolParameter, ToolResult
@@ -83,6 +84,7 @@ from .web_search import (
     WebSearchTool,
     fetch_web_page,
 )
+from .pty_terminal import InteractWithTerminalTool
 
 
 from abc import ABC

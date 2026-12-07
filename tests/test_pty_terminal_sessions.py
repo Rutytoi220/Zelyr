@@ -1,0 +1,601 @@
+"""Comprehensive regression tests for stateful PTY sessions and `interact_with_terminal`."""
+
+from __future__ import annotations
+
+import asyncio
+import errno
+import json
+import os
+from pathlib import Path
+import sys
+from typing import Any, Dict, List
+import uuid
+
+import pytest
+
+from zelyr.agents.native_orchestrator import NativeOrchestrator
+from zelyr.engine.execution_policy import (
+    ConfirmationStore,
+    ExecutionPolicyConfig,
+    ExecutionPolicyEngine,
+    PolicyDecisionOutcome,
+    RiskLevel,
+    is_pty_session_approved,
+    revoke_approved_pty_session,
+)
+from zelyr.engine.pty_sessions import (
+    BuiltinVT100Screen,
+    PTYSessionLimitError,
+    PTYSessionManager,
+    encode_key_token,
+    encode_terminal_input,
+    get_default_pty_session_manager,
+)
+from zelyr.tool_registry import BUILTIN_TOOLS, ToolRegistry
+from zelyr.tools.pty_terminal import InteractWithTerminalTool
+
+
+@pytest.fixture(autouse=True)
+def _isolated_env_and_pty_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Isolate config/ledger paths to tmp_path and ensure zero PTY sessions survive tests."""
+    cfg_dir = tmp_path / "zelyr_cfg"
+    data_dir = tmp_path / "zelyr_data"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(cfg_dir))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg_cfg"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(data_dir))
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    yield
+    get_default_pty_session_manager().close_all()
+
+
+def test_builtin_vt100_screen_cursor_clearing_alt_screen_and_ansi_stripping() -> None:
+    """BuiltinVT100Screen renders clean 2D rows and tracks cursor/alt-screen without ANSI noise."""
+    screen = BuiltinVT100Screen(cols=40, rows=10)
+    # Write colored header, reposition cursor, overwrite line with CR + EL, enter alt screen
+    screen.feed("\x1b[1;32mPrimary Line\x1b[0m\r\nTemp noise\r\x1b[2KClean Second")
+    assert "Primary Line\nClean Second" == screen.render_text()
+    assert "\x1b" not in screen.render_text()
+
+    # Enter alternate screen (?1049h) and draw a TUI box using 1-based CUP (\x1b[row;colH)
+    screen.feed("\x1b[?1049h\x1b[?1h\x1b[2J\x1b[2;5H\x1b[7m[ Menu Title ]\x1b[0m\x1b[4;7H> Option A")
+    assert screen.application_cursor_keys is True
+    rendered_alt = screen.render_text()
+    assert "Primary Line" not in rendered_alt
+    assert "[ Menu Title ]" in rendered_alt
+    assert "> Option A" in rendered_alt
+    assert screen.cursor_row == 3
+    assert screen.cursor_col == 16
+    assert "\x1b" not in rendered_alt
+
+    # Exit alternate screen (?1049l) restores primary buffer
+    screen.feed("\x1b[?1l\x1b[?1049l")
+    assert screen.application_cursor_keys is False
+    assert "Primary Line\nClean Second" == screen.render_text()
+
+
+def test_keystroke_and_text_encoding_matrix() -> None:
+    """Verify encoding for special keys, Ctrl combinations, function keys, and DECCKM mode."""
+    assert encode_key_token("Enter") == b"\r"
+    assert encode_key_token("Tab") == b"\t"
+    assert encode_key_token("Esc") == b"\x1b"
+    assert encode_key_token("Up", application_cursor_keys=False) == b"\x1b[A"
+    assert encode_key_token("Down", application_cursor_keys=False) == b"\x1b[B"
+    assert encode_key_token("Right", application_cursor_keys=False) == b"\x1b[C"
+    assert encode_key_token("Left", application_cursor_keys=False) == b"\x1b[D"
+    assert encode_key_token("Up", application_cursor_keys=True) == b"\x1bOA"
+    assert encode_key_token("Down", application_cursor_keys=True) == b"\x1bOB"
+    assert encode_key_token("Home") == b"\x1b[H"
+    assert encode_key_token("End") == b"\x1b[F"
+    assert encode_key_token("PgUp") == b"\x1b[5~"
+    assert encode_key_token("PgDn") == b"\x1b[6~"
+    assert encode_key_token("Backspace") == b"\x7f"
+    assert encode_key_token("Delete") == b"\x1b[3~"
+    assert encode_key_token("Ctrl+C") == b"\x03"
+    assert encode_key_token("Ctrl+D") == b"\x04"
+    assert encode_key_token("Ctrl+Z") == b"\x1a"
+    assert encode_key_token("Ctrl+L") == b"\x0c"
+    assert encode_key_token("Ctrl+W") == b"\x17"
+    assert encode_key_token("F1") == b"\x1bOP"
+    assert encode_key_token("F12") == b"\x1b[24~"
+
+    combined = encode_terminal_input(text="vim", keys=["Space", "a.txt", "Enter"] if False else ["Enter"])
+    assert combined == b"vim\r"
+
+    with pytest.raises(ValueError):
+        encode_key_token("NonExistentKeyName")
+
+
+@pytest.mark.asyncio
+async def test_persistent_multiturn_python_repl_ctrl_c_resize_and_ctrl_d() -> None:
+    """Multi-turn interactive Python REPL preserves state, handles resize (TIOCSWINSZ), Ctrl+C, and Ctrl+D."""
+    mgr = PTYSessionManager()
+    tool = InteractWithTerminalTool(session_manager=mgr)
+    try:
+        r_open = await tool.execute(
+            {
+                "action": "open",
+                "command": sys.executable,
+                "args": ["-i", "-q"],
+                "cols": 100,
+                "rows": 30,
+            }
+        )
+        assert r_open.success is True
+        sid = r_open.output["session_id"]
+        pid = r_open.output["pid"]
+        assert r_open.output["alive"] is True
+        assert r_open.output["cols"] == 100
+        assert r_open.output["rows"] == 30
+        assert ">>>" in r_open.output["screen_text"]
+
+        # Turn 1: bind state inside the running REPL
+        r_t1 = await tool.execute(
+            {
+                "action": "send",
+                "session_id": sid,
+                "text": "counter = 41",
+                "keys": ["Enter"],
+            }
+        )
+        assert r_t1.success is True
+        assert r_t1.output["pid"] == pid
+        assert r_t1.output["alive"] is True
+
+        # Turn 2: mutate & query state from Turn 1
+        r_t2 = await tool.execute(
+            {
+                "action": "send",
+                "session_id": sid,
+                "text": "counter += 1; print(f'TOTAL={counter}')",
+                "keys": ["Enter"],
+            }
+        )
+        assert r_t2.success is True
+        assert "TOTAL=42" in r_t2.output["screen_text"]
+        assert "\x1b" not in r_t2.output["screen_text"]
+
+        # Turn 3: resize via TIOCSWINSZ and verify child kernel TTY sees new geometry
+        r_resize = await tool.execute(
+            {
+                "action": "resize",
+                "session_id": sid,
+                "cols": 88,
+                "rows": 24,
+            }
+        )
+        assert r_resize.success is True
+        assert r_resize.output["cols"] == 88
+        assert r_resize.output["rows"] == 24
+
+        r_winsz = await tool.execute(
+            {
+                "action": "send",
+                "session_id": sid,
+                "text": "import shutil; print('TTY_SIZE=', tuple(shutil.get_terminal_size()))",
+                "keys": ["Enter"],
+            }
+        )
+        assert r_winsz.success is True
+        assert "TTY_SIZE= (88, 24)" in r_winsz.output["screen_text"]
+
+        # Turn 4: interrupt a blocking command with Ctrl+C while keeping REPL alive
+        await tool.execute(
+            {
+                "action": "send",
+                "session_id": sid,
+                "text": "import time; time.sleep(20)",
+                "keys": ["Enter"],
+                "timeout": 0.25,
+            }
+        )
+        r_sigint = await tool.execute(
+            {
+                "action": "send",
+                "session_id": sid,
+                "keys": ["Ctrl+C"],
+            }
+        )
+        assert r_sigint.success is True
+        assert r_sigint.output["alive"] is True
+        assert "KeyboardInterrupt" in r_sigint.output["screen_text"]
+
+        # Turn 5: list & read actions
+        r_list = await tool.execute({"action": "list"})
+        assert r_list.success is True
+        assert r_list.output["count"] == 1
+        assert r_list.output["sessions"][0]["session_id"] == sid
+
+        r_read = await tool.execute({"action": "read", "session_id": sid, "timeout": 0.2})
+        assert r_read.success is True
+        assert "KeyboardInterrupt" in r_read.output["screen_text"]
+
+        # Turn 6: send Ctrl+D to exit cleanly
+        r_eof = await tool.execute(
+            {
+                "action": "send",
+                "session_id": sid,
+                "keys": ["Ctrl+D"],
+            }
+        )
+        assert r_eof.success is True
+        assert r_eof.output["alive"] is False
+    finally:
+        mgr.close_all()
+
+
+@pytest.mark.asyncio
+async def test_interactive_ansi_tui_menu_navigation_across_turns(tmp_path: Path) -> None:
+    """Navigate a full-screen raw-mode ANSI TUI menu with Up/Down/Enter across multiple turns."""
+    tui_script = tmp_path / "mini_tui.py"
+    tui_script.write_text(
+        "import os, sys, termios, tty\n"
+        "ITEMS = ['Deploy Staging', 'Inspect Logs', 'Restart Worker']\n"
+        "idx = 0\n"
+        "fd = sys.stdin.fileno()\n"
+        "old = termios.tcgetattr(fd)\n"
+        "def draw(chosen=None):\n"
+        "    out = ['\\x1b[?1049h\\x1b[2J\\x1b[1;1H\\x1b[1;36m=== Zelyr TUI Menu ===\\x1b[0m']\n"
+        "    for i, item in enumerate(ITEMS):\n"
+        "        mark = '>>' if i == idx else '  '\n"
+        "        style = '\\x1b[7m' if i == idx else ''\n"
+        "        out.append(f'\\x1b[{i+3};2H{style}{mark} {item}\\x1b[0m')\n"
+        "    if chosen is not None:\n"
+        "        out.append(f'\\x1b[7;2HSELECTED: {chosen}')\n"
+        "    sys.stdout.write(''.join(out))\n"
+        "    sys.stdout.flush()\n"
+        "try:\n"
+        "    tty.setraw(fd)\n"
+        "    draw()\n"
+        "    while True:\n"
+        "        ch = os.read(fd, 1)\n"
+        "        if not ch or ch == b'q':\n"
+        "            break\n"
+        "        if ch == b'\\x1b':\n"
+        "            seq = os.read(fd, 2)\n"
+        "            if seq in (b'[B', b'OB'):\n"
+        "                idx = (idx + 1) % len(ITEMS)\n"
+        "                draw()\n"
+        "            elif seq in (b'[A', b'OA'):\n"
+        "                idx = (idx - 1) % len(ITEMS)\n"
+        "                draw()\n"
+        "        elif ch in (b'\\r', b'\\n'):\n"
+        "            draw(chosen=ITEMS[idx])\n"
+        "finally:\n"
+        "    termios.tcsetattr(fd, termios.TCSADRAIN, old)\n",
+        encoding="utf-8",
+    )
+
+    mgr = PTYSessionManager()
+    tool = InteractWithTerminalTool(session_manager=mgr)
+    try:
+        opened = await tool.execute(
+            {
+                "action": "open",
+                "command": sys.executable,
+                "args": [str(tui_script)],
+                "cols": 60,
+                "rows": 15,
+            }
+        )
+        assert opened.success is True
+        sid = opened.output["session_id"]
+        screen0 = opened.output["screen_text"]
+        assert "=== Zelyr TUI Menu ===" in screen0
+        assert ">> Deploy Staging" in screen0
+        assert "\x1b" not in screen0
+
+        # Navigate Down twice and press Enter
+        step1 = await tool.execute(
+            {
+                "action": "send",
+                "session_id": sid,
+                "keys": ["Down", "Down", "Enter"],
+            }
+        )
+        assert step1.success is True
+        screen1 = step1.output["screen_text"]
+        assert ">> Restart Worker" in screen1
+        assert "SELECTED: Restart Worker" in screen1
+        assert "\x1b" not in screen1
+
+        # Navigate Up once and press Enter
+        step2 = await tool.execute(
+            {
+                "action": "send",
+                "session_id": sid,
+                "keys": ["Up", "Enter"],
+            }
+        )
+        assert step2.success is True
+        screen2 = step2.output["screen_text"]
+        assert ">> Inspect Logs" in screen2
+        assert "SELECTED: Inspect Logs" in screen2
+
+        # Quit cleanly with 'q'
+        step3 = await tool.execute({"action": "send", "session_id": sid, "keys": ["q"]})
+        assert step3.success is True
+        assert step3.output["alive"] is False
+    finally:
+        mgr.close_all()
+
+
+@pytest.mark.asyncio
+async def test_execution_policy_gates_open_and_allows_approved_session_navigation(
+    tmp_path: Path,
+) -> None:
+    """ExecutionPolicyEngine gates `open` and high-risk input, while permitting navigation on approved session_id."""
+    assert "interact_with_terminal" in BUILTIN_TOOLS
+    store = ConfirmationStore(db_path=tmp_path / "confirmations.db")
+    engine = ExecutionPolicyEngine(
+        config=ExecutionPolicyConfig(policy_mode="balanced"),
+        confirmation_store=store,
+    )
+
+    # 1. Read-only list/read do not require confirmation
+    d_list = engine.evaluate("interact_with_terminal", {"action": "list"})
+    assert d_list.outcome == PolicyDecisionOutcome.ALLOW
+    assert d_list.risk_level == RiskLevel.READ_ONLY
+
+    # 2. Opening a new PTY session requires explicit confirmation
+    d_open_pending = engine.evaluate(
+        "interact_with_terminal",
+        {"action": "open", "command": "python3", "args": ["-i"], "session_id": "sess_repl"},
+    )
+    assert d_open_pending.outcome == PolicyDecisionOutcome.REQUIRE_CONFIRMATION
+    assert d_open_pending.risk_level == RiskLevel.PRIVILEGED
+    assert is_pty_session_approved("sess_repl") is False
+
+    # 3. Unapproved session_id navigation also requires confirmation
+    d_unapproved_nav = engine.evaluate(
+        "interact_with_terminal",
+        {"action": "send", "session_id": "sess_repl", "keys": ["Down", "Enter"]},
+    )
+    assert d_unapproved_nav.outcome == PolicyDecisionOutcome.REQUIRE_CONFIRMATION
+
+    # 4. Approving `open` unlocks safe navigation keystrokes on `sess_repl` without nagging
+    confirm_prompts = 0
+
+    def _approve_once(_dec: Any) -> bool:
+        nonlocal confirm_prompts
+        confirm_prompts += 1
+        return True
+
+    d_open_approved = engine.evaluate(
+        "interact_with_terminal",
+        {"action": "open", "command": "python3", "args": ["-i"], "session_id": "sess_repl"},
+        confirm_callback=_approve_once,
+        consume_confirmation=True,
+    )
+    assert d_open_approved.outcome == PolicyDecisionOutcome.ALLOW
+    assert confirm_prompts == 1
+    assert engine.is_pty_session_approved("sess_repl") is True
+
+    # Subsequent arrow/Enter navigation on approved session_id proceeds with zero prompts
+    d_nav = engine.evaluate(
+        "interact_with_terminal",
+        {"action": "send", "session_id": "sess_repl", "keys": ["Down", "Down", "Enter"]},
+    )
+    assert d_nav.outcome == PolicyDecisionOutcome.ALLOW
+    assert "rule5:pty_approved_session_navigation" in d_nav.rule_ids
+
+    # High-risk destructive input inside an approved session STILL requires confirmation
+    d_sudo = engine.evaluate(
+        "interact_with_terminal",
+        {"action": "send", "session_id": "sess_repl", "text": "sudo systemctl stop nginx\n"},
+    )
+    assert d_sudo.outcome == PolicyDecisionOutcome.REQUIRE_CONFIRMATION
+    assert "risk:pty_high_risk_input" in d_sudo.rule_ids
+
+    # Catastrophic irreversible input is denied outright even in autopilot/approved session
+    d_irrev = engine.evaluate(
+        "interact_with_terminal",
+        {"action": "send", "session_id": "sess_repl", "text": "rm -rf /\n"},
+    )
+    assert d_irrev.outcome == PolicyDecisionOutcome.DENY
+    assert d_irrev.risk_level == RiskLevel.IRREVERSIBLE
+
+    # Closing revokes approval on `sess_repl`
+    d_close = engine.evaluate(
+        "interact_with_terminal",
+        {"action": "close", "session_id": "sess_repl"},
+    )
+    assert d_close.outcome == PolicyDecisionOutcome.ALLOW
+    assert engine.is_pty_session_approved("sess_repl") is False
+    revoke_approved_pty_session("sess_repl")
+
+    # End-to-end via ToolRegistry with auto-generated session_id
+    registry = ToolRegistry()
+    reg_prompts = 0
+
+    def _reg_confirm(_dec: Any) -> bool:
+        nonlocal reg_prompts
+        reg_prompts += 1
+        return True
+
+    pol_cfg = ExecutionPolicyConfig(policy_mode="conservative")
+    open_res = await registry.execute_async(
+        "interact_with_terminal",
+        action="open",
+        command=sys.executable,
+        args=["-i", "-q"],
+        policy_config=pol_cfg,
+        confirm_callback=_reg_confirm,
+    )
+    assert open_res.success is True
+    assert reg_prompts == 1
+    auto_sid = open_res.output["session_id"]
+    assert is_pty_session_approved(auto_sid) is True
+
+    # Navigation via ToolRegistry requires no confirm_callback now that auto_sid is approved
+    nav_res = await registry.execute_async(
+        "interact_with_terminal",
+        action="send",
+        session_id=auto_sid,
+        text="print(7 * 6)",
+        keys=["Enter"],
+        policy_config=pol_cfg,
+    )
+    assert nav_res.success is True
+    assert "42" in nav_res.output["screen_text"]
+    assert reg_prompts == 1
+
+    close_res = await registry.execute_async(
+        "interact_with_terminal",
+        action="close",
+        session_id=auto_sid,
+        policy_config=pol_cfg,
+    )
+    assert close_res.success is True
+    assert is_pty_session_approved(auto_sid) is False
+
+
+@pytest.mark.asyncio
+async def test_resource_hygiene_fd_teardown_session_cap_and_orchestrator_cleanup() -> None:
+    """Verify FD closure, process-group reaping, max session cap (8), idle TTL, and NativeOrchestrator cleanup."""
+    mgr = PTYSessionManager(max_sessions=3, idle_ttl_seconds=60.0)
+    marker = f"pty_hygiene_{uuid.uuid4().hex[:8]}"
+    s1 = await mgr.open_session(
+        sys.executable,
+        args=["-c", f"import os, time; os.fork(); time.sleep(60) # {marker}"],
+    )
+    sid1 = s1["session_id"]
+    sess_obj = mgr.get_session(sid1)
+    master_fd = sess_obj.master_fd
+    child_pid = sess_obj.pid
+    # Verify master_fd is currently open
+    os.fstat(master_fd)
+
+    # Open 2 more to hit max_sessions=3
+    s2 = await mgr.open_session(sys.executable, args=["-i", "-q"])
+    s3 = await mgr.open_session(sys.executable, args=["-i", "-q"])
+    assert len(mgr.list_sessions()) == 3
+
+    with pytest.raises(PTYSessionLimitError):
+        await mgr.open_session(sys.executable, args=["-i", "-q"])
+
+    # Close s1 and verify master_fd is closed (EBADF) and entire process group is reaped
+    mgr.close(sid1)
+    with pytest.raises(OSError) as exc_info:
+        os.fstat(master_fd)
+    assert exc_info.value.errno == errno.EBADF
+
+    with pytest.raises(ProcessLookupError):
+        os.killpg(child_pid, 0)
+
+    # Idle TTL cleanup evicts expired sessions
+    sess2 = mgr.get_session(s2["session_id"])
+    sess2.last_active_at -= 120.0
+    expired = mgr.cleanup_idle_sessions()
+    assert s2["session_id"] in expired
+    assert len(mgr.list_sessions()) == 1
+
+    mgr.close_all()
+    assert mgr.list_sessions() == []
+    _ = s3
+
+    # Verify NativeOrchestrator multi-turn PTY tool execution & automatic cleanup on completion
+    default_mgr = get_default_pty_session_manager()
+    registry = ToolRegistry()
+    created_sids: List[str] = []
+    turn_counter = 0
+
+    async def _mock_stream(payload: Dict[str, Any]):
+        nonlocal turn_counter
+        turn_counter += 1
+        if turn_counter == 1:
+            yield {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_pty_open",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "interact_with_terminal",
+                                        "arguments": json.dumps(
+                                            {
+                                                "action": "open",
+                                                "command": sys.executable,
+                                                "args": ["-i", "-q"],
+                                            }
+                                        ),
+                                    },
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        elif turn_counter == 2:
+            # Extract session_id from tool observation message
+            obs_msgs = [m for m in payload.get("messages", []) if m.get("role") == "tool"]
+            assert obs_msgs, "Expected tool observation from Turn 1"
+            active_list = default_mgr.list_sessions()
+            assert len(active_list) == 1
+            live_sid = active_list[0]["session_id"]
+            created_sids.append(live_sid)
+            yield {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_pty_send",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "interact_with_terminal",
+                                        "arguments": json.dumps(
+                                            {
+                                                "action": "send",
+                                                "session_id": live_sid,
+                                                "text": "print('ORCH_OK_' + str(99))",
+                                                "keys": ["Enter"],
+                                            }
+                                        ),
+                                    },
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        else:
+            # Session is still alive during Turn 3 before run finishes, deliberately left open by model
+            assert default_mgr.has_active_sessions() is True
+            tool_contents = " ".join(
+                str(m.get("content", ""))
+                for m in payload.get("messages", [])
+                if m.get("role") == "tool"
+            )
+            assert "ORCH_OK_99" in tool_contents
+            yield {"choices": [{"delta": {"content": "Interactive session task completed."}}]}
+
+    orch = NativeOrchestrator(
+        tool_registry=registry,
+        stream_provider=_mock_stream,
+    )
+    orch.execution_policy_config = ExecutionPolicyConfig(policy_mode="autopilot")
+
+    out_chunks: List[Dict[str, Any]] = []
+    async for chunk in orch.generate_stream(
+        {"messages": [{"role": "user", "content": "Run an interactive python3 -i TUI session"}]}
+    ):
+        out_chunks.append(chunk)
+
+    assert len(created_sids) == 1
+    # NativeOrchestrator root finally cleanup must have closed all PTY sessions automatically
+    assert default_mgr.has_active_sessions() is False
+    assert default_mgr.list_sessions() == []
+
+    # Also verify orchestrator.cancel() tears down any active PTY session immediately
+    cancel_snap = await default_mgr.open_session(sys.executable, args=["-i", "-q"])
+    assert default_mgr.has_active_sessions() is True
+    orch.cancel("user_aborted")
+    assert default_mgr.has_active_sessions() is False
+    _ = cancel_snap
+    await asyncio.sleep(0)

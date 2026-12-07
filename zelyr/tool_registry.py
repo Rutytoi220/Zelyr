@@ -1275,6 +1275,12 @@ BUILTIN_TOOLS: Dict[str, BuiltinToolDef] = {
         module_path="zelyr.tools.web_search",
         class_name="FetchWebPageTool",
     ),
+    "interact_with_terminal": BuiltinToolDef(
+        tool_id="interact_with_terminal",
+        description="Stateful PTY and interactive TUI actuator (open, send, read, resize, list, close) with clean VT100 virtual screen snapshots.",
+        module_path="zelyr.tools.pty_terminal",
+        class_name="InteractWithTerminalTool",
+    ),
 }
 
 SWARM_TOOLS: Dict[str, BuiltinToolDef] = {

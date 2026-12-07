@@ -1,0 +1,1479 @@
+"""Stateful pseudo-terminal (PTY) session engine and virtual VT100/ANSI screen buffer.
+
+Provides persistent, multi-turn interactive terminal and full-screen TUI
+execution (`ssh`, `htop`, `vim`, `nmtui`, `python`, `psql`, interactive wizards,
+etc.) without per-program hardcoding:
+
+- Spawns child processes attached to a real pseudo-terminal (`pty.openpty()`)
+  with `asyncio.create_subprocess_exec(..., start_new_session=True)`,
+  controlling-TTY binding (`TIOCSCTTY`), and `TIOCSWINSZ` window geometry
+  (default `120x36`).
+- Maintains a clean 2D virtual terminal screen grid per session (`pyte` when
+  installed, with a built-in pure-Python VT100/ANSI emulator fallback) so
+  callers receive structured rows, dimensions, and `(row, col)` cursor
+  coordinates free of raw `\x1b[...` escape clutter.
+- Encodes raw text and special terminal keys (`Enter`, `Tab`, `Esc`, `Up`,
+  `Down`, `Left`, `Right`, `Home`, `End`, `PgUp`, `PgDn`, `Backspace`,
+  `Delete`, `Ctrl+C`, `Ctrl+D`, `Ctrl+Z`, `Ctrl+L`, `Ctrl+W`, `F1`-`F12`, etc.).
+- Performs quiescent settle reading (`120ms` quiet settle window bounded by
+  `timeout`, default `3.0s`) so full-screen TUIs finish redrawing before a
+  snapshot is returned.
+- Enforces strict resource hygiene: max concurrent sessions (`8`), idle TTL
+  reaping, and deterministic process-group + file-descriptor cleanup on
+  `close(session_id)` and `close_all()`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import atexit
+import codecs
+from dataclasses import dataclass
+import errno
+import fcntl
+import importlib.util
+import logging
+import os
+from pathlib import Path
+import pty
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import struct
+import subprocess
+import termios
+import threading
+import time
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_PTY_COLS: int = 120
+DEFAULT_PTY_ROWS: int = 36
+MIN_PTY_COLS: int = 10
+MAX_PTY_COLS: int = 500
+MIN_PTY_ROWS: int = 4
+MAX_PTY_ROWS: int = 200
+
+DEFAULT_SETTLE_SECONDS: float = 0.12
+DEFAULT_READ_TIMEOUT: float = 3.0
+HARD_MAX_TIMEOUT: float = 120.0
+MAX_CONCURRENT_PTY_SESSIONS: int = 8
+DEFAULT_IDLE_TTL_SECONDS: float = 900.0
+TERMINATE_GRACE_SECONDS: float = 0.4
+
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_RESIDUAL_ANSI_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_].*?\x1b\\|[@-Z\\-_])"
+)
+
+_HAS_PYTE = importlib.util.find_spec("pyte") is not None
+
+
+class PTYSessionError(RuntimeError):
+    """Base error raised by PTYSessionManager operations."""
+
+
+class PTYSessionNotFoundError(PTYSessionError):
+    """Raised when referencing an unknown or closed PTY session_id."""
+
+
+class PTYSessionLimitError(PTYSessionError):
+    """Raised when attempting to open more than max_sessions concurrent PTYs."""
+
+
+def _clamp_dimensions(cols: Optional[int], rows: Optional[int]) -> Tuple[int, int]:
+    c = DEFAULT_PTY_COLS if cols is None else int(cols)
+    r = DEFAULT_PTY_ROWS if rows is None else int(rows)
+    c = max(MIN_PTY_COLS, min(MAX_PTY_COLS, c))
+    r = max(MIN_PTY_ROWS, min(MAX_PTY_ROWS, r))
+    return c, r
+
+
+def _clamp_timeout(timeout: Optional[float], default: float = DEFAULT_READ_TIMEOUT) -> float:
+    if timeout is None or isinstance(timeout, bool):
+        return default
+    val = float(timeout)
+    if val <= 0:
+        return 0.05
+    return min(HARD_MAX_TIMEOUT, max(0.05, val))
+
+
+def _set_winsize(fd: int, rows: int, cols: int) -> None:
+    """Apply TIOCSWINSZ terminal dimensions to a PTY file descriptor."""
+    packed = struct.pack("HHHH", int(rows), int(cols), 0, 0)
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, packed)
+
+
+def get_winsize(fd: int) -> Tuple[int, int]:
+    """Read `(rows, cols)` from a PTY file descriptor via TIOCGWINSZ."""
+    raw = fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\x00" * 8)
+    rows, cols, _, _ = struct.unpack("HHHH", raw)
+    return int(rows), int(cols)
+
+
+def _make_controlling_tty() -> None:
+    """Bind stdin (slave PTY) as the new session's controlling terminal in child."""
+    try:
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+    except OSError:
+        pass
+
+
+# ── Keystroke & Text Encoding ────────────────────────────────────────────────
+
+_STATIC_KEY_MAP: Dict[str, bytes] = {
+    "enter": b"\r",
+    "return": b"\r",
+    "cr": b"\r",
+    "lf": b"\n",
+    "tab": b"\t",
+    "shift+tab": b"\x1b[Z",
+    "backtab": b"\x1b[Z",
+    "esc": b"\x1b",
+    "escape": b"\x1b",
+    "space": b" ",
+    "backspace": b"\x7f",
+    "bs": b"\x7f",
+    "delete": b"\x1b[3~",
+    "del": b"\x1b[3~",
+    "insert": b"\x1b[2~",
+    "ins": b"\x1b[2~",
+    "pgup": b"\x1b[5~",
+    "pageup": b"\x1b[5~",
+    "page_up": b"\x1b[5~",
+    "pgdn": b"\x1b[6~",
+    "pagedown": b"\x1b[6~",
+    "page_down": b"\x1b[6~",
+    "f1": b"\x1bOP",
+    "f2": b"\x1bOQ",
+    "f3": b"\x1bOR",
+    "f4": b"\x1bOS",
+    "f5": b"\x1b[15~",
+    "f6": b"\x1b[17~",
+    "f7": b"\x1b[18~",
+    "f8": b"\x1b[19~",
+    "f9": b"\x1b[20~",
+    "f10": b"\x1b[21~",
+    "f11": b"\x1b[23~",
+    "f12": b"\x1b[24~",
+}
+
+_CURSOR_KEY_NORMAL: Dict[str, bytes] = {
+    "up": b"\x1b[A",
+    "arrowup": b"\x1b[A",
+    "down": b"\x1b[B",
+    "arrowdown": b"\x1b[B",
+    "right": b"\x1b[C",
+    "arrowright": b"\x1b[C",
+    "left": b"\x1b[D",
+    "arrowleft": b"\x1b[D",
+    "home": b"\x1b[H",
+    "end": b"\x1b[F",
+}
+
+_CURSOR_KEY_APP: Dict[str, bytes] = {
+    "up": b"\x1bOA",
+    "arrowup": b"\x1bOA",
+    "down": b"\x1bOB",
+    "arrowdown": b"\x1bOB",
+    "right": b"\x1bOC",
+    "arrowright": b"\x1bOC",
+    "left": b"\x1bOD",
+    "arrowleft": b"\x1bOD",
+    "home": b"\x1bOH",
+    "end": b"\x1bOF",
+}
+
+_CTRL_KEY_RE = re.compile(r"^(?:ctrl|control|c)[+-]([a-zA-Z@\[\\\]\^_\?])$", re.IGNORECASE)
+_ALT_KEY_RE = re.compile(r"^(?:alt|meta|m)[+-](.+)$", re.IGNORECASE)
+
+
+def encode_key_token(key: str, *, application_cursor_keys: bool = False) -> bytes:
+    """Encode a single named keystroke or 1-character literal into terminal bytes."""
+    if not isinstance(key, str) or key == "":
+        raise ValueError("Key token must be a non-empty string.")
+
+    # Single literal character (e.g. 'q', 'j', 'k', '/', '\n')
+    if len(key) == 1:
+        return key.encode("utf-8")
+
+    norm = key.strip().lower().replace(" ", "")
+    cursor_table = _CURSOR_KEY_APP if application_cursor_keys else _CURSOR_KEY_NORMAL
+    if norm in cursor_table:
+        return cursor_table[norm]
+    if norm in _STATIC_KEY_MAP:
+        return _STATIC_KEY_MAP[norm]
+
+    ctrl_match = _CTRL_KEY_RE.match(norm)
+    if ctrl_match:
+        ch = ctrl_match.group(1).upper()
+        if ch == "?":
+            return b"\x7f"
+        code = ord(ch) & 0x1F
+        return bytes([code])
+
+    alt_match = _ALT_KEY_RE.match(key.strip())
+    if alt_match:
+        inner = encode_key_token(
+            alt_match.group(1),
+            application_cursor_keys=application_cursor_keys,
+        )
+        return b"\x1b" + inner
+
+    raise ValueError(
+        f"Unsupported key token: {key!r}. Supported keys include Enter, Tab, Esc, "
+        "Up, Down, Left, Right, Home, End, PgUp, PgDn, Backspace, Delete, "
+        "Ctrl+A..Ctrl+Z, F1..F12, or single characters."
+    )
+
+
+def encode_terminal_input(
+    text: Optional[str] = None,
+    keys: Optional[Sequence[str]] = None,
+    *,
+    application_cursor_keys: bool = False,
+) -> bytes:
+    """Encode optional raw text followed by optional named keystrokes into PTY bytes."""
+    chunks: List[bytes] = []
+    if text is not None:
+        if not isinstance(text, str):
+            raise ValueError("'text' must be a string when provided.")
+        if text:
+            chunks.append(text.encode("utf-8"))
+    if keys is not None:
+        if isinstance(keys, (str, bytes)) or not isinstance(keys, Iterable):
+            raise ValueError("'keys' must be a list of key strings when provided.")
+        for token in keys:
+            chunks.append(
+                encode_key_token(
+                    token,
+                    application_cursor_keys=application_cursor_keys,
+                )
+            )
+    return b"".join(chunks)
+
+
+# ── Pure-Python VT100 / ANSI Virtual Terminal Screen ─────────────────────────
+
+
+class BuiltinVT100Screen:
+    """Pure-Python stateful VT100/xterm virtual screen buffer.
+
+    Supports primary and alternate screen buffers, cursor positioning (CUP/HVP,
+    CUU/CUD/CUF/CUB, CHA/VPA, CNL/CPL), carriage returns, line feeds, scroll
+    regions (DECSTBM), line/screen clearing (EL/ED/ECH/IL/DL/DCH/ICH), DECCKM
+    application cursor mode tracking, and streaming escape-sequence parsing so
+    chunk boundaries never leak partial ANSI sequences.
+    """
+
+    def __init__(self, cols: int = DEFAULT_PTY_COLS, rows: int = DEFAULT_PTY_ROWS) -> None:
+        self.cols, self.rows = _clamp_dimensions(cols, rows)
+        self._grid: List[List[str]] = self._blank_grid(self.rows, self.cols)
+        self._alt_grid: Optional[List[List[str]]] = None
+        self._saved_primary_cursor: Tuple[int, int] = (0, 0)
+        self._saved_cursor: Tuple[int, int] = (0, 0)
+        self.cursor_row: int = 0
+        self.cursor_col: int = 0
+        self._pending_wrap: bool = False
+        self._scroll_top: int = 0
+        self._scroll_bottom: int = self.rows - 1
+        self.application_cursor_keys: bool = False
+
+        # Streaming parser state
+        self._state: str = "ground"
+        self._csi_buf: List[str] = []
+        self._osc_esc: bool = False
+
+    @staticmethod
+    def _blank_row(cols: int) -> List[str]:
+        return [" "] * cols
+
+    @classmethod
+    def _blank_grid(cls, rows: int, cols: int) -> List[List[str]]:
+        return [cls._blank_row(cols) for _ in range(rows)]
+
+    def reset(self) -> None:
+        self._grid = self._blank_grid(self.rows, self.cols)
+        self._alt_grid = None
+        self.cursor_row = 0
+        self.cursor_col = 0
+        self._pending_wrap = False
+        self._scroll_top = 0
+        self._scroll_bottom = self.rows - 1
+        self.application_cursor_keys = False
+        self._state = "ground"
+        self._csi_buf.clear()
+        self._osc_esc = False
+
+    def resize(self, rows: int, cols: int) -> None:
+        new_cols, new_rows = _clamp_dimensions(cols, rows)
+        if new_cols == self.cols and new_rows == self.rows:
+            return
+
+        def _resize_grid(grid: List[List[str]]) -> List[List[str]]:
+            out: List[List[str]] = []
+            for r in range(new_rows):
+                if r < len(grid):
+                    old_row = grid[r]
+                    if new_cols <= len(old_row):
+                        out.append(old_row[:new_cols])
+                    else:
+                        out.append(old_row + [" "] * (new_cols - len(old_row)))
+                else:
+                    out.append(self._blank_row(new_cols))
+            return out
+
+        self._grid = _resize_grid(self._grid)
+        if self._alt_grid is not None:
+            self._alt_grid = _resize_grid(self._alt_grid)
+        self.cols = new_cols
+        self.rows = new_rows
+        self.cursor_row = min(self.rows - 1, max(0, self.cursor_row))
+        self.cursor_col = min(self.cols - 1, max(0, self.cursor_col))
+        self._pending_wrap = False
+        self._scroll_top = 0
+        self._scroll_bottom = self.rows - 1
+
+    def _active_grid(self) -> List[List[str]]:
+        return self._alt_grid if self._alt_grid is not None else self._grid
+
+    def _scroll_up(self, count: int = 1) -> None:
+        grid = self._active_grid()
+        top = max(0, min(self._scroll_top, self.rows - 1))
+        bot = max(top, min(self._scroll_bottom, self.rows - 1))
+        span = bot - top + 1
+        n = min(span, max(1, count))
+        for r in range(top, bot + 1 - n):
+            grid[r] = grid[r + n]
+        for r in range(bot + 1 - n, bot + 1):
+            grid[r] = self._blank_row(self.cols)
+
+    def _scroll_down(self, count: int = 1) -> None:
+        grid = self._active_grid()
+        top = max(0, min(self._scroll_top, self.rows - 1))
+        bot = max(top, min(self._scroll_bottom, self.rows - 1))
+        span = bot - top + 1
+        n = min(span, max(1, count))
+        for r in range(bot, top + n - 1, -1):
+            grid[r] = grid[r - n]
+        for r in range(top, top + n):
+            grid[r] = self._blank_row(self.cols)
+
+    def _linefeed(self) -> None:
+        self._pending_wrap = False
+        if self.cursor_row == self._scroll_bottom:
+            self._scroll_up(1)
+        elif self.cursor_row < self.rows - 1:
+            self.cursor_row += 1
+
+    def _reverse_index(self) -> None:
+        self._pending_wrap = False
+        if self.cursor_row == self._scroll_top:
+            self._scroll_down(1)
+        elif self.cursor_row > 0:
+            self.cursor_row -= 1
+
+    def _put_char(self, ch: str) -> None:
+        if self._pending_wrap:
+            self.cursor_col = 0
+            self._linefeed()
+        grid = self._active_grid()
+        grid[self.cursor_row][self.cursor_col] = ch
+        if self.cursor_col >= self.cols - 1:
+            self._pending_wrap = True
+        else:
+            self.cursor_col += 1
+
+    def feed(self, text: str) -> None:
+        """Feed decoded terminal characters into the VT100 state machine."""
+        for ch in text:
+            state = self._state
+            if state == "ground":
+                code = ord(ch)
+                if ch == "\x1b":
+                    self._state = "esc"
+                elif ch == "\r":
+                    self.cursor_col = 0
+                    self._pending_wrap = False
+                elif ch in ("\n", "\v", "\f"):
+                    self._linefeed()
+                elif ch == "\b":
+                    self._pending_wrap = False
+                    if self.cursor_col > 0:
+                        self.cursor_col -= 1
+                elif ch == "\t":
+                    self._pending_wrap = False
+                    next_stop = ((self.cursor_col // 8) + 1) * 8
+                    self.cursor_col = min(self.cols - 1, next_stop)
+                elif code < 0x20 or code == 0x7F:
+                    # Ignore BEL, NUL, SO/SI, and non-printable control chars
+                    continue
+                else:
+                    self._put_char(ch)
+
+            elif state == "esc":
+                if ch == "[":
+                    self._csi_buf.clear()
+                    self._state = "csi"
+                elif ch == "]":
+                    self._osc_esc = False
+                    self._state = "osc"
+                elif ch in ("P", "X", "^", "_"):
+                    self._osc_esc = False
+                    self._state = "st_string"
+                elif ch in ("(", ")", "*", "+", "-", ".", "/"):
+                    self._state = "charset"
+                elif ch == "#":
+                    self._state = "charset"
+                else:
+                    self._handle_esc_final(ch)
+                    self._state = "ground"
+
+            elif state == "charset":
+                # Consume single designator byte (e.g. ESC ( B)
+                self._state = "ground"
+
+            elif state == "osc":
+                if ch == "\x07":
+                    self._state = "ground"
+                elif self._osc_esc:
+                    self._osc_esc = False
+                    if ch == "\\":
+                        self._state = "ground"
+                    elif ch == "\x1b":
+                        self._osc_esc = True
+                elif ch == "\x1b":
+                    self._osc_esc = True
+
+            elif state == "st_string":
+                if self._osc_esc:
+                    self._osc_esc = False
+                    if ch == "\\":
+                        self._state = "ground"
+                    elif ch == "\x1b":
+                        self._osc_esc = True
+                elif ch == "\x1b":
+                    self._osc_esc = True
+
+            elif state == "csi":
+                code = ord(ch)
+                if 0x40 <= code <= 0x7E:
+                    params_raw = "".join(self._csi_buf)
+                    self._csi_buf.clear()
+                    self._state = "ground"
+                    self._handle_csi(params_raw, ch)
+                elif ch == "\x1b":
+                    self._csi_buf.clear()
+                    self._state = "esc"
+                elif code < 0x20:
+                    if ch == "\r":
+                        self.cursor_col = 0
+                        self._pending_wrap = False
+                    elif ch in ("\n", "\v", "\f"):
+                        self._linefeed()
+                    elif ch == "\b" and self.cursor_col > 0:
+                        self.cursor_col -= 1
+                else:
+                    self._csi_buf.append(ch)
+                    if len(self._csi_buf) > 128:
+                        self._csi_buf.clear()
+                        self._state = "ground"
+
+    def _handle_esc_final(self, ch: str) -> None:
+        if ch == "M":
+            self._reverse_index()
+        elif ch == "D":
+            self._linefeed()
+        elif ch == "E":
+            self.cursor_col = 0
+            self._linefeed()
+        elif ch == "7":
+            self._saved_cursor = (self.cursor_row, self.cursor_col)
+        elif ch == "8":
+            r, c = self._saved_cursor
+            self.cursor_row = min(self.rows - 1, max(0, r))
+            self.cursor_col = min(self.cols - 1, max(0, c))
+            self._pending_wrap = False
+        elif ch == "c":
+            self.reset()
+
+    @staticmethod
+    def _parse_csi_ints(raw: str, default: int = 1) -> List[int]:
+        cleaned = raw.lstrip("?>=!")
+        # Strip any trailing intermediate bytes (space..slash)
+        cleaned = re.sub(r"[ -/]+$", "", cleaned)
+        if not cleaned:
+            return [default]
+        parts = cleaned.split(";")
+        out: List[int] = []
+        for p in parts:
+            sub = p.split(":", 1)[0].strip()
+            if not sub:
+                out.append(default)
+            else:
+                try:
+                    out.append(int(sub))
+                except ValueError:
+                    out.append(default)
+        return out
+
+    def _handle_csi(self, raw: str, final: str) -> None:
+        is_private = raw.startswith("?")
+        grid = self._active_grid()
+
+        if final in ("H", "f"):
+            vals = self._parse_csi_ints(raw, default=1)
+            r = vals[0] if len(vals) >= 1 else 1
+            c = vals[1] if len(vals) >= 2 else 1
+            self.cursor_row = min(self.rows - 1, max(0, r - 1))
+            self.cursor_col = min(self.cols - 1, max(0, c - 1))
+            self._pending_wrap = False
+
+        elif final == "A":
+            n = max(1, self._parse_csi_ints(raw, 1)[0])
+            self.cursor_row = max(0, self.cursor_row - n)
+            self._pending_wrap = False
+
+        elif final in ("B", "e"):
+            n = max(1, self._parse_csi_ints(raw, 1)[0])
+            self.cursor_row = min(self.rows - 1, self.cursor_row + n)
+            self._pending_wrap = False
+
+        elif final in ("C", "a"):
+            n = max(1, self._parse_csi_ints(raw, 1)[0])
+            self.cursor_col = min(self.cols - 1, self.cursor_col + n)
+            self._pending_wrap = False
+
+        elif final == "D":
+            n = max(1, self._parse_csi_ints(raw, 1)[0])
+            self.cursor_col = max(0, self.cursor_col - n)
+            self._pending_wrap = False
+
+        elif final == "E":
+            n = max(1, self._parse_csi_ints(raw, 1)[0])
+            self.cursor_row = min(self.rows - 1, self.cursor_row + n)
+            self.cursor_col = 0
+            self._pending_wrap = False
+
+        elif final == "F":
+            n = max(1, self._parse_csi_ints(raw, 1)[0])
+            self.cursor_row = max(0, self.cursor_row - n)
+            self.cursor_col = 0
+            self._pending_wrap = False
+
+        elif final in ("G", "`"):
+            c = max(1, self._parse_csi_ints(raw, 1)[0])
+            self.cursor_col = min(self.cols - 1, c - 1)
+            self._pending_wrap = False
+
+        elif final == "d":
+            r = max(1, self._parse_csi_ints(raw, 1)[0])
+            self.cursor_row = min(self.rows - 1, r - 1)
+            self._pending_wrap = False
+
+        elif final == "J":
+            mode = self._parse_csi_ints(raw, default=0)[0]
+            self._pending_wrap = False
+            if mode == 0:
+                for c in range(self.cursor_col, self.cols):
+                    grid[self.cursor_row][c] = " "
+                for r in range(self.cursor_row + 1, self.rows):
+                    grid[r] = self._blank_row(self.cols)
+            elif mode == 1:
+                for r in range(0, self.cursor_row):
+                    grid[r] = self._blank_row(self.cols)
+                for c in range(0, self.cursor_col + 1):
+                    grid[self.cursor_row][c] = " "
+            elif mode in (2, 3):
+                for r in range(self.rows):
+                    grid[r] = self._blank_row(self.cols)
+
+        elif final == "K":
+            mode = self._parse_csi_ints(raw, default=0)[0]
+            self._pending_wrap = False
+            row = grid[self.cursor_row]
+            if mode == 0:
+                for c in range(self.cursor_col, self.cols):
+                    row[c] = " "
+            elif mode == 1:
+                for c in range(0, self.cursor_col + 1):
+                    row[c] = " "
+            elif mode == 2:
+                grid[self.cursor_row] = self._blank_row(self.cols)
+
+        elif final == "X":
+            n = max(1, self._parse_csi_ints(raw, 1)[0])
+            row = grid[self.cursor_row]
+            for c in range(self.cursor_col, min(self.cols, self.cursor_col + n)):
+                row[c] = " "
+
+        elif final == "P":
+            n = max(1, self._parse_csi_ints(raw, 1)[0])
+            row = grid[self.cursor_row]
+            del row[self.cursor_col : min(self.cols, self.cursor_col + n)]
+            while len(row) < self.cols:
+                row.append(" ")
+
+        elif final == "@":
+            n = max(1, self._parse_csi_ints(raw, 1)[0])
+            row = grid[self.cursor_row]
+            for _ in range(min(n, self.cols - self.cursor_col)):
+                row.insert(self.cursor_col, " ")
+            del row[self.cols :]
+
+        elif final == "L":
+            n = max(1, self._parse_csi_ints(raw, 1)[0])
+            if self._scroll_top <= self.cursor_row <= self._scroll_bottom:
+                bot = self._scroll_bottom
+                for _ in range(min(n, bot - self.cursor_row + 1)):
+                    del grid[bot]
+                    grid.insert(self.cursor_row, self._blank_row(self.cols))
+
+        elif final == "M":
+            n = max(1, self._parse_csi_ints(raw, 1)[0])
+            if self._scroll_top <= self.cursor_row <= self._scroll_bottom:
+                bot = self._scroll_bottom
+                for _ in range(min(n, bot - self.cursor_row + 1)):
+                    del grid[self.cursor_row]
+                    grid.insert(bot, self._blank_row(self.cols))
+
+        elif final == "S":
+            n = max(1, self._parse_csi_ints(raw, 1)[0])
+            self._scroll_up(n)
+
+        elif final == "T":
+            n = max(1, self._parse_csi_ints(raw, 1)[0])
+            self._scroll_down(n)
+
+        elif final == "r" and not is_private:
+            vals = self._parse_csi_ints(raw, default=0)
+            top = (vals[0] if len(vals) >= 1 and vals[0] > 0 else 1) - 1
+            bot = (vals[1] if len(vals) >= 2 and vals[1] > 0 else self.rows) - 1
+            top = max(0, min(self.rows - 1, top))
+            bot = max(top, min(self.rows - 1, bot))
+            self._scroll_top = top
+            self._scroll_bottom = bot
+            self.cursor_row = 0
+            self.cursor_col = 0
+            self._pending_wrap = False
+
+        elif final == "s" and not is_private:
+            self._saved_cursor = (self.cursor_row, self.cursor_col)
+
+        elif final == "u" and not is_private:
+            r, c = self._saved_cursor
+            self.cursor_row = min(self.rows - 1, max(0, r))
+            self.cursor_col = min(self.cols - 1, max(0, c))
+            self._pending_wrap = False
+
+        elif final in ("h", "l") and is_private:
+            enable = final == "h"
+            modes = self._parse_csi_ints(raw, default=0)
+            for m in modes:
+                if m == 1:
+                    self.application_cursor_keys = enable
+                elif m in (47, 1047, 1049):
+                    if enable:
+                        if m == 1049:
+                            self._saved_primary_cursor = (self.cursor_row, self.cursor_col)
+                        if self._alt_grid is None:
+                            self._alt_grid = self._blank_grid(self.rows, self.cols)
+                        if m == 1049:
+                            self.cursor_row = 0
+                            self.cursor_col = 0
+                            self._pending_wrap = False
+                    else:
+                        self._alt_grid = None
+                        if m == 1049:
+                            r, c = self._saved_primary_cursor
+                            self.cursor_row = min(self.rows - 1, max(0, r))
+                            self.cursor_col = min(self.cols - 1, max(0, c))
+                            self._pending_wrap = False
+
+    def display_lines(self) -> List[str]:
+        grid = self._active_grid()
+        return ["".join(row).rstrip() for row in grid]
+
+    def render_text(self) -> str:
+        lines = self.display_lines()
+        while lines and not lines[-1]:
+            lines.pop()
+        cleaned = _RESIDUAL_ANSI_RE.sub("", "\n".join(lines))
+        return cleaned
+
+
+class _VirtualTerminalBuffer:
+    """Unified screen buffer wrapper using `pyte` if installed, else `BuiltinVT100Screen`."""
+
+    def __init__(self, cols: int = DEFAULT_PTY_COLS, rows: int = DEFAULT_PTY_ROWS) -> None:
+        self.cols, self.rows = _clamp_dimensions(cols, rows)
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._pyte_screen: Any = None
+        self._pyte_stream: Any = None
+        self._fallback: Optional[BuiltinVT100Screen] = None
+        self._app_cursor_keys: bool = False
+        self.backend: str = "builtin_vt100"
+
+        if _HAS_PYTE:
+            try:
+                import pyte  # type: ignore[import-not-found]
+
+                self._pyte_screen = pyte.Screen(self.cols, self.rows)
+                self._pyte_stream = pyte.Stream(self._pyte_screen)
+                self.backend = "pyte"
+            except Exception:
+                self._pyte_screen = None
+                self._pyte_stream = None
+
+        if self._pyte_screen is None:
+            self._fallback = BuiltinVT100Screen(cols=self.cols, rows=self.rows)
+
+    @property
+    def application_cursor_keys(self) -> bool:
+        if self._fallback is not None:
+            return self._fallback.application_cursor_keys
+        if self._pyte_screen is not None:
+            try:
+                import pyte.modes as pyte_modes  # type: ignore[import-not-found]
+
+                return pyte_modes.DECCKM in getattr(self._pyte_screen, "mode", set())
+            except Exception:
+                return self._app_cursor_keys
+        return self._app_cursor_keys
+
+    def feed_bytes(self, data: bytes) -> None:
+        if not data:
+            return
+        if b"\x1b[?1h" in data:
+            self._app_cursor_keys = True
+        elif b"\x1b[?1l" in data:
+            self._app_cursor_keys = False
+        text = self._decoder.decode(data, final=False)
+        if not text:
+            return
+        if self._pyte_stream is not None:
+            self._pyte_stream.feed(text)
+        elif self._fallback is not None:
+            self._fallback.feed(text)
+
+    def resize(self, rows: int, cols: int) -> None:
+        new_cols, new_rows = _clamp_dimensions(cols, rows)
+        self.cols = new_cols
+        self.rows = new_rows
+        if self._pyte_screen is not None:
+            self._pyte_screen.resize(lines=new_rows, columns=new_cols)
+        elif self._fallback is not None:
+            self._fallback.resize(rows=new_rows, cols=new_cols)
+
+    @property
+    def cursor(self) -> Dict[str, int]:
+        if self._pyte_screen is not None:
+            cur = self._pyte_screen.cursor
+            return {
+                "row": min(self.rows - 1, max(0, int(getattr(cur, "y", 0)))),
+                "col": min(self.cols - 1, max(0, int(getattr(cur, "x", 0)))),
+            }
+        assert self._fallback is not None
+        return {
+            "row": self._fallback.cursor_row,
+            "col": self._fallback.cursor_col,
+        }
+
+    def render_text(self) -> str:
+        if self._pyte_screen is not None:
+            lines = [str(line).rstrip() for line in self._pyte_screen.display]
+            while lines and not lines[-1]:
+                lines.pop()
+            return _RESIDUAL_ANSI_RE.sub("", "\n".join(lines))
+        assert self._fallback is not None
+        return self._fallback.render_text()
+
+
+# ── Managed PTY Session & Manager ────────────────────────────────────────────
+
+
+@dataclass
+class PTYSession:
+    """Bookkeeping for a single live or recently exited interactive PTY session."""
+
+    session_id: str
+    command: str
+    argv: List[str]
+    cwd: str
+    pid: int
+    master_fd: int
+    process: asyncio.subprocess.Process
+    buffer: _VirtualTerminalBuffer
+    created_at: float
+    last_active_at: float
+    master_closed: bool = False
+    eof_reached: bool = False
+
+    @property
+    def rows(self) -> int:
+        return self.buffer.rows
+
+    @property
+    def cols(self) -> int:
+        return self.buffer.cols
+
+    @property
+    def exit_code(self) -> Optional[int]:
+        return self.process.returncode
+
+    @property
+    def alive(self) -> bool:
+        if self.process.returncode is not None:
+            return False
+        try:
+            pid_done, status = os.waitpid(self.pid, os.WNOHANG)
+            if pid_done == self.pid:
+                return False
+            _ = status
+        except ChildProcessError:
+            # Already reaped by asyncio child watcher
+            return self.process.returncode is None
+        except OSError:
+            return False
+        return True
+
+    def touch(self) -> None:
+        self.last_active_at = time.monotonic()
+
+    def snapshot(self) -> Dict[str, Any]:
+        alive = self.alive
+        return {
+            "session_id": self.session_id,
+            "command": self.command,
+            "pid": self.pid,
+            "alive": alive,
+            "exit_code": self.process.returncode,
+            "rows": self.rows,
+            "cols": self.cols,
+            "cursor": self.buffer.cursor,
+            "screen_text": self.buffer.render_text(),
+            "idle_seconds": round(max(0.0, time.monotonic() - self.last_active_at), 3),
+            "backend": self.buffer.backend,
+        }
+
+
+class PTYSessionManager:
+    """Lifecycle manager for concurrent interactive PTY sessions."""
+
+    def __init__(
+        self,
+        *,
+        max_sessions: int = MAX_CONCURRENT_PTY_SESSIONS,
+        idle_ttl_seconds: float = DEFAULT_IDLE_TTL_SECONDS,
+        settle_seconds: float = DEFAULT_SETTLE_SECONDS,
+    ) -> None:
+        self.max_sessions = max(1, int(max_sessions))
+        self.idle_ttl_seconds = max(1.0, float(idle_ttl_seconds))
+        self.settle_seconds = max(0.02, float(settle_seconds))
+        self._sessions: Dict[str, PTYSession] = {}
+        self._lock = threading.RLock()
+
+    def has_active_sessions(self) -> bool:
+        with self._lock:
+            return any(sess.alive for sess in self._sessions.values())
+
+    def get_session(self, session_id: str) -> PTYSession:
+        sid = str(session_id or "").strip()
+        if not sid:
+            raise PTYSessionNotFoundError("'session_id' must be a non-empty string.")
+        with self._lock:
+            sess = self._sessions.get(sid)
+        if sess is None:
+            raise PTYSessionNotFoundError(f"No active PTY session found with session_id={sid!r}.")
+        return sess
+
+    def cleanup_idle_sessions(self, *, now: Optional[float] = None) -> List[str]:
+        """Close and evict any PTY sessions idle longer than `idle_ttl_seconds`."""
+        ts = float(now if now is not None else time.monotonic())
+        expired_ids: List[str] = []
+        with self._lock:
+            for sid, sess in list(self._sessions.items()):
+                if (ts - sess.last_active_at) > self.idle_ttl_seconds:
+                    expired_ids.append(sid)
+        for sid in expired_ids:
+            self.close(sid)
+        return expired_ids
+
+    def _allocate_session_id_locked(self, requested_id: Optional[str] = None) -> str:
+        if requested_id is not None and str(requested_id).strip():
+            cand = str(requested_id).strip()
+            if not _SESSION_ID_RE.match(cand):
+                raise PTYSessionError(
+                    f"Invalid session_id {cand!r}: use 1-64 alphanumeric, '_', '-', or '.' characters."
+                )
+            if cand in self._sessions:
+                raise PTYSessionError(f"PTY session {cand!r} already exists.")
+            return cand
+        while True:
+            cand = f"pty_{secrets.token_hex(4)}"
+            if cand not in self._sessions:
+                return cand
+
+    async def open_session(
+        self,
+        command: str,
+        *,
+        args: Optional[Sequence[str]] = None,
+        cwd: Optional[str] = None,
+        cols: Optional[int] = None,
+        rows: Optional[int] = None,
+        timeout: Optional[float] = None,
+        session_id: Optional[str] = None,
+        env: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """Spawn a persistent interactive PTY subprocess and return initial settled screen."""
+        self.cleanup_idle_sessions()
+
+        cmd_raw = str(command or "").strip()
+        if not cmd_raw:
+            raise PTYSessionError("'command' must be a non-empty string for action='open'.")
+
+        if args is not None:
+            if isinstance(args, (str, bytes)) or not isinstance(args, Iterable):
+                raise PTYSessionError("'args' must be a list of argument strings when provided.")
+            argv = [cmd_raw, *[str(a) for a in args]]
+            display_cmd = " ".join(shlex.quote(part) for part in argv)
+        else:
+            try:
+                argv = shlex.split(cmd_raw)
+            except ValueError as exc:
+                raise PTYSessionError(f"Failed to parse command {cmd_raw!r}: {exc}") from exc
+            if not argv:
+                raise PTYSessionError("'command' resolved to empty argv.")
+            display_cmd = cmd_raw
+
+        exe = argv[0]
+        resolved_cwd = str(Path(cwd).expanduser().resolve()) if cwd else os.getcwd()
+        if not os.path.isdir(resolved_cwd):
+            raise PTYSessionError(f"Working directory does not exist: {resolved_cwd}")
+
+        if os.path.sep in exe or (os.path.altsep and os.path.altsep in exe):
+            exe_candidate = Path(exe)
+            if not exe_candidate.is_absolute():
+                exe_candidate = (Path(resolved_cwd) / exe_candidate).resolve()
+            if not exe_candidate.exists():
+                raise PTYSessionError(f"Executable not found: {exe}")
+            argv[0] = str(exe_candidate)
+        else:
+            which_exe = shutil.which(exe)
+            if which_exe is None:
+                raise PTYSessionError(f"Executable not found in PATH: {exe}")
+            argv[0] = which_exe
+
+        eff_cols, eff_rows = _clamp_dimensions(cols, rows)
+        eff_timeout = _clamp_timeout(timeout, DEFAULT_READ_TIMEOUT)
+
+        with self._lock:
+            # Reap dead sessions first if at capacity so finished sessions don't block new opens
+            if len(self._sessions) >= self.max_sessions:
+                dead_ids = [sid for sid, s in self._sessions.items() if not s.alive]
+                for dead_id in dead_ids:
+                    self.close(dead_id)
+            if len(self._sessions) >= self.max_sessions:
+                raise PTYSessionLimitError(
+                    f"Maximum concurrent PTY sessions ({self.max_sessions}) reached. "
+                    "Close an active session before opening another."
+                )
+            sid = self._allocate_session_id_locked(session_id)
+
+        master_fd = -1
+        slave_fd = -1
+        try:
+            master_fd, slave_fd = pty.openpty()
+            _set_winsize(slave_fd, eff_rows, eff_cols)
+            os.set_blocking(master_fd, False)
+
+            child_env = os.environ.copy()
+            child_env.pop("CI", None)
+            # Do NOT export static COLUMNS/LINES env vars: programs (shutil.get_terminal_size,
+            # ncurses, rich, click) prioritize COLUMNS/LINES over live TIOCGWINSZ on resize!
+            child_env.pop("COLUMNS", None)
+            child_env.pop("LINES", None)
+            if child_env.get("TERM") in (None, "", "dumb"):
+                child_env["TERM"] = "xterm-256color"
+            else:
+                child_env.setdefault("TERM", "xterm-256color")
+            child_env.setdefault("COLORTERM", "truecolor")
+            if env:
+                for k, v in env.items():
+                    child_env[str(k)] = str(v)
+
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                cwd=resolved_cwd,
+                env=child_env,
+                start_new_session=True,
+                preexec_fn=_make_controlling_tty,
+            )
+            os.close(slave_fd)
+            slave_fd = -1
+        except Exception:
+            if slave_fd >= 0:
+                try:
+                    os.close(slave_fd)
+                except OSError:
+                    pass
+            if master_fd >= 0:
+                try:
+                    os.close(master_fd)
+                except OSError:
+                    pass
+            raise
+
+        now = time.monotonic()
+        sess = PTYSession(
+            session_id=sid,
+            command=display_cmd,
+            argv=argv,
+            cwd=resolved_cwd,
+            pid=int(proc.pid),
+            master_fd=master_fd,
+            process=proc,
+            buffer=_VirtualTerminalBuffer(cols=eff_cols, rows=eff_rows),
+            created_at=now,
+            last_active_at=now,
+        )
+        with self._lock:
+            self._sessions[sid] = sess
+
+        await self._drain_until_settled(
+            sess,
+            timeout=eff_timeout,
+            wait_for_first_byte=True,
+        )
+        return sess.snapshot()
+
+    async def send(
+        self,
+        session_id: str,
+        *,
+        text: Optional[str] = None,
+        keys: Optional[Sequence[str]] = None,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Write encoded text and/or special keystrokes to `session_id` and await settled screen."""
+        self.cleanup_idle_sessions()
+        sess = self.get_session(session_id)
+        if sess.master_closed:
+            raise PTYSessionError(f"PTY session {sess.session_id!r} is already closed.")
+
+        payload = encode_terminal_input(
+            text=text,
+            keys=keys,
+            application_cursor_keys=sess.buffer.application_cursor_keys,
+        )
+        if not payload:
+            raise PTYSessionError("action='send' requires non-empty 'text' or 'keys'.")
+
+        # Drain any pending unread output prior to sending input
+        self._drain_available_nonblocking(sess)
+
+        await self._write_all(sess, payload)
+        sess.touch()
+
+        eff_timeout = _clamp_timeout(timeout, DEFAULT_READ_TIMEOUT)
+        await self._drain_until_settled(
+            sess,
+            timeout=eff_timeout,
+            wait_for_first_byte=True,
+        )
+        return sess.snapshot()
+
+    async def read(
+        self,
+        session_id: str,
+        *,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Read current virtual terminal screen for `session_id` without sending input."""
+        self.cleanup_idle_sessions()
+        sess = self.get_session(session_id)
+        eff_timeout = _clamp_timeout(timeout, DEFAULT_READ_TIMEOUT)
+        await self._drain_until_settled(
+            sess,
+            timeout=eff_timeout,
+            wait_for_first_byte=False,
+        )
+        sess.touch()
+        return sess.snapshot()
+
+    async def resize(
+        self,
+        session_id: str,
+        *,
+        cols: int,
+        rows: int,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Update TIOCSWINSZ and virtual terminal dimensions for `session_id`."""
+        self.cleanup_idle_sessions()
+        sess = self.get_session(session_id)
+        eff_cols, eff_rows = _clamp_dimensions(cols, rows)
+        sess.buffer.resize(rows=eff_rows, cols=eff_cols)
+        if not sess.master_closed:
+            try:
+                _set_winsize(sess.master_fd, eff_rows, eff_cols)
+            except OSError as exc:
+                logger.debug("TIOCSWINSZ failed for %s: %s", sess.session_id, exc)
+            if sess.alive:
+                try:
+                    os.killpg(sess.pid, signal.SIGWINCH)
+                except OSError:
+                    pass
+        sess.touch()
+        eff_timeout = _clamp_timeout(timeout, 0.5)
+        await self._drain_until_settled(
+            sess,
+            timeout=eff_timeout,
+            wait_for_first_byte=False,
+        )
+        return sess.snapshot()
+
+    def list_sessions(self) -> List[Dict[str, Any]]:
+        """Return summary metadata for all tracked PTY sessions."""
+        self.cleanup_idle_sessions()
+        now = time.monotonic()
+        items: List[Dict[str, Any]] = []
+        with self._lock:
+            sessions = list(self._sessions.values())
+        for sess in sessions:
+            self._drain_available_nonblocking(sess)
+            items.append(
+                {
+                    "session_id": sess.session_id,
+                    "command": sess.command,
+                    "pid": sess.pid,
+                    "cwd": sess.cwd,
+                    "alive": sess.alive,
+                    "exit_code": sess.exit_code,
+                    "rows": sess.rows,
+                    "cols": sess.cols,
+                    "idle_seconds": round(max(0.0, now - sess.last_active_at), 3),
+                }
+            )
+        return items
+
+    def close(self, session_id: str) -> Dict[str, Any]:
+        """Synchronously terminate the PTY session's process group and close FDs cleanly."""
+        sid = str(session_id or "").strip()
+        with self._lock:
+            sess = self._sessions.pop(sid, None)
+        if sess is None:
+            raise PTYSessionNotFoundError(f"No active PTY session found with session_id={sid!r}.")
+        return self._teardown_session(sess)
+
+    def close_all(self) -> int:
+        """Close every tracked PTY session, reaping child process groups and FDs."""
+        with self._lock:
+            sessions = list(self._sessions.values())
+            self._sessions.clear()
+        for sess in sessions:
+            try:
+                self._teardown_session(sess)
+            except Exception as exc:
+                logger.debug("Error closing PTY session %s: %s", sess.session_id, exc)
+        return len(sessions)
+
+    def _teardown_session(self, sess: PTYSession) -> Dict[str, Any]:
+        # Revoke any policy session approval associated with this session_id
+        try:
+            from zelyr.engine.execution_policy import revoke_approved_pty_session
+
+            revoke_approved_pty_session(sess.session_id)
+        except Exception:
+            pass
+
+        # 1. Close master_fd first (delivers SIGHUP/EOF to foreground process group on slave)
+        if not sess.master_closed and sess.master_fd >= 0:
+            sess.master_closed = True
+            try:
+                loop = asyncio.get_running_loop()
+                loop.remove_reader(sess.master_fd)
+            except Exception:
+                pass
+            try:
+                os.close(sess.master_fd)
+            except OSError:
+                pass
+
+        # 2. Terminate entire child process group (SIGTERM -> grace -> SIGKILL)
+        pgid = sess.pid
+        if self._is_pgid_or_pid_alive(sess):
+            for sig in (signal.SIGHUP, signal.SIGTERM):
+                try:
+                    os.killpg(pgid, sig)
+                except ProcessLookupError:
+                    break
+                except OSError:
+                    try:
+                        sess.process.terminate()
+                    except Exception:
+                        pass
+
+            deadline = time.monotonic() + TERMINATE_GRACE_SECONDS
+            while time.monotonic() < deadline:
+                if not self._is_pgid_or_pid_alive(sess):
+                    break
+                time.sleep(0.02)
+
+            if self._is_pgid_or_pid_alive(sess):
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except OSError:
+                    try:
+                        sess.process.kill()
+                    except Exception:
+                        pass
+                kill_deadline = time.monotonic() + 0.3
+                while time.monotonic() < kill_deadline:
+                    if not self._is_pgid_or_pid_alive(sess):
+                        break
+                    time.sleep(0.01)
+
+        return {
+            "session_id": sess.session_id,
+            "closed": True,
+            "pid": sess.pid,
+            "exit_code": sess.process.returncode,
+        }
+
+    @staticmethod
+    def _is_pgid_or_pid_alive(sess: PTYSession) -> bool:
+        try:
+            pid_done, _ = os.waitpid(sess.pid, os.WNOHANG)
+            if pid_done == sess.pid:
+                return False
+        except ChildProcessError:
+            pass
+        except OSError:
+            pass
+
+        if sess.process.returncode is not None:
+            # Also check if any process remains in the child's process group
+            try:
+                os.killpg(sess.pid, 0)
+                return True
+            except OSError:
+                return False
+
+        try:
+            os.killpg(sess.pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
+    async def _write_all(self, sess: PTYSession, data: bytes) -> None:
+        view = memoryview(data)
+        offset = 0
+        deadline = time.monotonic() + 3.0
+        while offset < len(view):
+            if sess.master_closed:
+                raise PTYSessionError(f"PTY session {sess.session_id!r} closed during write.")
+            try:
+                written = os.write(sess.master_fd, view[offset:])
+                if written == 0:
+                    await asyncio.sleep(0.01)
+                else:
+                    offset += written
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise PTYSessionError(f"Timed out writing input to PTY session {sess.session_id!r}.")
+                await asyncio.sleep(0.01)
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    sess.eof_reached = True
+                    raise PTYSessionError(
+                        f"PTY session {sess.session_id!r} process has already exited."
+                    ) from exc
+                raise
+
+    def _drain_available_nonblocking(self, sess: PTYSession) -> int:
+        """Drain all currently buffered bytes from `sess.master_fd` without blocking."""
+        if sess.master_closed or sess.eof_reached:
+            return 0
+        total = 0
+        while True:
+            try:
+                chunk = os.read(sess.master_fd, 65536)
+            except BlockingIOError:
+                break
+            except OSError as exc:
+                if exc.errno in (errno.EIO, errno.EBADF):
+                    sess.eof_reached = True
+                    break
+                raise
+            if not chunk:
+                sess.eof_reached = True
+                break
+            total += len(chunk)
+            sess.buffer.feed_bytes(chunk)
+        return total
+
+    async def _drain_until_settled(
+        self,
+        sess: PTYSession,
+        *,
+        timeout: float,
+        wait_for_first_byte: bool,
+    ) -> None:
+        """Drain PTY stdout until output settles for `settle_seconds` or `timeout` elapses."""
+        if sess.master_closed or sess.eof_reached:
+            return
+
+        start = time.monotonic()
+        deadline = start + timeout
+        settle = min(self.settle_seconds, timeout)
+        initial_wait_cap = min(timeout, max(settle * 3.0, min(1.0, timeout)))
+
+        saw_data = self._drain_available_nonblocking(sess) > 0
+        last_data_at = time.monotonic() if saw_data else start
+        if sess.eof_reached:
+            await self._try_reap_process_async(sess)
+            return
+
+        loop = asyncio.get_running_loop()
+        readable_event = asyncio.Event()
+        reader_registered = False
+
+        def _on_readable() -> None:
+            readable_event.set()
+
+        try:
+            try:
+                loop.add_reader(sess.master_fd, _on_readable)
+                reader_registered = True
+            except (NotImplementedError, PermissionError, OSError):
+                reader_registered = False
+
+            while True:
+                now = time.monotonic()
+                if now >= deadline:
+                    self._drain_available_nonblocking(sess)
+                    break
+
+                if sess.eof_reached or sess.master_closed:
+                    break
+
+                if saw_data or not wait_for_first_byte:
+                    quiet_for = now - last_data_at
+                    if quiet_for >= settle:
+                        break
+                    wait_slice = min(deadline - now, settle - quiet_for)
+                else:
+                    # Waiting for initial output after open/send
+                    if not sess.alive:
+                        self._drain_available_nonblocking(sess)
+                        break
+                    elapsed = now - start
+                    if elapsed >= initial_wait_cap:
+                        break
+                    wait_slice = min(
+                        deadline - now,
+                        initial_wait_cap - elapsed,
+                        0.05,
+                    )
+
+                if reader_registered:
+                    readable_event.clear()
+                    # Re-check immediately after clearing event to avoid edge race
+                    n_pre = self._drain_available_nonblocking(sess)
+                    if n_pre > 0:
+                        saw_data = True
+                        last_data_at = time.monotonic()
+                        continue
+                    if sess.eof_reached:
+                        break
+                    try:
+                        await asyncio.wait_for(readable_event.wait(), timeout=max(0.005, wait_slice))
+                    except asyncio.TimeoutError:
+                        pass
+                else:
+                    await asyncio.sleep(min(0.015, max(0.005, wait_slice)))
+
+                n = self._drain_available_nonblocking(sess)
+                if n > 0:
+                    saw_data = True
+                    last_data_at = time.monotonic()
+                elif not sess.alive and sess.eof_reached:
+                    break
+        finally:
+            if reader_registered and not sess.master_closed:
+                try:
+                    loop.remove_reader(sess.master_fd)
+                except Exception:
+                    pass
+
+        if sess.eof_reached or not sess.alive:
+            await self._try_reap_process_async(sess)
+
+    @staticmethod
+    async def _try_reap_process_async(sess: PTYSession) -> None:
+        if sess.process.returncode is not None:
+            return
+        try:
+            await asyncio.wait_for(sess.process.wait(), timeout=0.05)
+        except asyncio.TimeoutError:
+            pass
+        except Exception:
+            pass
+
+
+_DEFAULT_PTY_MANAGER: Optional[PTYSessionManager] = None
+_DEFAULT_MANAGER_LOCK = threading.Lock()
+
+
+def get_default_pty_session_manager() -> PTYSessionManager:
+    """Return the process-wide singleton PTYSessionManager."""
+    global _DEFAULT_PTY_MANAGER
+    if _DEFAULT_PTY_MANAGER is None:
+        with _DEFAULT_MANAGER_LOCK:
+            if _DEFAULT_PTY_MANAGER is None:
+                _DEFAULT_PTY_MANAGER = PTYSessionManager()
+    return _DEFAULT_PTY_MANAGER
+
+
+def _atexit_close_all_pty_sessions() -> None:
+    mgr = _DEFAULT_PTY_MANAGER
+    if mgr is not None:
+        try:
+            mgr.close_all()
+        except Exception:
+            pass
+
+
+atexit.register(_atexit_close_all_pty_sessions)
+
+
+__all__ = [
+    "BuiltinVT100Screen",
+    "DEFAULT_IDLE_TTL_SECONDS",
+    "DEFAULT_PTY_COLS",
+    "DEFAULT_PTY_ROWS",
+    "DEFAULT_READ_TIMEOUT",
+    "DEFAULT_SETTLE_SECONDS",
+    "MAX_CONCURRENT_PTY_SESSIONS",
+    "PTYSession",
+    "PTYSessionError",
+    "PTYSessionLimitError",
+    "PTYSessionManager",
+    "PTYSessionNotFoundError",
+    "encode_key_token",
+    "encode_terminal_input",
+    "get_default_pty_session_manager",
+    "get_winsize",
+]
