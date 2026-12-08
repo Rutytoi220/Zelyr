@@ -290,3 +290,169 @@ class TestDoctorContextSummary(unittest.TestCase):
             self.assertEqual(res2.returncode, 0, res2.stderr)
             payload2 = json.loads(res2.stdout)
             self.assertEqual(payload2["fixes_applied"], [])
+
+
+class TestRoutineAndRecallSubcommands(unittest.TestCase):
+    """Verify zelyr routine and zelyr recall CLI subcommands stay isolated, fast, and scriptable."""
+
+    def _env(self, root: str) -> dict:
+        env = os.environ.copy()
+        env["ZELYR_CONFIG_DIR"] = os.path.join(root, "config")
+        env["ZELYR_MEMORY_DB"] = os.path.join(root, "memory.db")
+        env["XDG_CONFIG_HOME"] = os.path.join(root, "xdg-config")
+        env["XDG_DATA_HOME"] = os.path.join(root, "xdg-data")
+        env["QT_QPA_PLATFORM"] = "offscreen"
+        env.pop("COV_CORE_SOURCE", None)
+        env.pop("COVERAGE_PROCESS_START", None)
+        return env
+
+    def test_routine_skill_roundtrip_and_permissions(self):
+        """zelyr routine add/list/run --dry-run/pause/resume/remove round-trip cleanly at 0o600."""
+        import json
+        import stat
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            skill_dir = os.path.join(env["ZELYR_CONFIG_DIR"], "skills", "demo-check")
+            os.makedirs(skill_dir, exist_ok=True)
+            with open(os.path.join(skill_dir, "SKILL.md"), "w", encoding="utf-8") as fh:
+                fh.write(
+                    "---\n"
+                    "name: demo-check\n"
+                    "description: Lightweight workspace sanity playbook\n"
+                    "---\n\n"
+                    "1. Check disk usage and exit cleanly.\n"
+                )
+
+            def _run_cli(*cli_args: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", *cli_args],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=60,
+                )
+
+            res_add = _run_cli("routine", "add", "demo-check", "daily 09:00", "--json")
+            self.assertEqual(res_add.returncode, 0, res_add.stderr + res_add.stdout)
+            add_payload = json.loads(res_add.stdout)
+            self.assertTrue(add_payload["ok"])
+            rtn = add_payload["routine"]
+            rid = rtn["id"]
+            self.assertEqual(rtn["skill_name"], "demo-check")
+            self.assertEqual(rtn["schedule"], "daily 09:00")
+            self.assertTrue(rtn["enabled"])
+
+            routines_json = os.path.join(env["ZELYR_CONFIG_DIR"], "routines.json")
+            self.assertTrue(os.path.isfile(routines_json))
+            self.assertEqual(stat.S_IMODE(os.stat(routines_json).st_mode), 0o600)
+
+            res_list = _run_cli("routine", "list", "--json")
+            self.assertEqual(res_list.returncode, 0, res_list.stderr)
+            list_payload = json.loads(res_list.stdout)
+            self.assertEqual(list_payload["count"], 1)
+            listed = list_payload["routines"][0]
+            for field in ("id", "skill_name", "schedule", "enabled", "last_run_at", "last_status"):
+                self.assertIn(field, listed)
+            self.assertEqual(listed["id"], rid)
+
+            res_run = _run_cli("routine", "run", rid, "--dry-run", "--json")
+            self.assertEqual(res_run.returncode, 0, res_run.stderr + res_run.stdout)
+            run_payload = json.loads(res_run.stdout)
+            self.assertEqual(run_payload["status"], "dry_run")
+            self.assertEqual(run_payload["routine"]["last_status"], "dry_run")
+            self.assertIsNotNone(run_payload["routine"]["last_run_at"])
+
+            res_pause = _run_cli("routine", "pause", rid, "--json")
+            self.assertEqual(res_pause.returncode, 0, res_pause.stderr)
+            self.assertFalse(json.loads(res_pause.stdout)["routine"]["enabled"])
+
+            res_list_paused = _run_cli("routine", "list", "--json")
+            self.assertEqual(res_list_paused.returncode, 0, res_list_paused.stderr)
+            self.assertFalse(json.loads(res_list_paused.stdout)["routines"][0]["enabled"])
+
+            res_resume = _run_cli("routine", "resume", rid, "--json")
+            self.assertEqual(res_resume.returncode, 0, res_resume.stderr)
+            self.assertTrue(json.loads(res_resume.stdout)["routine"]["enabled"])
+
+            res_rm = _run_cli("routine", "remove", rid, "--json")
+            self.assertEqual(res_rm.returncode, 0, res_rm.stderr)
+            self.assertTrue(json.loads(res_rm.stdout)["ok"])
+
+            res_list_after = _run_cli("routine", "list", "--json")
+            self.assertEqual(res_list_after.returncode, 0, res_list_after.stderr)
+            self.assertEqual(json.loads(res_list_after.stdout)["count"], 0)
+
+    def test_recall_subcommand_json_and_text(self):
+        """zelyr recall returns ranked [MEMORY] and [SKILL] matches in JSON and text modes."""
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            os.makedirs(env["ZELYR_CONFIG_DIR"], exist_ok=True)
+            with open(os.path.join(env["ZELYR_CONFIG_DIR"], "MEMORY.md"), "w", encoding="utf-8") as fh:
+                fh.write("# User Memory\n- Hyprland keybindings use Super+Return for terminal launch\n")
+
+            skill_dir = os.path.join(env["ZELYR_CONFIG_DIR"], "skills", "hypr-check")
+            os.makedirs(skill_dir, exist_ok=True)
+            with open(os.path.join(skill_dir, "SKILL.md"), "w", encoding="utf-8") as fh:
+                fh.write(
+                    "---\n"
+                    "name: hypr-check\n"
+                    "description: Verify Hyprland workspace layout and Waybar widgets\n"
+                    "---\n\n"
+                    "Inspect hyprctl clients and active workspace.\n"
+                )
+
+            res_json = subprocess.run(
+                [sys.executable, "-m", "zelyr.cli.main", "recall", "hyprland", "--json"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=60,
+            )
+            self.assertEqual(res_json.returncode, 0, res_json.stderr + res_json.stdout)
+            payload = json.loads(res_json.stdout)
+            self.assertEqual(payload["query"], "hyprland")
+            sources = {hit["source"] for hit in payload["hits"]}
+            self.assertIn("memory", sources)
+            self.assertIn("skill", sources)
+
+            res_lim = subprocess.run(
+                [sys.executable, "-m", "zelyr.cli.main", "recall", "hyprland", "--limit", "1", "--json"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=60,
+            )
+            self.assertEqual(res_lim.returncode, 0, res_lim.stderr)
+            self.assertEqual(len(json.loads(res_lim.stdout)["hits"]), 1)
+
+            res_text = subprocess.run(
+                [sys.executable, "-m", "zelyr.cli.main", "recall", "hyprland"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=60,
+            )
+            self.assertEqual(res_text.returncode, 0, res_text.stderr)
+            self.assertIn("[MEMORY]", res_text.stdout)
+            self.assertIn("[SKILL]", res_text.stdout)
+
+    def test_help_does_not_eager_import_routine_or_recall_modules(self):
+        """zelyr --help must keep skills_and_memory and routine modules lazy-loaded."""
+        code = (
+            "import sys\n"
+            "from zelyr.cli.main import main\n"
+            "sys.argv = ['zelyr', '--help']\n"
+            "try:\n"
+            "    main()\n"
+            "except SystemExit:\n"
+            "    pass\n"
+            "assert 'zelyr.engine.skills_and_memory' not in sys.modules\n"
+            "assert 'zelyr.core.routine' not in sys.modules\n"
+        )
+        res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, f"--help imported lazy modules:\n{res.stdout}\n{res.stderr}")

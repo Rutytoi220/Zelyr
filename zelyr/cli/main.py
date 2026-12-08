@@ -3206,6 +3206,55 @@ def _notify_daemon_reload_routines() -> None:
         pass
 
 
+def _routine_error(args: argparse.Namespace, msg: str) -> None:
+    """Emit a routine CLI error in JSON or text form and exit 1."""
+    if bool(getattr(args, "json", False)):
+        print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False, indent=2))
+    else:
+        _print(f"[bold red]Error:[/bold red] {msg}")
+    sys.exit(1)
+
+
+def cmd_recall(args: argparse.Namespace) -> None:
+    """Search MEMORY.md, SKILL.md playbooks, and SQLite FTS5 session transcripts."""
+    from zelyr.engine.skills_and_memory import search_local_knowledge
+
+    query = " ".join(getattr(args, "query", []) or []).strip()
+    if not query:
+        _print("[yellow]Usage: zelyr recall <query> [--limit N] [--json][/yellow]")
+        sys.exit(1)
+
+    limit = max(1, int(getattr(args, "limit", 10) or 10))
+    hits = search_local_knowledge(query, limit=limit)
+
+    if bool(getattr(args, "json", False)):
+        print(
+            json.dumps(
+                {"query": query, "count": len(hits), "hits": hits},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return
+
+    if not hits:
+        print(f'[Recall] No local matches for "{query}".')
+        return
+
+    badges = {
+        "memory": "[MEMORY]",
+        "skill": "[SKILL]",
+        "session": "[SESSION]",
+    }
+    print(f'[Recall] "{query}" — {len(hits)} hit(s)')
+    for hit in hits:
+        badge = badges.get(str(hit.get("source")), "[KNOWLEDGE]")
+        print(f"  {badge} {hit.get('title', '')} · {hit.get('location', '')}")
+        snippet = str(hit.get("snippet") or "").strip()
+        if snippet:
+            print(f"      {snippet}")
+
+
 def cmd_routine(args: argparse.Namespace) -> None:
     """Dispatch routine subcommand."""
     cmd = getattr(args, "routine_cmd", None)
@@ -3215,6 +3264,8 @@ def cmd_routine(args: argparse.Namespace) -> None:
         cmd_routine_add(args)
     elif cmd == "run":
         cmd_routine_run(args)
+    elif cmd in ("pause", "resume"):
+        cmd_routine_toggle(args, enabled=(cmd == "resume"))
     elif cmd in ("remove", "delete", "rm"):
         cmd_routine_remove(args)
     elif cmd == "history":
@@ -3224,19 +3275,68 @@ def cmd_routine(args: argparse.Namespace) -> None:
 
 
 def cmd_routine_list(args: argparse.Namespace) -> None:
-    """List scheduled routines in a formatted table."""
+    """List scheduled SKILL.md routines (and legacy DB routines when present)."""
     from datetime import datetime
     from zelyr.core.routine import RoutineDatabase
+    from zelyr.engine.skills_and_memory import SkillRoutineStore
+
+    store = SkillRoutineStore()
+    skill_routines = store.list_routines(include_disabled=True)
 
     db = RoutineDatabase()
     include_disabled = getattr(args, "all", False)
-    routines = db.sync_list_routines(include_disabled=True)
-
+    legacy_routines = db.sync_list_routines(include_disabled=True)
     if not include_disabled:
-        routines = [r for r in routines if r.get("enabled", 1)]
+        legacy_routines = [r for r in legacy_routines if r.get("enabled", 1)]
 
-    if not routines:
+    if bool(getattr(args, "json", False)):
+        items = [r.to_dict() for r in skill_routines]
+        payload: Dict[str, Any] = {"count": len(items), "routines": items}
+        if legacy_routines:
+            payload["legacy_routines"] = legacy_routines
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+
+    if not skill_routines and not legacy_routines:
         _print("[dim]No routines configured. Use 'zelyr routine add' to schedule one.[/dim]")
+        return
+
+    if skill_routines:
+        if _RICH and _console:
+            from rich.table import Table
+
+            sk_table = Table(title="Scheduled SKILL.md Routines", box=box.ROUNDED)
+            sk_table.add_column("ID", style="bold cyan", no_wrap=True)
+            sk_table.add_column("Skill", style="yellow")
+            sk_table.add_column("Schedule", style="magenta")
+            sk_table.add_column("State", justify="center")
+            sk_table.add_column("Last Run", style="dim")
+            sk_table.add_column("Last Status", justify="center")
+            for sr in skill_routines:
+                st_lbl = "[green]active[/green]" if sr.enabled else "[yellow]paused[/yellow]"
+                ran_str = (
+                    datetime.fromtimestamp(sr.last_run_at).strftime("%Y-%m-%d %H:%M:%S")
+                    if sr.last_run_at is not None
+                    else "never"
+                )
+                sk_table.add_row(sr.id, sr.skill_name, sr.schedule, st_lbl, ran_str, sr.last_status or "never")
+            _console.print(sk_table)
+        else:
+            print(f"{'ID':<14} {'SKILL':<24} {'SCHEDULE':<18} {'STATE':<10} {'LAST RUN':<20} {'LAST STATUS'}")
+            print("-" * 98)
+            for sr in skill_routines:
+                st_lbl = "active" if sr.enabled else "paused"
+                ran_str = (
+                    datetime.fromtimestamp(sr.last_run_at).strftime("%Y-%m-%d %H:%M:%S")
+                    if sr.last_run_at is not None
+                    else "never"
+                )
+                print(
+                    f"{sr.id:<14} {sr.skill_name:<24} {sr.schedule:<18} "
+                    f"{st_lbl:<10} {ran_str:<20} {sr.last_status or 'never'}"
+                )
+
+    if not legacy_routines:
         return
 
     history = {h.get("routine_id"): h.get("status") for h in db.sync_get_history(limit=100)}
@@ -3253,7 +3353,7 @@ def cmd_routine_list(args: argparse.Namespace) -> None:
         table.add_column("Next Run", style="bold green")
         table.add_column("Last Result", justify="center")
 
-        for r in routines:
+        for r in legacy_routines:
             sched = f"{r['schedule_type']} ({r['schedule_expr']})"
             act_type = r.get("action_type", "prompt")
             payload = r.get("action_payload", "")
@@ -3291,7 +3391,7 @@ def cmd_routine_list(args: argparse.Namespace) -> None:
     else:
         print(f"{'NAME':<20} {'SCHEDULE':<18} {'ACTION':<24} {'STATUS':<10} {'NEXT RUN':<20}")
         print("-" * 92)
-        for r in routines:
+        for r in legacy_routines:
             sched = f"{r['schedule_type']} ({r['schedule_expr']})"
             act = f"{r.get('action_type', '')}: {str(r.get('action_payload', ''))[:16]}"
             stat = "ENABLED" if r.get("enabled", 1) else "DISABLED"
@@ -3300,8 +3400,40 @@ def cmd_routine_list(args: argparse.Namespace) -> None:
 
 
 def cmd_routine_add(args: argparse.Namespace) -> None:
-    """Add a new background routine."""
+    """Add a scheduled SKILL.md routine (or legacy DB routine when --target is passed)."""
     from datetime import datetime
+
+    schedule_expr = (
+        getattr(args, "schedule", None)
+        if getattr(args, "schedule", None) is not None
+        else getattr(args, "schedule_pos", None)
+    )
+    if not schedule_expr:
+        _routine_error(args, "Routine schedule is required: zelyr routine add <skill_name> <schedule>")
+
+    target = getattr(args, "target", None)
+    if target is None:
+        from zelyr.engine.skills_and_memory import SkillRoutineStore
+
+        store = SkillRoutineStore()
+        enabled = not getattr(args, "disabled", False)
+        try:
+            created = store.add_routine(args.name, schedule_expr, enabled=enabled)
+        except Exception as exc:
+            _routine_error(args, str(exc))
+            return
+        if bool(getattr(args, "json", False)):
+            print(json.dumps({"ok": True, "routine": created.to_dict()}, ensure_ascii=False, indent=2))
+            return
+        nxt_str = (
+            datetime.fromtimestamp(created.next_run_at).strftime("%Y-%m-%d %H:%M:%S")
+            if created.next_run_at
+            else "Paused"
+        )
+        _print(f"[green]✓[/green] Added routine [bold]{created.skill_name}[/bold] ({created.schedule_type}: '{created.schedule}')")
+        _print(f"  ID: {created.id} | Skill: {created.skill_name} | Next Run: {nxt_str}")
+        return
+
     from zelyr.core.routine import RoutineEngine
 
     engine = RoutineEngine()
@@ -3311,15 +3443,36 @@ def cmd_routine_add(args: argparse.Namespace) -> None:
         routine = asyncio.run(
             engine.add_routine_async(
                 name=args.name,
-                schedule_expr=args.schedule,
+                schedule_expr=schedule_expr,
                 schedule_type=getattr(args, "type", None),
                 action_type=getattr(args, "action", "prompt"),
-                action_payload=args.target,
+                action_payload=target,
                 timeout_seconds=getattr(args, "timeout", 120.0),
                 description=getattr(args, "description", ""),
                 enabled=enabled,
             )
         )
+        _notify_daemon_reload_routines()
+        if bool(getattr(args, "json", False)):
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "routine": {
+                            "id": routine.id,
+                            "name": routine.name,
+                            "schedule_type": routine.schedule_type,
+                            "schedule_expr": routine.schedule_expr,
+                            "action_type": routine.action_type,
+                            "enabled": bool(routine.enabled),
+                            "next_run_at": routine.next_run_at,
+                        },
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return
         nxt_str = (
             datetime.fromtimestamp(routine.next_run_at).strftime("%Y-%m-%d %H:%M:%S")
             if routine.next_run_at
@@ -3327,25 +3480,66 @@ def cmd_routine_add(args: argparse.Namespace) -> None:
         )
         _print(f"[green]✓[/green] Added routine [bold]{routine.name}[/bold] ({routine.schedule_type}: '{routine.schedule_expr}')")
         _print(f"  ID: {routine.id} | Action: {routine.action_type} | Next Run: {nxt_str}")
-        _notify_daemon_reload_routines()
     except Exception as exc:
-        _print(f"[bold red]Failed to add routine:[/bold red] {exc}")
-        sys.exit(1)
+        _routine_error(args, f"Failed to add routine: {exc}")
 
 
 def cmd_routine_run(args: argparse.Namespace) -> None:
-    """Manually trigger immediate execution of a routine."""
+    """Manually trigger immediate execution of a SKILL.md or legacy routine."""
+    from zelyr.engine.skills_and_memory import SkillRoutineRunner, SkillRoutineStore
+
+    want_json = bool(getattr(args, "json", False))
+    dry_run = bool(getattr(args, "dry_run", False))
+    store = SkillRoutineStore()
+    if store.get_routine(args.name_or_id) is not None:
+        runner = SkillRoutineRunner()
+        try:
+            res = asyncio.run(runner.run_routine(args.name_or_id, dry_run=dry_run))
+        except Exception as exc:
+            _routine_error(args, str(exc))
+            return
+        if want_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            rtn = res.get("routine") or {}
+            _print(
+                f"[cyan]▶[/cyan] Routine [bold]{rtn.get('skill_name', args.name_or_id)}[/bold] "
+                f"({rtn.get('id', '')}) -> {res.get('status')}: {res.get('summary')}"
+            )
+        if res.get("status") in ("error", "timeout", "blocked"):
+            sys.exit(1)
+        return
+
     from zelyr.core.routine import RoutineDatabase, RoutineEngine
 
     db = RoutineDatabase()
     routine = asyncio.run(db.get_routine(args.name_or_id))
     if not routine:
-        _print(f"[bold red]Error:[/bold red] Routine '{args.name_or_id}' not found.")
-        sys.exit(1)
+        _routine_error(args, f"Routine '{args.name_or_id}' not found.")
+        return
 
-    _print(f"[cyan]▶[/cyan] Executing routine [bold]{routine.name}[/bold] ({routine.action_type})...")
+    if not want_json:
+        _print(f"[cyan]▶[/cyan] Executing routine [bold]{routine.name}[/bold] ({routine.action_type})...")
     engine = RoutineEngine()
     run = asyncio.run(engine.execute_routine_once(routine))
+
+    if want_json:
+        print(
+            json.dumps(
+                {
+                    "status": run.status,
+                    "duration_seconds": run.duration_seconds,
+                    "output": run.output,
+                    "error": run.error,
+                    "routine": {"id": routine.id, "name": routine.name, "action_type": routine.action_type},
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        if run.status != "success":
+            sys.exit(1)
+        return
 
     if run.status == "success":
         _print(f"[bold green]✓ Execution succeeded[/bold green] ({run.duration_seconds:.2f}s)")
@@ -3363,19 +3557,48 @@ def cmd_routine_run(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def cmd_routine_toggle(args: argparse.Namespace, *, enabled: bool) -> None:
+    """Pause or resume a scheduled SKILL.md routine."""
+    from zelyr.engine.skills_and_memory import SkillRoutineStore
+
+    store = SkillRoutineStore()
+    updated = store.set_enabled(args.name_or_id, enabled=enabled)
+    if updated is None:
+        _routine_error(args, f"Routine '{args.name_or_id}' not found.")
+        return
+    if bool(getattr(args, "json", False)):
+        print(json.dumps({"ok": True, "routine": updated.to_dict()}, ensure_ascii=False, indent=2))
+        return
+    state_lbl = "active" if updated.enabled else "paused"
+    _print(f"[green]✓[/green] Routine [bold]{updated.skill_name}[/bold] ({updated.id}) is now {state_lbl}.")
+
+
 def cmd_routine_remove(args: argparse.Namespace) -> None:
-    """Remove a routine by name or ID prefix."""
+    """Remove a scheduled SKILL.md or legacy routine by ID or name."""
+    from zelyr.engine.skills_and_memory import SkillRoutineStore
+
+    target = args.name_or_id
+    want_json = bool(getattr(args, "json", False))
+    store = SkillRoutineStore()
+    if store.remove_routine(target):
+        if want_json:
+            print(json.dumps({"ok": True, "removed": target}, ensure_ascii=False, indent=2))
+        else:
+            _print(f"[green]✓[/green] Routine [bold]{target}[/bold] removed successfully.")
+        return
+
     from zelyr.core.routine import RoutineDatabase
 
     db = RoutineDatabase()
-    target = args.name_or_id
     success = asyncio.run(db.delete_routine(target))
     if success:
-        _print(f"[green]✓[/green] Routine [bold]{target}[/bold] removed successfully.")
         _notify_daemon_reload_routines()
+        if want_json:
+            print(json.dumps({"ok": True, "removed": target}, ensure_ascii=False, indent=2))
+        else:
+            _print(f"[green]✓[/green] Routine [bold]{target}[/bold] removed successfully.")
     else:
-        _print(f"[bold red]Error:[/bold red] Routine '{target}' not found.")
-        sys.exit(1)
+        _routine_error(args, f"Routine '{target}' not found.")
 
 
 def cmd_routine_history(args: argparse.Namespace) -> None:
@@ -3624,6 +3847,20 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Inspect the active context window, knowledge layers, and KV-cache prefix",
     )
     p_context.add_argument("--json", action="store_true", default=False, help="Output structured JSON snapshot")
+
+    p_recall = sub.add_parser(
+        "recall",
+        help="Search MEMORY.md, SKILL.md playbooks, and session transcripts",
+    )
+    p_recall.add_argument("query", nargs="+", help="Search query terms")
+    p_recall.add_argument(
+        "--limit",
+        "-n",
+        type=int,
+        default=10,
+        help="Maximum number of matches to return (default: 10)",
+    )
+    p_recall.add_argument("--json", action="store_true", default=False, help="Output structured JSON matches")
 
     p_doctor = sub.add_parser(
         "doctor",
@@ -3897,18 +4134,25 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     # ── Routine management ───────────────────────────────────────────────────
-    p_routine = sub.add_parser("routine", help="Manage autonomous background routines and schedules")
+    p_routine = sub.add_parser("routine", help="Manage scheduled SKILL.md and background routines")
     routine_sub = p_routine.add_subparsers(dest="routine_cmd")
 
     p_rt_list = routine_sub.add_parser("list", aliases=["ls"], help="List all scheduled routines")
     p_rt_list.add_argument("--all", "-a", action="store_true", help="Include disabled routines")
+    p_rt_list.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
 
-    p_rt_add = routine_sub.add_parser("add", help="Add a new background routine")
-    p_rt_add.add_argument("name", help="Unique identifier/name for the routine")
+    p_rt_add = routine_sub.add_parser("add", help="Schedule a SKILL.md playbook or background routine")
+    p_rt_add.add_argument("name", help="SKILL.md name (or unique legacy routine name)")
+    p_rt_add.add_argument(
+        "schedule_pos",
+        nargs="?",
+        default=None,
+        help="Schedule expression (e.g. 'daily 09:00', '300', or '0 8 * * *')",
+    )
     p_rt_add.add_argument(
         "--schedule",
         "-s",
-        required=True,
+        default=None,
         help="Cron expression (e.g. '0 8 * * *') or interval seconds (e.g. '300')",
     )
     p_rt_add.add_argument(
@@ -3921,12 +4165,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--action",
         choices=["prompt", "tool", "maintenance"],
         default="prompt",
-        help="Action type to execute (default: prompt)",
+        help="Action type to execute for legacy routines (default: prompt)",
     )
     p_rt_add.add_argument(
         "--target",
-        required=True,
-        help="Target prompt, tool payload, or maintenance hook",
+        default=None,
+        help="Legacy target prompt, tool payload, or maintenance hook",
     )
     p_rt_add.add_argument(
         "--timeout",
@@ -3946,12 +4190,24 @@ def _build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Create routine in disabled state",
     )
+    p_rt_add.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
 
     p_rt_run = routine_sub.add_parser("run", help="Trigger immediate execution of a routine")
-    p_rt_run.add_argument("name_or_id", help="Routine name or ID prefix")
+    p_rt_run.add_argument("name_or_id", help="Skill name, routine name, or ID")
+    p_rt_run.add_argument("--dry-run", action="store_true", default=False, help="Verify playbook without executing tools")
+    p_rt_run.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+
+    p_rt_pause = routine_sub.add_parser("pause", help="Pause a scheduled SKILL.md routine")
+    p_rt_pause.add_argument("name_or_id", help="Routine ID or skill name")
+    p_rt_pause.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+
+    p_rt_resume = routine_sub.add_parser("resume", help="Resume a paused SKILL.md routine")
+    p_rt_resume.add_argument("name_or_id", help="Routine ID or skill name")
+    p_rt_resume.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
 
     p_rt_del = routine_sub.add_parser("remove", aliases=["delete", "rm"], help="Remove a scheduled routine")
     p_rt_del.add_argument("name_or_id", help="Routine name or ID prefix to delete")
+    p_rt_del.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
 
     p_rt_hist = routine_sub.add_parser("history", help="Show execution history of routines")
     p_rt_hist.add_argument("name_or_id", nargs="?", default=None, help="Optional routine name or ID to filter")
@@ -4060,6 +4316,7 @@ def main() -> None:
         "send":     cmd_send,
         "status":   cmd_status,
         "context":  cmd_context,
+        "recall":   cmd_recall,
         "doctor":   cmd_doctor,
         "env":      cmd_env,
         "manifest": cmd_env,
