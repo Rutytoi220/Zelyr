@@ -1093,3 +1093,114 @@ def test_skills_memory_drawer_pty_named_session_display(
         drawer.deleteLater()
         qapp.processEvents()
         mgr.close_all()
+
+
+def test_skills_memory_drawer_routine_toggle_remove_and_empty_selection(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    """Routines tab Pause/Resume and Remove buttons persist 0o600 changes and guard empty state."""
+    import json
+    import stat
+    from PySide6.QtWidgets import QListWidget, QPushButton
+    from zelyr.engine.skills_and_memory import SkillEngine, SkillRoutineStore
+    from zelyr.gui.widgets.skills_memory_drawer import SkillsMemoryDrawer
+
+    config_root = tmp_path / "config" / "zelyr"
+    SkillEngine(config_dir=config_root).save_skill(
+        "toggle-check",
+        "Check routine pause and remove.",
+        "1. Verify workspace.",
+    )
+    store = SkillRoutineStore(config_dir=config_root)
+    routine = store.add_routine("toggle-check", "daily 09:00", now=1_000_000.0)
+
+    drawer = SkillsMemoryDrawer(config_dir=config_root)
+    try:
+        routine_list = drawer.findChild(QListWidget, "routineList")
+        toggle_btn = drawer.findChild(QPushButton, "routineToggleBtn")
+        remove_btn = drawer.findChild(QPushButton, "routineRemoveBtn")
+        assert routine_list is not None
+        assert toggle_btn is not None
+        assert remove_btn is not None
+        assert routine_list.count() == 1
+        routine_list.setCurrentRow(0)
+
+        toggle_btn.click()
+        routines_json = config_root / "routines.json"
+        assert routines_json.is_file()
+        assert stat.S_IMODE(routines_json.stat().st_mode) == 0o600
+        saved = json.loads(routines_json.read_text(encoding="utf-8"))["routines"]
+        assert saved[0]["enabled"] is False
+        assert toggle_btn.text() == "Resume"
+
+        toggle_btn.click()
+        saved2 = json.loads(routines_json.read_text(encoding="utf-8"))["routines"]
+        assert saved2[0]["enabled"] is True
+        assert toggle_btn.text() == "Pause"
+
+        remove_btn.click()
+        assert routine_list.count() == 0
+        assert store.get_routine(routine.id) is None
+        assert f"Removed routine '{routine.id}'" in drawer.routine_status_label.text()
+
+        # Empty selection actions must remain no-op without raising.
+        assert drawer.toggle_selected_routine() is None
+        assert drawer.remove_selected_routine() is False
+        assert "No routine selected" in drawer.routine_status_label.text()
+    finally:
+        drawer.deleteLater()
+        qapp.processEvents()
+
+
+def test_mainwindow_pty_telemetry_pill_and_click_opens_tab(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MainWindow header ptyTelemetryLabel tracks active PTY sessions and opens Terminals (PTY)."""
+    import sys
+    from zelyr.engine.pty_sessions import get_default_pty_manager
+    from zelyr.gui.styles.theme_manager import get_theme_manager
+
+    mgr = get_default_pty_manager()
+    mgr.close_all()
+    window, bridge, _cfg = _build_main_window(qapp, tmp_path, monkeypatch)
+    try:
+        get_theme_manager().apply_theme(qapp, "zelyr_pro")
+        assert "#ptyTelemetryLabel" in qapp.styleSheet()
+
+        pill = window.pty_telemetry_label
+        assert pill.objectName() == "ptyTelemetryLabel"
+        assert pill.text() == "PTY: 0"
+        assert pill.property("active") == "false"
+
+        snap = mgr.open_session_sync(
+            sys.executable,
+            args=["-i", "-q"],
+            name="prod-ssh",
+            wait_for=">>>",
+        )
+        assert snap["alive"] is True
+
+        pill.click()
+        qapp.processEvents()
+
+        assert pill.text() == "PTY: 1 active [prod-ssh]"
+        assert pill.property("active") == "true"
+
+        drawer = window._skills_memory_drawer
+        current_tab = drawer.tabs.tabText(drawer.tabs.currentIndex())
+        assert current_tab == "Terminals (PTY)"
+        assert drawer.pty_session_list.count() == 1
+        assert "[prod-ssh]" in drawer.pty_session_list.item(0).text()
+
+        drawer.close_selected_pty_session()
+        qapp.processEvents()
+        assert pill.text() == "PTY: 0"
+        assert pill.property("active") == "false"
+    finally:
+        mgr.close_all()
+        window.deleteLater()
+        bridge.deleteLater()
+        qapp.processEvents()

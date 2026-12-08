@@ -493,6 +493,7 @@ class MainWindow(QMainWindow):
         self._theme_manager.theme_changed.connect(self._apply_theme)
         self._refresh_sidebar()
         self._refresh_context_telemetry()
+        self._refresh_pty_telemetry()
 
     def _build_workspace_bar(self) -> QFrame:
         bar = QFrame()
@@ -538,6 +539,14 @@ class MainWindow(QMainWindow):
         self.context_telemetry_label.setToolTip("Active preset, context window usage, and KV-cache state")
         layout.addWidget(self.context_telemetry_label)
 
+        self.pty_telemetry_label = QPushButton("PTY: 0")
+        self.pty_telemetry_label.setObjectName("ptyTelemetryLabel")
+        self.pty_telemetry_label.setFlat(True)
+        self.pty_telemetry_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.pty_telemetry_label.setToolTip("Active PTY sessions — click to open Terminals (PTY)")
+        self.pty_telemetry_label.clicked.connect(lambda _checked=False: self._open_pty_drawer_tab())
+        layout.addWidget(self.pty_telemetry_label)
+
         layout.addStretch()
 
         policy_frame = QFrame()
@@ -568,6 +577,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.thinking_toggle)
 
         self._skills_memory_drawer = SkillsMemoryDrawer(self)
+        self._skills_memory_drawer.pty_sessions_changed.connect(self._refresh_pty_telemetry)
         self._skills_memory_drawer.hide()
         self._skills_memory_drawer.setParent(self)
         self._refresh_endpoint_badge()
@@ -610,6 +620,46 @@ class MainWindow(QMainWindow):
             label.style().polish(label)
         except Exception:
             label.setText("context: unavailable")
+
+    def _refresh_pty_telemetry(self) -> None:
+        """Update the workspace header pill with active PTY session count & aliases."""
+        pill = getattr(self, "pty_telemetry_label", None)
+        if pill is None:
+            return
+        try:
+            from zelyr.engine.pty_sessions import get_default_pty_manager
+
+            drawer = getattr(self, "_skills_memory_drawer", None)
+            mgr = getattr(drawer, "_pty_manager", None) or get_default_pty_manager()
+            sessions = mgr.list_sessions()
+            alive_sessions = [s for s in sessions if s.get("alive")]
+            count = len(alive_sessions)
+            if count > 0:
+                aliases = [
+                    str(s.get("name") or "").strip()
+                    for s in alive_sessions
+                    if str(s.get("name") or "").strip()
+                ]
+                if aliases:
+                    preview = ", ".join(aliases[:2]) + ("…" if len(aliases) > 2 else "")
+                    pill.setText(f"PTY: {count} active [{preview}]")
+                else:
+                    pill.setText(f"PTY: {count} active")
+                tip_lines = []
+                for sess in alive_sessions[:6]:
+                    sid = str(sess.get("session_id") or "")
+                    alias = str(sess.get("name") or "").strip()
+                    tag = f"{sid} [{alias}]" if alias else sid
+                    tip_lines.append(f"{tag} · {sess.get('command', '')}")
+                pill.setToolTip("\n".join(tip_lines) + "\nClick to open Terminals (PTY)")
+            else:
+                pill.setText("PTY: 0")
+                pill.setToolTip("No active PTY sessions — click to open Terminals (PTY)")
+            pill.setProperty("active", "true" if count > 0 else "false")
+            pill.style().unpolish(pill)
+            pill.style().polish(pill)
+        except Exception:
+            pill.setText("PTY: unavailable")
 
     def _refresh_thinking_toggle(self) -> None:
         enabled = self.thinking_toggle.isChecked()
@@ -659,17 +709,30 @@ class MainWindow(QMainWindow):
         new_width = 0 if self.sidebar.width() > 0 else 260
         self.sidebar.setFixedWidth(new_width)
 
-    def _show_skills_memory(self) -> None:
+    def _ensure_skills_memory_drawer(self) -> SkillsMemoryDrawer:
         drawer = getattr(self, "_skills_memory_drawer", None)
         if drawer is None:
             drawer = SkillsMemoryDrawer(self)
+            drawer.pty_sessions_changed.connect(self._refresh_pty_telemetry)
             self._skills_memory_drawer = drawer
+        return drawer
+
+    def _show_skills_memory(self) -> None:
+        drawer = self._ensure_skills_memory_drawer()
         if drawer.maximumWidth() <= 0:
             self._chat_display.layout().addWidget(drawer)
             drawer.show()
             drawer.open_drawer()
         else:
             drawer.close_drawer()
+
+    def _open_pty_drawer_tab(self) -> None:
+        drawer = self._ensure_skills_memory_drawer()
+        if drawer.maximumWidth() <= 0:
+            self._chat_display.layout().addWidget(drawer)
+            drawer.show()
+        drawer.select_tab("Terminals (PTY)")
+        drawer.open_drawer()
 
     def _rename_active_from_title(self) -> None:
         title = self.title_edit.text().strip()
@@ -1326,6 +1389,7 @@ class MainWindow(QMainWindow):
                 'content': response
             })
         self._refresh_context_telemetry()
+        self._refresh_pty_telemetry()
 
     def _on_remote_server_error(self, prompt: str, bubble, error_msg: str) -> None:
         if bubble:
@@ -1385,6 +1449,7 @@ class MainWindow(QMainWindow):
                 {'role': 'assistant', 'content': response},
             )
         self._refresh_context_telemetry()
+        self._refresh_pty_telemetry()
 
     @Slot(str)
     def _on_fastapi_error(self, error_msg: str, bubble) -> None:
@@ -1417,6 +1482,7 @@ class MainWindow(QMainWindow):
             import asyncio
             asyncio.run_coroutine_threadsafe(audio.speak(response), self._bridge._loop)
         self._refresh_context_telemetry()
+        self._refresh_pty_telemetry()
 
     @Slot(str)
     def _on_model_changed(self, model: str) -> None:
@@ -1569,6 +1635,7 @@ class MainWindow(QMainWindow):
             import asyncio
             asyncio.run_coroutine_threadsafe(self._tts.speak(text), self._bridge._loop)
         self._refresh_context_telemetry()
+        self._refresh_pty_telemetry()
 
     @Slot(str)
     def _on_error(self, message: str) -> None:

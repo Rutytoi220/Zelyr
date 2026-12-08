@@ -135,6 +135,8 @@ class _PTYSendWorker(QThread):
 
 
 class SkillsMemoryDrawer(QFrame):
+    pty_sessions_changed = Signal()
+
     def __init__(
         self,
         parent: Optional[QWidget] = None,
@@ -679,6 +681,7 @@ class SkillsMemoryDrawer(QFrame):
                         break
             self.pty_session_list.setCurrentRow(row)
         self._update_pty_preview()
+        self.pty_sessions_changed.emit()
 
     def export_selected_pty_session(self) -> Optional[Path]:
         """Export the selected PTY session transcript to Markdown and update the status label."""
@@ -863,9 +866,12 @@ class SkillsMemoryDrawer(QFrame):
     def remove_selected_routine(self) -> bool:
         rid = self._selected_routine_id()
         if not rid:
+            self.routine_status_label.setText("No routine selected.")
             return False
         removed = self.routine_store.remove_routine(rid)
         self.refresh_routines()
+        if removed:
+            self.routine_status_label.setText(f"✓ Removed routine '{rid}'.")
         return removed
 
     def run_selected_routine(self) -> Optional[_RoutineRunWorker]:
@@ -913,6 +919,15 @@ class SkillsMemoryDrawer(QFrame):
         if hasattr(self, "pty_refresh_timer") and self.pty_refresh_timer.isActive():
             self.pty_refresh_timer.stop()
 
+    def select_tab(self, title: str) -> bool:
+        """Activate the tab whose label matches `title` (case-insensitive)."""
+        needle = str(title or "").strip().lower()
+        for index in range(self.tabs.count()):
+            if self.tabs.tabText(index).strip().lower() == needle:
+                self.tabs.setCurrentIndex(index)
+                return True
+        return False
+
     def open_drawer(self) -> None:
         self._drawer_closed = False
         self.memory_edit.setPlainText(self.memory.read())
@@ -933,3 +948,4 @@ class SkillsMemoryDrawer(QFrame):
         self.anim.setStartValue(self.width())
         self.anim.setEndValue(0)
         self.anim.start()
+        self.pty_sessions_changed.emit()
