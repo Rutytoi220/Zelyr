@@ -798,3 +798,48 @@ async def test_pty_transcript_ring_buffer_records_events_and_honors_maxlen() -> 
             mgr.get_transcript(sid)
     finally:
         mgr.close_all()
+
+
+@pytest.mark.asyncio
+async def test_pty_export_transcript_writes_markdown_at_0600(tmp_path: Path) -> None:
+    """export_transcript creates <config_dir>/pty_transcripts/*.md at 0o600 with events and screen snapshot."""
+    import stat
+
+    mgr = PTYSessionManager()
+    cfg_dir = tmp_path / "config" / "zelyr"
+    try:
+        opened = await mgr.open_session(
+            sys.executable,
+            args=["-i", "-q"],
+            cols=88,
+            rows=24,
+        )
+        sid = opened["session_id"]
+        await mgr.send(sid, text="print('EXPORT_MARKDOWN_OK')", keys=["Enter"])
+        await mgr.resize(sid, cols=96, rows=28)
+
+        out_path = mgr.export_transcript(sid, config_dir=cfg_dir)
+        assert out_path.is_file()
+        assert out_path.parent == cfg_dir / "pty_transcripts"
+        assert stat.S_IMODE(out_path.parent.stat().st_mode) == 0o700
+        assert stat.S_IMODE(out_path.stat().st_mode) == 0o600
+
+        text = out_path.read_text(encoding="utf-8")
+        assert f"# PTY Session Transcript: {sid}" in text
+        assert "**open**" in text
+        assert "**send**" in text
+        assert "**resize**" in text
+        assert "96x28" in text
+        assert "EXPORT_MARKDOWN_OK" in text
+        assert "## Final Screen Snapshot" in text
+
+        custom_path = tmp_path / "custom" / "audit.md"
+        saved_custom = mgr.export_transcript(sid, output_path=custom_path)
+        assert saved_custom == custom_path
+        assert custom_path.is_file()
+        assert stat.S_IMODE(custom_path.stat().st_mode) == 0o600
+
+        with pytest.raises(KeyError):
+            mgr.export_transcript("missing_session", config_dir=cfg_dir)
+    finally:
+        mgr.close_all()

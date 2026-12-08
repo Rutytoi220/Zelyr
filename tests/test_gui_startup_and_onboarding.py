@@ -739,6 +739,13 @@ def test_skills_memory_drawer_pty_tab_lists_previews_and_closes(
         drawer.pty_refresh_btn.click()
         assert drawer.pty_session_list.count() == 1
 
+        drawer.pty_export_btn.click()
+        status_txt = drawer.pty_status_label.text()
+        assert f"Exported {sid} transcript to " in status_txt
+        exported_files = list((tmp_path / "config" / "zelyr" / "pty_transcripts").glob(f"{sid}-*.md"))
+        assert len(exported_files) == 1
+        assert "pty-ready" in exported_files[0].read_text(encoding="utf-8")
+
         drawer.pty_close_btn.click()
         assert drawer.pty_session_list.count() == 0
         assert mgr.list_sessions() == []

@@ -2254,6 +2254,14 @@ def test_tui_pty_list_read_and_close_commands(
         assert "send" in log_out
         assert "TUI_PTY_VISIBLE" in log_out
 
+        tui_export_path = tmp_path / "tui_exported_pty.md"
+        accept(SimpleNamespace(text="/clear"))
+        accept(SimpleNamespace(text=f"/pty save {sid1} {tui_export_path}"))
+        save_out = history.content.buffer.text
+        assert str(tui_export_path) in save_out
+        assert tui_export_path.is_file()
+        assert "TUI_PTY_VISIBLE" in tui_export_path.read_text(encoding="utf-8")
+
         accept(SimpleNamespace(text="/clear"))
         accept(SimpleNamespace(text=f"/pty close {sid1}"))
         close_out = history.content.buffer.text
@@ -2341,6 +2349,15 @@ def test_repl_pty_list_read_close_and_completion(
         assert "send" in log_out
         assert "REPL_PTY_OK" in log_out
 
+        repl_export_path = tmp_path / "repl_exported_pty.md"
+        buf.seek(0)
+        buf.truncate(0)
+        assert repl.handle_command(f"/pty save {sid1} {repl_export_path}") is True
+        save_out = buf.getvalue()
+        assert str(repl_export_path) in save_out
+        assert repl_export_path.is_file()
+        assert "REPL_PTY_OK" in repl_export_path.read_text(encoding="utf-8")
+
         buf.seek(0)
         buf.truncate(0)
         assert repl.handle_command(f"/pty close {sid1}") is True
@@ -2362,6 +2379,6 @@ def test_repl_pty_list_read_close_and_completion(
                 None,
             )
         }
-        assert {"/pty list", "/pty read", "/pty log", "/pty close"}.issubset(completions)
+        assert {"/pty list", "/pty read", "/pty log", "/pty save", "/pty close"}.issubset(completions)
     finally:
         mgr.close_all()

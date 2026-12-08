@@ -48,7 +48,7 @@ import subprocess
 import termios
 import threading
 import time
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 logger = logging.getLogger(__name__)
 
@@ -930,6 +930,100 @@ class PTYSessionManager:
         if lim <= 0:
             return []
         return entries[-lim:]
+
+    def export_transcript(
+        self,
+        session_id: str,
+        output_path: Optional[Union[str, Path]] = None,
+        config_dir: Optional[Union[str, Path]] = None,
+        *,
+        limit: int = DEFAULT_TRANSCRIPT_MAXLEN,
+    ) -> Path:
+        """Export recorded transcript events and final screen snapshot as a Markdown file (0o600)."""
+        entries = self.get_transcript(session_id, limit=limit)
+        snap = self.read_sync(session_id)
+        sid = str(snap.get("session_id") or session_id)
+        safe_sid = re.sub(r"[^A-Za-z0-9_.-]+", "_", sid).strip("._-") or "pty_session"
+        now_utc = datetime.now(timezone.utc)
+
+        if output_path is not None and str(output_path).strip():
+            dest = Path(str(output_path).strip()).expanduser()
+            if not dest.is_absolute():
+                dest = Path.cwd() / dest
+            dest.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            if config_dir is not None and str(config_dir).strip():
+                cfg_root = Path(str(config_dir).strip()).expanduser()
+            else:
+                from zelyr.config import get_config_dir
+
+                cfg_root = get_config_dir()
+            transcripts_dir = cfg_root / "pty_transcripts"
+            transcripts_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(transcripts_dir, 0o700)
+            except OSError:
+                pass
+            stamp = now_utc.strftime("%Y%m%d-%H%M%S")
+            dest = transcripts_dir / f"{safe_sid}-{stamp}.md"
+
+        status_lbl = "alive" if snap.get("alive") else f"exited({snap.get('exit_code')})"
+        cur = snap.get("cursor") or {}
+        lines = [
+            f"# PTY Session Transcript: {sid}",
+            "",
+            f"- **Command:** `{snap.get('command', '')}`",
+            f"- **Status:** {status_lbl}",
+            f"- **Dimensions:** {snap.get('cols', 0)}x{snap.get('rows', 0)} (cursor={cur.get('row', 0)},{cur.get('col', 0)})",
+            f"- **Exported At (UTC):** {now_utc.isoformat()}",
+            f"- **Recorded Events:** {len(entries)}",
+            "",
+            "## Event Timeline",
+            "",
+        ]
+        if not entries:
+            lines.append("_No recorded events._")
+        else:
+            for ev in entries:
+                ts = ev.get("timestamp", "")
+                ev_name = ev.get("event", "?")
+                detail = ev.get("detail", "")
+                summary = ev.get("summary") or ""
+                entry_line = f"- `{ts}` **{ev_name}** {detail}".rstrip()
+                if summary:
+                    entry_line += f" — `{summary}`"
+                lines.append(entry_line)
+
+        screen_txt = str(snap.get("screen_text") or "").rstrip("\n") or "(empty screen)"
+        lines.extend(
+            [
+                "",
+                "## Final Screen Snapshot",
+                "",
+                "```text",
+                screen_txt,
+                "```",
+                "",
+            ]
+        )
+        payload = "\n".join(lines)
+
+        tmp_name = f".{dest.name}.{secrets.token_hex(6)}.tmp"
+        tmp_path = dest.parent / tmp_name
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, dest)
+            os.chmod(dest, 0o600)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        return dest
 
     def has_active_sessions(self) -> bool:
         with self._lock:

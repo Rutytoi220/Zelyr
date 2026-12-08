@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Any, Optional
 
 from PySide6.QtCore import QEasingCurve, QPropertyAnimation, Qt, QThread, Signal
@@ -79,6 +80,7 @@ class SkillsMemoryDrawer(QFrame):
         self.setObjectName("skillsMemoryDrawer")
         self.setMinimumWidth(0)
         self.setMaximumWidth(0)
+        self.config_dir = config_dir
         self.memory = UserMemory(config_dir=config_dir)
         self.skills = SkillEngine(config_dir=config_dir)
         self.routine_store = SkillRoutineStore(config_dir=config_dir)
@@ -225,6 +227,10 @@ class SkillsMemoryDrawer(QFrame):
         self.pty_refresh_btn.setObjectName("ptyRefreshBtn")
         self.pty_refresh_btn.clicked.connect(lambda _checked=False: self.refresh_pty_sessions())
         pty_btn_row.addWidget(self.pty_refresh_btn)
+        self.pty_export_btn = QPushButton("Export Log")
+        self.pty_export_btn.setObjectName("ptyExportBtn")
+        self.pty_export_btn.clicked.connect(lambda _checked=False: self.export_selected_pty_session())
+        pty_btn_row.addWidget(self.pty_export_btn)
         self.pty_close_btn = QPushButton("Close Session")
         self.pty_close_btn.setObjectName("ptyCloseBtn")
         self.pty_close_btn.clicked.connect(lambda _checked=False: self.close_selected_pty_session())
@@ -386,6 +392,20 @@ class SkillsMemoryDrawer(QFrame):
                         break
             self.pty_session_list.setCurrentRow(row)
         self._update_pty_preview()
+
+    def export_selected_pty_session(self) -> Optional[Path]:
+        """Export the selected PTY session transcript to Markdown and update the status label."""
+        sid = self._selected_pty_session_id()
+        if not sid:
+            self.pty_status_label.setText("No PTY session selected.")
+            return None
+        try:
+            saved = self._pty_manager.export_transcript(sid, config_dir=self.config_dir)
+            self.pty_status_label.setText(f"Exported {sid} transcript to {saved}")
+            return saved
+        except Exception as exc:
+            self.pty_status_label.setText(f"✗ {exc}")
+            return None
 
     def close_selected_pty_session(self) -> None:
         sid = self._selected_pty_session_id()
