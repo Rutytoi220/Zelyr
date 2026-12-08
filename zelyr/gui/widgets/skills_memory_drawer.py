@@ -6,8 +6,9 @@ import asyncio
 from pathlib import Path
 from typing import Any, Optional
 
-from PySide6.QtCore import QEasingCurve, QPropertyAnimation, Qt, QThread, Signal
+from PySide6.QtCore import QEasingCurve, QPropertyAnimation, Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QFrame,
     QHBoxLayout,
@@ -67,6 +68,36 @@ class _RoutineRunWorker(QThread):
             self.run_failed.emit(str(exc))
 
 
+class _PTYOpenWorker(QThread):
+    """Open a live PTY session off the Qt main thread."""
+
+    open_completed = Signal(dict)
+    open_failed = Signal(str)
+
+    def __init__(
+        self,
+        pty_manager: Any,
+        command: str,
+        args: Optional[list[str]] = None,
+        *,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._pty_manager = pty_manager
+        self._command = command
+        self._args = list(args) if args is not None else None
+
+    def run(self) -> None:
+        try:
+            result = self._pty_manager.open_session_sync(
+                self._command,
+                args=self._args,
+            )
+            self.open_completed.emit(dict(result or {}))
+        except Exception as exc:
+            self.open_failed.emit(str(exc))
+
+
 class _PTYSendWorker(QThread):
     """Send text or control keystrokes to a live PTY session off the Qt main thread."""
 
@@ -120,7 +151,12 @@ class SkillsMemoryDrawer(QFrame):
         self._pty_manager = pty_manager if pty_manager is not None else get_default_pty_manager()
         self._orchestrator = orchestrator
         self._routine_workers: list[_RoutineRunWorker] = []
+        self._pty_open_workers: list[_PTYOpenWorker] = []
         self._pty_send_workers: list[_PTYSendWorker] = []
+        self._drawer_closed = False
+        self.pty_refresh_timer = QTimer(self)
+        self.pty_refresh_timer.setInterval(1000)
+        self.pty_refresh_timer.timeout.connect(self.refresh_pty_sessions)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 18, 18, 18)
@@ -243,6 +279,17 @@ class SkillsMemoryDrawer(QFrame):
         pty_layout = QVBoxLayout(pty_page)
         pty_layout.setContentsMargins(0, 8, 0, 0)
         pty_layout.setSpacing(8)
+        pty_launch_row = QHBoxLayout()
+        self.pty_command_input = QLineEdit()
+        self.pty_command_input.setObjectName("ptyCommandInput")
+        self.pty_command_input.setPlaceholderText("Command to open in PTY (e.g. python3 -i or sh)...")
+        self.pty_command_input.returnPressed.connect(self.open_pty_from_input)
+        pty_launch_row.addWidget(self.pty_command_input, 1)
+        self.pty_open_btn = QPushButton("Open PTY")
+        self.pty_open_btn.setObjectName("ptyOpenBtn")
+        self.pty_open_btn.clicked.connect(lambda _checked=False: self.open_pty_from_input())
+        pty_launch_row.addWidget(self.pty_open_btn)
+        pty_layout.addLayout(pty_launch_row)
         self.pty_session_list = QListWidget()
         self.pty_session_list.setObjectName("ptySessionList")
         self.pty_session_list.currentRowChanged.connect(self._on_pty_selection_changed)
@@ -284,6 +331,10 @@ class SkillsMemoryDrawer(QFrame):
         self.pty_refresh_btn.setObjectName("ptyRefreshBtn")
         self.pty_refresh_btn.clicked.connect(lambda _checked=False: self.refresh_pty_sessions())
         pty_btn_row.addWidget(self.pty_refresh_btn)
+        self.pty_auto_refresh_check = QCheckBox("Auto-Refresh")
+        self.pty_auto_refresh_check.setObjectName("ptyAutoRefreshCheck")
+        self.pty_auto_refresh_check.toggled.connect(lambda _checked=False: self._sync_pty_autorefresh_timer())
+        pty_btn_row.addWidget(self.pty_auto_refresh_check)
         self.pty_export_btn = QPushButton("Export Log")
         self.pty_export_btn.setObjectName("ptyExportBtn")
         self.pty_export_btn.clicked.connect(lambda _checked=False: self.export_selected_pty_session())
@@ -414,6 +465,86 @@ class SkillsMemoryDrawer(QFrame):
             widget = getattr(self, widget_name, None)
             if widget is not None:
                 widget.setEnabled(enabled)
+
+    def _set_pty_open_enabled(self, enabled: bool) -> None:
+        if hasattr(self, "pty_command_input"):
+            self.pty_command_input.setEnabled(enabled)
+        if hasattr(self, "pty_open_btn"):
+            self.pty_open_btn.setEnabled(enabled)
+
+    def _sync_pty_autorefresh_timer(self) -> None:
+        if not hasattr(self, "pty_refresh_timer") or not hasattr(self, "pty_auto_refresh_check"):
+            return
+        should_run = (
+            not self._drawer_closed
+            and self.pty_auto_refresh_check.isChecked()
+            and self.isVisible()
+        )
+        if should_run:
+            if not self.pty_refresh_timer.isActive():
+                self.pty_refresh_timer.start()
+        elif self.pty_refresh_timer.isActive():
+            self.pty_refresh_timer.stop()
+
+    def open_pty_from_input(self) -> Optional[_PTYOpenWorker]:
+        """Launch a new PTY session from `ptyCommandInput` off the Qt main thread."""
+        from zelyr.engine.pty_sessions import parse_pty_open_command
+
+        raw_cmd = self.pty_command_input.text().strip() if hasattr(self, "pty_command_input") else ""
+        if not raw_cmd:
+            self.pty_status_label.setText("Enter a command to open in PTY.")
+            return None
+        try:
+            command_bin, command_args = parse_pty_open_command(raw_cmd)
+        except ValueError as exc:
+            self.pty_status_label.setText(f"✗ {exc}")
+            return None
+
+        self._set_pty_open_enabled(False)
+        self.pty_status_label.setText(f"Opening {command_bin}...")
+        worker = _PTYOpenWorker(
+            self._pty_manager,
+            command_bin,
+            args=command_args,
+            parent=self,
+        )
+        worker.open_completed.connect(self._on_pty_open_completed)
+        worker.open_failed.connect(self._on_pty_open_failed)
+        worker.finished.connect(
+            lambda w=worker: (
+                self._pty_open_workers.remove(w) if w in self._pty_open_workers else None,
+                w.deleteLater(),
+            )
+        )
+        self._pty_open_workers.append(worker)
+        worker.start()
+        return worker
+
+    def _on_pty_open_completed(self, snapshot: dict) -> None:
+        self._set_pty_open_enabled(True)
+        if hasattr(self, "pty_command_input"):
+            self.pty_command_input.clear()
+        self.refresh_pty_sessions()
+        if snapshot:
+            sid = str(snapshot.get("session_id") or "")
+            if sid:
+                for index in range(self.pty_session_list.count()):
+                    item = self.pty_session_list.item(index)
+                    if item is not None and item.data(Qt.ItemDataRole.UserRole) == sid:
+                        self.pty_session_list.blockSignals(True)
+                        self.pty_session_list.setCurrentRow(index)
+                        self.pty_session_list.blockSignals(False)
+                        break
+            self.pty_screen_preview.setPlainText(str(snapshot.get("screen_text") or ""))
+            self.pty_status_label.setText(
+                f"{sid or self._selected_pty_session_id()} · "
+                f"{'alive' if snapshot.get('alive') else 'exited'} · "
+                f"{snapshot.get('cols', 0)}x{snapshot.get('rows', 0)}"
+            )
+
+    def _on_pty_open_failed(self, err: str) -> None:
+        self._set_pty_open_enabled(True)
+        self.pty_status_label.setText(f"✗ {err}")
 
     def _start_pty_send(
         self,
@@ -717,18 +848,31 @@ class SkillsMemoryDrawer(QFrame):
         worker.start()
         return worker
 
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        self._sync_pty_autorefresh_timer()
+
+    def hideEvent(self, event: Any) -> None:
+        super().hideEvent(event)
+        if hasattr(self, "pty_refresh_timer") and self.pty_refresh_timer.isActive():
+            self.pty_refresh_timer.stop()
+
     def open_drawer(self) -> None:
+        self._drawer_closed = False
         self.memory_edit.setPlainText(self.memory.read())
         self._refresh_memory_budget()
         self.refresh_skills()
         self.refresh_routines()
         self.refresh_pty_sessions()
+        self._sync_pty_autorefresh_timer()
         self.anim.stop()
         self.anim.setStartValue(self.maximumWidth())
         self.anim.setEndValue(360)
         self.anim.start()
 
     def close_drawer(self) -> None:
+        self._drawer_closed = True
+        self._sync_pty_autorefresh_timer()
         self.anim.stop()
         self.anim.setStartValue(self.width())
         self.anim.setEndValue(0)

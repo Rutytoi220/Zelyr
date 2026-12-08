@@ -1449,6 +1449,40 @@ class PTYSessionManager:
         sess.touch()
         return sess.snapshot()
 
+    @staticmethod
+    def _run_coro_sync(coro: Any) -> Dict[str, Any]:
+        """Execute a PTY coroutine from sync code whether or not a loop is running."""
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(coro)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(asyncio.run, coro).result()
+
+    def open_session_sync(
+        self,
+        command: str,
+        args: Optional[Sequence[str]] = None,
+        cwd: Optional[str] = None,
+        cols: int = DEFAULT_PTY_COLS,
+        rows: int = DEFAULT_PTY_ROWS,
+        wait_for: Optional[str] = None,
+        wait_regex: bool = False,
+        timeout: float = DEFAULT_READ_TIMEOUT,
+    ) -> Dict[str, Any]:
+        """Synchronously open a PTY session and return its initial settled snapshot."""
+        coro = self.open_session(
+            command=command,
+            args=list(args) if args is not None else None,
+            cwd=cwd,
+            cols=cols,
+            rows=rows,
+            timeout=timeout,
+            wait_for=wait_for,
+            wait_regex=wait_regex,
+        )
+        return self._run_coro_sync(coro)
+
     def send_sync(
         self,
         session_id: str,
@@ -1467,12 +1501,7 @@ class PTYSessionManager:
             wait_for=wait_for,
             wait_regex=wait_regex,
         )
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            return asyncio.run(coro)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            return pool.submit(asyncio.run, coro).result()
+        return self._run_coro_sync(coro)
 
     async def resize(
         self,
@@ -1870,6 +1899,56 @@ class PTYSessionManager:
             pass
 
 
+def extract_pty_subcommand_rest(raw_text: str, subcommand: str) -> str:
+    """Return the raw argument tail of `/pty <subcommand> <rest>` preserving spaces/quotes."""
+    stripped = str(raw_text or "").strip()
+    if stripped.lower().startswith("/pty"):
+        stripped = stripped[4:].lstrip()
+    if stripped.lower().startswith(subcommand.lower()):
+        stripped = stripped[len(subcommand) :].lstrip()
+    return stripped
+
+
+def parse_pty_open_command(raw_command: str) -> tuple[str, list[str]]:
+    """Parse a command string for `/pty open` / GUI launcher safely with `shlex.split`."""
+    tokens = shlex.split(str(raw_command or ""))
+    if not tokens:
+        raise ValueError("Command cannot be empty.")
+    return tokens[0], tokens[1:]
+
+
+def parse_pty_send_command(raw_args: str) -> tuple[str, Optional[str], list[str]]:
+    """Parse `<session_id> (<text> | --key <KeyName>)` for `/pty send`."""
+    head_tail = str(raw_args or "").strip().split(None, 1)
+    if len(head_tail) < 2 or not head_tail[1].strip():
+        raise ValueError("Usage: /pty send <session_id> <text|--key KeyName>")
+    session_id = head_tail[0]
+    payload = head_tail[1].strip()
+    if payload == "--key" or payload.startswith("--key ") or payload.startswith("--key="):
+        tokens = shlex.split(payload)
+        keys: list[str] = []
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok == "--key":
+                if idx + 1 >= len(tokens) or not tokens[idx + 1]:
+                    raise ValueError("Usage: /pty send <session_id> --key <KeyName>")
+                keys.append(tokens[idx + 1])
+                idx += 2
+            elif tok.startswith("--key="):
+                val = tok.split("=", 1)[1]
+                if not val:
+                    raise ValueError("Usage: /pty send <session_id> --key <KeyName>")
+                keys.append(val)
+                idx += 1
+            else:
+                raise ValueError(f"Unexpected argument with --key: {tok}")
+        if not keys:
+            raise ValueError("Usage: /pty send <session_id> --key <KeyName>")
+        return session_id, None, keys
+    return session_id, payload, ["Enter"]
+
+
 _DEFAULT_PTY_MANAGER: Optional[PTYSessionManager] = None
 _DEFAULT_MANAGER_LOCK = threading.Lock()
 
@@ -1917,7 +1996,10 @@ __all__ = [
     "PTYSessionNotFoundError",
     "encode_key_token",
     "encode_terminal_input",
+    "extract_pty_subcommand_rest",
     "get_default_pty_manager",
     "get_default_pty_session_manager",
     "get_winsize",
+    "parse_pty_open_command",
+    "parse_pty_send_command",
 ]

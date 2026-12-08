@@ -2401,3 +2401,120 @@ def test_repl_pty_list_read_close_and_completion(
         assert {"/pty list", "/pty read", "/pty log", "/pty save", "/pty learn", "/pty close"}.issubset(completions)
     finally:
         mgr.close_all()
+
+
+def test_tui_pty_open_and_send_commands(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TUI /pty open <cmd...> and /pty send <id> <text|--key> launch and drive live PTY sessions."""
+    import shlex
+    import sys
+    from zelyr.config import ZelyrConfig
+    from zelyr.engine.pty_sessions import get_default_pty_manager
+
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    config_root = tmp_path / "config" / "zelyr"
+    config_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_root))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+
+    cfg = ZelyrConfig()
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+
+    mgr = get_default_pty_manager()
+    mgr.close_all()
+    try:
+        app = create_tui_app()
+        history = app.layout.container.content.children[1]
+        accept = app.current_buffer.accept_handler
+        fake_app = _FakeApp()
+        monkeypatch.setattr(tui_mod, "get_app", lambda: fake_app)
+
+        accept(SimpleNamespace(text=f"/pty open {shlex.quote(sys.executable)} -i -q"))
+        open_out = history.content.buffer.text
+        sessions = mgr.list_sessions()
+        assert len(sessions) == 1
+        sid = sessions[0]["session_id"]
+        assert f"Opened session '{sid}'" in open_out
+
+        accept(SimpleNamespace(text=f"/pty send {sid} print('TUI_OPEN_SEND_MARKER')"))
+        send_out = history.content.buffer.text
+        assert f"[PTY {sid}]" in send_out
+        assert "TUI_OPEN_SEND_MARKER" in send_out
+
+        accept(SimpleNamespace(text=f"/pty send {sid} --key Ctrl+c"))
+        key_out = history.content.buffer.text
+        assert "KeyboardInterrupt" in key_out or f"[PTY {sid}] status=alive" in key_out
+    finally:
+        mgr.close_all()
+
+
+def test_repl_pty_open_send_and_completion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REPL /pty open, /pty send (text and --key), and tab completion work end-to-end."""
+    import io
+    import shlex
+    import sys
+    from prompt_toolkit.document import Document
+    from rich.console import Console
+    from zelyr.cli import repl as repl_mod
+    from zelyr.config import ZelyrConfig
+    from zelyr.engine.pty_sessions import get_default_pty_manager
+
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    config_root = tmp_path / "config" / "zelyr"
+    config_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_root))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+
+    cfg = ZelyrConfig()
+    mgr = get_default_pty_manager()
+    mgr.close_all()
+    try:
+        repl = repl_mod.InlineRepl.__new__(repl_mod.InlineRepl)
+        repl.config = cfg
+        repl.orchestrator = None
+        repl.session_id = "session-pty-open-send"
+        repl.session_mgr = SimpleNamespace(update_model_name=lambda sid, name: None)
+        monkeypatch.setattr(repl_mod, "get_config", lambda: cfg)
+        buf = io.StringIO()
+        monkeypatch.setattr(
+            repl_mod,
+            "console",
+            Console(file=buf, force_terminal=False, color_system=None, width=120),
+        )
+
+        assert repl.handle_command(f"/pty open {shlex.quote(sys.executable)} -i -q") is True
+        sessions = mgr.list_sessions()
+        assert len(sessions) == 1
+        sid = sessions[0]["session_id"]
+        assert f"Opened PTY session '{sid}'" in buf.getvalue()
+
+        buf.seek(0)
+        buf.truncate(0)
+        assert repl.handle_command(f"/pty send {sid} print('REPL_OPEN_SEND_MARKER')") is True
+        send_out = buf.getvalue()
+        assert f"PTY {sid}" in send_out
+        assert "REPL_OPEN_SEND_MARKER" in send_out
+
+        buf.seek(0)
+        buf.truncate(0)
+        assert repl.handle_command(f"/pty send {sid} --key Ctrl+c") is True
+        key_out = buf.getvalue()
+        assert f"PTY {sid}" in key_out
+        assert "KeyboardInterrupt" in key_out or "status=alive" in key_out
+
+        completions = {
+            c.text
+            for c in repl_mod.slash_completer.get_completions(
+                Document("/pty ", cursor_position=len("/pty ")),
+                None,
+            )
+        }
+        assert {"/pty open", "/pty send"}.issubset(completions)
+    finally:
+        mgr.close_all()

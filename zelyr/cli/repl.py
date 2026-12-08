@@ -102,7 +102,7 @@ COMMANDS = {
     "/thought": "Display the last reasoning trace (or toggle with Ctrl+O)",
     "/tools": "List active Three-Tier and built-in tools in registry",
     "/routine": "Schedule and run SKILL.md playbooks (/routine [list|add|run|remove])",
-    "/pty": "Inspect and control active PTY terminal sessions (/pty [list|read <id>|log <id> [limit]|save <id> [path]|learn <id> [skill]|close <id|all>])",
+    "/pty": "Inspect and control active PTY terminal sessions (/pty [list|open <cmd...>|send <id> <text>|read <id>|log <id> [limit]|save <id> [path]|learn <id> [skill]|close <id|all>])",
     "/memory": "Manage MEMORY.md and semantic memories (/memory show|add|remove|compact|list)",
     "/recall": "Search MEMORY.md, SKILL.md, and past sessions (/recall <query>)",
     "/rules": "Display active global and local project instructions",
@@ -160,6 +160,8 @@ slash_completer = WordCompleter(
         "/mcp probe",
         "/pty",
         "/pty list",
+        "/pty open",
+        "/pty send",
         "/pty read",
         "/pty log",
         "/pty save",
@@ -205,6 +207,8 @@ slash_completer = WordCompleter(
         "/doctor": "Run diagnostic health checks across all 6 subsystems",
         "/pty": "Inspect and control active PTY terminal sessions",
         "/pty list": "List active PTY sessions with dimensions and idle time",
+        "/pty open": "Open a new interactive PTY session (/pty open <command...>)",
+        "/pty send": "Send text (+Enter) or --key <KeyName> to a PTY session",
         "/pty read": "Render the clean virtual screen buffer for a PTY session",
         "/pty log": "Show recent recorded events and screen summaries for a PTY session",
         "/pty save": "Export recorded PTY transcript and screen snapshot to Markdown",
@@ -907,7 +911,13 @@ class InlineRepl:
             return True
 
         elif cmd == "/pty":
-            from zelyr.engine.pty_sessions import PTYSessionError, get_default_pty_manager
+            from zelyr.engine.pty_sessions import (
+                PTYSessionError,
+                extract_pty_subcommand_rest,
+                get_default_pty_manager,
+                parse_pty_open_command,
+                parse_pty_send_command,
+            )
 
             mgr = get_default_pty_manager()
             sub = parts[1].lower() if len(parts) > 1 else "list"
@@ -932,7 +942,7 @@ class InlineRepl:
                             str(sess.get("command", "")),
                         )
                     console.print(table)
-                console.print("[dim]Usage: /pty [list|read <session_id>|log <session_id> [limit]|save <session_id> [path]|learn <session_id> [skill_name]|close <session_id|all>][/dim]\n")
+                console.print("[dim]Usage: /pty [list|open <command...>|send <session_id> <text>|read <session_id>|log <session_id> [limit]|save <session_id> [path]|learn <session_id> [skill_name]|close <session_id|all>][/dim]\n")
                 return True
             if sub == "learn":
                 if len(parts) < 3:
@@ -1011,6 +1021,45 @@ class InlineRepl:
                 console.print(snap.get("screen_text") or "(empty screen)")
                 console.print()
                 return True
+            if sub == "open":
+                raw_cmd = extract_pty_subcommand_rest(cmd_text, "open")
+                if not raw_cmd:
+                    console.print("[label]Usage:[/label] /pty open <command...>\n")
+                    return True
+                try:
+                    command_bin, command_args = parse_pty_open_command(raw_cmd)
+                    snap = mgr.open_session_sync(command_bin, args=command_args)
+                except (PTYSessionError, ValueError, OSError) as exc:
+                    console.print(f"[warning]{exc}[/warning]\n")
+                    return True
+                cur = snap.get("cursor") or {}
+                status_lbl = "alive" if snap.get("alive") else f"exited({snap.get('exit_code')})"
+                console.print(
+                    f"\n[success]✓ Opened PTY session '{snap.get('session_id')}'[/success] "
+                    f"[dim]status={status_lbl} size={snap.get('cols')}x{snap.get('rows')} "
+                    f"cursor=({cur.get('row', 0)},{cur.get('col', 0)})[/dim]"
+                )
+                console.print(snap.get("screen_text") or "(empty screen)")
+                console.print()
+                return True
+            if sub == "send":
+                raw_send = extract_pty_subcommand_rest(cmd_text, "send")
+                try:
+                    session_id, send_text, send_keys = parse_pty_send_command(raw_send)
+                    snap = mgr.send_sync(session_id, text=send_text, keys=send_keys)
+                except (PTYSessionError, ValueError, OSError) as exc:
+                    console.print(f"[warning]{exc}[/warning]\n")
+                    return True
+                cur = snap.get("cursor") or {}
+                status_lbl = "alive" if snap.get("alive") else f"exited({snap.get('exit_code')})"
+                console.print(
+                    f"\n[title]PTY {snap.get('session_id')}[/title] "
+                    f"[dim]status={status_lbl} size={snap.get('cols')}x{snap.get('rows')} "
+                    f"cursor=({cur.get('row', 0)},{cur.get('col', 0)})[/dim]"
+                )
+                console.print(snap.get("screen_text") or "(empty screen)")
+                console.print()
+                return True
             if sub == "close":
                 if len(parts) < 3:
                     console.print("[label]Usage:[/label] /pty close <session_id|all>\n")
@@ -1025,7 +1074,7 @@ class InlineRepl:
                 except PTYSessionError as exc:
                     console.print(f"[warning]{exc}[/warning]\n")
                 return True
-            console.print("[dim]Usage: /pty [list|read <session_id>|log <session_id> [limit]|close <session_id|all>][/dim]\n")
+            console.print("[dim]Usage: /pty [list|open <command...>|send <session_id> <text>|read <session_id>|log <session_id> [limit]|save <session_id> [path]|learn <session_id> [skill_name]|close <session_id|all>][/dim]\n")
             return True
 
         elif cmd in ("/conversations", "/sessions"):

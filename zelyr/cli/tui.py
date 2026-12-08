@@ -614,7 +614,7 @@ COMMAND_REGISTRY: dict[str, str] = {
     "/learn": "Distill the current session into a reusable SKILL.md playbook",
     "/routine": "Schedule and run SKILL.md playbooks",
     "/mcp": "Manage stdio MCP servers and curated presets",
-    "/pty": "Inspect and control active PTY terminal sessions",
+    "/pty": "Inspect, launch, and control active PTY terminal sessions",
     "/status": "Live runtime status",
     "/progress": "Multi-step plan progress",
     "/policy": "Execution policy status",
@@ -2263,7 +2263,13 @@ def create_tui_app() -> Application[None]:
                 get_app().invalidate()
                 return False
             if cmd == "/pty":
-                from zelyr.engine.pty_sessions import PTYSessionError, get_default_pty_manager
+                from zelyr.engine.pty_sessions import (
+                    PTYSessionError,
+                    extract_pty_subcommand_rest,
+                    get_default_pty_manager,
+                    parse_pty_open_command,
+                    parse_pty_send_command,
+                )
 
                 mgr = get_default_pty_manager()
                 sub = parts[1].lower() if len(parts) > 1 else "list"
@@ -2282,7 +2288,7 @@ def create_tui_app() -> Application[None]:
                                 f"idle={sess.get('idle_seconds', 0):.1f}s "
                                 f"{sess.get('command', '')}"
                             )
-                    lines.append("  Usage: /pty [list|read <session_id>|log <session_id> [limit]|save <session_id> [path]|learn <session_id> [skill_name]|close <session_id|all>]")
+                    lines.append("  Usage: /pty [list|open <command...>|send <session_id> <text>|read <session_id>|log <session_id> [limit]|save <session_id> [path]|learn <session_id> [skill_name]|close <session_id|all>]")
                     chat_history.text += "\n".join(lines) + "\n"
                 elif sub == "log":
                     if len(parts) < 3:
@@ -2359,6 +2365,43 @@ def create_tui_app() -> Application[None]:
                             )
                         except PTYSessionError as exc:
                             chat_history.text += f"\n[PTY] {exc}\n"
+                elif sub == "open":
+                    raw_cmd = extract_pty_subcommand_rest(text, "open")
+                    if not raw_cmd:
+                        chat_history.text += "\n[PTY] Usage: /pty open <command...>\n"
+                    else:
+                        try:
+                            command_bin, command_args = parse_pty_open_command(raw_cmd)
+                            snap = mgr.open_session_sync(command_bin, args=command_args)
+                            cur = snap.get("cursor") or {}
+                            status_lbl = "alive" if snap.get("alive") else f"exited({snap.get('exit_code')})"
+                            screen_txt = snap.get("screen_text") or "(empty screen)"
+                            chat_history.text += (
+                                f"\n[PTY] Opened session '{snap.get('session_id')}' "
+                                f"status={status_lbl} "
+                                f"size={snap.get('cols')}x{snap.get('rows')} "
+                                f"cursor=({cur.get('row', 0)},{cur.get('col', 0)})\n"
+                                f"{screen_txt}\n"
+                            )
+                        except (PTYSessionError, ValueError, OSError) as exc:
+                            chat_history.text += f"\n[PTY] {exc}\n"
+                elif sub == "send":
+                    raw_send = extract_pty_subcommand_rest(text, "send")
+                    try:
+                        session_id, send_text, send_keys = parse_pty_send_command(raw_send)
+                        snap = mgr.send_sync(session_id, text=send_text, keys=send_keys)
+                        cur = snap.get("cursor") or {}
+                        status_lbl = "alive" if snap.get("alive") else f"exited({snap.get('exit_code')})"
+                        screen_txt = snap.get("screen_text") or "(empty screen)"
+                        chat_history.text += (
+                            f"\n[PTY {snap.get('session_id')}] "
+                            f"status={status_lbl} "
+                            f"size={snap.get('cols')}x{snap.get('rows')} "
+                            f"cursor=({cur.get('row', 0)},{cur.get('col', 0)})\n"
+                            f"{screen_txt}\n"
+                        )
+                    except (PTYSessionError, ValueError, OSError) as exc:
+                        chat_history.text += f"\n[PTY] {exc}\n"
                 elif sub == "close":
                     if len(parts) < 3:
                         chat_history.text += "\n[PTY] Usage: /pty close <session_id|all>\n"
@@ -2372,7 +2415,7 @@ def create_tui_app() -> Application[None]:
                         except PTYSessionError as exc:
                             chat_history.text += f"\n[PTY] {exc}\n"
                 else:
-                    chat_history.text += "\n[PTY] Usage: /pty [list|read <session_id>|log <session_id> [limit]|save <session_id> [path]|learn <session_id> [skill_name]|close <session_id|all>]\n"
+                    chat_history.text += "\n[PTY] Usage: /pty [list|open <command...>|send <session_id> <text>|read <session_id>|log <session_id> [limit]|save <session_id> [path]|learn <session_id> [skill_name]|close <session_id|all>]\n"
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 get_app().invalidate()
                 return False

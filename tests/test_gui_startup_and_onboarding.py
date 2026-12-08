@@ -831,3 +831,88 @@ def test_skills_memory_drawer_pty_interactive_send_and_distill(
         qapp.processEvents()
         drawer.deleteLater()
         mgr.close_all()
+
+
+def test_skills_memory_drawer_pty_launcher_and_autorefresh(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    """Terminals (PTY) tab launches a session via ptyOpenBtn and manages auto-refresh QTimer cleanly."""
+    import shlex
+    import sys
+    import time
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QCheckBox, QLineEdit, QListWidget, QPlainTextEdit, QPushButton
+    from zelyr.engine.pty_sessions import PTYSessionManager
+    from zelyr.gui.widgets.skills_memory_drawer import SkillsMemoryDrawer
+
+    mgr = PTYSessionManager()
+    drawer = SkillsMemoryDrawer(config_dir=tmp_path / "config" / "zelyr", pty_manager=mgr)
+    try:
+        cmd_input = drawer.findChild(QLineEdit, "ptyCommandInput")
+        open_btn = drawer.findChild(QPushButton, "ptyOpenBtn")
+        session_list = drawer.findChild(QListWidget, "ptySessionList")
+        preview = drawer.findChild(QPlainTextEdit, "ptyScreenPreview")
+        auto_check = drawer.findChild(QCheckBox, "ptyAutoRefreshCheck")
+        assert cmd_input is not None
+        assert open_btn is not None
+        assert session_list is not None
+        assert preview is not None
+        assert auto_check is not None
+        assert not drawer.pty_refresh_timer.isActive()
+
+        drawer.show()
+        drawer.open_drawer()
+        qapp.processEvents()
+
+        cmd_input.setText(f"{shlex.quote(sys.executable)} -i -q")
+        open_btn.click()
+
+        deadline = time.monotonic() + 5.0
+        while (drawer._pty_open_workers or session_list.count() == 0) and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.02)
+        qapp.processEvents()
+
+        assert not drawer._pty_open_workers
+        assert session_list.count() == 1
+        current_item = session_list.currentItem()
+        assert current_item is not None
+        sid = current_item.data(Qt.ItemDataRole.UserRole)
+        assert sid
+        assert cmd_input.text() == ""
+        assert ">>>" in preview.toPlainText()
+
+        mgr.send_sync(sid, text="print('GUI_AUTO_PING')", keys=["Enter"], wait_for="GUI_AUTO_PING")
+        auto_check.setChecked(True)
+        qapp.processEvents()
+        assert drawer.pty_refresh_timer.isActive()
+
+        deadline = time.monotonic() + 3.0
+        while "GUI_AUTO_PING" not in preview.toPlainText() and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.03)
+        assert "GUI_AUTO_PING" in preview.toPlainText()
+
+        drawer.close_drawer()
+        qapp.processEvents()
+        assert not drawer.pty_refresh_timer.isActive()
+
+        drawer.open_drawer()
+        qapp.processEvents()
+        assert drawer.pty_refresh_timer.isActive()
+
+        auto_check.setChecked(False)
+        qapp.processEvents()
+        assert not drawer.pty_refresh_timer.isActive()
+    finally:
+        for worker in list(drawer._pty_open_workers):
+            worker.wait(5000)
+        for worker in list(drawer._pty_send_workers):
+            worker.wait(5000)
+        if drawer.pty_refresh_timer.isActive():
+            drawer.pty_refresh_timer.stop()
+        drawer.close_drawer()
+        drawer.deleteLater()
+        qapp.processEvents()
+        mgr.close_all()

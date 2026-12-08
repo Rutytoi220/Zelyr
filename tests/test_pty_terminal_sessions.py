@@ -912,3 +912,52 @@ async def test_pty_send_sync_handles_text_and_ctrl_c_when_loop_running() -> None
         assert "KeyboardInterrupt" in snap2["screen_text"]
     finally:
         mgr.close_all()
+
+
+def test_pty_open_session_sync_across_event_loops() -> None:
+    """PTYSessionManager.open_session_sync opens live sessions with or without a running loop."""
+    import asyncio
+    import sys
+    from zelyr.engine.pty_sessions import PTYSessionManager
+
+    mgr = PTYSessionManager()
+    try:
+        snap1 = mgr.open_session_sync(
+            sys.executable,
+            args=["-i", "-q"],
+            cols=100,
+            rows=30,
+            wait_for=">>>",
+        )
+        sid1 = snap1["session_id"]
+        assert snap1["alive"] is True
+        assert snap1["cols"] == 100
+        assert snap1["rows"] == 30
+        out1 = mgr.send_sync(
+            sid1,
+            text="print('SYNC_OPEN_NO_LOOP')",
+            keys=["Enter"],
+            wait_for="SYNC_OPEN_NO_LOOP",
+        )
+        assert "SYNC_OPEN_NO_LOOP" in out1["screen_text"]
+
+        async def _open_inside_loop() -> dict[str, object]:
+            return mgr.open_session_sync(
+                sys.executable,
+                args=["-i", "-q"],
+                wait_for=">>>",
+            )
+
+        snap2 = asyncio.run(_open_inside_loop())
+        sid2 = str(snap2["session_id"])
+        assert sid2 != sid1
+        assert snap2["alive"] is True
+        out2 = mgr.send_sync(
+            sid2,
+            text="print('SYNC_OPEN_RUNNING_LOOP')",
+            keys=["Enter"],
+            wait_for="SYNC_OPEN_RUNNING_LOOP",
+        )
+        assert "SYNC_OPEN_RUNNING_LOOP" in out2["screen_text"]
+    finally:
+        mgr.close_all()
