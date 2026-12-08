@@ -2609,3 +2609,81 @@ def test_tui_and_repl_routine_history_and_completion(
         )
     }
     assert {"/routine history", "/routine pause", "/routine resume"}.issubset(completions)
+
+
+def test_tui_and_repl_pty_named_session_lifecycle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TUI and REPL /pty open --name <alias>, /pty list [alias], send, read, and close work end-to-end."""
+    import io
+    import shlex
+    import sys
+    from rich.console import Console
+    from zelyr.cli import repl as repl_mod
+    from zelyr.config import ZelyrConfig
+    from zelyr.engine.pty_sessions import get_default_pty_manager
+
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    config_root = tmp_path / "config" / "zelyr"
+    config_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_root))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+
+    cfg = ZelyrConfig()
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+
+    mgr = get_default_pty_manager()
+    mgr.close_all()
+    try:
+        app = create_tui_app()
+        history = app.layout.container.content.children[1]
+        accept = app.current_buffer.accept_handler
+        fake_app = _FakeApp()
+        monkeypatch.setattr(tui_mod, "get_app", lambda: fake_app)
+
+        accept(SimpleNamespace(text=f"/pty open --name demo {shlex.quote(sys.executable)} -i -q"))
+        assert "[demo]" in history.content.buffer.text
+
+        accept(SimpleNamespace(text="/pty list"))
+        assert "[demo]" in history.content.buffer.text
+
+        accept(SimpleNamespace(text="/pty send demo print('ALIAS_TUI_OK')"))
+        assert "ALIAS_TUI_OK" in history.content.buffer.text
+
+        accept(SimpleNamespace(text="/pty close demo"))
+        assert mgr.list_sessions() == []
+
+        repl = repl_mod.InlineRepl.__new__(repl_mod.InlineRepl)
+        repl.config = cfg
+        repl.orchestrator = None
+        repl.session_id = "session-pty-alias"
+        repl.session_mgr = SimpleNamespace(update_model_name=lambda sid, name: None)
+        monkeypatch.setattr(repl_mod, "get_config", lambda: cfg)
+        buf = io.StringIO()
+        monkeypatch.setattr(
+            repl_mod,
+            "console",
+            Console(file=buf, force_terminal=False, color_system=None, width=140),
+        )
+
+        assert repl.handle_command(f"/pty open --name=demo-repl {shlex.quote(sys.executable)} -i -q") is True
+        assert "[demo-repl]" in buf.getvalue()
+
+        buf.seek(0)
+        buf.truncate(0)
+        assert repl.handle_command("/pty list") is True
+        assert "[demo-repl]" in buf.getvalue()
+
+        buf.seek(0)
+        buf.truncate(0)
+        assert repl.handle_command("/pty send demo-repl print('ALIAS_REPL_OK')") is True
+        assert "ALIAS_REPL_OK" in buf.getvalue()
+
+        buf.seek(0)
+        buf.truncate(0)
+        assert repl.handle_command("/pty close demo-repl") is True
+        assert mgr.list_sessions() == []
+    finally:
+        mgr.close_all()

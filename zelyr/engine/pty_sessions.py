@@ -816,6 +816,7 @@ class PTYSession:
     buffer: _VirtualTerminalBuffer
     created_at: float
     last_active_at: float
+    name: Optional[str] = None
     master_closed: bool = False
     eof_reached: bool = False
 
@@ -854,6 +855,7 @@ class PTYSession:
         alive = self.alive
         return {
             "session_id": self.session_id,
+            "name": self.name,
             "command": self.command,
             "pid": self.pid,
             "alive": alive,
@@ -919,14 +921,15 @@ class PTYSessionManager:
             buf.append(entry)
 
     def get_transcript(self, session_id: str, limit: int = 50) -> List[Dict[str, Any]]:
-        """Return up to `limit` most recent transcript events for an active `session_id`."""
-        sid = str(session_id or "").strip()
-        if not sid:
-            raise PTYSessionNotFoundError("'session_id' must be a non-empty string.")
+        """Return up to `limit` most recent transcript events for an active `session_id` or `name`."""
+        sess = self._get_session(session_id)
         with self._lock:
-            if sid not in self._sessions or sid not in self._transcripts:
-                raise PTYSessionNotFoundError(f"No active PTY session found with session_id={sid!r}.")
-            entries = list(self._transcripts[sid])
+            buf = self._transcripts.get(sess.session_id)
+            if buf is None:
+                raise PTYSessionNotFoundError(
+                    f"No active PTY session found matching session_id or name {session_id!r}."
+                )
+            entries = list(buf)
         lim = int(limit)
         if lim <= 0:
             return []
@@ -1046,6 +1049,8 @@ class PTYSessionManager:
             slug = re.sub(r"[^a-z0-9_-]+", "-", raw_slug).strip("-_")
             if not slug:
                 raise ValueError(f"Invalid skill_name {skill_name!r}: must contain alphanumeric characters.")
+        elif sess.name:
+            slug = re.sub(r"[^a-z0-9_-]+", "-", sess.name.lower()).strip("-_") or f"pty-{sid}"
         else:
             cmd_stem = Path(sess.command or "pty").stem.lower()
             cmd_slug = re.sub(r"[^a-z0-9_-]+", "-", cmd_stem).strip("-_") or "pty"
@@ -1152,15 +1157,25 @@ class PTYSessionManager:
         with self._lock:
             return any(sess.alive for sess in self._sessions.values())
 
-    def get_session(self, session_id: str) -> PTYSession:
-        sid = str(session_id or "").strip()
-        if not sid:
+    def _get_session(self, session_id: str) -> PTYSession:
+        needle = str(session_id or "").strip()
+        if not needle:
             raise PTYSessionNotFoundError("'session_id' must be a non-empty string.")
         with self._lock:
-            sess = self._sessions.get(sid)
+            sess = self._sessions.get(needle)
+            if sess is None:
+                for candidate in self._sessions.values():
+                    if candidate.name == needle:
+                        sess = candidate
+                        break
         if sess is None:
-            raise PTYSessionNotFoundError(f"No active PTY session found with session_id={sid!r}.")
+            raise PTYSessionNotFoundError(
+                f"No active PTY session found matching session_id or name {needle!r}."
+            )
         return sess
+
+    def get_session(self, session_id: str) -> PTYSession:
+        return self._get_session(session_id)
 
     def cleanup_idle_sessions(self, *, now: Optional[float] = None) -> List[str]:
         """Close and evict any PTY sessions idle longer than `idle_ttl_seconds`."""
@@ -1181,12 +1196,12 @@ class PTYSessionManager:
                 raise PTYSessionError(
                     f"Invalid session_id {cand!r}: use 1-64 alphanumeric, '_', '-', or '.' characters."
                 )
-            if cand in self._sessions:
+            if cand in self._sessions or any(s.name == cand for s in self._sessions.values()):
                 raise PTYSessionError(f"PTY session {cand!r} already exists.")
             return cand
         while True:
             cand = f"pty_{secrets.token_hex(4)}"
-            if cand not in self._sessions:
+            if cand not in self._sessions and not any(s.name == cand for s in self._sessions.values()):
                 return cand
 
     async def open_session(
@@ -1199,6 +1214,7 @@ class PTYSessionManager:
         rows: Optional[int] = None,
         timeout: Optional[float] = None,
         session_id: Optional[str] = None,
+        name: Optional[str] = None,
         env: Optional[Dict[str, str]] = None,
         wait_for: Optional[str] = None,
         wait_regex: bool = False,
@@ -1206,6 +1222,18 @@ class PTYSessionManager:
         """Spawn a persistent interactive PTY subprocess and return initial settled screen."""
         self._validate_wait_for(wait_for, wait_regex)
         self.cleanup_idle_sessions()
+
+        clean_name: Optional[str] = None
+        if name is not None:
+            cand_name = str(name).strip()
+            if cand_name:
+                if not _SESSION_ID_RE.match(cand_name):
+                    raise ValueError(
+                        f"Invalid session name {cand_name!r}: must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}$."
+                    )
+                clean_name = cand_name
+            elif str(name) != "":
+                raise ValueError("Invalid session name: cannot be whitespace only.")
 
         cmd_raw = str(command or "").strip()
         if not cmd_raw:
@@ -1257,7 +1285,15 @@ class PTYSessionManager:
                     f"Maximum concurrent PTY sessions ({self.max_sessions}) reached. "
                     "Close an active session before opening another."
                 )
+            if clean_name is not None:
+                for existing in self._sessions.values():
+                    if existing.name == clean_name or existing.session_id == clean_name:
+                        raise ValueError(
+                            f"Active PTY session already uses name {clean_name!r}."
+                        )
             sid = self._allocate_session_id_locked(session_id)
+            if clean_name is not None and sid == clean_name:
+                raise ValueError(f"Session name {clean_name!r} conflicts with session_id.")
 
         master_fd = -1
         slave_fd = -1
@@ -1309,6 +1345,7 @@ class PTYSessionManager:
         now = time.monotonic()
         sess = PTYSession(
             session_id=sid,
+            name=clean_name,
             command=display_cmd,
             argv=argv,
             cwd=resolved_cwd,
@@ -1339,9 +1376,18 @@ class PTYSessionManager:
         self._record_transcript_event(
             sid,
             "open",
-            detail=f"command={display_cmd} size={eff_cols}x{eff_rows}",
+            detail=(
+                f"name={clean_name} command={display_cmd} size={eff_cols}x{eff_rows}"
+                if clean_name
+                else f"command={display_cmd} size={eff_cols}x{eff_rows}"
+            ),
             summary=self._summarize_screen(snap.get("screen_text", "")),
-            extra={"command": display_cmd, "cols": eff_cols, "rows": eff_rows},
+            extra={
+                "command": display_cmd,
+                "cols": eff_cols,
+                "rows": eff_rows,
+                **({"name": clean_name} if clean_name else {}),
+            },
         )
         return snap
 
@@ -1466,6 +1512,7 @@ class PTYSessionManager:
         cwd: Optional[str] = None,
         cols: int = DEFAULT_PTY_COLS,
         rows: int = DEFAULT_PTY_ROWS,
+        name: Optional[str] = None,
         wait_for: Optional[str] = None,
         wait_regex: bool = False,
         timeout: float = DEFAULT_READ_TIMEOUT,
@@ -1477,6 +1524,7 @@ class PTYSessionManager:
             cwd=cwd,
             cols=cols,
             rows=rows,
+            name=name,
             timeout=timeout,
             wait_for=wait_for,
             wait_regex=wait_regex,
@@ -1555,6 +1603,7 @@ class PTYSessionManager:
             items.append(
                 {
                     "session_id": sess.session_id,
+                    "name": sess.name,
                     "command": sess.command,
                     "pid": sess.pid,
                     "cwd": sess.cwd,
@@ -1569,20 +1618,30 @@ class PTYSessionManager:
 
     def close(self, session_id: str) -> Dict[str, Any]:
         """Synchronously terminate the PTY session's process group and close FDs cleanly."""
-        sid = str(session_id or "").strip()
+        needle = str(session_id or "").strip()
+        if not needle:
+            raise PTYSessionNotFoundError("'session_id' must be a non-empty string.")
         with self._lock:
-            sess = self._sessions.pop(sid, None)
+            sess = self._sessions.pop(needle, None)
+            if sess is None:
+                for key, candidate in list(self._sessions.items()):
+                    if candidate.name == needle:
+                        sess = self._sessions.pop(key)
+                        break
         if sess is None:
-            raise PTYSessionNotFoundError(f"No active PTY session found with session_id={sid!r}.")
+            raise PTYSessionNotFoundError(
+                f"No active PTY session found matching session_id or name {needle!r}."
+            )
+        canonical_sid = sess.session_id
         self._record_transcript_event(
-            sid,
+            canonical_sid,
             "close",
             detail="session closed",
             summary=f"exit_code={sess.exit_code}",
             extra={"exit_code": sess.exit_code},
         )
         with self._lock:
-            self._transcripts.pop(sid, None)
+            self._transcripts.pop(canonical_sid, None)
         return self._teardown_session(sess)
 
     def close_all(self) -> int:
@@ -1604,6 +1663,8 @@ class PTYSessionManager:
             from zelyr.engine.execution_policy import revoke_approved_pty_session
 
             revoke_approved_pty_session(sess.session_id)
+            if sess.name:
+                revoke_approved_pty_session(sess.name)
         except Exception:
             pass
 
@@ -1909,12 +1970,30 @@ def extract_pty_subcommand_rest(raw_text: str, subcommand: str) -> str:
     return stripped
 
 
-def parse_pty_open_command(raw_command: str) -> tuple[str, list[str]]:
-    """Parse a command string for `/pty open` / GUI launcher safely with `shlex.split`."""
+def parse_pty_open_command(raw_command: str) -> tuple[str, list[str], Optional[str]]:
+    """Parse `[--name <alias>] <command...>` safely with `shlex.split`."""
     tokens = shlex.split(str(raw_command or ""))
-    if not tokens:
-        raise ValueError("Command cannot be empty.")
-    return tokens[0], tokens[1:]
+    session_name: Optional[str] = None
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--name":
+            if idx + 1 >= len(tokens) or not tokens[idx + 1].strip():
+                raise ValueError("Usage: /pty open [--name <alias>] <command...>")
+            session_name = tokens[idx + 1].strip()
+            idx += 2
+        elif tok.startswith("--name="):
+            val = tok.split("=", 1)[1].strip()
+            if not val:
+                raise ValueError("Usage: /pty open [--name <alias>] <command...>")
+            session_name = val
+            idx += 1
+        else:
+            break
+    rest = tokens[idx:]
+    if not rest:
+        raise ValueError("Usage: /pty open [--name <alias>] <command...>")
+    return rest[0], rest[1:], session_name
 
 
 def parse_pty_send_command(raw_args: str) -> tuple[str, Optional[str], list[str]]:

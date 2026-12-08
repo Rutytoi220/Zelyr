@@ -80,18 +80,21 @@ class _PTYOpenWorker(QThread):
         command: str,
         args: Optional[list[str]] = None,
         *,
+        name: Optional[str] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self._pty_manager = pty_manager
         self._command = command
         self._args = list(args) if args is not None else None
+        self._name = name
 
     def run(self) -> None:
         try:
             result = self._pty_manager.open_session_sync(
                 self._command,
                 args=self._args,
+                name=self._name,
             )
             self.open_completed.emit(dict(result or {}))
         except Exception as exc:
@@ -512,7 +515,7 @@ class SkillsMemoryDrawer(QFrame):
             self.pty_status_label.setText("Enter a command to open in PTY.")
             return None
         try:
-            command_bin, command_args = parse_pty_open_command(raw_cmd)
+            command_bin, command_args, session_name = parse_pty_open_command(raw_cmd)
         except ValueError as exc:
             self.pty_status_label.setText(f"✗ {exc}")
             return None
@@ -523,6 +526,7 @@ class SkillsMemoryDrawer(QFrame):
             self._pty_manager,
             command_bin,
             args=command_args,
+            name=session_name,
             parent=self,
         )
         worker.open_completed.connect(self._on_pty_open_completed)
@@ -655,8 +659,10 @@ class SkillsMemoryDrawer(QFrame):
         self.pty_session_list.clear()
         for session in sessions:
             sid = str(session.get("session_id") or "")
+            alias = str(session.get("name") or "").strip()
+            name_part = f" [{alias}]" if alias else ""
             label = (
-                f"{sid} · {session.get('command', '')} · "
+                f"{sid}{name_part} · {session.get('command', '')} · "
                 f"{'alive' if session.get('alive') else 'exited'} · "
                 f"{session.get('cols', 0)}x{session.get('rows', 0)}"
             )

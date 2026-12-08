@@ -961,3 +961,132 @@ def test_pty_open_session_sync_across_event_loops() -> None:
         assert "SYNC_OPEN_RUNNING_LOOP" in out2["screen_text"]
     finally:
         mgr.close_all()
+
+
+def test_pty_session_alias_validation_operations_and_distill(tmp_path: Path) -> None:
+    """Named PTY sessions resolve interchangeably with session_id across all manager operations."""
+    import asyncio
+    import sys
+    import pytest
+    from zelyr.engine.pty_sessions import PTYSessionManager, PTYSessionNotFoundError
+
+    mgr = PTYSessionManager()
+    try:
+        with pytest.raises(ValueError, match="Invalid session name"):
+            mgr.open_session_sync(sys.executable, args=["-i", "-q"], name="bad name!")
+
+        snap = mgr.open_session_sync(
+            sys.executable,
+            args=["-i", "-q"],
+            name="worker-shell",
+            wait_for=">>>",
+        )
+        canonical_sid = snap["session_id"]
+        assert snap["name"] == "worker-shell"
+
+        listed = mgr.list_sessions()
+        assert len(listed) == 1
+        assert listed[0]["session_id"] == canonical_sid
+        assert listed[0]["name"] == "worker-shell"
+
+        with pytest.raises(ValueError, match="already uses name"):
+            mgr.open_session_sync(sys.executable, args=["-i", "-q"], name="worker-shell")
+
+        sent = mgr.send_sync(
+            "worker-shell",
+            text="print('ALIAS_SYNC_OK')",
+            keys=["Enter"],
+            wait_for="ALIAS_SYNC_OK",
+        )
+        assert sent["session_id"] == canonical_sid
+        assert sent["name"] == "worker-shell"
+        assert "ALIAS_SYNC_OK" in sent["screen_text"]
+
+        read_snap = mgr.read_sync("worker-shell")
+        assert read_snap["session_id"] == canonical_sid
+
+        resized = asyncio.run(mgr.resize("worker-shell", cols=90, rows=24))
+        assert resized["cols"] == 90
+        assert resized["rows"] == 24
+
+        transcript = mgr.get_transcript("worker-shell", limit=20)
+        assert any(ev.get("event") == "open" for ev in transcript)
+        assert any(ev.get("event") == "resize" for ev in transcript)
+
+        md_path = mgr.export_transcript("worker-shell", config_dir=tmp_path)
+        assert md_path.is_file()
+
+        skill_path = mgr.distill_to_skill("worker-shell", config_dir=tmp_path)
+        assert skill_path == tmp_path / "skills" / "worker-shell" / "SKILL.md"
+        assert skill_path.is_file()
+        assert "name: worker-shell" in skill_path.read_text(encoding="utf-8")
+
+        closed = mgr.close("worker-shell")
+        assert closed["session_id"] == canonical_sid
+        assert mgr.list_sessions() == []
+
+        with pytest.raises(PTYSessionNotFoundError):
+            mgr.read_sync("worker-shell")
+
+        # Alias can be reused cleanly after closing the previous session.
+        reopened = mgr.open_session_sync(
+            sys.executable,
+            args=["-i", "-q"],
+            name="worker-shell",
+            wait_for=">>>",
+        )
+        assert reopened["name"] == "worker-shell"
+        assert reopened["session_id"] != canonical_sid
+    finally:
+        mgr.close_all()
+
+
+@pytest.mark.asyncio
+async def test_interact_with_terminal_named_session_alias() -> None:
+    """interact_with_terminal opens with `name` and accepts alias as `session_id`."""
+    import sys
+    from zelyr.engine.pty_sessions import PTYSessionManager
+    from zelyr.tools.pty_terminal import InteractWithTerminalTool
+
+    mgr = PTYSessionManager()
+    tool = InteractWithTerminalTool(session_manager=mgr)
+    assert "name" in tool.schema["properties"]
+    try:
+        opened = await tool.execute(
+            {
+                "action": "open",
+                "command": sys.executable,
+                "args": ["-i", "-q"],
+                "name": "tui-app",
+                "wait_for": ">>>",
+            }
+        )
+        assert opened.success is True, opened.error
+        assert opened.output["name"] == "tui-app"
+
+        sent = await tool.execute(
+            {
+                "action": "send",
+                "session_id": "tui-app",
+                "text": "print('TOOL_ALIAS_PING')",
+                "keys": ["Enter"],
+                "wait_for": "TOOL_ALIAS_PING",
+            }
+        )
+        assert sent.success is True, sent.error
+        assert "TOOL_ALIAS_PING" in sent.output["screen_text"]
+
+        read_res = await tool.execute({"action": "read", "session_id": "tui-app"})
+        assert read_res.success is True
+
+        resize_res = await tool.execute(
+            {"action": "resize", "session_id": "tui-app", "cols": 88, "rows": 26}
+        )
+        assert resize_res.success is True
+        assert resize_res.output["cols"] == 88
+
+        close_res = await tool.execute({"action": "close", "session_id": "tui-app"})
+        assert close_res.success is True
+        assert mgr.list_sessions() == []
+    finally:
+        mgr.close_all()

@@ -102,7 +102,7 @@ COMMANDS = {
     "/thought": "Display the last reasoning trace (or toggle with Ctrl+O)",
     "/tools": "List active Three-Tier and built-in tools in registry",
     "/routine": "Schedule and run SKILL.md playbooks (/routine [list|add|run|pause|resume|history|remove])",
-    "/pty": "Inspect and control active PTY terminal sessions (/pty [list|open <cmd...>|send <id> <text>|read <id>|log <id> [limit]|save <id> [path]|learn <id> [skill]|close <id|all>])",
+    "/pty": "Inspect and control active PTY terminal sessions (/pty [list|open [--name <alias>] <cmd...>|send <id> <text>|read <id>|log <id> [limit]|save <id> [path]|learn <id> [skill]|close <id|all>])",
     "/memory": "Manage MEMORY.md and semantic memories (/memory show|add|remove|compact|list)",
     "/recall": "Search MEMORY.md, SKILL.md, and past sessions (/recall <query>)",
     "/rules": "Display active global and local project instructions",
@@ -213,7 +213,7 @@ slash_completer = WordCompleter(
         "/doctor": "Run diagnostic health checks across all 6 subsystems",
         "/pty": "Inspect and control active PTY terminal sessions",
         "/pty list": "List active PTY sessions with dimensions and idle time",
-        "/pty open": "Open a new interactive PTY session (/pty open <command...>)",
+        "/pty open": "Open a new interactive PTY session (/pty open [--name <alias>] <command...>)",
         "/pty send": "Send text (+Enter) or --key <KeyName> to a PTY session",
         "/pty read": "Render the clean virtual screen buffer for a PTY session",
         "/pty log": "Show recent recorded events and screen summaries for a PTY session",
@@ -917,6 +917,7 @@ class InlineRepl:
             return True
 
         elif cmd == "/pty":
+            from rich.markup import escape as _rich_escape
             from zelyr.engine.pty_sessions import (
                 PTYSessionError,
                 extract_pty_subcommand_rest,
@@ -940,15 +941,21 @@ class InlineRepl:
                     table.add_column("Command", style="#d4d4dc")
                     for sess in sessions:
                         status_lbl = "alive" if sess.get("alive") else f"exited({sess.get('exit_code')})"
+                        alias = str(sess.get("name") or "").strip()
+                        sid_col = (
+                            f"{sess.get('session_id', '?')} {_rich_escape(f'[{alias}]')}"
+                            if alias
+                            else str(sess.get("session_id", "?"))
+                        )
                         table.add_row(
-                            str(sess.get("session_id", "?")),
+                            sid_col,
                             status_lbl,
                             f"{sess.get('cols')}x{sess.get('rows')}",
                             f"{sess.get('idle_seconds', 0):.1f}s",
                             str(sess.get("command", "")),
                         )
                     console.print(table)
-                console.print("[dim]Usage: /pty [list|open <command...>|send <session_id> <text>|read <session_id>|log <session_id> [limit]|save <session_id> [path]|learn <session_id> [skill_name]|close <session_id|all>][/dim]\n")
+                console.print("[dim]Usage: /pty [list|open [--name <alias>] <command...>|send <session_id> <text>|read <session_id>|log <session_id> [limit]|save <session_id> [path]|learn <session_id> [skill_name]|close <session_id|all>][/dim]\n")
                 return True
             if sub == "learn":
                 if len(parts) < 3:
@@ -1030,18 +1037,20 @@ class InlineRepl:
             if sub == "open":
                 raw_cmd = extract_pty_subcommand_rest(cmd_text, "open")
                 if not raw_cmd:
-                    console.print("[label]Usage:[/label] /pty open <command...>\n")
+                    console.print("[label]Usage:[/label] /pty open [--name <alias>] <command...>\n")
                     return True
                 try:
-                    command_bin, command_args = parse_pty_open_command(raw_cmd)
-                    snap = mgr.open_session_sync(command_bin, args=command_args)
+                    command_bin, command_args, session_name = parse_pty_open_command(raw_cmd)
+                    snap = mgr.open_session_sync(command_bin, args=command_args, name=session_name)
                 except (PTYSessionError, ValueError, OSError) as exc:
                     console.print(f"[warning]{exc}[/warning]\n")
                     return True
                 cur = snap.get("cursor") or {}
                 status_lbl = "alive" if snap.get("alive") else f"exited({snap.get('exit_code')})"
+                raw_name = str(snap.get("name") or "").strip()
+                alias_sfx = f" {_rich_escape(f'[{raw_name}]')}" if raw_name else ""
                 console.print(
-                    f"\n[success]✓ Opened PTY session '{snap.get('session_id')}'[/success] "
+                    f"\n[success]✓ Opened PTY session '{snap.get('session_id')}'{alias_sfx}[/success] "
                     f"[dim]status={status_lbl} size={snap.get('cols')}x{snap.get('rows')} "
                     f"cursor=({cur.get('row', 0)},{cur.get('col', 0)})[/dim]"
                 )

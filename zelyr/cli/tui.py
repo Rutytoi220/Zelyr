@@ -2309,14 +2309,16 @@ def create_tui_app() -> Application[None]:
                     else:
                         for sess in sessions:
                             status_lbl = "alive" if sess.get("alive") else f"exited({sess.get('exit_code')})"
+                            alias = str(sess.get("name") or "").strip()
+                            sid_lbl = f"{sess.get('session_id', '?')} [{alias}]" if alias else str(sess.get("session_id", "?"))
                             lines.append(
-                                f"  {sess.get('session_id', '?'):<12} "
+                                f"  {sid_lbl:<18} "
                                 f"{status_lbl:<10} "
                                 f"{sess.get('cols')}x{sess.get('rows')} "
                                 f"idle={sess.get('idle_seconds', 0):.1f}s "
                                 f"{sess.get('command', '')}"
                             )
-                    lines.append("  Usage: /pty [list|open <command...>|send <session_id> <text>|read <session_id>|log <session_id> [limit]|save <session_id> [path]|learn <session_id> [skill_name]|close <session_id|all>]")
+                    lines.append("  Usage: /pty [list|open [--name <alias>] <command...>|send <session_id> <text>|read <session_id>|log <session_id> [limit]|save <session_id> [path]|learn <session_id> [skill_name]|close <session_id|all>]")
                     chat_history.text += "\n".join(lines) + "\n"
                 elif sub == "log":
                     if len(parts) < 3:
@@ -2396,16 +2398,17 @@ def create_tui_app() -> Application[None]:
                 elif sub == "open":
                     raw_cmd = extract_pty_subcommand_rest(text, "open")
                     if not raw_cmd:
-                        chat_history.text += "\n[PTY] Usage: /pty open <command...>\n"
+                        chat_history.text += "\n[PTY] Usage: /pty open [--name <alias>] <command...>\n"
                     else:
                         try:
-                            command_bin, command_args = parse_pty_open_command(raw_cmd)
-                            snap = mgr.open_session_sync(command_bin, args=command_args)
+                            command_bin, command_args, session_name = parse_pty_open_command(raw_cmd)
+                            snap = mgr.open_session_sync(command_bin, args=command_args, name=session_name)
                             cur = snap.get("cursor") or {}
                             status_lbl = "alive" if snap.get("alive") else f"exited({snap.get('exit_code')})"
+                            alias_sfx = f" [{snap['name']}]" if snap.get("name") else ""
                             screen_txt = snap.get("screen_text") or "(empty screen)"
                             chat_history.text += (
-                                f"\n[PTY] Opened session '{snap.get('session_id')}' "
+                                f"\n[PTY] Opened session '{snap.get('session_id')}'{alias_sfx} "
                                 f"status={status_lbl} "
                                 f"size={snap.get('cols')}x{snap.get('rows')} "
                                 f"cursor=({cur.get('row', 0)},{cur.get('col', 0)})\n"

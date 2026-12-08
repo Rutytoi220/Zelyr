@@ -1051,3 +1051,45 @@ def test_skills_memory_drawer_routine_history_viewer_and_refresh(
         drawer.close_drawer()
         drawer.deleteLater()
         qapp.processEvents()
+
+
+def test_skills_memory_drawer_pty_named_session_display(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    """Terminals (PTY) launcher accepts `--name <alias>` and shows `[alias]` in ptySessionList."""
+    import shlex
+    import sys
+    import time
+    from PySide6.QtWidgets import QLineEdit, QListWidget, QPushButton
+    from zelyr.engine.pty_sessions import PTYSessionManager
+    from zelyr.gui.widgets.skills_memory_drawer import SkillsMemoryDrawer
+
+    mgr = PTYSessionManager()
+    drawer = SkillsMemoryDrawer(config_dir=tmp_path / "config" / "zelyr", pty_manager=mgr)
+    try:
+        cmd_input = drawer.findChild(QLineEdit, "ptyCommandInput")
+        open_btn = drawer.findChild(QPushButton, "ptyOpenBtn")
+        session_list = drawer.findChild(QListWidget, "ptySessionList")
+        assert cmd_input is not None
+        assert open_btn is not None
+        assert session_list is not None
+
+        cmd_input.setText(f"--name demo {shlex.quote(sys.executable)} -i -q")
+        open_btn.click()
+
+        deadline = time.monotonic() + 5.0
+        while (drawer._pty_open_workers or session_list.count() == 0) and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.02)
+        qapp.processEvents()
+
+        assert session_list.count() == 1
+        assert "[demo]" in session_list.item(0).text()
+    finally:
+        for worker in list(drawer._pty_open_workers):
+            worker.wait(5000)
+        drawer.close_drawer()
+        drawer.deleteLater()
+        qapp.processEvents()
+        mgr.close_all()

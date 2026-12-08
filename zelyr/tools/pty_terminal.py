@@ -64,9 +64,15 @@ class InteractWithTerminalTool(BaseTool):
                 name="session_id",
                 type="string",
                 description=(
-                    "Target PTY session identifier (returned by 'open', or optional custom ID on 'open'; "
+                    "Target PTY session_id or session name alias (returned by 'open', or optional custom ID on 'open'; "
                     "required for 'send', 'read', 'resize', and 'close')."
                 ),
+                required=False,
+            ),
+            ToolParameter(
+                name="name",
+                type="string",
+                description="Optional human-readable session alias (e.g. 'prod-ssh') when action='open'.",
                 required=False,
             ),
             ToolParameter(
@@ -154,7 +160,11 @@ class InteractWithTerminalTool(BaseTool):
                 },
                 "session_id": {
                     "type": "string",
-                    "description": "PTY session identifier (required for send, read, resize, close; optional for open).",
+                    "description": "PTY session_id or session name alias (required for send, read, resize, close; optional for open).",
+                },
+                "name": {
+                    "type": "string",
+                    "description": "Optional human-readable session alias (e.g. 'prod-ssh') when action='open'.",
                 },
                 "command": {
                     "type": "string",
@@ -306,6 +316,7 @@ class InteractWithTerminalTool(BaseTool):
         rows = int(args["rows"]) if args.get("rows") is not None else None
         timeout = float(args["timeout"]) if args.get("timeout") is not None else None
         req_sid = str(args["session_id"]).strip() if args.get("session_id") else None
+        req_name = str(args["name"]).strip() if args.get("name") is not None and str(args.get("name")).strip() else None
         wait_for, wait_regex, wait_err = self._parse_wait_args(args)
         if wait_err is not None:
             return wait_err
@@ -318,6 +329,7 @@ class InteractWithTerminalTool(BaseTool):
             rows=rows,
             timeout=timeout,
             session_id=req_sid,
+            name=req_name,
             wait_for=wait_for,
             wait_regex=wait_regex,
         )
@@ -337,6 +349,8 @@ class InteractWithTerminalTool(BaseTool):
                 and active_dec.tool_id == "interact_with_terminal"
             ):
                 register_approved_pty_session(snap["session_id"])
+                if snap.get("name"):
+                    register_approved_pty_session(str(snap["name"]))
         except Exception:
             pass
 
