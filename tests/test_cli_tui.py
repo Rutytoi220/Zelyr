@@ -2263,6 +2263,15 @@ def test_tui_pty_list_read_and_close_commands(
         assert "TUI_PTY_VISIBLE" in tui_export_path.read_text(encoding="utf-8")
 
         accept(SimpleNamespace(text="/clear"))
+        accept(SimpleNamespace(text=f"/pty learn {sid1} tui-pty-playbook"))
+        learn_out = history.content.buffer.text
+        assert "tui-pty-playbook" in learn_out
+        assert "/routine add tui-pty-playbook" in learn_out
+        tui_skill_md = config_root / "skills" / "tui-pty-playbook" / "SKILL.md"
+        assert tui_skill_md.is_file()
+        assert "TUI_PTY_VISIBLE" in tui_skill_md.read_text(encoding="utf-8")
+
+        accept(SimpleNamespace(text="/clear"))
         accept(SimpleNamespace(text=f"/pty close {sid1}"))
         close_out = history.content.buffer.text
         assert f"Closed session '{sid1}'" in close_out
@@ -2360,6 +2369,16 @@ def test_repl_pty_list_read_close_and_completion(
 
         buf.seek(0)
         buf.truncate(0)
+        assert repl.handle_command(f"/pty learn {sid1} repl-pty-playbook") is True
+        learn_out = buf.getvalue()
+        assert "repl-pty-playbook" in learn_out
+        assert "/routine add repl-pty-playbook" in learn_out
+        repl_skill_md = tmp_path / "config" / "skills" / "repl-pty-playbook" / "SKILL.md"
+        assert repl_skill_md.is_file()
+        assert "REPL_PTY_OK" in repl_skill_md.read_text(encoding="utf-8")
+
+        buf.seek(0)
+        buf.truncate(0)
         assert repl.handle_command(f"/pty close {sid1}") is True
         assert sid1 in buf.getvalue()
         with pytest.raises(OSError) as exc_info:
@@ -2379,6 +2398,6 @@ def test_repl_pty_list_read_close_and_completion(
                 None,
             )
         }
-        assert {"/pty list", "/pty read", "/pty log", "/pty save", "/pty close"}.issubset(completions)
+        assert {"/pty list", "/pty read", "/pty log", "/pty save", "/pty learn", "/pty close"}.issubset(completions)
     finally:
         mgr.close_all()

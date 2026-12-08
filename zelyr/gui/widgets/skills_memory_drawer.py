@@ -231,6 +231,10 @@ class SkillsMemoryDrawer(QFrame):
         self.pty_export_btn.setObjectName("ptyExportBtn")
         self.pty_export_btn.clicked.connect(lambda _checked=False: self.export_selected_pty_session())
         pty_btn_row.addWidget(self.pty_export_btn)
+        self.pty_learn_btn = QPushButton("Save as Skill")
+        self.pty_learn_btn.setObjectName("ptyLearnBtn")
+        self.pty_learn_btn.clicked.connect(lambda _checked=False: self.learn_selected_pty_session())
+        pty_btn_row.addWidget(self.pty_learn_btn)
         self.pty_close_btn = QPushButton("Close Session")
         self.pty_close_btn.setObjectName("ptyCloseBtn")
         self.pty_close_btn.clicked.connect(lambda _checked=False: self.close_selected_pty_session())
@@ -402,6 +406,21 @@ class SkillsMemoryDrawer(QFrame):
         try:
             saved = self._pty_manager.export_transcript(sid, config_dir=self.config_dir)
             self.pty_status_label.setText(f"Exported {sid} transcript to {saved}")
+            return saved
+        except Exception as exc:
+            self.pty_status_label.setText(f"✗ {exc}")
+            return None
+
+    def learn_selected_pty_session(self) -> Optional[Path]:
+        """Distill the selected PTY session into a reusable SKILL.md playbook and refresh Skills/Routines."""
+        sid = self._selected_pty_session_id()
+        if not sid:
+            self.pty_status_label.setText("No PTY session selected.")
+            return None
+        try:
+            saved = self._pty_manager.distill_to_skill(sid, config_dir=self.config_dir)
+            self.refresh_skills()
+            self.pty_status_label.setText(f"Saved skill '{saved.parent.name}' to {saved}")
             return saved
         except Exception as exc:
             self.pty_status_label.setText(f"✗ {exc}")

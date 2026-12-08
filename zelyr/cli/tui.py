@@ -2282,7 +2282,7 @@ def create_tui_app() -> Application[None]:
                                 f"idle={sess.get('idle_seconds', 0):.1f}s "
                                 f"{sess.get('command', '')}"
                             )
-                    lines.append("  Usage: /pty [list|read <session_id>|log <session_id> [limit]|save <session_id> [path]|close <session_id|all>]")
+                    lines.append("  Usage: /pty [list|read <session_id>|log <session_id> [limit]|save <session_id> [path]|learn <session_id> [skill_name]|close <session_id|all>]")
                     chat_history.text += "\n".join(lines) + "\n"
                 elif sub == "log":
                     if len(parts) < 3:
@@ -2312,6 +2312,20 @@ def create_tui_app() -> Application[None]:
                                     )
                             chat_history.text += "\n".join(lines) + "\n"
                         except PTYSessionError as exc:
+                            chat_history.text += f"\n[PTY] {exc}\n"
+                elif sub == "learn":
+                    if len(parts) < 3:
+                        chat_history.text += "\n[PTY] Usage: /pty learn <session_id> [skill_name]\n"
+                    else:
+                        skill_arg = parts[3] if len(parts) >= 4 else None
+                        try:
+                            skill_path = mgr.distill_to_skill(parts[2], skill_name=skill_arg)
+                            slug = skill_path.parent.name
+                            chat_history.text += (
+                                f"\n[PTY] Distilled skill '{slug}' -> {skill_path}\n"
+                                f"  Tip: schedule with /routine add {slug} \"<schedule>\"\n"
+                            )
+                        except (PTYSessionError, ValueError, OSError) as exc:
                             chat_history.text += f"\n[PTY] {exc}\n"
                 elif sub == "save":
                     if len(parts) < 3:
@@ -2358,7 +2372,7 @@ def create_tui_app() -> Application[None]:
                         except PTYSessionError as exc:
                             chat_history.text += f"\n[PTY] {exc}\n"
                 else:
-                    chat_history.text += "\n[PTY] Usage: /pty [list|read <session_id>|log <session_id> [limit]|save <session_id> [path]|close <session_id|all>]\n"
+                    chat_history.text += "\n[PTY] Usage: /pty [list|read <session_id>|log <session_id> [limit]|save <session_id> [path]|learn <session_id> [skill_name]|close <session_id|all>]\n"
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 get_app().invalidate()
                 return False

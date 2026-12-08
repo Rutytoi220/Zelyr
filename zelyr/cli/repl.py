@@ -102,7 +102,7 @@ COMMANDS = {
     "/thought": "Display the last reasoning trace (or toggle with Ctrl+O)",
     "/tools": "List active Three-Tier and built-in tools in registry",
     "/routine": "Schedule and run SKILL.md playbooks (/routine [list|add|run|remove])",
-    "/pty": "Inspect and control active PTY terminal sessions (/pty [list|read <id>|log <id> [limit]|save <id> [path]|close <id|all>])",
+    "/pty": "Inspect and control active PTY terminal sessions (/pty [list|read <id>|log <id> [limit]|save <id> [path]|learn <id> [skill]|close <id|all>])",
     "/memory": "Manage MEMORY.md and semantic memories (/memory show|add|remove|compact|list)",
     "/recall": "Search MEMORY.md, SKILL.md, and past sessions (/recall <query>)",
     "/rules": "Display active global and local project instructions",
@@ -163,6 +163,7 @@ slash_completer = WordCompleter(
         "/pty read",
         "/pty log",
         "/pty save",
+        "/pty learn",
         "/pty close",
     ],
     meta_dict={
@@ -207,6 +208,7 @@ slash_completer = WordCompleter(
         "/pty read": "Render the clean virtual screen buffer for a PTY session",
         "/pty log": "Show recent recorded events and screen summaries for a PTY session",
         "/pty save": "Export recorded PTY transcript and screen snapshot to Markdown",
+        "/pty learn": "Distill a recorded PTY session into a reusable SKILL.md playbook",
         "/pty close": "Terminate a specific PTY session or all active sessions",
         "/undo": "Rollback the last modified file to its previous state",
     },
@@ -930,7 +932,23 @@ class InlineRepl:
                             str(sess.get("command", "")),
                         )
                     console.print(table)
-                console.print("[dim]Usage: /pty [list|read <session_id>|log <session_id> [limit]|save <session_id> [path]|close <session_id|all>][/dim]\n")
+                console.print("[dim]Usage: /pty [list|read <session_id>|log <session_id> [limit]|save <session_id> [path]|learn <session_id> [skill_name]|close <session_id|all>][/dim]\n")
+                return True
+            if sub == "learn":
+                if len(parts) < 3:
+                    console.print("[label]Usage:[/label] /pty learn <session_id> [skill_name]\n")
+                    return True
+                skill_arg = parts[3] if len(parts) >= 4 else None
+                try:
+                    skill_path = mgr.distill_to_skill(parts[2], skill_name=skill_arg)
+                except (PTYSessionError, ValueError, OSError) as exc:
+                    console.print(f"[warning]{exc}[/warning]\n")
+                    return True
+                slug = skill_path.parent.name
+                console.print(
+                    f"[success]✓ Distilled PTY session into skill '{slug}':[/success] {skill_path}\n"
+                    f"[dim]Tip: schedule it anytime with /routine add {slug} \"<schedule>\"[/dim]\n"
+                )
                 return True
             if sub == "save":
                 if len(parts) < 3:

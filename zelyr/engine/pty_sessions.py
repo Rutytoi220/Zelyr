@@ -1025,6 +1025,128 @@ class PTYSessionManager:
             raise
         return dest
 
+    def distill_to_skill(
+        self,
+        session_id: str,
+        skill_name: Optional[str] = None,
+        config_dir: Optional[Union[str, Path]] = None,
+        *,
+        limit: int = DEFAULT_TRANSCRIPT_MAXLEN,
+    ) -> Path:
+        """Distill a recorded PTY session transcript into ``<config_dir>/skills/<slug>/SKILL.md``."""
+        import json as _json
+
+        entries = self.get_transcript(session_id, limit=limit)
+        sess = self.get_session(session_id)
+        sid = sess.session_id
+
+        if skill_name is not None and str(skill_name).strip():
+            raw_slug = str(skill_name).strip().lower()
+            slug = re.sub(r"[^a-z0-9_-]+", "-", raw_slug).strip("-_")
+            if not slug:
+                raise ValueError(f"Invalid skill_name {skill_name!r}: must contain alphanumeric characters.")
+        else:
+            cmd_stem = Path(sess.command or "pty").stem.lower()
+            cmd_slug = re.sub(r"[^a-z0-9_-]+", "-", cmd_stem).strip("-_") or "pty"
+            short_id = re.sub(r"[^a-z0-9_-]+", "", sid.removeprefix("pty_").lower())[:8] or "session"
+            slug = f"{cmd_slug}-session-{short_id}"
+
+        if config_dir is not None and str(config_dir).strip():
+            cfg_root = Path(str(config_dir).strip()).expanduser()
+        else:
+            from zelyr.config import get_config_dir
+
+            cfg_root = get_config_dir()
+
+        skills_root = cfg_root / "skills"
+        skills_root.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(skills_root, 0o700)
+        except OSError:
+            pass
+        skill_dir = skills_root / slug
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(skill_dir, 0o700)
+        except OSError:
+            pass
+        target = skill_dir / "SKILL.md"
+
+        cmd_args = list(sess.argv[1:]) if len(sess.argv) > 1 else []
+        desc = f"Replay recorded PTY workflow for {Path(sess.command or 'terminal').name} ({len(entries)} step(s))."
+        triggers = f"pty, {Path(sess.command or 'terminal').stem}, {slug}"
+        lines = [
+            "---",
+            f"name: {slug}",
+            f"description: {_json.dumps(desc)}",
+            f"triggers: {_json.dumps(triggers)}",
+            "---",
+            "",
+            f"# {slug}",
+            "",
+            f"Distilled from PTY session `{sid}` (`{sess.command}`, {sess.cols}x{sess.rows}).",
+            "",
+            "## Reproduction Steps",
+            "",
+        ]
+        step_num = 1
+        has_open = any(ev.get("event") == "open" for ev in entries)
+        if not has_open:
+            lines.append(
+                f"{step_num}. **Open PTY session:** `interact_with_terminal(action=\"open\", "
+                f"command={sess.command!r}, args={cmd_args!r}, cols={sess.cols}, rows={sess.rows})`"
+            )
+            step_num += 1
+        for ev in entries:
+            ev_name = str(ev.get("event") or "").lower()
+            detail = str(ev.get("detail") or "").strip()
+            summary = str(ev.get("summary") or "").strip()
+            if ev_name == "open":
+                line = (
+                    f"{step_num}. **Open PTY session:** `interact_with_terminal(action=\"open\", "
+                    f"command={sess.command!r}, args={cmd_args!r}, cols={sess.cols}, rows={sess.rows})`"
+                )
+            elif ev_name == "send":
+                line = f"{step_num}. **Send input:** `interact_with_terminal(action=\"send\", ...)` ({detail})"
+            elif ev_name == "resize":
+                line = f"{step_num}. **Resize terminal:** `interact_with_terminal(action=\"resize\", ...)` ({detail})"
+            elif ev_name == "close":
+                line = f"{step_num}. **Close PTY session:** `interact_with_terminal(action=\"close\")` ({detail})"
+            else:
+                line = f"{step_num}. **{ev_name or 'step'}:** {detail}"
+            if summary:
+                line += f"\n   - Screen checkpoint: `{summary}`"
+            lines.append(line)
+            step_num += 1
+
+        lines.extend(
+            [
+                "",
+                "## Usage",
+                "",
+                f"- Run on a schedule with `/routine add {slug} \"<schedule>\"`.",
+                "",
+            ]
+        )
+        payload = "\n".join(lines)
+
+        tmp_name = f".{target.name}.{secrets.token_hex(6)}.tmp"
+        tmp_path = skill_dir / tmp_name
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, target)
+            os.chmod(target, 0o600)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        return target
+
     def has_active_sessions(self) -> bool:
         with self._lock:
             return any(sess.alive for sess in self._sessions.values())

@@ -843,3 +843,51 @@ async def test_pty_export_transcript_writes_markdown_at_0600(tmp_path: Path) -> 
             mgr.export_transcript("missing_session", config_dir=cfg_dir)
     finally:
         mgr.close_all()
+
+
+@pytest.mark.asyncio
+async def test_pty_distill_to_skill_creates_discoverable_skill_md_at_0600(tmp_path: Path) -> None:
+    """distill_to_skill creates <config_dir>/skills/<slug>/SKILL.md at 0o600 discoverable by SkillEngine."""
+    import stat
+
+    from zelyr.engine.skills_and_memory import SkillEngine
+
+    mgr = PTYSessionManager()
+    cfg_dir = tmp_path / "config" / "zelyr"
+    try:
+        opened = await mgr.open_session(
+            sys.executable,
+            args=["-i", "-q"],
+            cols=84,
+            rows=24,
+        )
+        sid = opened["session_id"]
+        await mgr.send(sid, text="print('SKILL_DISTILL_OK')", keys=["Enter"])
+        await mgr.resize(sid, cols=100, rows=30)
+
+        skill_path = mgr.distill_to_skill(sid, skill_name="Python Check!", config_dir=cfg_dir)
+        assert skill_path == cfg_dir / "skills" / "python-check" / "SKILL.md"
+        assert skill_path.is_file()
+        assert stat.S_IMODE(skill_path.parent.stat().st_mode) == 0o700
+        assert stat.S_IMODE(skill_path.stat().st_mode) == 0o600
+
+        text = skill_path.read_text(encoding="utf-8")
+        assert "name: python-check" in text
+        assert "interact_with_terminal" in text
+        assert "SKILL_DISTILL_OK" in text
+        assert "100x30" in text
+
+        engine = SkillEngine(config_dir=cfg_dir)
+        discovered = {s.name: s for s in engine.discover()}
+        assert "python-check" in discovered
+        assert "SKILL_DISTILL_OK" in discovered["python-check"].body
+
+        # Default slug when skill_name is omitted
+        default_path = mgr.distill_to_skill(sid, config_dir=cfg_dir)
+        assert default_path.parent.name.endswith(f"-session-{sid.removeprefix('pty_')[:8]}")
+        assert default_path.is_file()
+
+        with pytest.raises(ValueError):
+            mgr.distill_to_skill(sid, skill_name="!!!", config_dir=cfg_dir)
+    finally:
+        mgr.close_all()
