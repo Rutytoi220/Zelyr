@@ -3123,14 +3123,18 @@ def cmd_serve(args: argparse.Namespace) -> None:
 
 
 def cmd_memory(args: argparse.Namespace) -> None:
-    """Handle memory management subcommands."""
-    mem_cmd = getattr(args, "mem_cmd", None)
-    if mem_cmd == "compact":
+    """Manage MEMORY.md entries/budget (show, add, compact, clear) and DB compaction lazily."""
+    mem_cmd = getattr(args, "mem_cmd", None) or "show"
+    want_json = bool(getattr(args, "json", False))
+
+    if mem_cmd == "compact" and getattr(args, "days", None) is not None:
         from zelyr.db.memory import MemoryStore
 
         store = MemoryStore()
-        days = getattr(args, "days", 30.0)
-        metrics = store.compact(older_than_days=days)
+        metrics = store.compact(older_than_days=args.days)
+        if want_json:
+            print(json.dumps(metrics, ensure_ascii=False, indent=2))
+            return
         _print(
             f"[bold green]✓[/bold green] Memory compaction complete:\n"
             f"  • Total Scanned: {metrics['total_scanned']}\n"
@@ -3139,8 +3143,92 @@ def cmd_memory(args: argparse.Namespace) -> None:
             f"  • Purged:        {metrics['purged_count']}\n"
             f"  • Duration:      {metrics['duration_seconds']:.3f}s"
         )
-    else:
-        _print("[yellow]Usage: zelyr memory compact [--days N][/yellow]")
+        return
+
+    from zelyr.engine.skills_and_memory import (
+        MEMORY_CHAR_LIMIT,
+        UserMemory,
+        _atomic_write_private_text,
+        append_memory_fact,
+        compact_memory_file,
+        format_memory_budget,
+        get_memory_budget_stats,
+    )
+
+    if mem_cmd == "show":
+        stats = get_memory_budget_stats()
+        mem = UserMemory()
+        content = mem.read()
+        payload = {
+            **stats,
+            "budget_chars": int(stats.get("max_chars", MEMORY_CHAR_LIMIT)),
+            "content": content,
+        }
+        if want_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return
+        _print(f"[cyan]{format_memory_budget(stats)}[/cyan]")
+        print(content.rstrip() if content.strip() else "(MEMORY.md is empty)")
+        return
+
+    if mem_cmd == "add":
+        fact = " ".join(getattr(args, "entry", []) or []).strip()
+        res = append_memory_fact(fact)
+        ok = bool(res.get("added") or res.get("duplicate"))
+        payload = {
+            **res,
+            "ok": ok,
+            "budget_chars": int(res.get("max_chars", MEMORY_CHAR_LIMIT)),
+        }
+        if want_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            if not ok:
+                sys.exit(1)
+            return
+        if res.get("added"):
+            _print(f"[green]✓[/green] Added to MEMORY.md ({format_memory_budget(res)})")
+        elif res.get("duplicate"):
+            _print(f"[yellow]Note:[/yellow] {res.get('warning')} ({format_memory_budget(res)})")
+        else:
+            _print(f"[bold red]Error:[/bold red] {res.get('warning') or 'Could not append memory entry.'}")
+            sys.exit(1)
+        return
+
+    if mem_cmd == "compact":
+        res = compact_memory_file()
+        payload = {
+            **res,
+            "ok": True,
+            "budget_chars": int(res.get("max_chars", MEMORY_CHAR_LIMIT)),
+        }
+        if want_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return
+        _print(
+            f"[green]✓[/green] Compacted MEMORY.md: "
+            f"{res['before_chars']} -> {res['after_chars']} chars ({format_memory_budget(res)})"
+        )
+        return
+
+    if mem_cmd == "clear":
+        mem = UserMemory()
+        before_chars = len(mem.read())
+        _atomic_write_private_text(mem.path, "", prefix=".memory")
+        stats = get_memory_budget_stats()
+        payload = {
+            **stats,
+            "ok": True,
+            "cleared": True,
+            "before_chars": before_chars,
+            "budget_chars": int(stats.get("max_chars", MEMORY_CHAR_LIMIT)),
+        }
+        if want_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return
+        _print(f"[green]✓[/green] Cleared MEMORY.md ({format_memory_budget(stats)})")
+        return
+
+    _print("[yellow]Usage: zelyr memory [show|add <entry>|compact|clear] [--json][/yellow]")
 
 
 def cmd_mcp(args: argparse.Namespace) -> None:
@@ -3990,10 +4078,23 @@ def _build_parser() -> argparse.ArgumentParser:
     p_tool_run.add_argument("--confirm", action="store_true", default=False, help="Approve policy confirmation for this exact invocation")
     p_tool_run.add_argument("--json", action="store_true", default=False, help="Emit structured JSON output")
 
-    p_mem = sub.add_parser("memory", help="Manage persistent memory and compaction")
+    p_mem = sub.add_parser("memory", help="Manage MEMORY.md entries, budget, and compaction")
+    p_mem.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
     mem_sub = p_mem.add_subparsers(dest="mem_cmd")
-    p_compact = mem_sub.add_parser("compact", help="Trigger REM sleep memory compaction")
-    p_compact.add_argument("--days", type=float, default=30.0, help="Retention threshold in days")
+
+    p_mem_show = mem_sub.add_parser("show", help="Show MEMORY.md contents and character budget stats")
+    p_mem_show.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+
+    p_mem_add = mem_sub.add_parser("add", help="Append a deduplicated entry to MEMORY.md")
+    p_mem_add.add_argument("entry", nargs="+", help="Fact or preference text to append")
+    p_mem_add.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+
+    p_compact = mem_sub.add_parser("compact", help="Compact MEMORY.md (or semantic store when --days N is given)")
+    p_compact.add_argument("--days", type=float, default=None, help="Optional SQLite semantic store retention threshold in days")
+    p_compact.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+
+    p_mem_clear = mem_sub.add_parser("clear", help="Clear MEMORY.md cleanly at 0o600 permissions")
+    p_mem_clear.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
 
     p_status = sub.add_parser("status", help="Show system + daemon status")
     p_status.add_argument(

@@ -219,8 +219,29 @@ class SkillsMemoryDrawer(QFrame):
         self._refresh_memory_budget()
 
         skills_page = QWidget()
-        skills_layout = QHBoxLayout(skills_page)
-        skills_layout.setContentsMargins(0, 8, 0, 0)
+        skills_outer = QVBoxLayout(skills_page)
+        skills_outer.setContentsMargins(0, 8, 0, 0)
+        skills_outer.setSpacing(8)
+
+        skill_create_row = QHBoxLayout()
+        skill_create_row.setSpacing(6)
+        self.skill_name_input = QLineEdit()
+        self.skill_name_input.setObjectName("skillNameInput")
+        self.skill_name_input.setPlaceholderText("New skill name (e.g. deploy-check)...")
+        self.skill_name_input.returnPressed.connect(lambda: self.create_skill_from_inputs())
+        skill_create_row.addWidget(self.skill_name_input, 1)
+        self.skill_desc_input = QLineEdit()
+        self.skill_desc_input.setObjectName("skillDescInput")
+        self.skill_desc_input.setPlaceholderText("Optional description...")
+        self.skill_desc_input.returnPressed.connect(lambda: self.create_skill_from_inputs())
+        skill_create_row.addWidget(self.skill_desc_input, 1)
+        self.skill_new_btn = QPushButton("+ New Skill")
+        self.skill_new_btn.setObjectName("skillNewBtn")
+        self.skill_new_btn.clicked.connect(lambda _checked=False: self.create_skill_from_inputs())
+        skill_create_row.addWidget(self.skill_new_btn)
+        skills_outer.addLayout(skill_create_row)
+
+        skills_layout = QHBoxLayout()
         self.skill_list = QListWidget()
         self.skill_list.setObjectName("skillList")
         self.skill_list.currentTextChanged.connect(self._show_skill)
@@ -229,6 +250,18 @@ class SkillsMemoryDrawer(QFrame):
         self.skill_view.setObjectName("skillView")
         self.skill_view.setOpenExternalLinks(False)
         skills_layout.addWidget(self.skill_view, 2)
+        skills_outer.addLayout(skills_layout, 1)
+
+        skill_action_row = QHBoxLayout()
+        self.skill_status_label = QLabel("")
+        self.skill_status_label.setObjectName("skillStatusLabel")
+        self.skill_status_label.setWordWrap(True)
+        skill_action_row.addWidget(self.skill_status_label, 1)
+        self.skill_remove_btn = QPushButton("Delete Skill")
+        self.skill_remove_btn.setObjectName("skillRemoveBtn")
+        self.skill_remove_btn.clicked.connect(lambda _checked=False: self.remove_selected_skill())
+        skill_action_row.addWidget(self.skill_remove_btn)
+        skills_outer.addLayout(skill_action_row)
         self.tabs.addTab(skills_page, "Skills")
 
         routines_page = QWidget()
@@ -442,12 +475,32 @@ class SkillsMemoryDrawer(QFrame):
         self.memory_edit.setPlainText(self.memory.read())
         self._refresh_memory_budget()
 
-    def refresh_skills(self) -> None:
+    def _selected_skill_name(self) -> str:
+        item = self.skill_list.currentItem()
+        return item.text().strip() if item is not None else ""
+
+    def refresh_skills(self, select_name: Optional[str] = None) -> None:
+        target = select_name if select_name is not None else self._selected_skill_name()
+        self.skill_list.blockSignals(True)
         self.skill_list.clear()
         names: list[str] = []
         for skill in self.skills.list_skills():
             self.skill_list.addItem(skill.name)
             names.append(skill.name)
+        self.skill_list.blockSignals(False)
+
+        if names:
+            row = 0
+            if target:
+                for idx, sname in enumerate(names):
+                    if sname.lower() == target.strip().lower():
+                        row = idx
+                        break
+            self.skill_list.setCurrentRow(row)
+            self._show_skill(names[row])
+        else:
+            self.skill_view.clear()
+
         combo = getattr(self, "routine_skill_combo", None)
         if combo is not None:
             previous = combo.currentText()
@@ -460,8 +513,71 @@ class SkillsMemoryDrawer(QFrame):
                     combo.setCurrentIndex(index)
             combo.blockSignals(False)
 
+    def create_skill_from_inputs(self) -> Optional[Path]:
+        """Scaffold a new `SKILL.md` playbook from `skillNameInput` / `skillDescInput`."""
+        from zelyr.engine.skills_and_memory import create_skill_template
+
+        raw_name = self.skill_name_input.text().strip() if hasattr(self, "skill_name_input") else ""
+        raw_desc = self.skill_desc_input.text().strip() if hasattr(self, "skill_desc_input") else ""
+        try:
+            created = create_skill_template(
+                raw_name,
+                description=raw_desc,
+                config_dir=self.config_dir,
+            )
+        except Exception as exc:
+            if hasattr(self, "skill_status_label"):
+                self.skill_status_label.setProperty("status", "danger")
+                self.skill_status_label.style().unpolish(self.skill_status_label)
+                self.skill_status_label.style().polish(self.skill_status_label)
+                self.skill_status_label.setText(f"✗ {exc}")
+            return None
+
+        slug = created.parent.name
+        if hasattr(self, "skill_name_input"):
+            self.skill_name_input.clear()
+        if hasattr(self, "skill_desc_input"):
+            self.skill_desc_input.clear()
+        self.refresh_skills(select_name=slug)
+        if hasattr(self, "skill_status_label"):
+            self.skill_status_label.setProperty("status", "ok")
+            self.skill_status_label.style().unpolish(self.skill_status_label)
+            self.skill_status_label.style().polish(self.skill_status_label)
+            self.skill_status_label.setText(f"✓ Created skill '{slug}' -> {created}")
+        return created
+
+    def remove_selected_skill(self) -> bool:
+        """Delete the selected user `SKILL.md` playbook via `remove_skill()`."""
+        from zelyr.engine.skills_and_memory import remove_skill
+
+        slug = self._selected_skill_name()
+        if not slug:
+            if hasattr(self, "skill_status_label"):
+                self.skill_status_label.setText("No skill selected.")
+            return False
+
+        removed = remove_skill(slug, config_dir=self.config_dir)
+        if not removed:
+            if hasattr(self, "skill_status_label"):
+                self.skill_status_label.setProperty("status", "danger")
+                self.skill_status_label.style().unpolish(self.skill_status_label)
+                self.skill_status_label.style().polish(self.skill_status_label)
+                self.skill_status_label.setText(f"Cannot remove built-in or missing skill '{slug}'.")
+            return False
+
+        self.refresh_skills()
+        if self.skill_list.count() == 0:
+            self.skill_view.clear()
+        if hasattr(self, "skill_status_label"):
+            self.skill_status_label.setProperty("status", "ok")
+            self.skill_status_label.style().unpolish(self.skill_status_label)
+            self.skill_status_label.style().polish(self.skill_status_label)
+            self.skill_status_label.setText(f"✓ Removed skill '{slug}'.")
+        return True
+
     def _show_skill(self, name: str) -> None:
         if not name:
+            self.skill_view.clear()
             return
         skill = self.skills.get_skill(name)
         self.skill_view.setPlainText(skill.prompt_block() if skill else "Skill not found.")

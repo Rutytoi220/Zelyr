@@ -552,3 +552,58 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
             self.assertEqual(res_rm.returncode, 0, res_rm.stderr)
             self.assertTrue(json.loads(res_rm.stdout)["ok"])
             self.assertFalse(os.path.exists(skill_path))
+
+    def test_memory_cli_subcommand_crud_json(self):
+        """zelyr memory add/show/compact/clear --json persist 0o600 MEMORY.md and report budget."""
+        import json
+        import stat
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            memory_path = os.path.join(env["ZELYR_CONFIG_DIR"], "MEMORY.md")
+
+            def _run_cli(*cli_args: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", *cli_args],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=60,
+                )
+
+            res_add = _run_cli("memory", "add", "Hyprland socket active", "--json")
+            self.assertEqual(res_add.returncode, 0, res_add.stderr + res_add.stdout)
+            add_payload = json.loads(res_add.stdout)
+            self.assertTrue(add_payload["ok"])
+            self.assertTrue(add_payload["added"])
+            self.assertEqual(add_payload["budget_chars"], 2000)
+            self.assertTrue(os.path.isfile(memory_path))
+            self.assertEqual(stat.S_IMODE(os.stat(memory_path).st_mode), 0o600)
+
+            res_show = _run_cli("memory", "show", "--json")
+            self.assertEqual(res_show.returncode, 0, res_show.stderr)
+            show_payload = json.loads(res_show.stdout)
+            self.assertIn("Hyprland socket active", show_payload["content"])
+            for field in ("used_chars", "budget_chars", "pct_used", "near_limit"):
+                self.assertIn(field, show_payload)
+
+            res_bare = _run_cli("memory", "--json")
+            self.assertEqual(res_bare.returncode, 0, res_bare.stderr)
+            self.assertIn("Hyprland socket active", json.loads(res_bare.stdout)["content"])
+
+            with open(memory_path, "w", encoding="utf-8") as fh:
+                fh.write("# Notes\n- Duplicate item\n\n\n- duplicate   item\n")
+
+            res_compact = _run_cli("memory", "compact", "--json")
+            self.assertEqual(res_compact.returncode, 0, res_compact.stderr)
+            cmp_payload = json.loads(res_compact.stdout)
+            self.assertLess(cmp_payload["after_chars"], cmp_payload["before_chars"])
+            self.assertEqual(stat.S_IMODE(os.stat(memory_path).st_mode), 0o600)
+
+            res_clear = _run_cli("memory", "clear", "--json")
+            self.assertEqual(res_clear.returncode, 0, res_clear.stderr)
+            clr_payload = json.loads(res_clear.stdout)
+            self.assertTrue(clr_payload["cleared"])
+            self.assertEqual(clr_payload["used_chars"], 0)
+            self.assertEqual(stat.S_IMODE(os.stat(memory_path).st_mode), 0o600)

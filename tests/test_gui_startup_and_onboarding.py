@@ -1204,3 +1204,81 @@ def test_mainwindow_pty_telemetry_pill_and_click_opens_tab(
         window.deleteLater()
         bridge.deleteLater()
         qapp.processEvents()
+
+
+def test_skills_memory_drawer_skill_create_and_delete_controls(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    """Skills tab + New Skill and Delete Skill manage 0o600 SKILL.md playbooks and sync combos."""
+    import stat
+    from PySide6.QtWidgets import QComboBox, QLabel, QLineEdit, QListWidget, QPushButton, QTextBrowser
+    from zelyr.gui.widgets.skills_memory_drawer import SkillsMemoryDrawer
+
+    config_root = tmp_path / "config" / "zelyr"
+    drawer = SkillsMemoryDrawer(config_dir=config_root)
+    try:
+        name_input = drawer.findChild(QLineEdit, "skillNameInput")
+        desc_input = drawer.findChild(QLineEdit, "skillDescInput")
+        new_btn = drawer.findChild(QPushButton, "skillNewBtn")
+        rm_btn = drawer.findChild(QPushButton, "skillRemoveBtn")
+        skill_list = drawer.findChild(QListWidget, "skillList")
+        skill_view = drawer.findChild(QTextBrowser, "skillView")
+        skill_status = drawer.findChild(QLabel, "skillStatusLabel")
+        routine_combo = drawer.findChild(QComboBox, "routineSkillCombo")
+        assert name_input is not None
+        assert desc_input is not None
+        assert new_btn is not None
+        assert rm_btn is not None
+        assert skill_list is not None
+        assert skill_view is not None
+        assert skill_status is not None
+        assert routine_combo is not None
+
+        name_input.setText("Deploy Check")
+        desc_input.setText("Verify zero-downtime rollout")
+        new_btn.click()
+        qapp.processEvents()
+
+        skill_file = config_root / "skills" / "deploy-check" / "SKILL.md"
+        assert skill_file.is_file()
+        assert stat.S_IMODE(skill_file.stat().st_mode) == 0o600
+        assert name_input.text() == ""
+        assert desc_input.text() == ""
+        assert skill_list.currentItem() is not None
+        assert skill_list.currentItem().text() == "deploy-check"
+        assert "Verify zero-downtime rollout" in skill_view.toPlainText()
+        assert routine_combo.findText("deploy-check") >= 0
+        assert "Created skill 'deploy-check'" in skill_status.text()
+
+        # Duplicate name shows inline error without raising.
+        name_input.setText("deploy-check")
+        new_btn.click()
+        qapp.processEvents()
+        assert "already exists" in skill_status.text()
+        assert name_input.text() == "deploy-check"
+
+        # Delete Skill removes the user SKILL.md cleanly and refreshes lists.
+        matches = [
+            skill_list.item(i).text()
+            for i in range(skill_list.count())
+            if skill_list.item(i).text() == "deploy-check"
+        ]
+        assert matches == ["deploy-check"]
+        for i in range(skill_list.count()):
+            if skill_list.item(i).text() == "deploy-check":
+                skill_list.setCurrentRow(i)
+                break
+        assert drawer.remove_selected_skill() is True
+        assert not skill_file.parent.exists()
+        assert routine_combo.findText("deploy-check") == -1
+        assert "Removed skill 'deploy-check'" in skill_status.text()
+
+        # Empty selection guard must not raise.
+        skill_list.setCurrentRow(-1)
+        skill_list.clearSelection()
+        assert drawer.remove_selected_skill() is False
+        assert skill_status.text() == "No skill selected."
+    finally:
+        drawer.deleteLater()
+        qapp.processEvents()
