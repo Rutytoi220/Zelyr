@@ -67,6 +67,39 @@ class _RoutineRunWorker(QThread):
             self.run_failed.emit(str(exc))
 
 
+class _PTYSendWorker(QThread):
+    """Send text or control keystrokes to a live PTY session off the Qt main thread."""
+
+    send_completed = Signal(dict)
+    send_failed = Signal(str)
+
+    def __init__(
+        self,
+        pty_manager: Any,
+        session_id: str,
+        *,
+        text: Optional[str] = None,
+        keys: Optional[list[str]] = None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._pty_manager = pty_manager
+        self._session_id = session_id
+        self._text = text
+        self._keys = list(keys) if keys is not None else None
+
+    def run(self) -> None:
+        try:
+            result = self._pty_manager.send_sync(
+                self._session_id,
+                text=self._text,
+                keys=self._keys,
+            )
+            self.send_completed.emit(dict(result or {}))
+        except Exception as exc:
+            self.send_failed.emit(str(exc))
+
+
 class SkillsMemoryDrawer(QFrame):
     def __init__(
         self,
@@ -87,6 +120,7 @@ class SkillsMemoryDrawer(QFrame):
         self._pty_manager = pty_manager if pty_manager is not None else get_default_pty_manager()
         self._orchestrator = orchestrator
         self._routine_workers: list[_RoutineRunWorker] = []
+        self._pty_send_workers: list[_PTYSendWorker] = []
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 18, 18, 18)
@@ -218,6 +252,29 @@ class SkillsMemoryDrawer(QFrame):
         self.pty_screen_preview.setReadOnly(True)
         self.pty_screen_preview.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         pty_layout.addWidget(self.pty_screen_preview, 2)
+        pty_input_row = QHBoxLayout()
+        self.pty_send_input = QLineEdit()
+        self.pty_send_input.setObjectName("ptySendInput")
+        self.pty_send_input.setPlaceholderText("Send command or text to PTY (Enter sends newline)...")
+        self.pty_send_input.returnPressed.connect(lambda: self.send_selected_pty_input())
+        pty_input_row.addWidget(self.pty_send_input, 1)
+        self.pty_send_btn = QPushButton("Send")
+        self.pty_send_btn.setObjectName("ptySendBtn")
+        self.pty_send_btn.clicked.connect(lambda _checked=False: self.send_selected_pty_input())
+        pty_input_row.addWidget(self.pty_send_btn)
+        self.pty_key_enter_btn = QPushButton("Enter")
+        self.pty_key_enter_btn.setObjectName("ptyKeyEnterBtn")
+        self.pty_key_enter_btn.clicked.connect(lambda _checked=False: self.send_selected_pty_keys(["Enter"]))
+        pty_input_row.addWidget(self.pty_key_enter_btn)
+        self.pty_key_ctrl_c_btn = QPushButton("Ctrl+C")
+        self.pty_key_ctrl_c_btn.setObjectName("ptyKeyCtrlCBtn")
+        self.pty_key_ctrl_c_btn.clicked.connect(lambda _checked=False: self.send_selected_pty_keys(["Ctrl+C"]))
+        pty_input_row.addWidget(self.pty_key_ctrl_c_btn)
+        self.pty_key_esc_btn = QPushButton("Esc")
+        self.pty_key_esc_btn.setObjectName("ptyKeyEscBtn")
+        self.pty_key_esc_btn.clicked.connect(lambda _checked=False: self.send_selected_pty_keys(["Esc"]))
+        pty_input_row.addWidget(self.pty_key_esc_btn)
+        pty_layout.addLayout(pty_input_row)
         self.pty_status_label = QLabel("")
         self.pty_status_label.setObjectName("ptyStatusLabel")
         self.pty_status_label.setWordWrap(True)
@@ -345,6 +402,78 @@ class SkillsMemoryDrawer(QFrame):
 
     def _on_pty_selection_changed(self, _row: int) -> None:
         self._update_pty_preview()
+
+    def _set_pty_input_enabled(self, enabled: bool) -> None:
+        for widget_name in (
+            "pty_send_input",
+            "pty_send_btn",
+            "pty_key_enter_btn",
+            "pty_key_ctrl_c_btn",
+            "pty_key_esc_btn",
+        ):
+            widget = getattr(self, widget_name, None)
+            if widget is not None:
+                widget.setEnabled(enabled)
+
+    def _start_pty_send(
+        self,
+        session_id: str,
+        *,
+        text: Optional[str] = None,
+        keys: Optional[list[str]] = None,
+    ) -> _PTYSendWorker:
+        self._set_pty_input_enabled(False)
+        self.pty_status_label.setText(f"Sending to {session_id}...")
+        worker = _PTYSendWorker(
+            self._pty_manager,
+            session_id,
+            text=text,
+            keys=keys,
+            parent=self,
+        )
+        worker.send_completed.connect(self._on_pty_send_completed)
+        worker.send_failed.connect(self._on_pty_send_failed)
+        worker.finished.connect(
+            lambda w=worker: self._pty_send_workers.remove(w) if w in self._pty_send_workers else None
+        )
+        self._pty_send_workers.append(worker)
+        worker.start()
+        return worker
+
+    def _on_pty_send_completed(self, snapshot: dict) -> None:
+        self._set_pty_input_enabled(True)
+        self.refresh_pty_sessions()
+        if snapshot:
+            self.pty_screen_preview.setPlainText(str(snapshot.get("screen_text") or ""))
+            sid = str(snapshot.get("session_id") or self._selected_pty_session_id())
+            self.pty_status_label.setText(
+                f"{sid} · {'alive' if snapshot.get('alive') else 'exited'} · "
+                f"{snapshot.get('cols', 0)}x{snapshot.get('rows', 0)}"
+            )
+
+    def _on_pty_send_failed(self, err: str) -> None:
+        self._set_pty_input_enabled(True)
+        self.pty_status_label.setText(f"✗ {err}")
+
+    def send_selected_pty_input(self) -> Optional[_PTYSendWorker]:
+        """Send text from ptySendInput (+ Enter), or Enter alone if empty, off the UI thread."""
+        sid = self._selected_pty_session_id()
+        if not sid:
+            self.pty_status_label.setText("No PTY session selected.")
+            return None
+        raw_text = self.pty_send_input.text()
+        if raw_text:
+            self.pty_send_input.clear()
+            return self._start_pty_send(sid, text=raw_text, keys=["Enter"])
+        return self._start_pty_send(sid, text=None, keys=["Enter"])
+
+    def send_selected_pty_keys(self, keys: list[str]) -> Optional[_PTYSendWorker]:
+        """Send named control keys (Enter, Ctrl+C, Esc, etc.) to the selected PTY session."""
+        sid = self._selected_pty_session_id()
+        if not sid:
+            self.pty_status_label.setText("No PTY session selected.")
+            return None
+        return self._start_pty_send(sid, text=None, keys=list(keys))
 
     def _update_pty_preview(self) -> None:
         sid = self._selected_pty_session_id()

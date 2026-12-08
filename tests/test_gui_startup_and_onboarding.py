@@ -768,3 +768,66 @@ def test_skills_memory_drawer_pty_tab_lists_previews_and_closes(
     finally:
         drawer.deleteLater()
         mgr.close_all()
+
+
+def test_skills_memory_drawer_pty_interactive_send_and_distill(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Typing in ptySendInput + clicking Send updates ptyScreenPreview and Save as Skill captures the command."""
+    import asyncio
+    import sys
+
+    from zelyr.engine.pty_sessions import PTYSessionManager
+    from zelyr.gui.widgets.skills_memory_drawer import SkillsMemoryDrawer
+
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config" / "zelyr"))
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+
+    mgr = PTYSessionManager()
+    opened = asyncio.run(
+        mgr.open_session(
+            sys.executable,
+            args=["-i", "-q"],
+            cols=96,
+            rows=26,
+        )
+    )
+    sid = opened["session_id"]
+    drawer = SkillsMemoryDrawer(config_dir=tmp_path / "config" / "zelyr", pty_manager=mgr)
+    try:
+        assert drawer.pty_send_input.objectName() == "ptySendInput"
+        assert drawer.pty_send_btn.objectName() == "ptySendBtn"
+        assert drawer.pty_key_enter_btn.objectName() == "ptyKeyEnterBtn"
+        assert drawer.pty_key_ctrl_c_btn.objectName() == "ptyKeyCtrlCBtn"
+        assert drawer.pty_key_esc_btn.objectName() == "ptyKeyEscBtn"
+
+        drawer.pty_send_input.setText("print('DRAWER_INTERACTIVE_OK')")
+        drawer.pty_send_btn.click()
+        assert drawer.pty_send_input.text() == ""
+        for worker in list(drawer._pty_send_workers):
+            assert worker.wait(5000) is True
+        qapp.processEvents()
+        assert "DRAWER_INTERACTIVE_OK" in drawer.pty_screen_preview.toPlainText()
+
+        drawer.pty_key_ctrl_c_btn.click()
+        for worker in list(drawer._pty_send_workers):
+            assert worker.wait(5000) is True
+        qapp.processEvents()
+        assert "KeyboardInterrupt" in drawer.pty_screen_preview.toPlainText()
+
+        drawer.pty_learn_btn.click()
+        skill_items = [drawer.skill_list.item(i).text() for i in range(drawer.skill_list.count())]
+        slug = next(s for s in skill_items if f"-session-{sid.removeprefix('pty_')[:8]}" in s)
+        skill_text = (tmp_path / "config" / "zelyr" / "skills" / slug / "SKILL.md").read_text(encoding="utf-8")
+        assert "DRAWER_INTERACTIVE_OK" in skill_text
+        assert "Ctrl+C" in skill_text
+    finally:
+        for worker in list(drawer._pty_send_workers):
+            worker.wait(5000)
+        qapp.processEvents()
+        drawer.deleteLater()
+        mgr.close_all()

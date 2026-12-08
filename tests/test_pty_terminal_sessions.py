@@ -891,3 +891,24 @@ async def test_pty_distill_to_skill_creates_discoverable_skill_md_at_0600(tmp_pa
             mgr.distill_to_skill(sid, skill_name="!!!", config_dir=cfg_dir)
     finally:
         mgr.close_all()
+
+
+@pytest.mark.asyncio
+async def test_pty_send_sync_handles_text_and_ctrl_c_when_loop_running() -> None:
+    """PTYSessionManager.send_sync works safely even inside a running event loop and handles Ctrl+C."""
+    mgr = PTYSessionManager()
+    try:
+        opened = await mgr.open_session(
+            sys.executable,
+            args=["-i", "-q"],
+            cols=90,
+            rows=24,
+        )
+        sid = opened["session_id"]
+        snap1 = mgr.send_sync(sid, text="print('SYNC_OK_' + str(2 + 3))", keys=["Enter"], timeout=2.0)
+        assert "SYNC_OK_5" in snap1["screen_text"]
+
+        snap2 = mgr.send_sync(sid, keys=["Ctrl+C"], timeout=1.0)
+        assert "KeyboardInterrupt" in snap2["screen_text"]
+    finally:
+        mgr.close_all()

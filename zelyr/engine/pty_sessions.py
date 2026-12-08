@@ -29,6 +29,7 @@ import asyncio
 import atexit
 import codecs
 from collections import deque
+import concurrent.futures
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import errno
@@ -1447,6 +1448,31 @@ class PTYSessionManager:
         self._drain_available_nonblocking(sess)
         sess.touch()
         return sess.snapshot()
+
+    def send_sync(
+        self,
+        session_id: str,
+        text: Optional[str] = None,
+        keys: Optional[Sequence[str]] = None,
+        wait_for: Optional[str] = None,
+        wait_regex: bool = False,
+        timeout: float = DEFAULT_READ_TIMEOUT,
+    ) -> Dict[str, Any]:
+        """Synchronously send text/keys to `session_id` and return the settled screen snapshot."""
+        coro = self.send(
+            session_id,
+            text=text,
+            keys=keys,
+            timeout=timeout,
+            wait_for=wait_for,
+            wait_regex=wait_regex,
+        )
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(coro)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(asyncio.run, coro).result()
 
     async def resize(
         self,
