@@ -3232,43 +3232,264 @@ def cmd_memory(args: argparse.Namespace) -> None:
 
 
 def cmd_mcp(args: argparse.Namespace) -> None:
-    """Handle MCP (Model Context Protocol) gateway subcommands."""
-    mcp_cmd = getattr(args, "mcp_cmd", None)
-    if mcp_cmd != "serve":
-        _print("[yellow]Usage: zelyr mcp serve [--transport stdio|http|sse] [--host HOST] [--port PORT][/yellow]")
+    """Manage/probe configured MCP servers (`list`, `probe`) or start the MCP gateway (`serve`)."""
+    mcp_cmd = getattr(args, "mcp_cmd", None) or "list"
+    want_json = bool(getattr(args, "json", False))
+
+    if mcp_cmd == "serve":
+        transport = getattr(args, "transport", "stdio")
+        host = getattr(args, "host", "127.0.0.1")
+        port = getattr(args, "port", 8000)
+        allowed_tools_raw = getattr(args, "allowed_tools", None)
+        allowed_tools = [t.strip() for t in allowed_tools_raw.split(",")] if allowed_tools_raw else None
+        caller_ring = getattr(args, "caller_ring", 1)
+        expose_memory = not getattr(args, "no_memory", False)
+
+        try:
+            import anyio
+            from zelyr.mcp.server import ZelyrMCPServerGateway
+
+            gateway = ZelyrMCPServerGateway(
+                caller_ring=caller_ring,
+                allowed_tools=allowed_tools,
+                expose_memory=expose_memory,
+            )
+
+            if transport == "stdio":
+                anyio.run(gateway.run_stdio_async)
+            else:
+                _print(f"[bold cyan]Starting Zelyr MCP Gateway on {transport}://{host}:{port}[/bold cyan]")
+                anyio.run(gateway.run_http_async, host, port, transport)
+        except KeyboardInterrupt:
+            pass
+        except Exception as exc:
+            if transport == "stdio":
+                sys.stderr.write(f"Error running MCP server: {exc}\n")
+            else:
+                _print(f"[bold red]Error running MCP server:[/bold red] {exc}")
+            sys.exit(1)
         return
 
-    transport = getattr(args, "transport", "stdio")
-    host = getattr(args, "host", "127.0.0.1")
-    port = getattr(args, "port", 8000)
-    allowed_tools_raw = getattr(args, "allowed_tools", None)
-    allowed_tools = [t.strip() for t in allowed_tools_raw.split(",")] if allowed_tools_raw else None
-    caller_ring = getattr(args, "caller_ring", 1)
-    expose_memory = not getattr(args, "no_memory", False)
+    from zelyr.config import get_config
+    from zelyr.tools.mcp_client import get_mcp_servers, list_mcp_presets, probe_mcp_servers
 
-    try:
-        import anyio
-        from zelyr.mcp.server import ZelyrMCPServerGateway
+    cfg = get_config()
+    if mcp_cmd in ("list", "ls"):
+        servers = get_mcp_servers(cfg)
+        items: List[Dict[str, Any]] = []
+        for name, spec in servers.items():
+            if isinstance(spec, dict):
+                raw_cmd = spec.get("command") or spec.get("cmd") or ""
+                extra_args = [str(a) for a in (spec.get("args") or [])]
+                if isinstance(raw_cmd, list):
+                    cmd_str = str(raw_cmd[0]) if raw_cmd else ""
+                    args_list = [*[str(a) for a in raw_cmd[1:]], *extra_args]
+                else:
+                    cmd_str = str(raw_cmd)
+                    args_list = extra_args
+                items.append(
+                    {
+                        "name": str(name),
+                        "command": cmd_str,
+                        "args": args_list,
+                        "enabled": bool(spec.get("enabled", True)),
+                        "transport": str(spec.get("transport") or "stdio"),
+                    }
+                )
+            elif isinstance(spec, list):
+                items.append(
+                    {
+                        "name": str(name),
+                        "command": str(spec[0]) if spec else "",
+                        "args": [str(a) for a in spec[1:]],
+                        "enabled": True,
+                        "transport": "stdio",
+                    }
+                )
+            else:
+                items.append(
+                    {
+                        "name": str(name),
+                        "command": str(spec),
+                        "args": [],
+                        "enabled": True,
+                        "transport": "stdio",
+                    }
+                )
+        presets = list_mcp_presets()
+        if want_json:
+            print(
+                json.dumps(
+                    {"count": len(items), "servers": items, "presets": presets},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return
+        if not items:
+            _print("[dim]No MCP servers configured.[/dim]")
+        elif _RICH and _console:
+            from rich.table import Table
 
-        gateway = ZelyrMCPServerGateway(
-            caller_ring=caller_ring,
-            allowed_tools=allowed_tools,
-            expose_memory=expose_memory,
+            table = Table(title="Configured MCP Servers", box=box.ROUNDED)
+            table.add_column("Name", style="bold cyan", no_wrap=True)
+            table.add_column("Transport", style="dim")
+            table.add_column("Enabled", justify="center")
+            table.add_column("Command", style="yellow")
+            for item in items:
+                cmd_full = " ".join([item["command"], *item["args"]]).strip()
+                table.add_row(
+                    item["name"],
+                    item["transport"],
+                    "yes" if item["enabled"] else "no",
+                    cmd_full,
+                )
+            _console.print(table)
+        else:
+            for item in items:
+                cmd_full = " ".join([item["command"], *item["args"]]).strip()
+                print(
+                    f"{item['name']:<16} [{item['transport']}] "
+                    f"enabled={'yes' if item['enabled'] else 'no'} {cmd_full}"
+                )
+        _print(f"[dim]Available presets: {', '.join(presets)}[/dim]")
+        return
+
+    if mcp_cmd == "probe":
+        target = getattr(args, "name", None)
+        timeout = float(getattr(args, "timeout", 5.0) or 5.0)
+        results = probe_mcp_servers(cfg, server_name=target, timeout=timeout)
+        all_ok = all(bool(r.get("ok")) for r in results)
+        if want_json:
+            print(
+                json.dumps(
+                    {"ok": all_ok, "count": len(results), "results": results},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            if not all_ok:
+                sys.exit(1)
+            return
+        if not results:
+            _print("[dim]No configured MCP servers to probe.[/dim]")
+            return
+        for res in results:
+            if res.get("ok"):
+                tools_str = ", ".join(res.get("tools") or []) or "(no tools)"
+                _print(
+                    f"[green]✓[/green] [bold]{res.get('name', '?')}[/bold] "
+                    f"proto={res.get('protocol_version')} "
+                    f"stateless={'yes' if res.get('stateless') else 'no'} "
+                    f"tools={tools_str}"
+                )
+            else:
+                _print(
+                    f"[bold red]✗[/bold red] [bold]{res.get('name', '?')}[/bold] "
+                    f"{res.get('error') or 'probe failed'}"
+                )
+        if not all_ok:
+            sys.exit(1)
+        return
+
+    _print("[yellow]Usage: zelyr mcp [list|probe [name]|serve] [--json][/yellow]")
+
+
+def cmd_pty(args: argparse.Namespace) -> None:
+    """Inspect and manage active PTY terminal sessions (`list`, `read`, `close`) lazily."""
+    from zelyr.engine.pty_sessions import PTYSessionError, get_default_pty_manager
+
+    mgr = get_default_pty_manager()
+    pty_cmd = getattr(args, "pty_cmd", None) or "list"
+    want_json = bool(getattr(args, "json", False))
+
+    if pty_cmd in ("list", "ls"):
+        sessions = mgr.list_sessions()
+        if want_json:
+            print(json.dumps({"count": len(sessions), "sessions": sessions}, ensure_ascii=False, indent=2))
+            return
+        if not sessions:
+            _print("[dim]No active PTY sessions.[/dim]")
+            return
+        if _RICH and _console:
+            from rich.table import Table
+
+            table = Table(title="Active PTY Sessions", box=box.ROUNDED)
+            table.add_column("Session ID", style="bold cyan", no_wrap=True)
+            table.add_column("Alias", style="yellow")
+            table.add_column("Status", justify="center")
+            table.add_column("Size", style="dim")
+            table.add_column("Idle", justify="right", style="dim")
+            table.add_column("Command", style="italic")
+            for sess in sessions:
+                st_lbl = "alive" if sess.get("alive") else f"exited({sess.get('exit_code')})"
+                table.add_row(
+                    str(sess.get("session_id", "?")),
+                    str(sess.get("name") or "-"),
+                    st_lbl,
+                    f"{sess.get('cols', 0)}x{sess.get('rows', 0)}",
+                    f"{float(sess.get('idle_seconds', 0.0)):.1f}s",
+                    str(sess.get("command", "")),
+                )
+            _console.print(table)
+        else:
+            for sess in sessions:
+                alias = f" [{sess['name']}]" if sess.get("name") else ""
+                st_lbl = "alive" if sess.get("alive") else f"exited({sess.get('exit_code')})"
+                print(
+                    f"{sess.get('session_id', '?')}{alias} {st_lbl} "
+                    f"{sess.get('cols', 0)}x{sess.get('rows', 0)} "
+                    f"idle={float(sess.get('idle_seconds', 0.0)):.1f}s {sess.get('command', '')}"
+                )
+        return
+
+    if pty_cmd == "read":
+        try:
+            snap = mgr.read_sync(args.target)
+        except PTYSessionError as exc:
+            _routine_error(args, str(exc))
+            return
+        if want_json:
+            print(json.dumps({"ok": True, **snap}, ensure_ascii=False, indent=2))
+            return
+        cur = snap.get("cursor") or {}
+        st_lbl = "alive" if snap.get("alive") else f"exited({snap.get('exit_code')})"
+        alias = f" [{snap['name']}]" if snap.get("name") else ""
+        _print(
+            f"[bold cyan]PTY {snap.get('session_id')}{alias}[/bold cyan] "
+            f"[dim]status={st_lbl} size={snap.get('cols')}x{snap.get('rows')} "
+            f"cursor=({cur.get('row', 0)},{cur.get('col', 0)})[/dim]"
         )
+        print(snap.get("screen_text") or "(empty screen)")
+        return
 
-        if transport == "stdio":
-            anyio.run(gateway.run_stdio_async)
-        else:
-            _print(f"[bold cyan]Starting Zelyr MCP Gateway on {transport}://{host}:{port}[/bold cyan]")
-            anyio.run(gateway.run_http_async, host, port, transport)
-    except KeyboardInterrupt:
-        pass
-    except Exception as exc:
-        if transport == "stdio":
-            sys.stderr.write(f"Error running MCP server: {exc}\n")
-        else:
-            _print(f"[bold red]Error running MCP server:[/bold red] {exc}")
-        sys.exit(1)
+    if pty_cmd == "close":
+        target = str(getattr(args, "target", "") or "").strip()
+        if target.lower() == "all":
+            closed_count = mgr.close_all()
+            if want_json:
+                print(
+                    json.dumps(
+                        {"ok": True, "closed_all": True, "closed_count": closed_count},
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+                return
+            _print(f"[green]✓[/green] Closed {closed_count} PTY session(s).")
+            return
+        try:
+            res = mgr.close(target)
+        except PTYSessionError as exc:
+            _routine_error(args, str(exc))
+            return
+        if want_json:
+            print(json.dumps({"ok": True, **res}, ensure_ascii=False, indent=2))
+            return
+        _print(f"[green]✓[/green] Closed PTY session [bold]{res.get('session_id')}[/bold].")
+        return
+
+    _print("[yellow]Usage: zelyr pty [list|read <id_or_name>|close <id_or_name|all>] [--json][/yellow]")
 
 
 def _notify_daemon_reload_routines() -> None:
@@ -4383,8 +4604,18 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Replace an existing token (invalidates configured clients)",
     )
 
-    p_mcp = sub.add_parser("mcp", help="Model Context Protocol (MCP) server gateway")
+    p_mcp = sub.add_parser("mcp", help="Inspect/probe MCP servers and run the MCP server gateway")
+    p_mcp.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
     mcp_sub = p_mcp.add_subparsers(dest="mcp_cmd")
+
+    p_mcp_list = mcp_sub.add_parser("list", aliases=["ls"], help="List configured MCP servers")
+    p_mcp_list.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+
+    p_mcp_probe = mcp_sub.add_parser("probe", help="Run live MCP handshake and tool discovery")
+    p_mcp_probe.add_argument("name", nargs="?", default=None, help="Optional MCP server name prefix to probe")
+    p_mcp_probe.add_argument("--timeout", type=float, default=5.0, help="Per-server probe timeout in seconds (default: 5.0)")
+    p_mcp_probe.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+
     p_mcp_serve = mcp_sub.add_parser("serve", help="Start the MCP server gateway")
     p_mcp_serve.add_argument(
         "--transport",
@@ -4407,6 +4638,22 @@ def _build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Disable read-only memory resource endpoints",
     )
+
+    # ── PTY terminal session management ─────────────────────────────────────
+    p_pty = sub.add_parser("pty", help="List, read, and close active PTY terminal sessions")
+    p_pty.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+    pty_sub = p_pty.add_subparsers(dest="pty_cmd")
+
+    p_pty_list = pty_sub.add_parser("list", aliases=["ls"], help="List active PTY sessions")
+    p_pty_list.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+
+    p_pty_read = pty_sub.add_parser("read", help="Read clean virtual terminal screen buffer for a session")
+    p_pty_read.add_argument("target", help="Session ID or name alias")
+    p_pty_read.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+
+    p_pty_close = pty_sub.add_parser("close", help="Terminate a PTY session (or all active sessions)")
+    p_pty_close.add_argument("target", help="Session ID, name alias, or 'all'")
+    p_pty_close.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
 
     # ── SKILL.md playbook management ─────────────────────────────────────────
     p_skill = sub.add_parser("skill", help="Manage SKILL.md playbooks (list, show, new, remove)")
@@ -4642,6 +4889,8 @@ def main() -> None:
         cmd_memory(args)
     elif args.command == "mcp":
         cmd_mcp(args)
+    elif args.command == "pty":
+        cmd_pty(args)
     elif args.command == "routine":
         cmd_routine(args)
     elif args.command == "skill":

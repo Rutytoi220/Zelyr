@@ -504,6 +504,8 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
             "    pass\n"
             "assert 'zelyr.engine.skills_and_memory' not in sys.modules\n"
             "assert 'zelyr.core.routine' not in sys.modules\n"
+            "assert 'zelyr.tools.mcp_client' not in sys.modules\n"
+            "assert 'zelyr.engine.pty_sessions' not in sys.modules\n"
         )
         res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, f"--help imported lazy modules:\n{res.stdout}\n{res.stderr}")
@@ -607,3 +609,141 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
             self.assertTrue(clr_payload["cleared"])
             self.assertEqual(clr_payload["used_chars"], 0)
             self.assertEqual(stat.S_IMODE(os.stat(memory_path).st_mode), 0o600)
+
+    def test_mcp_cli_list_and_probe_json(self):
+        """zelyr mcp list/probe --json inspects servers, discovers tools, and fails on broken servers."""
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            os.makedirs(env["ZELYR_CONFIG_DIR"], exist_ok=True)
+            server_py = os.path.join(tmp, "mock_mcp.py")
+            with open(server_py, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "import json, sys\n"
+                    "for raw in sys.stdin:\n"
+                    "    if not raw.strip(): continue\n"
+                    "    req = json.loads(raw)\n"
+                    "    m = req.get('method')\n"
+                    "    if m == 'server/discover':\n"
+                    "        res = {'protocolVersion': '2026-07-28', 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'modern'}}\n"
+                    "    elif m == 'tools/list':\n"
+                    "        res = {'tools': [{'name': 'echo', 'description': 'Echo', 'inputSchema': {'type': 'object', 'properties': {}}}]}\n"
+                    "    else:\n"
+                    "        res = {}\n"
+                    "    if req.get('id') is not None:\n"
+                    "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': res}) + '\\n')\n"
+                    "        sys.stdout.flush()\n"
+                )
+            with open(os.path.join(env["ZELYR_CONFIG_DIR"], "config.json"), "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "mcp_servers": {
+                            "modern": {"command": sys.executable, "args": [server_py]},
+                            "broken": {"command": "/definitely/not/an/mcp-binary", "args": []},
+                        }
+                    },
+                    fh,
+                )
+
+            def _run_cli(*cli_args: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", *cli_args],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=60,
+                )
+
+            res_list = _run_cli("mcp", "list", "--json")
+            self.assertEqual(res_list.returncode, 0, res_list.stderr)
+            list_payload = json.loads(res_list.stdout)
+            self.assertEqual(list_payload["count"], 2)
+            by_name = {item["name"]: item for item in list_payload["servers"]}
+            self.assertEqual(by_name["modern"]["args"], [server_py])
+            self.assertTrue(by_name["modern"]["enabled"])
+
+            res_ok = _run_cli("mcp", "probe", "modern", "--timeout", "5", "--json")
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr + res_ok.stdout)
+            ok_payload = json.loads(res_ok.stdout)
+            self.assertTrue(ok_payload["ok"])
+            self.assertEqual(ok_payload["results"][0]["tools"], ["echo"])
+            self.assertTrue(ok_payload["results"][0]["stateless"])
+
+            res_fail = _run_cli("mcp", "probe", "broken", "--json")
+            self.assertNotEqual(res_fail.returncode, 0)
+            fail_payload = json.loads(res_fail.stdout)
+            self.assertFalse(fail_payload["ok"])
+            self.assertFalse(fail_payload["results"][0]["ok"])
+
+            res_missing = _run_cli("mcp", "probe", "missing-srv", "--json")
+            self.assertNotEqual(res_missing.returncode, 0)
+            self.assertFalse(json.loads(res_missing.stdout)["ok"])
+
+    def test_pty_cli_list_read_and_close_inprocess_json(self):
+        """zelyr pty list/read/close --json work via alias in-process against get_default_pty_manager()."""
+        import contextlib
+        import io
+        import json
+        import tempfile
+        import zelyr.cli.main as cli_main
+        from zelyr.engine.pty_sessions import get_default_pty_manager
+
+        mgr = get_default_pty_manager()
+        mgr.close_all()
+        old_argv = sys.argv
+        with tempfile.TemporaryDirectory() as tmp:
+            old_cfg = os.environ.get("ZELYR_CONFIG_DIR")
+            os.environ["ZELYR_CONFIG_DIR"] = os.path.join(tmp, "config")
+            try:
+                mgr.open_session_sync(
+                    sys.executable,
+                    args=["-i", "-q"],
+                    name="cli-alias",
+                    wait_for=">>>",
+                )
+                mgr.send_sync(
+                    "cli-alias",
+                    text="print('CLI_PTY_PING')",
+                    keys=["Enter"],
+                    wait_for="CLI_PTY_PING",
+                )
+
+                def _invoke(*cli_args: str) -> tuple[int, dict]:
+                    buf = io.StringIO()
+                    sys.argv = ["zelyr", *cli_args]
+                    code = 0
+                    with contextlib.redirect_stdout(buf):
+                        try:
+                            cli_main.main()
+                        except SystemExit as exc:
+                            code = int(exc.code) if exc.code is not None else 0
+                    return code, json.loads(buf.getvalue())
+
+                code, listed = _invoke("pty", "list", "--json")
+                self.assertEqual(code, 0)
+                self.assertEqual(listed["count"], 1)
+                self.assertEqual(listed["sessions"][0]["name"], "cli-alias")
+                self.assertTrue(listed["sessions"][0]["alive"])
+
+                code, read_payload = _invoke("pty", "read", "cli-alias", "--json")
+                self.assertEqual(code, 0)
+                self.assertTrue(read_payload["ok"])
+                self.assertIn("CLI_PTY_PING", read_payload["screen_text"])
+
+                code, closed = _invoke("pty", "close", "cli-alias", "--json")
+                self.assertEqual(code, 0)
+                self.assertTrue(closed["ok"])
+                self.assertEqual(mgr.list_sessions(), [])
+
+                code, missing = _invoke("pty", "read", "cli-alias", "--json")
+                self.assertEqual(code, 1)
+                self.assertFalse(missing["ok"])
+            finally:
+                sys.argv = old_argv
+                if old_cfg is None:
+                    os.environ.pop("ZELYR_CONFIG_DIR", None)
+                else:
+                    os.environ["ZELYR_CONFIG_DIR"] = old_cfg
+                mgr.close_all()
