@@ -87,7 +87,7 @@ COMMANDS = {
     "/skills": "List installed PC skill playbooks or show one (/skills <name>)",
     "/skill": "Manage SKILL.md playbooks (/skill [list|show <name>|new <name> [desc]|remove <name>])",
     "/learn": "Distill the current session into a reusable SKILL.md playbook (/learn [name])",
-    "/mcp": "Manage stdio MCP servers and curated presets (/mcp list|add <preset>|remove <name>|probe [name])",
+    "/mcp": "Manage stdio MCP servers and curated presets (/mcp list|add <name> <command> [args...]|add <preset>|remove <name>|probe [name])",
     "/session": "Display session stats or switch/create conversation sessions",
     "/conversations": "List, switch, rename, or delete saved conversations",
     "/sessions": "Alias for /conversations",
@@ -220,6 +220,10 @@ slash_completer = WordCompleter(
         "/routine resume": "Resume a paused SKILL.md routine (/routine resume <id_or_skill>)",
         "/routine history": "Show bounded routine execution audit history (/routine history [id_or_skill] [limit])",
         "/routine remove": "Delete a scheduled routine (/routine remove <id_or_skill>)",
+        "/mcp list": "List configured MCP servers and curated presets",
+        "/mcp add": "Add or update an MCP server (/mcp add <name> <command> [args...] | <preset>)",
+        "/mcp remove": "Remove a configured MCP server (/mcp remove <name>)",
+        "/mcp probe": "Run live MCP handshake and tool discovery (/mcp probe [name])",
         "/doctor": "Run diagnostic health checks across all 6 subsystems",
         "/pty": "Inspect and control active PTY terminal sessions",
         "/pty list": "List active PTY sessions with dimensions and idle time",
@@ -918,16 +922,26 @@ class InlineRepl:
             return True
 
         elif cmd == "/mcp":
+            import shlex
             from zelyr.tools.mcp_client import (
                 add_mcp_preset,
+                get_mcp_servers,
                 list_mcp_presets,
                 probe_mcp_servers,
                 remove_mcp_server,
+                set_mcp_servers,
+                upsert_mcp_server,
             )
 
-            sub = parts[1].lower() if len(parts) > 1 else "list"
+            try:
+                mcp_parts = shlex.split(cmd_text)
+            except ValueError as exc:
+                console.print(f"[warning]Invalid quoting in /mcp command: {exc}[/warning]\n")
+                return True
+
+            sub = mcp_parts[1].lower() if len(mcp_parts) > 1 else "list"
             if sub == "probe":
-                target = parts[2] if len(parts) > 2 else None
+                target = mcp_parts[2] if len(mcp_parts) > 2 else None
                 try:
                     results = probe_mcp_servers(self.config, target)
                 except Exception as exc:
@@ -948,29 +962,55 @@ class InlineRepl:
                             f"  [error]✗[/error] [value]{result.get('name', '?')}[/value] "
                             f"[dim]{result.get('error') or 'probe failed'}[/dim]"
                         )
-                console.print("[dim]Usage: /mcp probe [name][/dim]\n")
+                console.print("[dim]Usage: /mcp probe \\[name][/dim]\n")
                 return True
             if sub == "add":
-                if len(parts) < 3:
-                    console.print("[label]Usage:[/label] /mcp add <git|fetch|filesystem>\n")
-                else:
+                if len(mcp_parts) < 3:
+                    console.print(
+                        "[label]Usage:[/label] /mcp add <name> <command> \\[args...] "
+                        "[dim]| /mcp add <git|fetch|filesystem>[/dim]\n"
+                    )
+                elif len(mcp_parts) == 3:
                     try:
-                        name = add_mcp_preset(self.config, parts[2], workspace=Path.cwd())
+                        name = add_mcp_preset(self.config, mcp_parts[2], workspace=Path.cwd())
                         console.print(
                             f"[success]✓ Added MCP preset '{name}'.[/success] "
                             "[dim]It starts on next launch.[/dim]\n"
                         )
                     except Exception as exc:
                         console.print(f"[warning]{exc}[/warning]\n")
-            elif sub == "remove":
-                if len(parts) < 3:
-                    console.print("[label]Usage:[/label] /mcp remove <name>\n")
-                elif remove_mcp_server(self.config, parts[2]):
-                    console.print(f"[success]✓ Removed MCP server '{parts[2]}'.[/success]\n")
                 else:
-                    console.print(f"[warning]No configured MCP server named '{parts[2]}'.[/warning]\n")
+                    server_name = mcp_parts[2]
+                    command = mcp_parts[3]
+                    extra_args = mcp_parts[4:]
+                    try:
+                        cfg_path = upsert_mcp_server(server_name, command, args=extra_args)
+                        servers = get_mcp_servers(self.config)
+                        servers[server_name] = {"command": command, "args": extra_args}
+                        set_mcp_servers(self.config, servers)
+                        console.print(
+                            f"[success]✓ Saved MCP server '{server_name}'.[/success] "
+                            f"[dim]-> {cfg_path}[/dim]\n"
+                        )
+                    except Exception as exc:
+                        console.print(f"[warning]{exc}[/warning]\n")
+            elif sub in ("remove", "rm", "delete"):
+                if len(mcp_parts) < 3:
+                    console.print("[label]Usage:[/label] /mcp remove <name>\n")
+                else:
+                    target = mcp_parts[2]
+                    try:
+                        removed_mem = remove_mcp_server(self.config, target, persist=False)
+                        removed_disk = remove_mcp_server(target)
+                    except Exception as exc:
+                        console.print(f"[warning]{exc}[/warning]\n")
+                    else:
+                        if removed_mem or removed_disk:
+                            console.print(f"[success]✓ Removed MCP server '{target}'.[/success]\n")
+                        else:
+                            console.print(f"[warning]No configured MCP server named '{target}'.[/warning]\n")
             else:
-                servers = dict(getattr(self.config, "mcp_servers", {}) or {})
+                servers = get_mcp_servers(self.config)
                 table = Table(title="MCP Servers", box=rich.box.SIMPLE)
                 table.add_column("Server", style="#a78bfa")
                 table.add_column("Command", style="#d4d4dc")
@@ -983,9 +1023,10 @@ class InlineRepl:
                         command = str(spec)
                     table.add_row(str(name), command)
                 console.print(table)
+                console.print(f"[dim]Presets: {', '.join(list_mcp_presets())}[/dim]")
                 console.print(
-                    f"[dim]Presets: {', '.join(list_mcp_presets())} · "
-                    "Usage: /mcp add <preset> | /mcp remove <name> | /mcp probe [name][/dim]\n"
+                    "[dim]Usage: /mcp add <name> <command> \\[args...] | /mcp add <preset> | "
+                    "/mcp remove <name> | /mcp probe \\[name][/dim]\n"
                 )
             return True
 

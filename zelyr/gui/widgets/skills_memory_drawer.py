@@ -448,6 +448,28 @@ class SkillsMemoryDrawer(QFrame):
         mcp_layout = QVBoxLayout(mcp_page)
         mcp_layout.setContentsMargins(0, 8, 0, 0)
         mcp_layout.setSpacing(8)
+        mcp_form_row1 = QHBoxLayout()
+        self.mcp_name_input = QLineEdit()
+        self.mcp_name_input.setObjectName("mcpNameInput")
+        self.mcp_name_input.setPlaceholderText("Server name (e.g. git)")
+        mcp_form_row1.addWidget(self.mcp_name_input, 1)
+        self.mcp_command_input = QLineEdit()
+        self.mcp_command_input.setObjectName("mcpCommandInput")
+        self.mcp_command_input.setPlaceholderText("Command (e.g. uvx)")
+        mcp_form_row1.addWidget(self.mcp_command_input, 1)
+        mcp_layout.addLayout(mcp_form_row1)
+
+        mcp_form_row2 = QHBoxLayout()
+        self.mcp_args_input = QLineEdit()
+        self.mcp_args_input.setObjectName("mcpArgsInput")
+        self.mcp_args_input.setPlaceholderText("Args (optional, e.g. mcp-server-git)")
+        mcp_form_row2.addWidget(self.mcp_args_input, 1)
+        self.mcp_add_btn = QPushButton("+ Add Server")
+        self.mcp_add_btn.setObjectName("mcpAddBtn")
+        self.mcp_add_btn.clicked.connect(lambda _checked=False: self.add_mcp_server_from_inputs())
+        mcp_form_row2.addWidget(self.mcp_add_btn)
+        mcp_layout.addLayout(mcp_form_row2)
+
         self.mcp_server_list = QListWidget()
         self.mcp_server_list.setObjectName("mcpServerList")
         self.mcp_server_list.currentRowChanged.connect(lambda _row: self._sync_mcp_controls())
@@ -475,6 +497,10 @@ class SkillsMemoryDrawer(QFrame):
         self.mcp_refresh_btn.setObjectName("mcpRefreshBtn")
         self.mcp_refresh_btn.clicked.connect(lambda _checked=False: self.refresh_mcp_servers())
         mcp_btn_row.addWidget(self.mcp_refresh_btn)
+        self.mcp_remove_btn = QPushButton("Remove Server")
+        self.mcp_remove_btn.setObjectName("mcpRemoveBtn")
+        self.mcp_remove_btn.clicked.connect(lambda _checked=False: self.remove_selected_mcp_server())
+        mcp_btn_row.addWidget(self.mcp_remove_btn)
         mcp_layout.addLayout(mcp_btn_row)
         self.tabs.addTab(mcp_page, "MCP Servers")
 
@@ -1156,10 +1182,88 @@ class SkillsMemoryDrawer(QFrame):
             for i in range(self.mcp_server_list.count())
         )
         probing = bool(getattr(self, "_mcp_probe_workers", []))
+        current_item = self.mcp_server_list.currentItem()
+        current_name = (
+            str(current_item.data(Qt.ItemDataRole.UserRole) or "").strip()
+            if current_item is not None
+            else ""
+        )
         self.mcp_probe_btn.setEnabled(has_servers and not probing and bool(self._selected_mcp_server_name()))
         self.mcp_probe_all_btn.setEnabled(has_servers and not probing)
         if hasattr(self, "mcp_refresh_btn"):
             self.mcp_refresh_btn.setEnabled(not probing)
+        if hasattr(self, "mcp_add_btn"):
+            self.mcp_add_btn.setEnabled(not probing)
+        if hasattr(self, "mcp_remove_btn"):
+            self.mcp_remove_btn.setEnabled(has_servers and not probing and bool(current_name))
+
+    def add_mcp_server_from_inputs(self) -> Optional[Path]:
+        """Create or update an MCP server in `<config_dir>/config.json` from drawer inputs."""
+        import shlex
+        from zelyr.tools.mcp_client import upsert_mcp_server
+
+        raw_name = self.mcp_name_input.text().strip() if hasattr(self, "mcp_name_input") else ""
+        raw_cmd = self.mcp_command_input.text().strip() if hasattr(self, "mcp_command_input") else ""
+        raw_args = self.mcp_args_input.text().strip() if hasattr(self, "mcp_args_input") else ""
+        try:
+            parsed_args = shlex.split(raw_args) if raw_args else []
+            cfg_path = upsert_mcp_server(
+                raw_name,
+                raw_cmd,
+                args=parsed_args,
+                config_dir=self.config_dir,
+            )
+        except Exception as exc:
+            if hasattr(self, "mcp_status_label"):
+                self.mcp_status_label.setProperty("status", "danger")
+                self.mcp_status_label.style().unpolish(self.mcp_status_label)
+                self.mcp_status_label.style().polish(self.mcp_status_label)
+                self.mcp_status_label.setText(f"✗ {exc}")
+            return None
+
+        self._mcp_probe_cache.pop(raw_name, None)
+        if hasattr(self, "mcp_name_input"):
+            self.mcp_name_input.clear()
+        if hasattr(self, "mcp_command_input"):
+            self.mcp_command_input.clear()
+        if hasattr(self, "mcp_args_input"):
+            self.mcp_args_input.clear()
+        self.refresh_mcp_servers(select_name=raw_name)
+        if hasattr(self, "mcp_status_label"):
+            self.mcp_status_label.setProperty("status", "ok")
+            self.mcp_status_label.style().unpolish(self.mcp_status_label)
+            self.mcp_status_label.style().polish(self.mcp_status_label)
+            self.mcp_status_label.setText(f"✓ Saved MCP server '{raw_name}' -> {cfg_path}")
+        return cfg_path
+
+    def remove_selected_mcp_server(self) -> bool:
+        """Delete the currently selected MCP server from `<config_dir>/config.json`."""
+        from zelyr.tools.mcp_client import remove_mcp_server
+
+        item = self.mcp_server_list.currentItem() if hasattr(self, "mcp_server_list") else None
+        sname = str(item.data(Qt.ItemDataRole.UserRole) or "").strip() if item is not None else ""
+        if not sname:
+            if hasattr(self, "mcp_status_label"):
+                self.mcp_status_label.setText("No MCP server selected.")
+            return False
+
+        removed = remove_mcp_server(sname, config_dir=self.config_dir)
+        self._mcp_probe_cache.pop(sname, None)
+        self.refresh_mcp_servers()
+        if not removed:
+            if hasattr(self, "mcp_status_label"):
+                self.mcp_status_label.setProperty("status", "danger")
+                self.mcp_status_label.style().unpolish(self.mcp_status_label)
+                self.mcp_status_label.style().polish(self.mcp_status_label)
+                self.mcp_status_label.setText(f"✗ MCP server '{sname}' not found.")
+            return False
+
+        if hasattr(self, "mcp_status_label"):
+            self.mcp_status_label.setProperty("status", "ok")
+            self.mcp_status_label.style().unpolish(self.mcp_status_label)
+            self.mcp_status_label.style().polish(self.mcp_status_label)
+            self.mcp_status_label.setText(f"✓ Removed MCP server '{sname}'.")
+        return True
 
     def refresh_mcp_servers(self, select_name: Optional[str] = None) -> None:
         """Reload configured MCP servers from `<config_dir>/config.json`."""

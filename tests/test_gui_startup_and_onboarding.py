@@ -1442,3 +1442,97 @@ def test_skills_memory_drawer_mcp_servers_tab_and_probe(qapp, tmp_path):
         drawer.close_drawer()
         drawer.deleteLater()
         qapp.processEvents()
+
+
+def test_skills_memory_drawer_mcp_add_and_remove_controls(qapp, tmp_path):
+    """MCP Servers tab + Add Server / Remove Server manage 0o600 config.json safely."""
+    import json
+    import stat
+
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QLabel, QLineEdit, QListWidget, QPushButton
+
+    from zelyr.gui.widgets.skills_memory_drawer import SkillsMemoryDrawer
+
+    config_root = tmp_path / "config" / "zelyr"
+    config_root.mkdir(parents=True, exist_ok=True)
+    cfg_path = config_root / "config.json"
+    cfg_path.write_text(json.dumps({"provider": "ollama"}), encoding="utf-8")
+
+    drawer = SkillsMemoryDrawer(config_dir=config_root)
+    try:
+        name_input = drawer.findChild(QLineEdit, "mcpNameInput")
+        cmd_input = drawer.findChild(QLineEdit, "mcpCommandInput")
+        args_input = drawer.findChild(QLineEdit, "mcpArgsInput")
+        add_btn = drawer.findChild(QPushButton, "mcpAddBtn")
+        rm_btn = drawer.findChild(QPushButton, "mcpRemoveBtn")
+        server_list = drawer.findChild(QListWidget, "mcpServerList")
+        status_label = drawer.findChild(QLabel, "mcpStatusLabel")
+        assert name_input is not None
+        assert cmd_input is not None
+        assert args_input is not None
+        assert add_btn is not None
+        assert rm_btn is not None
+        assert server_list is not None
+        assert status_label is not None
+
+        assert rm_btn.isEnabled() is False
+
+        # Invalid/empty input feedback without mutating config.json.
+        name_input.setText("bad name")
+        cmd_input.setText("python3")
+        add_btn.click()
+        qapp.processEvents()
+        assert status_label.text().startswith("✗")
+        assert "mcp_servers" not in json.loads(cfg_path.read_text(encoding="utf-8"))
+
+        # Valid server creation preserves unrelated settings and enforces 0o600.
+        name_input.setText("demo-srv")
+        cmd_input.setText("python3")
+        args_input.setText('-m "demo mod" --port 9000')
+        add_btn.click()
+        qapp.processEvents()
+
+        assert stat.S_IMODE(cfg_path.stat().st_mode) == 0o600
+        stored = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert stored["provider"] == "ollama"
+        assert stored["mcp_servers"]["demo-srv"] == {
+            "command": "python3",
+            "args": ["-m", "demo mod", "--port", "9000"],
+        }
+        assert name_input.text() == ""
+        assert cmd_input.text() == ""
+        assert args_input.text() == ""
+        assert server_list.count() == 1
+        assert server_list.item(0).data(Qt.ItemDataRole.UserRole) == "demo-srv"
+        assert "Saved MCP server 'demo-srv'" in status_label.text()
+        assert rm_btn.isEnabled() is True
+
+        # Empty selection guard disables Remove Server and safely returns False.
+        server_list.setCurrentRow(-1)
+        server_list.clearSelection()
+        qapp.processEvents()
+        assert rm_btn.isEnabled() is False
+        assert drawer.remove_selected_mcp_server() is False
+        assert status_label.text() == "No MCP server selected."
+
+        # Select server and remove via button click.
+        server_list.setCurrentRow(0)
+        qapp.processEvents()
+        assert rm_btn.isEnabled() is True
+        rm_btn.click()
+        qapp.processEvents()
+
+        stored_after = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert stored_after["provider"] == "ollama"
+        assert "demo-srv" not in stored_after["mcp_servers"]
+        assert server_list.count() == 1
+        assert server_list.item(0).text() == "No MCP servers configured."
+        assert rm_btn.isEnabled() is False
+        assert "Removed MCP server 'demo-srv'" in status_label.text()
+    finally:
+        for worker in list(getattr(drawer, "_mcp_probe_workers", [])):
+            worker.wait(5000)
+        drawer.close_drawer()
+        drawer.deleteLater()
+        qapp.processEvents()

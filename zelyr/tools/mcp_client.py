@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import tempfile
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from zelyr.tools.core import BaseTool, ToolParameter, ToolResult
@@ -179,16 +180,163 @@ def add_mcp_preset(
     return name
 
 
-def remove_mcp_server(config: Any, name: Any, *, persist: bool = True) -> bool:
-    """Remove a named MCP server from config and optionally persist it."""
-    target = str(name or "").strip()
-    servers = get_mcp_servers(config)
-    if target not in servers:
+_MCP_SERVER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def _validate_mcp_server_name(name: Any) -> str:
+    """Validate and return a safe MCP server name."""
+    cleaned = str(name or "").strip()
+    if not cleaned or not _MCP_SERVER_NAME_RE.fullmatch(cleaned):
+        raise ValueError(
+            "Invalid MCP server name. Use 1-64 characters matching "
+            "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$."
+        )
+    return cleaned
+
+
+def _resolve_mcp_config_path(config_dir: Optional[Any] = None) -> Path:
+    """Resolve `<config_dir>/config.json` safely."""
+    if config_dir is not None:
+        return Path(config_dir).expanduser() / "config.json"
+    from zelyr.config import get_config_dir
+
+    return Path(get_config_dir()).expanduser() / "config.json"
+
+
+def _load_raw_config_json(cfg_path: Path) -> Dict[str, Any]:
+    """Load `<config_dir>/config.json` without clobbering unrelated settings."""
+    if not cfg_path.is_file():
+        return {}
+    raw_text = cfg_path.read_text(encoding="utf-8")
+    if not raw_text.strip():
+        return {}
+    parsed = json.loads(raw_text)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Expected JSON object in {cfg_path}, got {type(parsed).__name__}.")
+    return dict(parsed)
+
+
+def _write_raw_config_json(cfg_path: Path, data: Mapping[str, Any]) -> Path:
+    """Atomically write `<config_dir>/config.json` with 0o700 dir and 0o600 file perms."""
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(cfg_path.parent, 0o700)
+    except OSError:
+        pass
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(cfg_path.parent),
+        prefix=f".{cfg_path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(dict(data), fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp_path, cfg_path)
+        try:
+            os.chmod(cfg_path, 0o600)
+        except OSError:
+            pass
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return cfg_path
+
+
+def upsert_mcp_server(
+    name: str,
+    command: str,
+    args: Optional[List[str]] = None,
+    env: Optional[Mapping[str, str]] = None,
+    config_dir: Optional[Any] = None,
+) -> Path:
+    """Create or update a stdio MCP server entry in `<config_dir>/config.json` (`0o600`)."""
+    server_name = _validate_mcp_server_name(name)
+    cmd = str(command or "").strip()
+    if not cmd:
+        raise ValueError("MCP server command must be non-empty.")
+
+    cfg_path = _resolve_mcp_config_path(config_dir=config_dir)
+    data = _load_raw_config_json(cfg_path)
+    if isinstance(data.get("mcp_servers"), Mapping):
+        map_key = "mcp_servers"
+    elif isinstance(data.get("mcpServers"), Mapping):
+        map_key = "mcpServers"
+    else:
+        map_key = "mcp_servers"
+
+    servers = dict(data.get(map_key) or {})
+    entry: Dict[str, Any] = {
+        "command": cmd,
+        "args": [str(a) for a in (args or [])],
+    }
+    if env:
+        clean_env = {str(k).strip(): str(v) for k, v in env.items() if str(k).strip()}
+        if clean_env:
+            entry["env"] = clean_env
+
+    servers[server_name] = entry
+    data[map_key] = servers
+    return _write_raw_config_json(cfg_path, data)
+
+
+def remove_mcp_server(
+    config_or_name: Any = None,
+    name: Any = None,
+    *,
+    persist: bool = True,
+    config_dir: Optional[Any] = None,
+) -> bool:
+    """Remove a named MCP server from a config object or `<config_dir>/config.json` (`0o600`)."""
+    # Legacy/object signature: `remove_mcp_server(cfg, name, persist=...)`
+    if config_or_name is not None and not isinstance(config_or_name, (str, Path)):
+        target = str(name or "").strip()
+        servers = get_mcp_servers(config_or_name)
+        if not target or target not in servers:
+            return False
+        del servers[target]
+        set_mcp_servers(config_or_name, servers)
+        if persist:
+            save_config_secure(config_or_name)
+        return True
+
+    # File-backed signature: `remove_mcp_server(name, config_dir=...)`
+    raw_target = config_or_name if config_or_name is not None else name
+    target = _validate_mcp_server_name(raw_target)
+    resolved_dir = config_dir
+    if resolved_dir is None and config_or_name is not None and name is not None:
+        resolved_dir = name
+
+    cfg_path = _resolve_mcp_config_path(config_dir=resolved_dir)
+    if not cfg_path.is_file():
         return False
-    del servers[target]
-    set_mcp_servers(config, servers)
-    if persist:
-        save_config_secure(config)
+
+    data = _load_raw_config_json(cfg_path)
+    removed = False
+    for key in ("mcp_servers", "mcpServers"):
+        section = data.get(key)
+        if isinstance(section, dict) and target in section:
+            updated = dict(section)
+            del updated[target]
+            data[key] = updated
+            removed = True
+
+    if not removed:
+        return False
+    _write_raw_config_json(cfg_path, data)
     return True
 
 
@@ -731,6 +879,7 @@ __all__ = [
     "set_mcp_servers",
     "save_config_secure",
     "add_mcp_preset",
+    "upsert_mcp_server",
     "remove_mcp_server",
     "MCPToolInfo",
     "MCPStdioClient",

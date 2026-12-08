@@ -1356,3 +1356,53 @@ def test_create_skill_template_and_remove_skill_security(tmp_path: Path) -> None
     assert remove_skill("my-demo-skill", config_dir=config_root) is True
     assert not path.parent.exists()
     assert remove_skill("my-demo-skill", config_dir=config_root) is False
+
+
+def test_upsert_and_remove_mcp_server_atomic_secure_persistence(tmp_path: Path) -> None:
+    """upsert_mcp_server/remove_mcp_server validate inputs, preserve settings, and use 0o600."""
+    import stat
+
+    from zelyr.tools.mcp_client import remove_mcp_server, upsert_mcp_server
+
+    config_root = tmp_path / "cfg" / "zelyr"
+    cfg_path = config_root / "config.json"
+    config_root.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(
+        json.dumps({"provider": "ollama", "model": "qwen3:8b", "custom_flag": True}),
+        encoding="utf-8",
+    )
+
+    out_path = upsert_mcp_server(
+        "echo.srv-1",
+        "python3",
+        args=["-m", "echo_srv"],
+        env={"MCP_TOKEN": "secret"},
+        config_dir=config_root,
+    )
+    assert out_path == cfg_path
+    assert stat.S_IMODE(config_root.stat().st_mode) == 0o700
+    assert stat.S_IMODE(cfg_path.stat().st_mode) == 0o600
+
+    saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert saved["provider"] == "ollama"
+    assert saved["model"] == "qwen3:8b"
+    assert saved["custom_flag"] is True
+    assert saved["mcp_servers"]["echo.srv-1"] == {
+        "command": "python3",
+        "args": ["-m", "echo_srv"],
+        "env": {"MCP_TOKEN": "secret"},
+    }
+
+    for bad_name in ("", "  ", "../escape", "-leading", "bad name", "a" * 65):
+        with pytest.raises(ValueError):
+            upsert_mcp_server(bad_name, "python3", config_dir=config_root)
+    with pytest.raises(ValueError):
+        upsert_mcp_server("valid-srv", "   ", config_dir=config_root)
+
+    assert remove_mcp_server("echo.srv-1", config_dir=config_root) is True
+    assert stat.S_IMODE(cfg_path.stat().st_mode) == 0o600
+    after_rm = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert after_rm["provider"] == "ollama"
+    assert after_rm["custom_flag"] is True
+    assert "echo.srv-1" not in after_rm["mcp_servers"]
+    assert remove_mcp_server("echo.srv-1", config_dir=config_root) is False

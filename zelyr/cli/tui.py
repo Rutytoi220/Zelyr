@@ -614,7 +614,7 @@ COMMAND_REGISTRY: dict[str, str] = {
     "/recall": "Search MEMORY.md, SKILL.md playbooks, and past sessions",
     "/learn": "Distill the current session into a reusable SKILL.md playbook",
     "/routine": "Schedule, run, and inspect SKILL.md playbooks & history",
-    "/mcp": "Manage stdio MCP servers and curated presets",
+    "/mcp": "Manage stdio MCP servers (list, add, remove, probe) and presets",
     "/pty": "Inspect, launch, and control active PTY terminal sessions",
     "/status": "Live runtime status",
     "/progress": "Multi-step plan progress",
@@ -2278,17 +2278,29 @@ def create_tui_app() -> Application[None]:
                 get_app().invalidate()
                 return False
             if cmd == "/mcp":
+                import shlex
                 from zelyr.tools.mcp_client import (
                     add_mcp_preset,
+                    get_mcp_servers,
                     list_mcp_presets,
                     probe_mcp_servers,
                     remove_mcp_server,
+                    set_mcp_servers,
+                    upsert_mcp_server,
                 )
 
+                try:
+                    mcp_parts = shlex.split(text)
+                except ValueError as exc:
+                    chat_history.text += f"\n[MCP] Invalid quoting: {exc}\n"
+                    chat_history.buffer.cursor_position = len(chat_history.text)
+                    get_app().invalidate()
+                    return False
+
                 cfg = get_config()
-                sub = parts[1].lower() if len(parts) > 1 else "list"
+                sub = mcp_parts[1].lower() if len(mcp_parts) > 1 else "list"
                 if sub == "list":
-                    servers = dict(getattr(cfg, "mcp_servers", {}) or {})
+                    servers = get_mcp_servers(cfg)
                     lines = ["\n[MCP] Configured servers:"]
                     if not servers:
                         lines.append("  (none)")
@@ -2299,10 +2311,13 @@ def create_tui_app() -> Application[None]:
                             command = str(spec)
                         lines.append(f"  {name:<14} {command}")
                     lines.append(f"  Presets: {', '.join(list_mcp_presets())}")
-                    lines.append("  Usage: /mcp add <preset> | /mcp remove <name> | /mcp probe [name]")
+                    lines.append(
+                        "  Usage: /mcp add <name> <command> [args...] | "
+                        "/mcp add <preset> | /mcp remove <name> | /mcp probe [name]"
+                    )
                     chat_history.text += "\n".join(lines) + "\n"
                 elif sub == "probe":
-                    target = parts[2] if len(parts) > 2 else None
+                    target = mcp_parts[2] if len(mcp_parts) > 2 else None
                     try:
                         results = probe_mcp_servers(cfg, target)
                     except Exception as exc:
@@ -2324,24 +2339,51 @@ def create_tui_app() -> Application[None]:
                             )
                     chat_history.text += "\n".join(lines) + "\n"
                 elif sub == "add":
-                    if len(parts) < 3:
-                        chat_history.text += "\n[MCP] Usage: /mcp add <git|fetch|filesystem>\n"
-                    else:
+                    if len(mcp_parts) < 3:
+                        chat_history.text += (
+                            "\n[MCP] Usage: /mcp add <name> <command> [args...] | "
+                            "/mcp add <git|fetch|filesystem>\n"
+                        )
+                    elif len(mcp_parts) == 3:
                         try:
-                            name = add_mcp_preset(cfg, parts[2], workspace=Path.cwd())
+                            name = add_mcp_preset(cfg, mcp_parts[2], workspace=Path.cwd())
                             chat_history.text += f"\n[MCP] Added preset '{name}'. It starts on next launch.\n"
                         except Exception as exc:
                             chat_history.text += f"\n[MCP] {exc}\n"
-                elif sub == "remove":
-                    if len(parts) < 3:
-                        chat_history.text += "\n[MCP] Usage: /mcp remove <name>\n"
-                    elif remove_mcp_server(cfg, parts[2]):
-                        chat_history.text += f"\n[MCP] Removed server '{parts[2]}'.\n"
                     else:
-                        chat_history.text += f"\n[MCP] No configured server named '{parts[2]}'.\n"
+                        server_name = mcp_parts[2]
+                        command = mcp_parts[3]
+                        extra_args = mcp_parts[4:]
+                        try:
+                            cfg_path = upsert_mcp_server(server_name, command, args=extra_args)
+                            servers = get_mcp_servers(cfg)
+                            servers[server_name] = {"command": command, "args": extra_args}
+                            set_mcp_servers(cfg, servers)
+                            chat_history.text += (
+                                f"\n[MCP] Saved server '{server_name}' -> {cfg_path}\n"
+                            )
+                        except Exception as exc:
+                            chat_history.text += f"\n[MCP] {exc}\n"
+                elif sub in ("remove", "rm", "delete"):
+                    if len(mcp_parts) < 3:
+                        chat_history.text += "\n[MCP] Usage: /mcp remove <name>\n"
+                    else:
+                        target = mcp_parts[2]
+                        try:
+                            removed_mem = remove_mcp_server(cfg, target, persist=False)
+                            removed_disk = remove_mcp_server(target)
+                        except Exception as exc:
+                            chat_history.text += f"\n[MCP] {exc}\n"
+                            removed_mem = removed_disk = False
+                        else:
+                            if removed_mem or removed_disk:
+                                chat_history.text += f"\n[MCP] Removed server '{target}'.\n"
+                            else:
+                                chat_history.text += f"\n[MCP] No configured server named '{target}'.\n"
                 else:
                     chat_history.text += (
-                        "\n[MCP] Usage: /mcp [list|add <preset>|remove <name>|probe [name]]\n"
+                        "\n[MCP] Usage: /mcp [list|add <name> <command> [args...]|"
+                        "add <preset>|remove <name>|probe [name]]\n"
                     )
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 get_app().invalidate()

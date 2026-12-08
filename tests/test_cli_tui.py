@@ -2771,3 +2771,87 @@ def test_tui_and_repl_skill_crud_and_completion(
         )
     }
     assert {"/skill list", "/skill show", "/skill new", "/skill remove"}.issubset(completions)
+
+
+def test_tui_and_repl_mcp_custom_add_and_remove_and_completion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TUI and REPL support /mcp add <name> <command> [args...] and /mcp remove <name>."""
+    import io
+    import json
+    import stat
+
+    import zelyr.cli.repl as repl_mod
+    import zelyr.config as config_mod
+    from prompt_toolkit.document import Document
+    from rich.console import Console
+    from zelyr.config import ZelyrConfig
+
+    config_root = tmp_path / "config" / "zelyr"
+    config_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_root))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setattr(config_mod, "get_config_dir", lambda: config_root)
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+
+    cfg = ZelyrConfig()
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+    app = create_tui_app()
+    history = app.layout.container.content.children[1]
+    accept = app.current_buffer.accept_handler
+    monkeypatch.setattr(tui_mod, "get_app", lambda: _FakeApp())
+
+    accept(SimpleNamespace(text='/mcp add tui-srv python3 -m "demo srv" --port 9000'))
+    assert "Saved server 'tui-srv'" in history.content.buffer.text
+
+    cfg_path = config_root / "config.json"
+    assert stat.S_IMODE(cfg_path.stat().st_mode) == 0o600
+    stored = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert stored["mcp_servers"]["tui-srv"] == {
+        "command": "python3",
+        "args": ["-m", "demo srv", "--port", "9000"],
+    }
+
+    accept(SimpleNamespace(text="/mcp list"))
+    assert "tui-srv" in history.content.buffer.text
+    assert "/mcp add <name> <command>" in history.content.buffer.text
+
+    accept(SimpleNamespace(text="/mcp remove tui-srv"))
+    assert "Removed server 'tui-srv'" in history.content.buffer.text
+
+    repl = repl_mod.InlineRepl.__new__(repl_mod.InlineRepl)
+    repl.config = cfg
+    repl.orchestrator = None
+    repl.session_id = "session-mcp-crud"
+    repl.session_mgr = SimpleNamespace(update_model_name=lambda sid, name: None)
+    monkeypatch.setattr(repl_mod, "get_config", lambda: cfg)
+    buf = io.StringIO()
+    monkeypatch.setattr(
+        repl_mod,
+        "console",
+        Console(file=buf, force_terminal=False, color_system=None, width=140),
+    )
+
+    assert repl.handle_command('/mcp add repl-srv python3 -c "print(\'hi\')"') is True
+    assert "Saved MCP server 'repl-srv'" in buf.getvalue()
+
+    buf.seek(0)
+    buf.truncate(0)
+    assert repl.handle_command("/mcp list") is True
+    assert "repl-srv" in buf.getvalue()
+
+    buf.seek(0)
+    buf.truncate(0)
+    assert repl.handle_command("/mcp remove repl-srv") is True
+    assert "Removed MCP server 'repl-srv'" in buf.getvalue()
+
+    completions = {
+        c.text
+        for c in repl_mod.slash_completer.get_completions(
+            Document("/mcp ", cursor_position=len("/mcp ")),
+            None,
+        )
+    }
+    assert {"/mcp list", "/mcp add", "/mcp remove", "/mcp probe"}.issubset(completions)

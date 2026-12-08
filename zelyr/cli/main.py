@@ -3232,7 +3232,7 @@ def cmd_memory(args: argparse.Namespace) -> None:
 
 
 def cmd_mcp(args: argparse.Namespace) -> None:
-    """Manage/probe configured MCP servers (`list`, `probe`) or start the MCP gateway (`serve`)."""
+    """Manage/probe configured MCP servers (`list`, `add`, `remove`, `probe`) or start gateway (`serve`)."""
     mcp_cmd = getattr(args, "mcp_cmd", None) or "list"
     want_json = bool(getattr(args, "json", False))
 
@@ -3270,8 +3270,75 @@ def cmd_mcp(args: argparse.Namespace) -> None:
             sys.exit(1)
         return
 
+    from zelyr.tools.mcp_client import (
+        get_mcp_servers,
+        list_mcp_presets,
+        probe_mcp_servers,
+        remove_mcp_server,
+        upsert_mcp_server,
+    )
+
+    if mcp_cmd == "add":
+        server_name = str(getattr(args, "name", "") or "").strip()
+        command = str(getattr(args, "mcp_command", "") or "").strip()
+        extra_args = [str(a) for a in (getattr(args, "mcp_args", None) or [])]
+        raw_envs = list(getattr(args, "env", None) or [])
+        env_map: Dict[str, str] = {}
+        try:
+            for item in raw_envs:
+                if "=" not in str(item):
+                    raise ValueError(f"Invalid --env entry '{item}'. Expected KEY=VAL.")
+                k, v = str(item).split("=", 1)
+                k = k.strip()
+                if not k:
+                    raise ValueError(f"Invalid --env entry '{item}'. Key must be non-empty.")
+                env_map[k] = v
+            cfg_path = upsert_mcp_server(
+                server_name,
+                command,
+                args=extra_args,
+                env=env_map or None,
+            )
+        except (ValueError, OSError) as exc:
+            _routine_error(args, str(exc))
+            return
+
+        if want_json:
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "name": server_name,
+                        "command": command,
+                        "args": extra_args,
+                        "env": env_map,
+                        "config_path": str(cfg_path),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return
+        _print(f"[green]✓[/green] Saved MCP server [bold]{server_name}[/bold] -> {cfg_path}")
+        return
+
+    if mcp_cmd in ("remove", "rm", "delete"):
+        target_name = str(getattr(args, "name", "") or "").strip()
+        try:
+            removed = remove_mcp_server(target_name)
+        except (ValueError, OSError) as exc:
+            _routine_error(args, str(exc))
+            return
+        if not removed:
+            _routine_error(args, f"MCP server '{target_name}' not found.")
+            return
+        if want_json:
+            print(json.dumps({"ok": True, "removed": target_name}, ensure_ascii=False, indent=2))
+            return
+        _print(f"[green]✓[/green] Removed MCP server [bold]{target_name}[/bold].")
+        return
+
     from zelyr.config import get_config
-    from zelyr.tools.mcp_client import get_mcp_servers, list_mcp_presets, probe_mcp_servers
 
     cfg = get_config()
     if mcp_cmd in ("list", "ls"):
@@ -3392,7 +3459,10 @@ def cmd_mcp(args: argparse.Namespace) -> None:
             sys.exit(1)
         return
 
-    _print("[yellow]Usage: zelyr mcp [list|probe [name]|serve] [--json][/yellow]")
+    _print(
+        "[yellow]Usage: zelyr mcp [list|add <name> <command> [args...]|"
+        "remove <name>|probe [name]|serve] [--json][/yellow]"
+    )
 
 
 def cmd_pty(args: argparse.Namespace) -> None:
@@ -4611,6 +4681,23 @@ def _build_parser() -> argparse.ArgumentParser:
     p_mcp_list = mcp_sub.add_parser("list", aliases=["ls"], help="List configured MCP servers")
     p_mcp_list.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
 
+    p_mcp_add = mcp_sub.add_parser("add", help="Add or update a configured stdio MCP server")
+    p_mcp_add.add_argument("name", help="Server name (alphanumeric, '.', '_', '-')")
+    p_mcp_add.add_argument("mcp_command", metavar="command", help="Executable command")
+    p_mcp_add.add_argument("mcp_args", metavar="args", nargs="*", help="Optional arguments for the MCP server")
+    p_mcp_add.add_argument(
+        "--env",
+        action="append",
+        default=[],
+        metavar="KEY=VAL",
+        help="Environment variable override (repeatable)",
+    )
+    p_mcp_add.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+
+    p_mcp_remove = mcp_sub.add_parser("remove", aliases=["rm", "delete"], help="Remove a configured MCP server")
+    p_mcp_remove.add_argument("name", help="Configured MCP server name")
+    p_mcp_remove.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+
     p_mcp_probe = mcp_sub.add_parser("probe", help="Run live MCP handshake and tool discovery")
     p_mcp_probe.add_argument("name", nargs="?", default=None, help="Optional MCP server name prefix to probe")
     p_mcp_probe.add_argument("--timeout", type=float, default=5.0, help="Per-server probe timeout in seconds (default: 5.0)")
@@ -4888,6 +4975,42 @@ def main() -> None:
     elif args.command == "memory":
         cmd_memory(args)
     elif args.command == "mcp":
+        if getattr(args, "mcp_cmd", None) == "add" and extra:
+            # Preserve dash flags (e.g. `npx -y ...`) passed as server args without `--`.
+            raw_tokens = sys.argv[1:]
+            try:
+                add_idx = raw_tokens.index("add")
+                tail = raw_tokens[add_idx + 1 :]
+                parsed_pos: List[str] = []
+                parsed_envs = list(getattr(args, "env", None) or [])
+                seen_json = bool(getattr(args, "json", False))
+                idx = 0
+                while idx < len(tail):
+                    tok = tail[idx]
+                    if tok == "--json":
+                        seen_json = True
+                    elif tok == "--env" and idx + 1 < len(tail):
+                        idx += 1
+                        if tail[idx] not in parsed_envs:
+                            parsed_envs.append(tail[idx])
+                    elif tok.startswith("--env="):
+                        val = tok.split("=", 1)[1]
+                        if val not in parsed_envs:
+                            parsed_envs.append(val)
+                    elif tok == "--":
+                        parsed_pos.extend(tail[idx + 1 :])
+                        break
+                    else:
+                        parsed_pos.append(tok)
+                    idx += 1
+                if len(parsed_pos) >= 2:
+                    args.name = parsed_pos[0]
+                    args.mcp_command = parsed_pos[1]
+                    args.mcp_args = parsed_pos[2:]
+                    args.env = parsed_envs
+                    args.json = seen_json
+            except ValueError:
+                pass
         cmd_mcp(args)
     elif args.command == "pty":
         cmd_pty(args)

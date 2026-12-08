@@ -747,3 +747,70 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
                 else:
                     os.environ["ZELYR_CONFIG_DIR"] = old_cfg
                 mgr.close_all()
+
+    def test_mcp_cli_add_list_remove_json_and_help_hygiene(self):
+        """zelyr mcp add/list/remove --json persists 0o600 config and keeps --help fast."""
+        import json
+        import stat
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            cfg_dir = env["ZELYR_CONFIG_DIR"]
+            os.makedirs(cfg_dir, exist_ok=True)
+            cfg_file = os.path.join(cfg_dir, "config.json")
+            with open(cfg_file, "w", encoding="utf-8") as fh:
+                json.dump({"provider": "ollama", "preserve_me": 42}, fh)
+
+            def _run_cli(*cli_args: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", *cli_args],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=60,
+                )
+
+            res_help = _run_cli("--help")
+            self.assertEqual(res_help.returncode, 0, res_help.stderr)
+
+            res_add = _run_cli(
+                "mcp",
+                "add",
+                "echo-srv",
+                sys.executable,
+                "/tmp/echo_srv.py",
+                "--env",
+                "FOO=bar",
+                "--json",
+            )
+            self.assertEqual(res_add.returncode, 0, res_add.stderr + res_add.stdout)
+            add_payload = json.loads(res_add.stdout)
+            self.assertTrue(add_payload["ok"])
+            self.assertEqual(add_payload["name"], "echo-srv")
+            self.assertEqual(add_payload["env"], {"FOO": "bar"})
+            self.assertEqual(stat.S_IMODE(os.stat(cfg_file).st_mode), 0o600)
+
+            res_dash = _run_cli("mcp", "add", "fs-srv", "npx", "-y", "/tmp", "--json")
+            self.assertEqual(res_dash.returncode, 0, res_dash.stderr + res_dash.stdout)
+            dash_payload = json.loads(res_dash.stdout)
+            self.assertEqual(dash_payload["args"], ["-y", "/tmp"])
+
+            res_list = _run_cli("mcp", "list", "--json")
+            self.assertEqual(res_list.returncode, 0, res_list.stderr)
+            list_payload = json.loads(res_list.stdout)
+            names = {item["name"] for item in list_payload["servers"]}
+            self.assertTrue({"echo-srv", "fs-srv"}.issubset(names))
+
+            res_rm = _run_cli("mcp", "remove", "echo-srv", "--json")
+            self.assertEqual(res_rm.returncode, 0, res_rm.stderr + res_rm.stdout)
+            self.assertTrue(json.loads(res_rm.stdout)["ok"])
+
+            with open(cfg_file, "r", encoding="utf-8") as fh:
+                stored = json.load(fh)
+            self.assertEqual(stored["preserve_me"], 42)
+            self.assertNotIn("echo-srv", stored["mcp_servers"])
+
+            res_missing = _run_cli("mcp", "remove", "echo-srv", "--json")
+            self.assertEqual(res_missing.returncode, 1)
+            self.assertFalse(json.loads(res_missing.stdout)["ok"])
