@@ -916,3 +916,138 @@ def test_skills_memory_drawer_pty_launcher_and_autorefresh(
         drawer.deleteLater()
         qapp.processEvents()
         mgr.close_all()
+
+
+def test_skills_memory_drawer_routine_history_viewer_and_refresh(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Routines tab displays routine_history.jsonl entries and refreshes on open, add, and Run Now."""
+    import time
+    from PySide6.QtWidgets import QComboBox, QLineEdit, QListWidget, QPushButton
+    import zelyr.engine.skills_and_memory as sm_mod
+    from zelyr.gui.widgets.skills_memory_drawer import SkillsMemoryDrawer
+
+    monkeypatch.setenv("ZELYR_DISABLE_NOTIFY", "1")
+    config_root = tmp_path / "config" / "zelyr"
+    skill_dir = config_root / "skills" / "gui-audit"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: gui-audit\ndescription: GUI audit playbook\n---\n1. Inspect cleanly.\n",
+        encoding="utf-8",
+    )
+
+    drawer = SkillsMemoryDrawer(config_dir=config_root)
+    try:
+        hist_list = drawer.findChild(QListWidget, "routineHistoryList")
+        hist_refresh_btn = drawer.findChild(QPushButton, "routineHistoryRefreshBtn")
+        skill_combo = drawer.findChild(QComboBox, "routineSkillCombo")
+        sched_input = drawer.findChild(QLineEdit, "routineScheduleInput")
+        add_btn = drawer.findChild(QPushButton, "routineAddBtn")
+        run_btn = drawer.findChild(QPushButton, "routineRunBtn")
+        assert hist_list is not None
+        assert hist_refresh_btn is not None
+        assert skill_combo is not None
+        assert sched_input is not None
+        assert add_btn is not None
+        assert run_btn is not None
+
+        assert hist_list.count() == 1
+        assert hist_list.item(0).text() == "No routine runs recorded yet."
+
+        sm_mod.append_routine_history(
+            {
+                "timestamp": 1700000000.0,
+                "routine_id": "rtn_seed1",
+                "skill_name": "gui-audit",
+                "schedule": "every 1h",
+                "status": "blocked",
+                "dry_run": False,
+                "blocked_steps": ["execute_shell"],
+                "summary": "Blocked unapproved command",
+            },
+            config_dir=config_root,
+        )
+        sm_mod.append_routine_history(
+            {
+                "timestamp": 1700000100.0,
+                "routine_id": "rtn_seed2",
+                "skill_name": "",
+                "schedule": "daily 09:00",
+                "status": "ok",
+                "dry_run": True,
+                "blocked_steps": [],
+                "summary": "Dry run verified gui-audit",
+            },
+            config_dir=config_root,
+        )
+
+        hist_refresh_btn.click()
+        qapp.processEvents()
+        assert hist_list.count() == 2
+        row0 = hist_list.item(0).text()
+        row1 = hist_list.item(1).text()
+        assert "rtn_seed2" in row0
+        assert "[ok [dry-run]]" in row0
+        assert "Dry run verified gui-audit" in row0
+        assert "gui-audit" in row1
+        assert "[blocked]" in row1
+        assert "Blocked unapproved command" in row1
+
+        # Adding a routine preserves and refreshes history cleanly; open_drawer refreshes too.
+        idx = skill_combo.findText("gui-audit")
+        assert idx >= 0
+        skill_combo.setCurrentIndex(idx)
+        sched_input.setText("every 1h")
+        add_btn.click()
+        qapp.processEvents()
+        assert hist_list.count() == 2
+
+        async def _fake_unattended(skill_name, **kwargs):
+            return {
+                "status": "ok",
+                "skill_name": skill_name,
+                "summary": "GUI Run Now completed cleanly",
+                "blocked_tools": [],
+            }
+
+        monkeypatch.setattr(sm_mod, "execute_skill_playbook_unattended", _fake_unattended)
+        run_btn.click()
+        deadline = time.monotonic() + 5.0
+        while (drawer._routine_workers or hist_list.count() < 3) and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.02)
+        qapp.processEvents()
+
+        assert not drawer._routine_workers
+        assert hist_list.count() == 3
+        latest_text = hist_list.item(0).text()
+        assert "gui-audit" in latest_text
+        assert "[ok]" in latest_text
+        assert "GUI Run Now completed cleanly" in latest_text
+
+        sm_mod.append_routine_history(
+            {
+                "timestamp": 1700000500.0,
+                "routine_id": "rtn_seed4",
+                "skill_name": "gui-audit",
+                "schedule": "every 1h",
+                "status": "error",
+                "dry_run": False,
+                "blocked_steps": [],
+                "summary": "Timed out connecting",
+            },
+            config_dir=config_root,
+        )
+        drawer.open_drawer()
+        qapp.processEvents()
+        assert hist_list.count() == 4
+        assert "[error]" in hist_list.item(0).text()
+        assert "Timed out connecting" in hist_list.item(0).text()
+    finally:
+        for worker in list(drawer._routine_workers):
+            worker.wait(5000)
+        drawer.close_drawer()
+        drawer.deleteLater()
+        qapp.processEvents()

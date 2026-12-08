@@ -273,6 +273,23 @@ class SkillsMemoryDrawer(QFrame):
         self.routine_remove_btn.clicked.connect(self.remove_selected_routine)
         routine_btn_row.addWidget(self.routine_remove_btn)
         routines_layout.addLayout(routine_btn_row)
+
+        history_header_row = QHBoxLayout()
+        history_label = QLabel("Execution History")
+        history_label.setObjectName("routineHistoryLabel")
+        history_header_row.addWidget(history_label, 1)
+        self.routine_history_refresh_btn = QPushButton("Refresh History")
+        self.routine_history_refresh_btn.setObjectName("routineHistoryRefreshBtn")
+        self.routine_history_refresh_btn.clicked.connect(
+            lambda _checked=False: self.refresh_routines()
+        )
+        history_header_row.addWidget(self.routine_history_refresh_btn)
+        routines_layout.addLayout(history_header_row)
+
+        self.routine_history_list = QListWidget()
+        self.routine_history_list.setObjectName("routineHistoryList")
+        routines_layout.addWidget(self.routine_history_list, 1)
+
         self.tabs.addTab(routines_page, "Routines")
 
         pty_page = QWidget()
@@ -771,6 +788,39 @@ class SkillsMemoryDrawer(QFrame):
             self.routine_list.setCurrentRow(target_row)
         self.routine_list.blockSignals(False)
         self._sync_routine_controls()
+        self.refresh_routine_history()
+
+    def refresh_routine_history(self, limit: int = 25) -> None:
+        """Reload recent execution audit entries from `<config_dir>/routine_history.jsonl`."""
+        if not hasattr(self, "routine_history_list"):
+            return
+        from datetime import datetime
+        from zelyr.engine.skills_and_memory import read_routine_history
+
+        entries = read_routine_history(config_dir=self.config_dir, limit=limit)
+        self.routine_history_list.clear()
+        if not entries:
+            self.routine_history_list.addItem(QListWidgetItem("No routine runs recorded yet."))
+            return
+
+        for entry in entries:
+            ts_val = entry.get("timestamp")
+            ts_str = (
+                datetime.fromtimestamp(float(ts_val)).strftime("%Y-%m-%d %H:%M:%S")
+                if isinstance(ts_val, (int, float))
+                else "-"
+            )
+            target_lbl = str(entry.get("skill_name") or entry.get("routine_id") or "routine")
+            status_lbl = str(entry.get("status") or "unknown")
+            if entry.get("dry_run"):
+                status_lbl = f"{status_lbl} [dry-run]"
+            summary_lbl = str(entry.get("summary") or "").strip()
+            label = f"{ts_str} · {target_lbl} · [{status_lbl}]"
+            if summary_lbl:
+                label += f" — {summary_lbl}"
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, dict(entry))
+            self.routine_history_list.addItem(item)
 
     def _on_routine_selection_changed(self, _row: int) -> None:
         self._sync_routine_controls()
