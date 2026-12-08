@@ -612,7 +612,7 @@ COMMAND_REGISTRY: dict[str, str] = {
     "/memory": "Show MEMORY.md profile budget and usage",
     "/recall": "Search MEMORY.md, SKILL.md playbooks, and past sessions",
     "/learn": "Distill the current session into a reusable SKILL.md playbook",
-    "/routine": "Schedule and run SKILL.md playbooks",
+    "/routine": "Schedule, run, and inspect SKILL.md playbooks & history",
     "/mcp": "Manage stdio MCP servers and curated presets",
     "/pty": "Inspect, launch, and control active PTY terminal sessions",
     "/status": "Live runtime status",
@@ -2085,7 +2085,12 @@ def create_tui_app() -> Application[None]:
                 get_app().invalidate()
                 return False
             if cmd == "/routine":
-                from zelyr.engine.skills_and_memory import SkillRoutineRunner, SkillRoutineStore
+                from zelyr.engine.skills_and_memory import (
+                    SkillRoutineRunner,
+                    SkillRoutineStore,
+                    parse_routine_history_args,
+                    read_routine_history,
+                )
 
                 store = SkillRoutineStore()
                 sub = parts[1].lower() if len(parts) > 1 else "list"
@@ -2186,9 +2191,32 @@ def create_tui_app() -> Application[None]:
                             return False
                         asyncio.run(_exec_tui_routine())
                         return False
+                elif sub == "history":
+                    routine_filter, limit_n = parse_routine_history_args(parts[2:])
+                    entries = read_routine_history(routine_filter=routine_filter, limit=limit_n)
+                    if not entries:
+                        chat_history.text += "\n[Routines] No routine execution history recorded.\n"
+                    else:
+                        lines = ["\n[Routine History]"]
+                        for entry in entries:
+                            ts_val = entry.get("timestamp")
+                            ts_str = (
+                                datetime.fromtimestamp(float(ts_val)).strftime("%Y-%m-%d %H:%M:%S")
+                                if isinstance(ts_val, (int, float))
+                                else "-"
+                            )
+                            st_lbl = str(entry.get("status") or "unknown")
+                            if entry.get("dry_run"):
+                                st_lbl += " (dry-run)"
+                            lines.append(
+                                f"  {ts_str}  {entry.get('skill_name')} ({entry.get('routine_id')})  "
+                                f"[{st_lbl}] — {entry.get('summary', '')}"
+                            )
+                        chat_history.text += "\n".join(lines) + "\n"
                 else:
                     chat_history.text += (
-                        "\n[Routines] Usage: /routine [list|add <skill> <schedule>|run <id_or_skill>|remove <id_or_skill>]\n"
+                        "\n[Routines] Usage: /routine [list|add <skill> <schedule>|run <id_or_skill> [--dry-run]|"
+                        "pause <id_or_skill>|resume <id_or_skill>|history [id_or_skill] [limit]|remove <id_or_skill>]\n"
                     )
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 get_app().invalidate()

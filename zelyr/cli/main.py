@@ -3602,17 +3602,89 @@ def cmd_routine_remove(args: argparse.Namespace) -> None:
 
 
 def cmd_routine_history(args: argparse.Namespace) -> None:
-    """Show execution history of routines."""
+    """Show persistent SKILL.md execution history (or legacy DB history when present)."""
     from datetime import datetime
-    from zelyr.core.routine import RoutineDatabase
+    from zelyr.engine.skills_and_memory import read_routine_history
 
-    db = RoutineDatabase()
-    limit = getattr(args, "limit", 20) or 20
+    limit = max(1, int(getattr(args, "limit", 20) or 20))
     target = getattr(args, "name_or_id", None)
-    runs = db.sync_get_history(name_or_id=target, limit=limit)
+    want_json = bool(getattr(args, "json", False))
 
-    if not runs:
+    skill_entries = read_routine_history(routine_filter=target, limit=limit)
+    legacy_runs: List[Dict[str, Any]] = []
+    if not skill_entries:
+        from zelyr.core.routine import RoutineDatabase
+
+        legacy_runs = RoutineDatabase().sync_get_history(name_or_id=target, limit=limit)
+
+    if want_json:
+        payload: Dict[str, Any] = {
+            "count": len(skill_entries),
+            "history": skill_entries,
+        }
+        if legacy_runs:
+            payload["legacy_runs"] = legacy_runs
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+
+    if not skill_entries and not legacy_runs:
         _print("[dim]No routine execution history recorded.[/dim]")
+        return
+
+    if skill_entries:
+        if _RICH and _console:
+            from rich.table import Table
+
+            table = Table(title="SKILL.md Routine Execution History", box=box.ROUNDED)
+            table.add_column("Timestamp", style="dim")
+            table.add_column("Routine ID", style="bold cyan", no_wrap=True)
+            table.add_column("Skill", style="yellow")
+            table.add_column("Status", justify="center")
+            table.add_column("Summary", style="italic")
+
+            for entry in skill_entries:
+                ts_val = entry.get("timestamp")
+                ts_str = (
+                    datetime.fromtimestamp(float(ts_val)).strftime("%Y-%m-%d %H:%M:%S")
+                    if isinstance(ts_val, (int, float))
+                    else "-"
+                )
+                st_raw = str(entry.get("status") or "unknown")
+                dry_suffix = " (dry-run)" if entry.get("dry_run") else ""
+                if st_raw in ("success", "dry_run"):
+                    status_str = f"[green]{st_raw}{dry_suffix}[/green]"
+                elif st_raw in ("blocked", "timeout"):
+                    status_str = f"[yellow]{st_raw}{dry_suffix}[/yellow]"
+                else:
+                    status_str = f"[red]{st_raw}{dry_suffix}[/red]"
+                blocked = entry.get("blocked_steps") or []
+                summary = str(entry.get("summary") or "")
+                if blocked:
+                    summary = f"{summary} [blocked={len(blocked)}]".strip()
+                table.add_row(
+                    ts_str,
+                    str(entry.get("routine_id") or "-"),
+                    str(entry.get("skill_name") or "-"),
+                    status_str,
+                    summary,
+                )
+            _console.print(table)
+        else:
+            print(f"{'TIMESTAMP':<20} {'ID':<14} {'SKILL':<22} {'STATUS':<16} {'SUMMARY'}")
+            print("-" * 92)
+            for entry in skill_entries:
+                ts_val = entry.get("timestamp")
+                ts_str = (
+                    datetime.fromtimestamp(float(ts_val)).strftime("%Y-%m-%d %H:%M:%S")
+                    if isinstance(ts_val, (int, float))
+                    else "-"
+                )
+                st_raw = str(entry.get("status") or "unknown")
+                st_lbl = f"{st_raw} (dry-run)" if entry.get("dry_run") else st_raw
+                print(
+                    f"{ts_str:<20} {str(entry.get('routine_id') or '-'):<14} "
+                    f"{str(entry.get('skill_name') or '-'):<22} {st_lbl:<16} {str(entry.get('summary') or '')}"
+                )
         return
 
     if _RICH and _console:
@@ -3626,7 +3698,7 @@ def cmd_routine_history(args: argparse.Namespace) -> None:
         table.add_column("Status", justify="center")
         table.add_column("Summary / Error", style="italic")
 
-        for r in runs:
+        for r in legacy_runs:
             st = r.get("status", "unknown")
             if st == "success":
                 status_str = "[green]SUCCESS[/green]"
@@ -3650,7 +3722,7 @@ def cmd_routine_history(args: argparse.Namespace) -> None:
     else:
         print(f"{'RUN ID':<10} {'ROUTINE':<20} {'STARTED':<20} {'DURATION':<10} {'STATUS':<10} {'SUMMARY'}")
         print("-" * 85)
-        for r in runs:
+        for r in legacy_runs:
             st = r.get("status", "unknown").upper()
             started_str = datetime.fromtimestamp(r["started_at"]).strftime("%Y-%m-%d %H:%M:%S") if r.get("started_at") else "-"
             dur_str = f"{r.get('duration_seconds', 0.0):.2f}s"
@@ -4218,6 +4290,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=20,
         help="Maximum number of history records to show (default: 20)",
     )
+    p_rt_hist.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
 
     # ── Execution Policy inspection, preview & history ───────────────────────
     p_policy = sub.add_parser(

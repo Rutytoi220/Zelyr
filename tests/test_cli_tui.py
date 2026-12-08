@@ -2518,3 +2518,94 @@ def test_repl_pty_open_send_and_completion(
         assert {"/pty open", "/pty send"}.issubset(completions)
     finally:
         mgr.close_all()
+
+
+def test_tui_and_repl_routine_history_and_completion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TUI and REPL /routine history [id_or_skill] [limit] inspect recorded audits & completions."""
+    import asyncio
+    import io
+    from prompt_toolkit.document import Document
+    from rich.console import Console
+    from zelyr.cli import repl as repl_mod
+    from zelyr.config import ZelyrConfig
+    from zelyr.engine.skills_and_memory import (
+        SkillRoutineRunner,
+        SkillRoutineStore,
+        append_routine_history,
+    )
+
+    monkeypatch.setenv("ZELYR_DISABLE_NOTIFY", "1")
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    config_root = tmp_path / "config" / "zelyr"
+    (config_root / "skills" / "audit-check").mkdir(parents=True, exist_ok=True)
+    (config_root / "skills" / "audit-check" / "SKILL.md").write_text(
+        "---\nname: audit-check\ndescription: Audit playbook\n---\n1. Inspect cleanly.\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_root))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+
+    cfg = ZelyrConfig()
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+
+    store = SkillRoutineStore(config_dir=config_root)
+    rtn = store.add_routine("audit-check", "daily 09:00", now=1000.0)
+    asyncio.run(SkillRoutineRunner(config_dir=config_root).run_routine(rtn.id, dry_run=True, now=1100.0))
+    append_routine_history(
+        {
+            "timestamp": 1200.0,
+            "routine_id": "rtn_other99",
+            "skill_name": "other-check",
+            "schedule": "every 1h",
+            "status": "blocked",
+            "dry_run": False,
+            "blocked_steps": ["execute_shell"],
+            "summary": "Blocked other-check",
+        },
+        config_dir=config_root,
+    )
+
+    app = create_tui_app()
+    history = app.layout.container.content.children[1]
+    accept = app.current_buffer.accept_handler
+    fake_app = _FakeApp()
+    monkeypatch.setattr(tui_mod, "get_app", lambda: fake_app)
+
+    accept(SimpleNamespace(text="/routine history audit-check 1"))
+    tui_out = history.content.buffer.text
+    assert "audit-check" in tui_out
+    assert "(dry-run)" in tui_out
+    assert "other-check" not in tui_out
+
+    repl = repl_mod.InlineRepl.__new__(repl_mod.InlineRepl)
+    repl.config = cfg
+    repl.orchestrator = None
+    repl.session_id = "session-routine-hist"
+    repl.session_mgr = SimpleNamespace(update_model_name=lambda sid, name: None)
+    monkeypatch.setattr(repl_mod, "get_config", lambda: cfg)
+    buf = io.StringIO()
+    monkeypatch.setattr(
+        repl_mod,
+        "console",
+        Console(file=buf, force_terminal=False, color_system=None, width=140),
+    )
+
+    assert repl.handle_command("/routine history audit-check 1") is True
+    repl_out = buf.getvalue()
+    assert "Routine Execution History" in repl_out
+    assert "audit-check" in repl_out
+    assert "(dry-run)" in repl_out
+    assert "other-check" not in repl_out
+
+    completions = {
+        c.text
+        for c in repl_mod.slash_completer.get_completions(
+            Document("/routine ", cursor_position=len("/routine ")),
+            None,
+        )
+    }
+    assert {"/routine history", "/routine pause", "/routine resume"}.issubset(completions)

@@ -153,6 +153,7 @@ class TestContextSubcommand(unittest.TestCase):
         env["XDG_CONFIG_HOME"] = os.path.join(root, "xdg-config")
         env["XDG_DATA_HOME"] = os.path.join(root, "xdg-data")
         env["QT_QPA_PLATFORM"] = "offscreen"
+        env["ZELYR_DISABLE_NOTIFY"] = "1"
         env.pop("COV_CORE_SOURCE", None)
         env.pop("COVERAGE_PROCESS_START", None)
         return env
@@ -302,6 +303,7 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
         env["XDG_CONFIG_HOME"] = os.path.join(root, "xdg-config")
         env["XDG_DATA_HOME"] = os.path.join(root, "xdg-data")
         env["QT_QPA_PLATFORM"] = "offscreen"
+        env["ZELYR_DISABLE_NOTIFY"] = "1"
         env.pop("COV_CORE_SOURCE", None)
         env.pop("COVERAGE_PROCESS_START", None)
         return env
@@ -383,6 +385,55 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
             res_list_after = _run_cli("routine", "list", "--json")
             self.assertEqual(res_list_after.returncode, 0, res_list_after.stderr)
             self.assertEqual(json.loads(res_list_after.stdout)["count"], 0)
+
+    def test_routine_history_subcommand_json_and_text(self):
+        """zelyr routine history [id_or_skill] [--limit N] [--json] prints recorded audits."""
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            skill_dir = os.path.join(env["ZELYR_CONFIG_DIR"], "skills", "demo-check")
+            os.makedirs(skill_dir, exist_ok=True)
+            with open(os.path.join(skill_dir, "SKILL.md"), "w", encoding="utf-8") as fh:
+                fh.write(
+                    "---\n"
+                    "name: demo-check\n"
+                    "description: Lightweight workspace sanity playbook\n"
+                    "---\n\n"
+                    "1. Check disk usage and exit cleanly.\n"
+                )
+
+            def _run_cli(*cli_args: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", *cli_args],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=60,
+                )
+
+            add_res = _run_cli("routine", "add", "demo-check", "daily 09:00", "--json")
+            self.assertEqual(add_res.returncode, 0, add_res.stderr)
+            rid = json.loads(add_res.stdout)["routine"]["id"]
+
+            run_res = _run_cli("routine", "run", rid, "--dry-run", "--json")
+            self.assertEqual(run_res.returncode, 0, run_res.stderr)
+
+            hist_json = _run_cli("routine", "history", rid, "--limit", "5", "--json")
+            self.assertEqual(hist_json.returncode, 0, hist_json.stderr)
+            payload = json.loads(hist_json.stdout)
+            self.assertEqual(payload["count"], 1)
+            entry = payload["history"][0]
+            self.assertEqual(entry["routine_id"], rid)
+            self.assertEqual(entry["skill_name"], "demo-check")
+            self.assertEqual(entry["status"], "dry_run")
+            self.assertTrue(entry["dry_run"])
+
+            hist_text = _run_cli("routine", "history", "demo-check", "--limit", "5")
+            self.assertEqual(hist_text.returncode, 0, hist_text.stderr)
+            self.assertIn("demo-check", hist_text.stdout)
+            self.assertIn("dry_run", hist_text.stdout)
 
     def test_recall_subcommand_json_and_text(self):
         """zelyr recall returns ranked [MEMORY] and [SKILL] matches in JSON and text modes."""

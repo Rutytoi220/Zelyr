@@ -16,9 +16,10 @@ import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import tempfile
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from zelyr.compat import get_env
 from zelyr.tools.core import BaseTool, ToolParameter, ToolResult
@@ -27,6 +28,7 @@ logger = logging.getLogger(__name__)
 
 MEMORY_FILENAME = "MEMORY.md"
 ROUTINES_FILENAME = "routines.json"
+ROUTINE_HISTORY_FILENAME = "routine_history.jsonl"
 MEMORY_CHAR_LIMIT = 2_000
 SKILL_INDEX_TOKEN_BUDGET = 300
 SKILL_INDEX_CHAR_BUDGET = SKILL_INDEX_TOKEN_BUDGET * 4
@@ -1879,6 +1881,202 @@ class SkillRoutine:
         )
 
 
+def _atomic_write_private_text(
+    target: Path,
+    content: str,
+    *,
+    prefix: str = ".zelyr_tmp",
+) -> None:
+    """Atomically write `content` to `target` with `0o700` dir and `0o600` file modes."""
+    import uuid as _uuid
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(target.parent, 0o700)
+    except Exception:
+        pass
+    tmp_path = target.parent / f"{prefix}.{os.getpid()}.{_uuid.uuid4().hex[:8]}.tmp"
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, target)
+        os.chmod(target, 0o600)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except Exception:
+                pass
+
+
+def append_routine_history(
+    entry: Mapping[str, Any],
+    config_dir: Optional[Any] = None,
+    max_entries: int = 200,
+) -> Path:
+    """Append a bounded routine execution record to `<config_dir>/routine_history.jsonl`."""
+    import json
+    import time as _time
+
+    root = _resolve_config_dir(config_dir)
+    history_path = root / ROUTINE_HISTORY_FILENAME
+    cap = max(1, int(max_entries))
+
+    ts_raw = entry.get("timestamp")
+    try:
+        timestamp = float(ts_raw) if ts_raw is not None else _time.time()
+    except (TypeError, ValueError):
+        timestamp = _time.time()
+
+    blocked_raw = entry.get("blocked_steps", entry.get("blocked_tools", []))
+    if isinstance(blocked_raw, (list, tuple)):
+        blocked_steps = [str(item) for item in blocked_raw if item is not None]
+    elif blocked_raw:
+        blocked_steps = [str(blocked_raw)]
+    else:
+        blocked_steps = []
+
+    record: Dict[str, Any] = {
+        "timestamp": timestamp,
+        "routine_id": str(entry.get("routine_id") or "").strip(),
+        "skill_name": str(entry.get("skill_name") or "").strip(),
+        "schedule": str(entry.get("schedule") or "").strip(),
+        "status": str(entry.get("status") or "unknown").strip(),
+        "dry_run": bool(entry.get("dry_run", False)),
+        "blocked_steps": blocked_steps,
+        "summary": _compact_routine_summary(str(entry.get("summary") or "")),
+    }
+
+    existing_lines: List[str] = []
+    if history_path.is_file():
+        try:
+            for raw_line in history_path.read_text(encoding="utf-8").splitlines():
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                try:
+                    parsed = json.loads(stripped)
+                except Exception:
+                    continue
+                if isinstance(parsed, Mapping):
+                    existing_lines.append(json.dumps(dict(parsed), ensure_ascii=False))
+        except Exception as exc:
+            logger.warning("Could not read %s: %s", history_path, exc)
+
+    existing_lines.append(json.dumps(record, ensure_ascii=False))
+    trimmed = existing_lines[-cap:]
+    _atomic_write_private_text(
+        history_path,
+        "\n".join(trimmed) + "\n",
+        prefix=".routine_history",
+    )
+    return history_path
+
+
+def read_routine_history(
+    config_dir: Optional[Any] = None,
+    routine_filter: Optional[str] = None,
+    limit: int = 20,
+) -> List[Dict[str, Any]]:
+    """Read routine execution records from `<config_dir>/routine_history.jsonl`, newest first."""
+    import json
+
+    history_path = _resolve_config_dir(config_dir) / ROUTINE_HISTORY_FILENAME
+    if not history_path.is_file():
+        return []
+    try:
+        raw_lines = history_path.read_text(encoding="utf-8").splitlines()
+    except Exception as exc:
+        logger.warning("Could not read %s: %s", history_path, exc)
+        return []
+
+    records: List[Dict[str, Any]] = []
+    for raw_line in raw_lines:
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        try:
+            parsed = json.loads(stripped)
+        except Exception:
+            continue
+        if isinstance(parsed, Mapping):
+            records.append(dict(parsed))
+
+    records.reverse()
+
+    needle = str(routine_filter or "").strip().lower()
+    if needle:
+        filtered: List[Dict[str, Any]] = []
+        for rec in records:
+            rid_l = str(rec.get("routine_id") or "").lower()
+            sk_l = str(rec.get("skill_name") or "").lower()
+            if (
+                rid_l == needle
+                or sk_l == needle
+                or (len(needle) >= 4 and rid_l.startswith(needle))
+            ):
+                filtered.append(rec)
+        records = filtered
+
+    cap = max(1, int(limit))
+    return records[:cap]
+
+
+def parse_routine_history_args(
+    tokens: Sequence[str],
+    *,
+    default_limit: int = 20,
+) -> Tuple[Optional[str], int]:
+    """Parse `[id_or_skill] [limit]` arguments shared by TUI and REPL `/routine history`."""
+    cleaned = [str(tok).strip() for tok in tokens if str(tok).strip()]
+    if not cleaned:
+        return None, max(1, int(default_limit))
+    if len(cleaned) == 1:
+        if cleaned[0].isdigit():
+            return None, max(1, int(cleaned[0]))
+        return cleaned[0], max(1, int(default_limit))
+    if cleaned[-1].isdigit():
+        return " ".join(cleaned[:-1]).strip() or None, max(1, int(cleaned[-1]))
+    return " ".join(cleaned).strip() or None, max(1, int(default_limit))
+
+
+def notify_routine_outcome(entry: Mapping[str, Any]) -> bool:
+    """Send a non-blocking desktop notification via `notify-send` on routine failures."""
+    import subprocess
+
+    if bool(entry.get("dry_run", False)):
+        return False
+    status = str(entry.get("status") or "").strip().lower()
+    if status not in ("blocked", "error"):
+        return False
+    disable_flag = str(
+        os.environ.get("ZELYR_DISABLE_NOTIFY") or get_env("DISABLE_NOTIFY") or ""
+    ).strip()
+    if disable_flag == "1":
+        return False
+    notify_bin = shutil.which("notify-send")
+    if not notify_bin:
+        return False
+
+    skill_name = str(entry.get("skill_name") or entry.get("routine_id") or "routine").strip()
+    summary = str(entry.get("summary") or status).strip()
+    body = f"{skill_name} [{status}]: {summary}"
+    try:
+        subprocess.Popen(
+            [notify_bin, "--urgency=normal", "Zelyr Routine Alert", body],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return True
+    except Exception as exc:
+        logger.debug("Desktop notification failed for %s: %s", skill_name, exc)
+        return False
+
+
 class SkillRoutineStore:
     """Persist and query SKILL.md routines in ``<config_dir>/routines.json`` (0o600)."""
 
@@ -1907,9 +2105,7 @@ class SkillRoutineStore:
 
     def _write_all(self, routines: Iterable[SkillRoutine]) -> None:
         import json
-        import uuid as _uuid
 
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = (
             json.dumps(
                 {"version": 1, "routines": [r.to_dict() for r in routines]},
@@ -1918,21 +2114,7 @@ class SkillRoutineStore:
             )
             + "\n"
         )
-        tmp_path = self.path.parent / f".routines.{os.getpid()}.{_uuid.uuid4().hex[:8]}.tmp"
-        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(payload)
-                handle.flush()
-            os.chmod(tmp_path, 0o600)
-            os.replace(tmp_path, self.path)
-            os.chmod(self.path, 0o600)
-        finally:
-            if tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except Exception:
-                    pass
+        _atomic_write_private_text(self.path, payload, prefix=".routines")
 
     def list_routines(self, *, include_disabled: bool = True) -> List[SkillRoutine]:
         items = self._read_all()
@@ -2394,15 +2576,43 @@ class SkillRoutineRunner:
             summary=outcome["summary"],
             ran_at=ran_at,
         )
+        routine_dict = updated.to_dict() if updated is not None else routine.to_dict()
+        history_entry = {
+            "timestamp": ran_at,
+            "routine_id": routine_dict.get("id", routine.id),
+            "skill_name": routine_dict.get("skill_name", routine.skill_name),
+            "schedule": routine_dict.get("schedule", routine.schedule),
+            "status": outcome.get("status", "unknown"),
+            "dry_run": bool(dry_run),
+            "blocked_steps": list(outcome.get("blocked_tools") or []),
+            "summary": outcome.get("summary", ""),
+        }
+        try:
+            append_routine_history(history_entry, config_dir=self.store.config_dir)
+        except Exception as exc:
+            logger.warning("Failed to append routine history: %s", exc)
         return {
             **outcome,
-            "routine": updated.to_dict() if updated is not None else routine.to_dict(),
+            "routine": routine_dict,
+            "history_entry": history_entry,
         }
 
     async def run_due(self, *, now: Optional[float] = None) -> List[Dict[str, Any]]:
         results: List[Dict[str, Any]] = []
         for routine in self.store.due_routines(now=now):
             res = await self.run_routine(routine.id, now=now)
+            if str(res.get("status") or "").lower() in ("blocked", "error"):
+                entry = res.get("history_entry") or {
+                    "timestamp": now,
+                    "routine_id": routine.id,
+                    "skill_name": routine.skill_name,
+                    "schedule": routine.schedule,
+                    "status": res.get("status"),
+                    "dry_run": False,
+                    "blocked_steps": list(res.get("blocked_tools") or []),
+                    "summary": res.get("summary", ""),
+                }
+                notify_routine_outcome(entry)
             results.append(res)
         return results
 
@@ -2441,6 +2651,11 @@ __all__ = [
     "DiscoverToolsTool",
     "SaveSkillTool",
     "ROUTINES_FILENAME",
+    "ROUTINE_HISTORY_FILENAME",
+    "append_routine_history",
+    "read_routine_history",
+    "parse_routine_history_args",
+    "notify_routine_outcome",
     "SkillRoutine",
     "SkillRoutineStore",
     "SkillRoutineRunner",

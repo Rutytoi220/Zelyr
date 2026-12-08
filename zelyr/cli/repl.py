@@ -101,7 +101,7 @@ COMMANDS = {
     "/effort": "Adjust reasoning effort tier (low -> adhd)",
     "/thought": "Display the last reasoning trace (or toggle with Ctrl+O)",
     "/tools": "List active Three-Tier and built-in tools in registry",
-    "/routine": "Schedule and run SKILL.md playbooks (/routine [list|add|run|remove])",
+    "/routine": "Schedule and run SKILL.md playbooks (/routine [list|add|run|pause|resume|history|remove])",
     "/pty": "Inspect and control active PTY terminal sessions (/pty [list|open <cmd...>|send <id> <text>|read <id>|log <id> [limit]|save <id> [path]|learn <id> [skill]|close <id|all>])",
     "/memory": "Manage MEMORY.md and semantic memories (/memory show|add|remove|compact|list)",
     "/recall": "Search MEMORY.md, SKILL.md, and past sessions (/recall <query>)",
@@ -153,6 +153,9 @@ slash_completer = WordCompleter(
         "/routine list",
         "/routine add",
         "/routine run",
+        "/routine pause",
+        "/routine resume",
+        "/routine history",
         "/routine remove",
         "/mcp list",
         "/mcp add",
@@ -203,6 +206,9 @@ slash_completer = WordCompleter(
         "/routine list": "Display active/paused SKILL.md routines and last run status",
         "/routine add": "Schedule a SKILL.md playbook (/routine add <skill_name> <schedule>)",
         "/routine run": "Trigger an immediate routine execution (/routine run <id_or_skill>)",
+        "/routine pause": "Pause a scheduled SKILL.md routine (/routine pause <id_or_skill>)",
+        "/routine resume": "Resume a paused SKILL.md routine (/routine resume <id_or_skill>)",
+        "/routine history": "Show bounded routine execution audit history (/routine history [id_or_skill] [limit])",
         "/routine remove": "Delete a scheduled routine (/routine remove <id_or_skill>)",
         "/doctor": "Run diagnostic health checks across all 6 subsystems",
         "/pty": "Inspect and control active PTY terminal sessions",
@@ -1595,7 +1601,12 @@ class InlineRepl:
                 return True
 
         elif cmd == "/routine":
-            from zelyr.engine.skills_and_memory import SkillRoutineRunner, SkillRoutineStore
+            from zelyr.engine.skills_and_memory import (
+                SkillRoutineRunner,
+                SkillRoutineStore,
+                parse_routine_history_args,
+                read_routine_history,
+            )
 
             store = SkillRoutineStore()
             sub = parts[1].lower() if len(parts) > 1 else "list"
@@ -1749,9 +1760,47 @@ class InlineRepl:
                         )
                     except Exception as exc:
                         console.print(f"[error]{exc}[/error]\n")
+            elif sub == "history":
+                import datetime
+
+                routine_filter, limit_n = parse_routine_history_args(parts[2:])
+                entries = read_routine_history(routine_filter=routine_filter, limit=limit_n)
+                if not entries:
+                    console.print("[dim]No routine execution history recorded.[/dim]\n")
+                else:
+                    table = Table(
+                        title="Routine Execution History",
+                        box=rich.box.SIMPLE,
+                        show_header=True,
+                        header_style="bold #7aa2f7",
+                    )
+                    table.add_column("Timestamp", style="#7dcfff")
+                    table.add_column("Skill", style="bold #e0af68")
+                    table.add_column("Routine ID", style="#bb9af7")
+                    table.add_column("Status", style="#9ece6a")
+                    table.add_column("Summary", style="#c0caf5")
+                    for entry in entries:
+                        ts_val = entry.get("timestamp")
+                        ts_str = (
+                            datetime.datetime.fromtimestamp(float(ts_val)).strftime("%Y-%m-%d %H:%M:%S")
+                            if isinstance(ts_val, (int, float))
+                            else "-"
+                        )
+                        st_raw = str(entry.get("status") or "unknown")
+                        st_lbl = f"{st_raw} (dry-run)" if entry.get("dry_run") else st_raw
+                        table.add_row(
+                            ts_str,
+                            str(entry.get("skill_name") or "-"),
+                            str(entry.get("routine_id") or "-"),
+                            st_lbl,
+                            str(entry.get("summary") or ""),
+                        )
+                    console.print()
+                    console.print(table)
+                    console.print()
             else:
                 console.print(
-                    "[label]Usage:[/label] /routine [list|add <skill_name> <schedule>|run <id_or_skill>|remove <id_or_skill>]\n"
+                    "[label]Usage:[/label] /routine [list|add <skill_name> <schedule>|run <id_or_skill> [--dry-run]|pause <id_or_skill>|resume <id_or_skill>|history [id_or_skill] [limit]|remove <id_or_skill>]\n"
                 )
             return True
 

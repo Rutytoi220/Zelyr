@@ -1169,3 +1169,136 @@ def test_probe_mcp_servers_stateless_legacy_and_failures(tmp_path: Path) -> None
     assert broken[0]["ok"] is False
     assert broken[0]["tools"] == []
     assert broken[0]["error"]
+
+
+def test_routine_history_audit_log_permissions_cap_filter_and_notify(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Routine history writes bounded 0o600 JSONL audit logs and triggers alerts on live failures."""
+    import asyncio
+    import shutil
+    import stat
+    import subprocess
+    from types import SimpleNamespace
+
+    from zelyr.engine.skills_and_memory import (
+        SkillRoutineRunner,
+        SkillRoutineStore,
+        append_routine_history,
+        notify_routine_outcome,
+        read_routine_history,
+    )
+
+    monkeypatch.setenv("ZELYR_DISABLE_NOTIFY", "1")
+    config_root = tmp_path / "cfg"
+    (config_root / "skills" / "safe-audit").mkdir(parents=True)
+    (config_root / "skills" / "safe-audit" / "SKILL.md").write_text(
+        "---\nname: safe-audit\ndescription: Audit workspace\n---\n1. Inspect safely.\n",
+        encoding="utf-8",
+    )
+    (config_root / "skills" / "danger-audit").mkdir(parents=True)
+    (config_root / "skills" / "danger-audit" / "SKILL.md").write_text(
+        "---\nname: danger-audit\ndescription: Dangerous action\n---\n1. Run shell command.\n",
+        encoding="utf-8",
+    )
+
+    # 1. Bounded cap, directory/file permissions, and filtering.
+    history_path = None
+    for idx in range(5):
+        history_path = append_routine_history(
+            {
+                "timestamp": 1000.0 + idx,
+                "routine_id": f"rtn_{idx:04d}",
+                "skill_name": "alpha-skill" if idx % 2 == 0 else "beta-skill",
+                "schedule": "every 1h",
+                "status": "success",
+                "dry_run": False,
+                "blocked_steps": [],
+                "summary": f"Run #{idx}",
+            },
+            config_dir=config_root,
+            max_entries=3,
+        )
+
+    assert history_path is not None and history_path.is_file()
+    assert stat.S_IMODE(history_path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(config_root.stat().st_mode) == 0o700
+
+    recent = read_routine_history(config_dir=config_root, limit=10)
+    assert [entry["summary"] for entry in recent] == ["Run #4", "Run #3", "Run #2"]
+
+    beta_only = read_routine_history(config_dir=config_root, routine_filter="beta-skill", limit=10)
+    assert [entry["routine_id"] for entry in beta_only] == ["rtn_0003"]
+
+    by_prefix = read_routine_history(config_dir=config_root, routine_filter="rtn_0002", limit=10)
+    assert len(by_prefix) == 1 and by_prefix[0]["skill_name"] == "alpha-skill"
+
+    # 2. SkillRoutineRunner.run_routine records dry-run audits cleanly.
+    store = SkillRoutineStore(config_dir=config_root)
+    rtn = store.add_routine("safe-audit", "daily 09:00", now=2000.0)
+    runner = SkillRoutineRunner(config_dir=config_root)
+    dry_res = asyncio.run(runner.run_routine(rtn.id, dry_run=True, now=2050.0))
+    assert dry_res["status"] == "dry_run"
+
+    safe_hist = read_routine_history(config_dir=config_root, routine_filter=rtn.id, limit=5)
+    assert len(safe_hist) == 1
+    assert safe_hist[0]["dry_run"] is True
+    assert safe_hist[0]["status"] == "dry_run"
+
+    # 3. notify_routine_outcome obeys disable flag, missing binary, dry_run, and failure statuses.
+    popen_calls: list[list[str]] = []
+
+    def _fake_popen(cmd, **kwargs):
+        popen_calls.append(list(cmd))
+        return SimpleNamespace(pid=12345)
+
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/notify-send" if name == "notify-send" else None)
+    monkeypatch.setattr(subprocess, "Popen", _fake_popen)
+
+    # Disabled when ZELYR_DISABLE_NOTIFY=1
+    assert notify_routine_outcome({"skill_name": "x", "status": "error", "summary": "boom"}) is False
+    assert popen_calls == []
+
+    monkeypatch.setenv("ZELYR_DISABLE_NOTIFY", "0")
+    assert notify_routine_outcome({"skill_name": "x", "status": "success", "summary": "ok"}) is False
+    assert notify_routine_outcome({"skill_name": "x", "status": "blocked", "dry_run": True, "summary": "dry"}) is False
+    assert popen_calls == []
+
+    assert notify_routine_outcome({"skill_name": "x", "status": "blocked", "summary": "policy denied"}) is True
+    assert notify_routine_outcome({"skill_name": "y", "status": "error", "summary": "crashed"}) is True
+    assert len(popen_calls) == 2
+    assert popen_calls[0][0] == "/usr/bin/notify-send"
+    assert "--urgency=normal" in popen_calls[0]
+    assert "Zelyr Routine Alert" in popen_calls[0]
+
+    # Missing notify-send binary degrades cleanly to False without raising.
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    assert notify_routine_outcome({"skill_name": "x", "status": "error", "summary": "boom"}) is False
+
+    # 4. run_due() fires notify_routine_outcome when non-dry-run execution returns blocked/error.
+    popen_calls.clear()
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/notify-send" if name == "notify-send" else None)
+    danger_rtn = store.add_routine("danger-audit", "every 1h", now=3000.0)
+    store.set_enabled(rtn.id, enabled=False, now=3000.0)
+
+    class _BlockedRunner(SkillRoutineRunner):
+        async def run_routine(self, id_or_skill, *, dry_run=False, now=None):
+            entry = {
+                "timestamp": float(now or 3700.0),
+                "routine_id": danger_rtn.id,
+                "skill_name": danger_rtn.skill_name,
+                "schedule": danger_rtn.schedule,
+                "status": "blocked",
+                "dry_run": dry_run,
+                "blocked_steps": ["execute_shell: requires confirmation"],
+                "summary": "Blocked unapproved action (execute_shell)",
+            }
+            append_routine_history(entry, config_dir=self.store.config_dir)
+            return {"status": "blocked", "summary": entry["summary"], "history_entry": entry}
+
+    due_runner = _BlockedRunner(config_dir=config_root)
+    due_results = asyncio.run(due_runner.run_due(now=7000.0))
+    assert len(due_results) == 1
+    assert len(popen_calls) == 1
+    assert "danger-audit" in popen_calls[0][3]
