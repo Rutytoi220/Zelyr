@@ -1071,6 +1071,14 @@ class SkillEngine:
         target.write_text("\n".join(frontmatter) + clean_body + "\n", encoding="utf-8")
         return target
 
+    def create_skill_template(self, name: str, description: str = "") -> Path:
+        """Create a new user ``SKILL.md`` playbook template inside ``<config_dir>/skills``."""
+        return create_skill_template(name, description=description, config_dir=self.config_dir)
+
+    def remove_skill(self, name: str) -> bool:
+        """Safely remove a user ``SKILL.md`` directory inside ``<config_dir>/skills``."""
+        return remove_skill(name, config_dir=self.config_dir)
+
     def format_index(self, *, max_chars: int = SKILL_INDEX_CHAR_BUDGET) -> str:
         """Render the compact progressive-disclosure skill index."""
         lines: List[str] = []
@@ -1117,6 +1125,113 @@ _STOPWORDS = frozenset(
         "could", "will", "work", "working", "now", "up", "out", "via", "run", "running",
     }
 )
+
+
+def _normalize_skill_slug_strict(name: Any) -> str:
+    """Validate and normalize a skill name into a safe kebab-case slug without path traversal."""
+    raw = str(name or "").strip()
+    if not raw or "/" in raw or "\\" in raw or ".." in raw or "\x00" in raw:
+        raise ValueError(
+            f"Invalid skill name {name!r}: path separators and traversal segments are not allowed."
+        )
+    slug = re.sub(r"[\s_]+", "-", raw.lower())
+    slug = re.sub(r"-{2,}", "-", slug).strip("-")
+    if not slug or not _NAME_RE.match(slug):
+        raise ValueError(
+            f"Invalid skill name {name!r}: use lowercase letters, digits, or hyphens."
+        )
+    return slug
+
+
+def create_skill_template(
+    name: str,
+    description: str = "",
+    config_dir: Optional[Any] = None,
+) -> Path:
+    """Scaffold `<config_dir>/skills/<slug>/SKILL.md` atomically (`0o700` dir, `0o600` file)."""
+    slug = _normalize_skill_slug_strict(name)
+    engine = SkillEngine(config_dir=config_dir)
+    skills_root = engine.user_dir
+    skills_root.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(skills_root, 0o700)
+    except OSError:
+        pass
+    skills_root_resolved = skills_root.resolve()
+    skill_dir = (skills_root_resolved / slug).resolve(strict=False)
+    if skill_dir.parent != skills_root_resolved:
+        raise ValueError(f"Invalid skill path for {name!r}: escapes skills directory.")
+
+    target = skill_dir / "SKILL.md"
+    if target.exists() or engine.get_skill(slug) is not None:
+        raise ValueError(f"Skill '{slug}' already exists.")
+
+    clean_desc = _clean_bullet(description) if str(description or "").strip() else ""
+    if not clean_desc:
+        clean_desc = f"Reusable workflow playbook for {slug.replace('-', ' ')}."
+    title = slug.replace("-", " ").title()
+    content = "\n".join(
+        [
+            "---",
+            f"name: {slug}",
+            f"description: {json_dumps_scalar(clean_desc)}",
+            f"triggers: {json_dumps_scalar(slug)}",
+            "---",
+            "",
+            f"# {title}",
+            "",
+            "## Goal",
+            clean_desc,
+            "",
+            "## Steps",
+            "1. Inspect the current workspace or system state before acting.",
+            "2. Execute the workflow safely using minimal, verifiable actions.",
+            "",
+            "## Verification",
+            "1. Confirm the resulting state or command output satisfies the goal.",
+            "",
+        ]
+    )
+    _atomic_write_private_text(target, content, prefix=".skill")
+    return target
+
+
+def remove_skill(
+    name: str,
+    config_dir: Optional[Any] = None,
+) -> bool:
+    """Safely remove `<config_dir>/skills/<slug>` only when it contains `SKILL.md` inside `skills/`."""
+    raw = str(name or "").strip()
+    if not raw or "/" in raw or "\\" in raw or ".." in raw or "\x00" in raw:
+        return False
+
+    engine = SkillEngine(config_dir=config_dir)
+    skills_root = engine.user_dir
+    if not skills_root.is_dir():
+        return False
+    skills_root_resolved = skills_root.resolve()
+
+    candidates: List[str] = [raw.lower()]
+    try:
+        norm = _normalize_skill_slug_strict(raw)
+        if norm not in candidates:
+            candidates.append(norm)
+    except ValueError:
+        pass
+
+    for cand in candidates:
+        candidate = skills_root / cand
+        if not candidate.exists() or candidate.is_symlink() or not candidate.is_dir():
+            continue
+        resolved = candidate.resolve()
+        if resolved.parent != skills_root_resolved:
+            continue
+        skill_file = resolved / "SKILL.md"
+        if not skill_file.is_file() or skill_file.is_symlink():
+            continue
+        shutil.rmtree(resolved)
+        return True
+    return False
 
 
 def _kebab_case(value: Any, *, max_len: int = 48) -> str:
@@ -2640,6 +2755,8 @@ __all__ = [
     "SkillsEngine",
     "SkillRegistry",
     "SkillStore",
+    "create_skill_template",
+    "remove_skill",
     "build_skills_and_memory_prompt",
     "distill_session_to_skill",
     "format_learn_hint",

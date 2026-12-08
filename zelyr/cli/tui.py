@@ -609,6 +609,7 @@ COMMAND_REGISTRY: dict[str, str] = {
     "/mouse": "Toggle terminal mouse capture for native drag selection",
     "/vim": "Toggle Vim keybindings (on/off)",
     "/skills": "List installed PC skill playbooks",
+    "/skill": "Manage SKILL.md playbooks (list, show, new, remove)",
     "/memory": "Show MEMORY.md profile budget and usage",
     "/recall": "Search MEMORY.md, SKILL.md playbooks, and past sessions",
     "/learn": "Distill the current session into a reusable SKILL.md playbook",
@@ -655,6 +656,7 @@ SLASH_PALETTE: tuple[tuple[str, str], ...] = tuple(
         "/provider",
         "/key",
         "/skills",
+        "/skill",
         "/memory",
         "/recall",
         "/learn",
@@ -2029,6 +2031,60 @@ def create_tui_app() -> Application[None]:
                         lines.append(f"  {skill.name:<22} {skill.description}")
                     lines.append("  Use /skills <name> or load_skill(name) for the full recipe.")
                     chat_history.text += "\n".join(lines) + "\n"
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                get_app().invalidate()
+                return False
+            if cmd == "/skill":
+                from zelyr.engine.skills_and_memory import (
+                    SkillEngine,
+                    create_skill_template,
+                    remove_skill,
+                )
+
+                engine = SkillEngine()
+                sub = parts[1].lower() if len(parts) > 1 else "list"
+                if sub in ("list", "ls"):
+                    skills = engine.list_skills()
+                    if not skills:
+                        chat_history.text += "\n[Skill] No SKILL.md playbooks installed.\n"
+                    else:
+                        lines = ["\n[Skill]"]
+                        for skill in skills:
+                            lines.append(f"  {skill.name:<22} {skill.description} ({skill.path})")
+                        chat_history.text += "\n".join(lines) + "\n"
+                elif sub == "show":
+                    if len(parts) < 3:
+                        chat_history.text += "\n[Skill] Usage: /skill show <name>\n"
+                    else:
+                        skill = engine.get_skill(parts[2])
+                        if skill is None:
+                            chat_history.text += f"\n[Skill] Unknown skill '{parts[2]}'.\n"
+                        else:
+                            raw_md = (
+                                skill.path.read_text(encoding="utf-8")
+                                if skill.path.is_file()
+                                else skill.prompt_block()
+                            )
+                            chat_history.text += f"\n[Skill: {skill.name} ({skill.path})]\n{raw_md.rstrip()}\n"
+                elif sub in ("new", "create"):
+                    if len(parts) < 3:
+                        chat_history.text += "\n[Skill] Usage: /skill new <name> [description]\n"
+                    else:
+                        desc = " ".join(parts[3:]).strip()
+                        try:
+                            path = create_skill_template(parts[2], description=desc)
+                            chat_history.text += f"\n[Skill] ✓ Created '{path.parent.name}' -> {path}\n"
+                        except Exception as exc:
+                            chat_history.text += f"\n[Skill] {exc}\n"
+                elif sub in ("remove", "delete", "rm"):
+                    if len(parts) < 3:
+                        chat_history.text += "\n[Skill] Usage: /skill remove <name>\n"
+                    elif remove_skill(parts[2]):
+                        chat_history.text += f"\n[Skill] ✓ Removed skill '{parts[2]}'.\n"
+                    else:
+                        chat_history.text += f"\n[Skill] No user skill matching '{parts[2]}'.\n"
+                else:
+                    chat_history.text += "\n[Skill] Usage: /skill [list|show <name>|new <name> [description]|remove <name>]\n"
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 get_app().invalidate()
                 return False

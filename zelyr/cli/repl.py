@@ -85,6 +85,7 @@ COMMANDS = {
     "/provider": "Set cloud provider and optional base URL",
     "/key": "Store an API key for a cloud provider",
     "/skills": "List installed PC skill playbooks or show one (/skills <name>)",
+    "/skill": "Manage SKILL.md playbooks (/skill [list|show <name>|new <name> [desc]|remove <name>])",
     "/learn": "Distill the current session into a reusable SKILL.md playbook (/learn [name])",
     "/mcp": "Manage stdio MCP servers and curated presets (/mcp list|add <preset>|remove <name>|probe [name])",
     "/session": "Display session stats or switch/create conversation sessions",
@@ -149,6 +150,11 @@ slash_completer = WordCompleter(
         "/policy show",
         "/policy explain",
         "/policy history",
+        "/skill",
+        "/skill list",
+        "/skill show",
+        "/skill new",
+        "/skill remove",
         "/learn",
         "/routine list",
         "/routine add",
@@ -203,6 +209,10 @@ slash_completer = WordCompleter(
         "/policy show": "Show effective policy settings",
         "/policy explain": "Preview policy decision for a tool without executing",
         "/policy history": "List recent redacted authorization decisions from ledger",
+        "/skill list": "List installed SKILL.md playbooks with descriptions and paths",
+        "/skill show": "Display full SKILL.md contents (/skill show <name>)",
+        "/skill new": "Scaffold a new SKILL.md template (/skill new <name> [description])",
+        "/skill remove": "Delete a user SKILL.md playbook (/skill remove <name>)",
         "/routine list": "Display active/paused SKILL.md routines and last run status",
         "/routine add": "Schedule a SKILL.md playbook (/routine add <skill_name> <schedule>)",
         "/routine run": "Trigger an immediate routine execution (/routine run <id_or_skill>)",
@@ -817,6 +827,69 @@ class InlineRepl:
                     table.add_row(skill.name, skill.description)
                 console.print(table)
                 console.print("[dim]Use /skills <name> or load_skill(name) for the full recipe.[/dim]\n")
+            return True
+
+        elif cmd == "/skill":
+            from rich.markup import escape as _rich_escape
+            from zelyr.engine.skills_and_memory import (
+                SkillEngine,
+                create_skill_template,
+                remove_skill,
+            )
+
+            engine = SkillEngine()
+            sub = parts[1].lower() if len(parts) > 1 else "list"
+            if sub in ("list", "ls"):
+                skills = engine.list_skills()
+                if not skills:
+                    console.print("[dim]No SKILL.md playbooks installed.[/dim]\n")
+                else:
+                    table = Table(title="SKILL.md Playbooks", box=rich.box.SIMPLE)
+                    table.add_column("Skill", style="#a78bfa")
+                    table.add_column("Description", style="#d4d4dc")
+                    table.add_column("Path", style="dim")
+                    for skill in skills:
+                        table.add_row(skill.name, _rich_escape(skill.description), str(skill.path))
+                    console.print(table)
+                return True
+            if sub == "show":
+                if len(parts) < 3:
+                    console.print("[label]Usage:[/label] /skill show <name>\n")
+                    return True
+                skill = engine.get_skill(parts[2])
+                if skill is None:
+                    console.print(f"[warning]Unknown skill '{parts[2]}'.[/warning]\n")
+                    return True
+                raw_md = (
+                    skill.path.read_text(encoding="utf-8")
+                    if skill.path.is_file()
+                    else skill.prompt_block()
+                )
+                console.print(f"[title]Skill: {skill.name}[/title] [dim]({skill.path})[/dim]")
+                console.print(_rich_escape(raw_md.rstrip()))
+                console.print()
+                return True
+            if sub in ("new", "create"):
+                if len(parts) < 3:
+                    console.print("[label]Usage:[/label] /skill new <name> [description]\n")
+                    return True
+                desc = " ".join(parts[3:]).strip()
+                try:
+                    path = create_skill_template(parts[2], description=desc)
+                    console.print(f"[success]✓ Created skill '{path.parent.name}'[/success] -> [dim]{path}[/dim]\n")
+                except (ValueError, OSError) as exc:
+                    console.print(f"[error]{exc}[/error]\n")
+                return True
+            if sub in ("remove", "delete", "rm"):
+                if len(parts) < 3:
+                    console.print("[label]Usage:[/label] /skill remove <name>\n")
+                    return True
+                if remove_skill(parts[2]):
+                    console.print(f"[success]✓ Removed skill '{parts[2]}'.[/success]\n")
+                else:
+                    console.print(f"[warning]No user skill matching '{parts[2]}'.[/warning]\n")
+                return True
+            console.print("[dim]Usage: /skill [list|show <name>|new <name> [description]|remove <name>][/dim]\n")
             return True
 
         elif cmd == "/learn":

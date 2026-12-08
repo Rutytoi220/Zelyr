@@ -1302,3 +1302,57 @@ def test_routine_history_audit_log_permissions_cap_filter_and_notify(
     assert len(due_results) == 1
     assert len(popen_calls) == 1
     assert "danger-audit" in popen_calls[0][3]
+
+
+def test_create_skill_template_and_remove_skill_security(tmp_path: Path) -> None:
+    """create_skill_template scaffolds 0o600 templates and remove_skill enforces containment."""
+    import stat
+    from zelyr.engine.skills_and_memory import (
+        SkillEngine,
+        create_skill_template,
+        remove_skill,
+    )
+
+    config_root = tmp_path / "cfg"
+    path = create_skill_template(
+        "My Demo Skill",
+        description="Verify GPU clocks safely",
+        config_dir=config_root,
+    )
+    assert path == config_root / "skills" / "my-demo-skill" / "SKILL.md"
+    assert path.is_file()
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE((config_root / "skills").stat().st_mode) == 0o700
+
+    text = path.read_text(encoding="utf-8")
+    assert "name: my-demo-skill" in text
+    assert "## Goal" in text
+    assert "## Steps" in text
+    assert "## Verification" in text
+    assert "Verify GPU clocks safely" in text
+
+    engine = SkillEngine(config_dir=config_root)
+    loaded = engine.get_skill("my-demo-skill")
+    assert loaded is not None and loaded.description == "Verify GPU clocks safely"
+
+    with pytest.raises(ValueError, match="already exists"):
+        create_skill_template("my-demo-skill", config_dir=config_root)
+
+    for bad_name in ("../escape", "foo/bar", "foo\\bar", "..", "", "   "):
+        with pytest.raises(ValueError):
+            create_skill_template(bad_name, config_dir=config_root)
+        assert remove_skill(bad_name, config_dir=config_root) is False
+
+    # Unrelated directory without SKILL.md must not be removed.
+    non_skill_dir = config_root / "skills" / "not-a-skill"
+    non_skill_dir.mkdir(parents=True)
+    assert remove_skill("not-a-skill", config_dir=config_root) is False
+    assert non_skill_dir.is_dir()
+
+    # Built-in skills cannot be removed via user remove_skill.
+    assert remove_skill("pc-system-health", config_dir=config_root) is False
+
+    assert remove_skill("my-demo-skill", config_dir=config_root) is True
+    assert not path.parent.exists()
+    assert remove_skill("my-demo-skill", config_dir=config_root) is False

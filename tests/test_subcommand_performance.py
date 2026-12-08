@@ -507,3 +507,48 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
         )
         res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, f"--help imported lazy modules:\n{res.stdout}\n{res.stderr}")
+
+    def test_skill_cli_subcommand_crud_json(self):
+        """zelyr skill new/list/show/remove --json round-trip cleanly with 0o600 permissions."""
+        import json
+        import stat
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+
+            def _run_cli(*cli_args: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", *cli_args],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=60,
+                )
+
+            res_new = _run_cli("skill", "new", "cli-playbook", "--description", "Check CLI workflow", "--json")
+            self.assertEqual(res_new.returncode, 0, res_new.stderr + res_new.stdout)
+            new_payload = json.loads(res_new.stdout)
+            self.assertTrue(new_payload["ok"])
+            self.assertEqual(new_payload["name"], "cli-playbook")
+            skill_path = new_payload["path"]
+            self.assertTrue(os.path.isfile(skill_path))
+            self.assertEqual(stat.S_IMODE(os.stat(skill_path).st_mode), 0o600)
+
+            res_list = _run_cli("skill", "list", "--json")
+            self.assertEqual(res_list.returncode, 0, res_list.stderr)
+            list_payload = json.loads(res_list.stdout)
+            names = {item["name"] for item in list_payload["skills"]}
+            self.assertIn("cli-playbook", names)
+
+            res_show = _run_cli("skill", "show", "cli-playbook", "--json")
+            self.assertEqual(res_show.returncode, 0, res_show.stderr)
+            show_payload = json.loads(res_show.stdout)
+            self.assertEqual(show_payload["name"], "cli-playbook")
+            self.assertIn("## Goal", show_payload["content"])
+            self.assertIn("Check CLI workflow", show_payload["content"])
+
+            res_rm = _run_cli("skill", "remove", "cli-playbook", "--json")
+            self.assertEqual(res_rm.returncode, 0, res_rm.stderr)
+            self.assertTrue(json.loads(res_rm.stdout)["ok"])
+            self.assertFalse(os.path.exists(skill_path))

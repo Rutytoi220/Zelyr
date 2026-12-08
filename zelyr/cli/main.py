@@ -3255,6 +3255,108 @@ def cmd_recall(args: argparse.Namespace) -> None:
             print(f"      {snippet}")
 
 
+def cmd_skill(args: argparse.Namespace) -> None:
+    """Manage SKILL.md playbooks (list, show, new, remove) with lazy imports."""
+    from zelyr.engine.skills_and_memory import (
+        SkillEngine,
+        create_skill_template,
+        remove_skill,
+    )
+
+    sub = getattr(args, "skill_cmd", None) or "list"
+    want_json = bool(getattr(args, "json", False))
+    engine = SkillEngine()
+
+    if sub in ("list", "ls"):
+        skills = engine.list_skills()
+        items = [
+            {
+                "name": s.name,
+                "description": s.description,
+                "source": s.source,
+                "path": str(s.path),
+            }
+            for s in skills
+        ]
+        if want_json:
+            print(json.dumps({"count": len(items), "skills": items}, ensure_ascii=False, indent=2))
+            return
+        if not items:
+            _print("[dim]No SKILL.md playbooks installed.[/dim]")
+            return
+        if _RICH and _console:
+            from rich.markup import escape as _rich_escape
+            from rich.table import Table
+
+            table = Table(title="SKILL.md Playbooks", box=box.ROUNDED)
+            table.add_column("Name", style="bold cyan", no_wrap=True)
+            table.add_column("Source", style="dim")
+            table.add_column("Description", style="yellow")
+            table.add_column("Path", style="dim")
+            for item in items:
+                table.add_row(item["name"], item["source"], _rich_escape(item["description"]), item["path"])
+            _console.print(table)
+        else:
+            for item in items:
+                print(f"{item['name']:<24} [{item['source']}] {item['description']} ({item['path']})")
+        return
+
+    if sub == "show":
+        skill = engine.get_skill(args.name)
+        if skill is None:
+            _routine_error(args, f"Skill '{args.name}' not found.")
+            return
+        raw_md = skill.path.read_text(encoding="utf-8") if skill.path.is_file() else skill.prompt_block()
+        if want_json:
+            print(
+                json.dumps(
+                    {
+                        "name": skill.name,
+                        "description": skill.description,
+                        "source": skill.source,
+                        "path": str(skill.path),
+                        "content": raw_md,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return
+        print(raw_md.rstrip())
+        return
+
+    if sub in ("new", "create"):
+        try:
+            path = create_skill_template(args.name, description=getattr(args, "description", "") or "")
+        except (ValueError, OSError) as exc:
+            _routine_error(args, str(exc))
+            return
+        if want_json:
+            print(
+                json.dumps(
+                    {"ok": True, "name": path.parent.name, "path": str(path)},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return
+        _print(f"[green]✓[/green] Created SKILL.md template [bold]{path.parent.name}[/bold] -> {path}")
+        return
+
+    if sub in ("remove", "delete", "rm"):
+        removed = remove_skill(args.name)
+        if not removed:
+            _routine_error(args, f"User skill '{args.name}' not found.")
+            return
+        if want_json:
+            print(json.dumps({"ok": True, "removed": args.name}, ensure_ascii=False, indent=2))
+            return
+        _print(f"[green]✓[/green] Removed skill [bold]{args.name}[/bold].")
+        return
+
+    _build_parser().parse_args(["skill", "--help"])
+
+
 def cmd_routine(args: argparse.Namespace) -> None:
     """Dispatch routine subcommand."""
     cmd = getattr(args, "routine_cmd", None)
@@ -4205,6 +4307,26 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Disable read-only memory resource endpoints",
     )
 
+    # ── SKILL.md playbook management ─────────────────────────────────────────
+    p_skill = sub.add_parser("skill", help="Manage SKILL.md playbooks (list, show, new, remove)")
+    skill_sub = p_skill.add_subparsers(dest="skill_cmd")
+
+    p_sk_list = skill_sub.add_parser("list", aliases=["ls"], help="List installed SKILL.md playbooks")
+    p_sk_list.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+
+    p_sk_show = skill_sub.add_parser("show", help="Show the full SKILL.md content for a playbook")
+    p_sk_show.add_argument("name", help="Skill name or slug")
+    p_sk_show.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+
+    p_sk_new = skill_sub.add_parser("new", aliases=["create"], help="Scaffold a new SKILL.md playbook template")
+    p_sk_new.add_argument("name", help="Skill name (normalized to safe kebab-case)")
+    p_sk_new.add_argument("--description", "-d", default="", help="Optional playbook description")
+    p_sk_new.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+
+    p_sk_rm = skill_sub.add_parser("remove", aliases=["delete", "rm"], help="Remove a user SKILL.md playbook")
+    p_sk_rm.add_argument("name", help="Skill name or slug")
+    p_sk_rm.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+
     # ── Routine management ───────────────────────────────────────────────────
     p_routine = sub.add_parser("routine", help="Manage scheduled SKILL.md and background routines")
     routine_sub = p_routine.add_subparsers(dest="routine_cmd")
@@ -4421,6 +4543,8 @@ def main() -> None:
         cmd_mcp(args)
     elif args.command == "routine":
         cmd_routine(args)
+    elif args.command == "skill":
+        cmd_skill(args)
     elif args.command == "policy":
         if getattr(args, "policy_cmd", None):
             cmd_policy(args)

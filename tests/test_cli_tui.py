@@ -380,6 +380,7 @@ def test_tui_command_palette_order_and_obsidian_style(monkeypatch: pytest.Monkey
         "/provider",
         "/key",
         "/skills",
+        "/skill",
         "/memory",
         "/recall",
         "/learn",
@@ -2687,3 +2688,86 @@ def test_tui_and_repl_pty_named_session_lifecycle(
         assert mgr.list_sessions() == []
     finally:
         mgr.close_all()
+
+
+def test_tui_and_repl_skill_crud_and_completion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TUI and REPL /skill new/list/show/remove + completions manage SKILL.md playbooks."""
+    import io
+    from prompt_toolkit.document import Document
+    from rich.console import Console
+    from zelyr.cli import repl as repl_mod
+    from zelyr.config import ZelyrConfig
+
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    config_root = tmp_path / "config" / "zelyr"
+    config_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_root))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+
+    cfg = ZelyrConfig()
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+
+    app = create_tui_app()
+    history = app.layout.container.content.children[1]
+    accept = app.current_buffer.accept_handler
+    fake_app = _FakeApp()
+    monkeypatch.setattr(tui_mod, "get_app", lambda: fake_app)
+
+    accept(SimpleNamespace(text="/skill new demo-playbook Inspect workspace cleanly"))
+    assert "Created 'demo-playbook'" in history.content.buffer.text
+    assert (config_root / "skills" / "demo-playbook" / "SKILL.md").is_file()
+
+    accept(SimpleNamespace(text="/skill list"))
+    assert "demo-playbook" in history.content.buffer.text
+
+    accept(SimpleNamespace(text="/skill show demo-playbook"))
+    assert "## Verification" in history.content.buffer.text
+
+    accept(SimpleNamespace(text="/skill remove demo-playbook"))
+    assert "Removed skill 'demo-playbook'" in history.content.buffer.text
+    assert not (config_root / "skills" / "demo-playbook").exists()
+
+    repl = repl_mod.InlineRepl.__new__(repl_mod.InlineRepl)
+    repl.config = cfg
+    repl.orchestrator = None
+    repl.session_id = "session-skill-crud"
+    repl.session_mgr = SimpleNamespace(update_model_name=lambda sid, name: None)
+    monkeypatch.setattr(repl_mod, "get_config", lambda: cfg)
+    buf = io.StringIO()
+    monkeypatch.setattr(
+        repl_mod,
+        "console",
+        Console(file=buf, force_terminal=False, color_system=None, width=140),
+    )
+
+    assert repl.handle_command("/skill new repl-playbook Verify services cleanly") is True
+    assert "Created skill 'repl-playbook'" in buf.getvalue()
+
+    buf.seek(0)
+    buf.truncate(0)
+    assert repl.handle_command("/skill list") is True
+    assert "repl-playbook" in buf.getvalue()
+
+    buf.seek(0)
+    buf.truncate(0)
+    assert repl.handle_command("/skill show repl-playbook") is True
+    assert "## Steps" in buf.getvalue()
+
+    buf.seek(0)
+    buf.truncate(0)
+    assert repl.handle_command("/skill remove repl-playbook") is True
+    assert "Removed skill 'repl-playbook'" in buf.getvalue()
+    assert not (config_root / "skills" / "repl-playbook").exists()
+
+    completions = {
+        c.text
+        for c in repl_mod.slash_completer.get_completions(
+            Document("/skill ", cursor_position=len("/skill ")),
+            None,
+        )
+    }
+    assert {"/skill list", "/skill show", "/skill new", "/skill remove"}.issubset(completions)
