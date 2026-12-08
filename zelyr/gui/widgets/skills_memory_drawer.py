@@ -134,6 +134,39 @@ class _PTYSendWorker(QThread):
             self.send_failed.emit(str(exc))
 
 
+class _MCPProbeWorker(QThread):
+    """Probe configured stdio MCP servers off the Qt main thread."""
+
+    probe_completed = Signal(list)
+    probe_failed = Signal(str)
+
+    def __init__(
+        self,
+        config_obj: Any,
+        server_name: Optional[str] = None,
+        timeout: float = 5.0,
+        *,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._config_obj = config_obj
+        self._server_name = server_name
+        self._timeout = timeout
+
+    def run(self) -> None:
+        try:
+            from zelyr.tools.mcp_client import probe_mcp_servers
+
+            results = probe_mcp_servers(
+                self._config_obj,
+                server_name=self._server_name,
+                timeout=self._timeout,
+            )
+            self.probe_completed.emit(list(results or []))
+        except Exception as exc:
+            self.probe_failed.emit(str(exc))
+
+
 class SkillsMemoryDrawer(QFrame):
     pty_sessions_changed = Signal()
 
@@ -158,6 +191,8 @@ class SkillsMemoryDrawer(QFrame):
         self._routine_workers: list[_RoutineRunWorker] = []
         self._pty_open_workers: list[_PTYOpenWorker] = []
         self._pty_send_workers: list[_PTYSendWorker] = []
+        self._mcp_probe_workers: list[_MCPProbeWorker] = []
+        self._mcp_probe_cache: dict[str, dict[str, Any]] = {}
         self._drawer_closed = False
         self.pty_refresh_timer = QTimer(self)
         self.pty_refresh_timer.setInterval(1000)
@@ -409,9 +444,44 @@ class SkillsMemoryDrawer(QFrame):
         pty_layout.addLayout(pty_btn_row)
         self.tabs.addTab(pty_page, "Terminals (PTY)")
 
+        mcp_page = QWidget()
+        mcp_layout = QVBoxLayout(mcp_page)
+        mcp_layout.setContentsMargins(0, 8, 0, 0)
+        mcp_layout.setSpacing(8)
+        self.mcp_server_list = QListWidget()
+        self.mcp_server_list.setObjectName("mcpServerList")
+        self.mcp_server_list.currentRowChanged.connect(lambda _row: self._sync_mcp_controls())
+        mcp_layout.addWidget(self.mcp_server_list, 1)
+        self.mcp_probe_output = QPlainTextEdit()
+        self.mcp_probe_output.setObjectName("mcpProbeOutput")
+        self.mcp_probe_output.setReadOnly(True)
+        self.mcp_probe_output.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.mcp_probe_output.setPlaceholderText("Run Probe Selected or Probe All to inspect MCP tools...")
+        mcp_layout.addWidget(self.mcp_probe_output, 2)
+        self.mcp_status_label = QLabel("")
+        self.mcp_status_label.setObjectName("mcpStatusLabel")
+        self.mcp_status_label.setWordWrap(True)
+        mcp_layout.addWidget(self.mcp_status_label)
+        mcp_btn_row = QHBoxLayout()
+        self.mcp_probe_btn = QPushButton("Probe Selected")
+        self.mcp_probe_btn.setObjectName("mcpProbeBtn")
+        self.mcp_probe_btn.clicked.connect(lambda _checked=False: self.probe_selected_mcp_server())
+        mcp_btn_row.addWidget(self.mcp_probe_btn)
+        self.mcp_probe_all_btn = QPushButton("Probe All")
+        self.mcp_probe_all_btn.setObjectName("mcpProbeAllBtn")
+        self.mcp_probe_all_btn.clicked.connect(lambda _checked=False: self.probe_all_mcp_servers())
+        mcp_btn_row.addWidget(self.mcp_probe_all_btn)
+        self.mcp_refresh_btn = QPushButton("Refresh")
+        self.mcp_refresh_btn.setObjectName("mcpRefreshBtn")
+        self.mcp_refresh_btn.clicked.connect(lambda _checked=False: self.refresh_mcp_servers())
+        mcp_btn_row.addWidget(self.mcp_refresh_btn)
+        mcp_layout.addLayout(mcp_btn_row)
+        self.tabs.addTab(mcp_page, "MCP Servers")
+
         self.refresh_skills()
         self.refresh_routines()
         self.refresh_pty_sessions()
+        self.refresh_mcp_servers()
 
         self.anim = QPropertyAnimation(self, b"maximumWidth")
         self.anim.setDuration(240)
@@ -1044,6 +1114,169 @@ class SkillsMemoryDrawer(QFrame):
                 return True
         return False
 
+    def _load_mcp_config(self) -> Any:
+        import json
+
+        if self.config_dir is not None:
+            cfg_path = Path(self.config_dir).expanduser() / "config.json"
+            if not cfg_path.is_file():
+                return {"mcp_servers": {}}
+            try:
+                raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                if hasattr(self, "mcp_status_label"):
+                    self.mcp_status_label.setText(f"✗ Failed to parse config.json: {exc}")
+                return {"mcp_servers": {}}
+            if isinstance(raw, dict):
+                servers = raw.get("mcp_servers") or raw.get("mcpServers") or {}
+                return {"mcp_servers": dict(servers) if isinstance(servers, dict) else {}}
+            return {"mcp_servers": {}}
+
+        from zelyr.config import get_config
+
+        return get_config()
+
+    def _selected_mcp_server_name(self) -> str:
+        if not hasattr(self, "mcp_server_list"):
+            return ""
+        item = self.mcp_server_list.currentItem()
+        if item is None and self.mcp_server_list.count() > 0:
+            first = self.mcp_server_list.item(0)
+            if first is not None and first.data(Qt.ItemDataRole.UserRole):
+                item = first
+        if item is None:
+            return ""
+        return str(item.data(Qt.ItemDataRole.UserRole) or "").strip()
+
+    def _sync_mcp_controls(self) -> None:
+        if not hasattr(self, "mcp_probe_btn") or not hasattr(self, "mcp_probe_all_btn"):
+            return
+        has_servers = any(
+            bool(self.mcp_server_list.item(i).data(Qt.ItemDataRole.UserRole))
+            for i in range(self.mcp_server_list.count())
+        )
+        probing = bool(getattr(self, "_mcp_probe_workers", []))
+        self.mcp_probe_btn.setEnabled(has_servers and not probing and bool(self._selected_mcp_server_name()))
+        self.mcp_probe_all_btn.setEnabled(has_servers and not probing)
+        if hasattr(self, "mcp_refresh_btn"):
+            self.mcp_refresh_btn.setEnabled(not probing)
+
+    def refresh_mcp_servers(self, select_name: Optional[str] = None) -> None:
+        """Reload configured MCP servers from `<config_dir>/config.json`."""
+        if not hasattr(self, "mcp_server_list"):
+            return
+        from zelyr.tools.mcp_client import _normalize_server_spec, get_mcp_servers
+
+        previous = select_name or self._selected_mcp_server_name()
+        servers = get_mcp_servers(self._load_mcp_config())
+
+        self.mcp_server_list.blockSignals(True)
+        self.mcp_server_list.clear()
+        if not servers:
+            placeholder = QListWidgetItem("No MCP servers configured.")
+            placeholder.setData(Qt.ItemDataRole.UserRole, "")
+            self.mcp_server_list.addItem(placeholder)
+            self.mcp_server_list.blockSignals(False)
+            self.mcp_status_label.setText("No MCP servers configured.")
+            self._sync_mcp_controls()
+            return
+
+        target_row = 0
+        for idx, (name, spec) in enumerate(servers.items()):
+            sname = str(name)
+            try:
+                argv, extra = _normalize_server_spec(spec)
+                cmd_display = " ".join([*argv, *extra]).strip()
+            except Exception:
+                cmd_display = str(spec)
+            cached = self._mcp_probe_cache.get(sname)
+            if cached is None:
+                badge = "not probed"
+            elif cached.get("ok"):
+                badge = f"✓ {len(cached.get('tools') or [])} tool(s)"
+            else:
+                badge = f"✗ {cached.get('error') or 'failed'}"
+            item = QListWidgetItem(f"{sname} · {cmd_display} · [{badge}]")
+            item.setData(Qt.ItemDataRole.UserRole, sname)
+            self.mcp_server_list.addItem(item)
+            if previous and sname == previous:
+                target_row = idx
+
+        self.mcp_server_list.setCurrentRow(target_row)
+        self.mcp_server_list.blockSignals(False)
+        if not self._mcp_probe_workers:
+            self.mcp_status_label.setText(f"{len(servers)} configured MCP server(s).")
+        self._sync_mcp_controls()
+
+    def _start_mcp_probe(self, server_name: Optional[str] = None) -> Optional[_MCPProbeWorker]:
+        from zelyr.tools.mcp_client import get_mcp_servers
+
+        cfg_obj = self._load_mcp_config()
+        servers = get_mcp_servers(cfg_obj)
+        if not servers:
+            self.mcp_status_label.setText("No MCP servers configured.")
+            return None
+
+        self.mcp_status_label.setText(
+            f"Probing {server_name}..." if server_name else "Probing all MCP servers..."
+        )
+        worker = _MCPProbeWorker(cfg_obj, server_name=server_name, parent=self)
+        worker.probe_completed.connect(self._on_mcp_probe_completed)
+        worker.probe_failed.connect(self._on_mcp_probe_failed)
+        worker.finished.connect(
+            lambda w=worker: (
+                self._mcp_probe_workers.remove(w) if w in self._mcp_probe_workers else None,
+                w.deleteLater(),
+                self._sync_mcp_controls(),
+            )
+        )
+        self._mcp_probe_workers.append(worker)
+        self._sync_mcp_controls()
+        worker.start()
+        return worker
+
+    def probe_selected_mcp_server(self) -> Optional[_MCPProbeWorker]:
+        """Probe the currently selected MCP server off the Qt main thread."""
+        sname = self._selected_mcp_server_name()
+        if not sname:
+            self.mcp_status_label.setText("No MCP server selected.")
+            return None
+        return self._start_mcp_probe(server_name=sname)
+
+    def probe_all_mcp_servers(self) -> Optional[_MCPProbeWorker]:
+        """Probe all configured MCP servers off the Qt main thread."""
+        return self._start_mcp_probe(server_name=None)
+
+    def _on_mcp_probe_completed(self, results: list) -> None:
+        lines: list[str] = []
+        ok_count = 0
+        for result in results:
+            sname = str(result.get("name") or "?")
+            self._mcp_probe_cache[sname] = dict(result)
+            if result.get("ok"):
+                ok_count += 1
+                mode = "stateless" if result.get("stateless") else "legacy"
+                tools = ", ".join(result.get("tools") or []) or "(no tools)"
+                lines.append(
+                    f"✓ {sname} · protocol={result.get('protocol_version')} · mode={mode}\n"
+                    f"  tools: {tools}"
+                )
+            else:
+                lines.append(f"✗ {sname} · {result.get('error') or 'probe failed'}")
+        self.mcp_probe_output.setPlainText("\n\n".join(lines) if lines else "No MCP servers probed.")
+        self.refresh_mcp_servers()
+        total = len(results)
+        self.mcp_status_label.setText(
+            f"✓ Probed {ok_count}/{total} MCP server(s)."
+            if ok_count == total
+            else f"⚠ Probed {ok_count}/{total} MCP server(s) succeeded."
+        )
+
+    def _on_mcp_probe_failed(self, err: str) -> None:
+        self.mcp_probe_output.setPlainText(f"✗ MCP probe failed: {err}")
+        self.mcp_status_label.setText(f"✗ {err}")
+        self._sync_mcp_controls()
+
     def open_drawer(self) -> None:
         self._drawer_closed = False
         self.memory_edit.setPlainText(self.memory.read())
@@ -1051,6 +1284,7 @@ class SkillsMemoryDrawer(QFrame):
         self.refresh_skills()
         self.refresh_routines()
         self.refresh_pty_sessions()
+        self.refresh_mcp_servers()
         self._sync_pty_autorefresh_timer()
         self.anim.stop()
         self.anim.setStartValue(self.maximumWidth())

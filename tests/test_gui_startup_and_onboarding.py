@@ -333,6 +333,7 @@ def test_skills_memory_drawer_routines_pause_resume_run_now_and_remove(
         tab_labels = [drawer.tabs.tabText(i) for i in range(drawer.tabs.count())]
         assert "Routines" in tab_labels
         assert "Terminals (PTY)" in tab_labels
+        assert "MCP Servers" in tab_labels
         assert drawer.routine_list.count() == 1
         row_text = drawer.routine_list.item(0).text()
         assert "nightly-audit" in row_text
@@ -1280,5 +1281,164 @@ def test_skills_memory_drawer_skill_create_and_delete_controls(
         assert drawer.remove_selected_skill() is False
         assert skill_status.text() == "No skill selected."
     finally:
+        drawer.deleteLater()
+        qapp.processEvents()
+
+
+def test_skills_memory_drawer_mcp_servers_tab_and_probe(qapp, tmp_path):
+    """MCP Servers tab renders configured servers, handles empty state, and probes off-thread."""
+    import json
+    import sys
+    import time
+
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QLabel, QListWidget, QPlainTextEdit, QPushButton
+
+    from zelyr.gui.widgets.skills_memory_drawer import SkillsMemoryDrawer
+
+    config_root = tmp_path / "config" / "zelyr"
+    config_root.mkdir(parents=True, exist_ok=True)
+
+    # Local stateless stdio MCP server with one tool ("echo").
+    mcp_script = tmp_path / "stateless_mcp_server.py"
+    mcp_script.write_text(
+        "\n".join(
+            [
+                "import json",
+                "import sys",
+                "",
+                "for raw in sys.stdin:",
+                "    raw = raw.strip()",
+                "    if not raw:",
+                "        continue",
+                "    msg = json.loads(raw)",
+                "    req_id = msg.get('id')",
+                "    method = msg.get('method', '')",
+                "    if method == 'initialize':",
+                "        resp = {",
+                "            'jsonrpc': '2.0',",
+                "            'id': req_id,",
+                "            'result': {",
+                "                'protocolVersion': '2024-11-05',",
+                "                'capabilities': {'tools': {}},",
+                "                'serverInfo': {'name': 'echo-test', 'version': '1.0'},",
+                "            },",
+                "        }",
+                "        sys.stdout.write(json.dumps(resp) + '\\n')",
+                "        sys.stdout.flush()",
+                "    elif method == 'tools/list':",
+                "        resp = {",
+                "            'jsonrpc': '2.0',",
+                "            'id': req_id,",
+                "            'result': {",
+                "                'tools': [",
+                "                    {",
+                "                        'name': 'echo',",
+                "                        'description': 'Echo test payload',",
+                "                        'inputSchema': {'type': 'object', 'properties': {}},",
+                "                    }",
+                "                ]",
+                "            },",
+                "        }",
+                "        sys.stdout.write(json.dumps(resp) + '\\n')",
+                "        sys.stdout.flush()",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    drawer = SkillsMemoryDrawer(config_dir=config_root)
+    try:
+        tab_labels = [drawer.tabs.tabText(i) for i in range(drawer.tabs.count())]
+        assert "MCP Servers" in tab_labels
+
+        server_list = drawer.findChild(QListWidget, "mcpServerList")
+        probe_output = drawer.findChild(QPlainTextEdit, "mcpProbeOutput")
+        status_label = drawer.findChild(QLabel, "mcpStatusLabel")
+        probe_btn = drawer.findChild(QPushButton, "mcpProbeBtn")
+        probe_all_btn = drawer.findChild(QPushButton, "mcpProbeAllBtn")
+        refresh_btn = drawer.findChild(QPushButton, "mcpRefreshBtn")
+        assert server_list is not None
+        assert probe_output is not None
+        assert status_label is not None
+        assert probe_btn is not None
+        assert probe_all_btn is not None
+        assert refresh_btn is not None
+
+        # Empty config.json -> placeholder row and disabled probe buttons.
+        assert server_list.count() == 1
+        assert server_list.item(0).text() == "No MCP servers configured."
+        assert server_list.item(0).data(Qt.ItemDataRole.UserRole) == ""
+        assert probe_btn.isEnabled() is False
+        assert probe_all_btn.isEnabled() is False
+
+        # Write isolated <config_root>/config.json and refresh via open_drawer / button.
+        (config_root / "config.json").write_text(
+            json.dumps(
+                {
+                    "mcp_servers": {
+                        "echo-srv": {
+                            "command": sys.executable,
+                            "args": [str(mcp_script)],
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        refresh_btn.click()
+        qapp.processEvents()
+
+        assert server_list.count() == 1
+        assert server_list.item(0).data(Qt.ItemDataRole.UserRole) == "echo-srv"
+        assert "echo-srv" in server_list.item(0).text()
+        assert probe_all_btn.isEnabled() is True
+        assert probe_btn.isEnabled() is True
+
+        # Trigger off-thread Probe All via button click.
+        probe_all_btn.click()
+        qapp.processEvents()
+
+        deadline = time.monotonic() + 8.0
+        while drawer._mcp_probe_workers and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.02)
+
+        assert not drawer._mcp_probe_workers
+        assert probe_all_btn.isEnabled() is True
+        assert probe_btn.isEnabled() is True
+
+        output_text = probe_output.toPlainText()
+        assert "echo-srv" in output_text
+        assert "2024-11-05" in output_text
+        assert "mode=legacy" in output_text
+        assert "echo" in output_text
+        assert "1 tool(s)" in server_list.item(0).text()
+        assert "Probed 1/1 MCP server(s)" in status_label.text()
+
+        # Select server explicitly and probe single server.
+        server_list.setCurrentRow(0)
+        probe_btn.click()
+        qapp.processEvents()
+
+        deadline = time.monotonic() + 8.0
+        while drawer._mcp_probe_workers and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.02)
+
+        assert not drawer._mcp_probe_workers
+        assert "echo" in probe_output.toPlainText()
+        assert "Probed 1/1 MCP server(s)" in status_label.text()
+
+        # Opening drawer refreshes MCP server list cleanly.
+        drawer.open_drawer()
+        qapp.processEvents()
+        assert server_list.count() == 1
+        assert server_list.item(0).data(Qt.ItemDataRole.UserRole) == "echo-srv"
+    finally:
+        for worker in list(getattr(drawer, "_mcp_probe_workers", [])):
+            worker.wait(5000)
+        drawer.close_drawer()
         drawer.deleteLater()
         qapp.processEvents()
