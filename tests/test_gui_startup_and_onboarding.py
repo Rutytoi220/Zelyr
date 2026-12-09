@@ -2226,3 +2226,68 @@ def test_skills_memory_drawer_cached_trajectory_badge_and_replay_button(
         mgr.close_all()
         drawer.deleteLater()
         qapp.processEvents()
+
+
+def test_mainwindow_command_palette_skill_replay_action(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ctrl+K command palette lists /skill replay entries and triggers off-thread drawer replay."""
+    import time
+    from PySide6.QtWidgets import QLabel, QLineEdit, QListWidget
+    from zelyr.engine.skills_and_memory import SkillEngine, create_skill_template
+
+    config_root = tmp_path / "config" / "zelyr"
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_root))
+    create_skill_template("plain-no-replay", description="Plain skill", config_dir=config_root)
+    SkillEngine(config_dir=config_root).save_skill(
+        "palette-echo-replay",
+        "Echo cached trajectory via Ctrl+K palette",
+        "## Goal\nReplay echo step.\n\n## Cached Trajectory\n```json\n"
+        '[{"action": "open", "command": "/bin/sh", "args": []}, '
+        '{"action": "send", "inputs": "echo PALETTE_REPLAY_OK", "keys": ["Enter"], "expected": "PALETTE_REPLAY_OK"}]\n```\n',
+    )
+
+    window, bridge, _cfg = _build_main_window(qapp, tmp_path, monkeypatch)
+    try:
+        dlg = window.open_command_palette()
+        search_input = dlg.findChild(QLineEdit, "paletteSearchInput")
+        action_list = dlg.findChild(QListWidget, "paletteActionList")
+        assert search_input is not None
+        assert action_list is not None
+
+        labels = [action_list.item(i).text() for i in range(action_list.count())]
+        assert any("/skill replay palette-echo-replay" in lbl and "2 steps" in lbl for lbl in labels)
+        assert not any("/skill replay plain-no-replay" in lbl for lbl in labels)
+
+        search_input.setText("/skill replay palette-echo-replay")
+        qapp.processEvents()
+        assert action_list.count() == 1
+        search_input.returnPressed.emit()
+        qapp.processEvents()
+
+        assert dlg.isVisible() is False
+        drawer = window._skills_memory_drawer
+        assert drawer.tabs.tabText(drawer.tabs.currentIndex()) == "Skills"
+
+        deadline = time.monotonic() + 8.0
+        while getattr(drawer, "_skill_replay_workers", []) and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.02)
+        qapp.processEvents()
+
+        status_label = drawer.findChild(QLabel, "skillStatusLabel")
+        assert status_label is not None
+        assert "Replayed 'palette-echo-replay'" in status_label.text()
+        assert "PALETTE_REPLAY_OK" in status_label.text()
+    finally:
+        drawer = getattr(window, "_skills_memory_drawer", None)
+        if drawer is not None:
+            for worker in list(getattr(drawer, "_skill_replay_workers", [])):
+                worker.wait(5000)
+            for worker in list(getattr(drawer, "_mcp_probe_workers", [])):
+                worker.wait(5000)
+        window.deleteLater()
+        bridge.deleteLater()
+        qapp.processEvents()

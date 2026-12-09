@@ -1575,3 +1575,88 @@ def test_replay_cached_trajectory_live_dry_run_policy_block_and_runtime_injectio
     assert "<matched_skills>" in sys_msg
     assert "python-greet-check" in sys_msg
     assert "REPLAY_DETERMINISTIC_OK" in sys_msg
+
+
+def test_skill_routine_runner_executes_cached_trajectory_deterministically_and_alerts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SkillRoutineRunner runs Cached Trajectory playbooks without LLM calls, alerts on block, and falls back to LLM."""
+    from unittest.mock import patch
+    from zelyr.engine.skills_and_memory import (
+        SkillEngine,
+        SkillRoutineRunner,
+        SkillRoutineStore,
+        create_skill_template,
+        read_routine_history,
+    )
+
+    config_root = tmp_path / "config" / "zelyr"
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_root))
+
+    engine = SkillEngine(config_dir=config_root)
+    engine.save_skill(
+        "cached-echo-routine",
+        "Zero-LLM echo trajectory",
+        "## Goal\nRun cached shell check.\n\n## Cached Trajectory\n```json\n"
+        '[{"action": "open", "command": "/bin/sh", "args": []}, '
+        '{"action": "send", "inputs": "echo ROUTINE_CACHED_OK", "keys": ["Enter"], "expected": "ROUTINE_CACHED_OK"}]\n```\n',
+    )
+    engine.save_skill(
+        "cached-blocked-routine",
+        "Policy-blocked cached trajectory",
+        "## Goal\nBlocked demo.\n\n## Cached Trajectory\n```json\n"
+        '[{"action": "open", "command": "/bin/sh"}, '
+        '{"action": "send", "inputs": "sudo rm -rf /", "keys": ["Enter"]}]\n```\n',
+    )
+    create_skill_template("prose-fallback-routine", description="No trajectory section", config_dir=config_root)
+
+    llm_calls: list[str] = []
+
+    class _SelectiveOrch:
+        allowed_tools = None
+        current_ledger = None
+        tool_registry = None
+        confirm_callback = None
+
+        async def generate_stream(self, payload: dict[str, Any]):
+            prompt_text = payload["messages"][0]["content"]
+            llm_calls.append(prompt_text)
+            if "cached-echo-routine" in prompt_text or "cached-blocked-routine" in prompt_text:
+                raise AssertionError("LLM orchestrator must NOT be invoked for cached_trajectory routines!")
+            yield {"choices": [{"delta": {"content": "Fallback LLM prose completed."}}]}
+
+    store = SkillRoutineStore(config_root)
+    store.add_routine("cached-echo-routine", "every 30s", now=999_000.0)
+    store.add_routine("cached-blocked-routine", "every 30s", now=999_000.0)
+    store.add_routine("prose-fallback-routine", "every 30s", now=999_000.0)
+
+    notified: list[dict[str, Any]] = []
+    monkeypatch.setattr("zelyr.engine.skills_and_memory.notify_routine_outcome", lambda entry: notified.append(entry) or True)
+
+    with patch("shutil.which", return_value="/usr/bin/notify-send"):
+        runner = SkillRoutineRunner(config_dir=config_root, orchestrator=_SelectiveOrch())
+        results = asyncio.run(runner.run_due(now=1_000_000.0))
+
+    by_skill = {r["skill_name"]: r for r in results}
+    assert by_skill["cached-echo-routine"]["execution_mode"] == "cached_trajectory"
+    assert by_skill["cached-echo-routine"]["status"] == "success"
+    assert "ROUTINE_CACHED_OK" in by_skill["cached-echo-routine"]["summary"]
+
+    assert by_skill["cached-blocked-routine"]["execution_mode"] == "cached_trajectory"
+    assert by_skill["cached-blocked-routine"]["status"] == "blocked"
+    assert by_skill["cached-blocked-routine"]["blocked_tools"]
+
+    assert by_skill["prose-fallback-routine"]["execution_mode"] == "llm"
+    assert by_skill["prose-fallback-routine"]["status"] == "success"
+    assert len(llm_calls) == 1
+
+    assert len(notified) == 1
+    assert notified[0]["skill_name"] == "cached-blocked-routine"
+    assert notified[0]["execution_mode"] == "cached_trajectory"
+
+    hist = read_routine_history(config_dir=config_root, limit=10)
+    hist_modes = {h["skill_name"]: h.get("execution_mode") for h in hist}
+    assert hist_modes["cached-echo-routine"] == "cached_trajectory"
+    assert hist_modes["cached-blocked-routine"] == "cached_trajectory"
+    assert hist_modes["prose-fallback-routine"] == "llm"

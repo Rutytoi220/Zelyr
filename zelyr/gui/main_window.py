@@ -1235,6 +1235,37 @@ class MainWindow(QMainWindow):
                     else:
                         self._on_preset_selected(target_idx)
                 items.append((f"/preset {pname} — Switch Model Preset", _activate_preset))
+        try:
+            from zelyr.engine.skills_and_memory import SkillEngine, parse_cached_trajectory
+
+            drawer = getattr(self, "_skills_memory_drawer", None)
+            cfg_dir = getattr(drawer, "config_dir", None)
+            for skill in SkillEngine(config_dir=cfg_dir).list_skills():
+                raw_md = skill.body
+                if skill.path.is_file():
+                    try:
+                        raw_md = skill.path.read_text(encoding="utf-8")
+                    except OSError:
+                        pass
+                steps = parse_cached_trajectory(raw_md)
+                if not steps:
+                    continue
+                target_skill = skill.name
+
+                def _replay_skill(sname: str = target_skill) -> None:
+                    d = self._open_drawer_tab("Skills")
+                    d.refresh_skills(select_name=sname)
+                    d.replay_selected_skill()
+
+                step_word = "step" if len(steps) == 1 else "steps"
+                items.append(
+                    (
+                        f"/skill replay {target_skill} — Replay Cached Trajectory ({len(steps)} {step_word})",
+                        _replay_skill,
+                    )
+                )
+        except Exception:
+            pass
         return items
 
     def open_command_palette(self) -> Any:

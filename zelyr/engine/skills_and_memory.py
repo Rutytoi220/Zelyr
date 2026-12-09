@@ -2243,6 +2243,9 @@ def append_routine_history(
         "blocked_steps": blocked_steps,
         "summary": _compact_routine_summary(str(entry.get("summary") or "")),
     }
+    exec_mode = str(entry.get("execution_mode") or "").strip()
+    if exec_mode:
+        record["execution_mode"] = exec_mode
 
     existing_lines: List[str] = []
     if history_path.is_file():
@@ -3074,6 +3077,7 @@ class SkillRoutineRunner:
         *,
         dry_run: bool = False,
         now: Optional[float] = None,
+        use_llm: bool = False,
     ) -> Dict[str, Any]:
         import time as _time
 
@@ -3081,13 +3085,68 @@ class SkillRoutineRunner:
         if routine is None:
             raise ValueError(f"Routine '{id_or_skill}' not found.")
         ran_at = _time.time() if now is None else float(now)
-        outcome = await execute_skill_playbook_unattended(
-            routine.skill_name,
-            orchestrator=self.orchestrator,
-            policy_engine=self.policy_engine,
-            config_dir=self.store.config_dir,
-            dry_run=dry_run,
+
+        execution_mode = "llm"
+        force_llm = bool(
+            use_llm
+            or getattr(routine, "use_llm", False)
+            or getattr(routine, "llm_only", False)
         )
+        skill = SkillEngine(config_dir=self.store.config_dir).get_skill(routine.skill_name)
+        traj_steps: List[Dict[str, Any]] = []
+        if skill is not None and not force_llm:
+            raw_md = skill.body
+            if skill.path.is_file():
+                try:
+                    raw_md = skill.path.read_text(encoding="utf-8")
+                except OSError:
+                    pass
+            parsed_fm = _parse_frontmatter(raw_md)
+            if parsed_fm is not None:
+                fm_meta, _ = parsed_fm
+                fm_llm = str(fm_meta.get("llm_only") or fm_meta.get("use_llm") or "").strip().lower()
+                if fm_llm in ("1", "true", "yes"):
+                    force_llm = True
+            if not force_llm:
+                traj_steps = parse_cached_trajectory(raw_md)
+
+        if traj_steps and not force_llm:
+            execution_mode = "cached_trajectory"
+            replay_res = replay_cached_trajectory(
+                skill.name if skill is not None else routine.skill_name,
+                config_dir=self.store.config_dir,
+                dry_run=dry_run,
+                policy_engine=self.policy_engine,
+            )
+            raw_status = str(replay_res.get("status") or "error").lower()
+            if dry_run and raw_status == "ok":
+                eff_status = "dry_run"
+            elif raw_status == "ok":
+                eff_status = "success"
+            elif raw_status in ("blocked", "error"):
+                eff_status = raw_status
+            else:
+                eff_status = "error"
+            outcome: Dict[str, Any] = {
+                "status": eff_status,
+                "skill_name": replay_res.get("skill_name", routine.skill_name),
+                "summary": _compact_routine_summary(
+                    str(replay_res.get("output") or f"Replayed '{routine.skill_name}'.")
+                ),
+                "blocked_tools": list(replay_res.get("blocked_steps") or []),
+                "steps_executed": int(replay_res.get("steps_executed") or 0),
+                "execution_mode": execution_mode,
+            }
+        else:
+            outcome = await execute_skill_playbook_unattended(
+                routine.skill_name,
+                orchestrator=self.orchestrator,
+                policy_engine=self.policy_engine,
+                config_dir=self.store.config_dir,
+                dry_run=dry_run,
+            )
+            outcome["execution_mode"] = execution_mode
+
         updated = self.store.record_run(
             routine.id,
             status=outcome["status"],
@@ -3102,6 +3161,7 @@ class SkillRoutineRunner:
             "schedule": routine_dict.get("schedule", routine.schedule),
             "status": outcome.get("status", "unknown"),
             "dry_run": bool(dry_run),
+            "execution_mode": execution_mode,
             "blocked_steps": list(outcome.get("blocked_tools") or []),
             "summary": outcome.get("summary", ""),
         }
@@ -3111,6 +3171,7 @@ class SkillRoutineRunner:
             logger.warning("Failed to append routine history: %s", exc)
         return {
             **outcome,
+            "execution_mode": execution_mode,
             "routine": routine_dict,
             "history_entry": history_entry,
         }
