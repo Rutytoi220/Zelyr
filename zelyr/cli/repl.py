@@ -2695,6 +2695,25 @@ class InlineRepl:
             console.print(table)
 
             try:
+                from zelyr.engine.skills_and_memory import collect_subsystem_telemetry
+
+                sub_t = collect_subsystem_telemetry(config=self.config)
+                sm = sub_t["memory"]
+                sr = sub_t["routines"]
+                smcp = sub_t["mcp_servers"]
+                mcp_names = ", ".join(smcp["names"][:6]) or "none"
+                console.print(
+                    "[label]Subsystem Telemetry:[/label]\n"
+                    f"  [dim]Memory:[/dim]       {sm['used_chars']:,}/{sm['budget_chars']:,} chars ({sm['pct_used']:.0f}%)\n"
+                    f"  [dim]Skills:[/dim]       {sub_t['skills']['count']}\n"
+                    f"  [dim]Routines:[/dim]     {sr['enabled']}/{sr['total']} enabled (failures={sr['recent_failures']})\n"
+                    f"  [dim]MCP Servers:[/dim]  {smcp['configured']} ({mcp_names})\n"
+                    f"  [dim]PTY Sessions:[/dim] {sub_t['pty_sessions']['active']} active\n"
+                )
+            except Exception as exc:
+                console.print(f"[dim]Subsystem telemetry unavailable: {exc}[/dim]\n")
+
+            try:
                 from zelyr.engine.config_diagnostics import (
                     collect_ollama_cache_diagnostics,
                     format_ollama_cache_diagnostics,

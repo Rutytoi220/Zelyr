@@ -1104,6 +1104,27 @@ QPushButton#settings_btn:pressed {
     color: #9898b0;
     border-color: #26283b;
 }
+#routineTelemetryLabel {
+    color: #9898b0;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 4px 10px;
+    border: 1px solid #26283b;
+    border-radius: 9px;
+    background: #181926;
+}
+#routineTelemetryLabel:hover {
+    border-color: #7c5cff;
+    color: #e2e4f0;
+}
+#routineTelemetryLabel[alert="true"] {
+    color: #f7768e;
+    border-color: #5c2b3b;
+}
+#routineTelemetryLabel[alert="false"] {
+    color: #9ece6a;
+    border-color: #263d2d;
+}
 #workspaceBar {
     background: #13141f;
     border-bottom: 1px solid #26283b;

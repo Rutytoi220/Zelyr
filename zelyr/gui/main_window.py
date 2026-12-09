@@ -494,6 +494,7 @@ class MainWindow(QMainWindow):
         self._refresh_sidebar()
         self._refresh_context_telemetry()
         self._refresh_pty_telemetry()
+        self._refresh_routine_telemetry()
 
     def _build_workspace_bar(self) -> QFrame:
         bar = QFrame()
@@ -547,6 +548,14 @@ class MainWindow(QMainWindow):
         self.pty_telemetry_label.clicked.connect(lambda _checked=False: self._open_pty_drawer_tab())
         layout.addWidget(self.pty_telemetry_label)
 
+        self.routine_telemetry_label = QPushButton("Routines: 0")
+        self.routine_telemetry_label.setObjectName("routineTelemetryLabel")
+        self.routine_telemetry_label.setFlat(True)
+        self.routine_telemetry_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.routine_telemetry_label.setToolTip("Scheduled SKILL.md routines — click to open Routines")
+        self.routine_telemetry_label.clicked.connect(lambda _checked=False: self._open_routine_drawer_tab())
+        layout.addWidget(self.routine_telemetry_label)
+
         layout.addStretch()
 
         policy_frame = QFrame()
@@ -578,6 +587,7 @@ class MainWindow(QMainWindow):
 
         self._skills_memory_drawer = SkillsMemoryDrawer(self)
         self._skills_memory_drawer.pty_sessions_changed.connect(self._refresh_pty_telemetry)
+        self._skills_memory_drawer.routines_changed.connect(self._refresh_routine_telemetry)
         self._skills_memory_drawer.hide()
         self._skills_memory_drawer.setParent(self)
         self._refresh_endpoint_badge()
@@ -661,6 +671,41 @@ class MainWindow(QMainWindow):
         except Exception:
             pill.setText("PTY: unavailable")
 
+    def _refresh_routine_telemetry(self) -> None:
+        """Update the workspace header pill with enabled routines and recent failure alerts."""
+        pill = getattr(self, "routine_telemetry_label", None)
+        if pill is None:
+            return
+        try:
+            from zelyr.engine.skills_and_memory import SkillRoutineStore, read_routine_history
+
+            drawer = getattr(self, "_skills_memory_drawer", None)
+            cfg_dir = getattr(drawer, "config_dir", None)
+            routines = SkillRoutineStore(config_dir=cfg_dir).list_routines(include_disabled=True)
+            history = read_routine_history(config_dir=cfg_dir, limit=25)
+            total = len(routines)
+            enabled = sum(1 for r in routines if bool(getattr(r, "enabled", False)))
+            recent_failures = sum(
+                1
+                for entry in history
+                if str(entry.get("status") or "").strip().lower() in {"blocked", "error", "failed"}
+            )
+            if total == 0 and recent_failures == 0:
+                pill.setText("Routines: 0")
+            elif recent_failures > 0:
+                pill.setText(f"Routines: {enabled} active ({recent_failures} alert)")
+            else:
+                pill.setText(f"Routines: {enabled} active")
+            pill.setToolTip(
+                f"{enabled}/{total} routine(s) enabled · {recent_failures} recent failure(s)\n"
+                "Click to open Routines"
+            )
+            pill.setProperty("alert", "true" if recent_failures > 0 else "false")
+            pill.style().unpolish(pill)
+            pill.style().polish(pill)
+        except Exception:
+            pill.setText("Routines: unavailable")
+
     def _refresh_thinking_toggle(self) -> None:
         enabled = self.thinking_toggle.isChecked()
         self.thinking_toggle.setText("Thinking: On" if enabled else "Thinking: Off")
@@ -714,6 +759,7 @@ class MainWindow(QMainWindow):
         if drawer is None:
             drawer = SkillsMemoryDrawer(self)
             drawer.pty_sessions_changed.connect(self._refresh_pty_telemetry)
+            drawer.routines_changed.connect(self._refresh_routine_telemetry)
             self._skills_memory_drawer = drawer
         return drawer
 
@@ -733,6 +779,15 @@ class MainWindow(QMainWindow):
             drawer.show()
         drawer.select_tab("Terminals (PTY)")
         drawer.open_drawer()
+
+    def _open_routine_drawer_tab(self) -> None:
+        drawer = self._ensure_skills_memory_drawer()
+        if drawer.maximumWidth() <= 0:
+            self._chat_display.layout().addWidget(drawer)
+            drawer.show()
+        drawer.select_tab("Routines")
+        drawer.open_drawer()
+        self._refresh_routine_telemetry()
 
     def _rename_active_from_title(self) -> None:
         title = self.title_edit.text().strip()
@@ -1390,6 +1445,7 @@ class MainWindow(QMainWindow):
             })
         self._refresh_context_telemetry()
         self._refresh_pty_telemetry()
+        self._refresh_routine_telemetry()
 
     def _on_remote_server_error(self, prompt: str, bubble, error_msg: str) -> None:
         if bubble:
@@ -1450,6 +1506,7 @@ class MainWindow(QMainWindow):
             )
         self._refresh_context_telemetry()
         self._refresh_pty_telemetry()
+        self._refresh_routine_telemetry()
 
     @Slot(str)
     def _on_fastapi_error(self, error_msg: str, bubble) -> None:
@@ -1483,6 +1540,7 @@ class MainWindow(QMainWindow):
             asyncio.run_coroutine_threadsafe(audio.speak(response), self._bridge._loop)
         self._refresh_context_telemetry()
         self._refresh_pty_telemetry()
+        self._refresh_routine_telemetry()
 
     @Slot(str)
     def _on_model_changed(self, model: str) -> None:
@@ -1636,6 +1694,7 @@ class MainWindow(QMainWindow):
             asyncio.run_coroutine_threadsafe(self._tts.speak(text), self._bridge._loop)
         self._refresh_context_telemetry()
         self._refresh_pty_telemetry()
+        self._refresh_routine_telemetry()
 
     @Slot(str)
     def _on_error(self, message: str) -> None:

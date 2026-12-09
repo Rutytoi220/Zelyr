@@ -169,6 +169,7 @@ class _MCPProbeWorker(QThread):
 
 class SkillsMemoryDrawer(QFrame):
     pty_sessions_changed = Signal()
+    routines_changed = Signal()
 
     def __init__(
         self,
@@ -1010,6 +1011,7 @@ class SkillsMemoryDrawer(QFrame):
         self.routine_list.blockSignals(False)
         self._sync_routine_controls()
         self.refresh_routine_history()
+        self.routines_changed.emit()
 
     def refresh_routine_history(self, limit: int = 25) -> None:
         """Reload recent execution audit entries from `<config_dir>/routine_history.jsonl`."""
@@ -1403,3 +1405,4 @@ class SkillsMemoryDrawer(QFrame):
         self.anim.setEndValue(0)
         self.anim.start()
         self.pty_sessions_changed.emit()
+        self.routines_changed.emit()

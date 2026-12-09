@@ -2855,3 +2855,103 @@ def test_tui_and_repl_mcp_custom_add_and_remove_and_completion(
         )
     }
     assert {"/mcp list", "/mcp add", "/mcp remove", "/mcp probe"}.issubset(completions)
+
+
+def test_tui_and_repl_doctor_subsystem_telemetry_and_registration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TUI and REPL /doctor render unified subsystem telemetry and stay registered."""
+    import io
+
+    import zelyr.cli.repl as repl_mod
+    import zelyr.config as config_mod
+    from prompt_toolkit.document import Document
+    from rich.console import Console
+    from zelyr.config import ZelyrConfig
+    from zelyr.engine.skills_and_memory import (
+        SkillRoutineStore,
+        append_routine_history,
+        collect_subsystem_telemetry,
+        create_skill_template,
+    )
+    from zelyr.tools.mcp_client import upsert_mcp_server
+
+    config_root = tmp_path / "config" / "zelyr"
+    config_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_root))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setattr(config_mod, "get_config_dir", lambda: config_root)
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+
+    (config_root / "MEMORY.md").write_text("- Telemetry unit test\n", encoding="utf-8")
+    create_skill_template("health-check", description="Verify health", config_dir=config_root)
+    store = SkillRoutineStore(config_dir=config_root)
+    r1 = store.add_routine("health-check", "every 1h")
+    append_routine_history(
+        {
+            "timestamp": 1700000000.0,
+            "routine_id": r1.id,
+            "skill_name": "health-check",
+            "schedule": "every 1h",
+            "status": "error",
+            "dry_run": False,
+            "blocked_steps": [],
+            "summary": "simulated failure",
+        },
+        config_dir=config_root,
+    )
+    upsert_mcp_server("echo-srv", sys.executable, args=["-V"], config_dir=config_root)
+
+    cfg = ZelyrConfig()
+    cfg.ollama_base_url = "http://127.0.0.1:9"
+    telemetry = collect_subsystem_telemetry(config_dir=config_root, config=cfg)
+    assert telemetry["routines"]["enabled"] == 1
+    assert telemetry["routines"]["recent_failures"] == 1
+    assert telemetry["mcp_servers"]["names"] == ["echo-srv"]
+
+    assert "/doctor" in tui_mod.COMMAND_REGISTRY
+    assert any(cmd == "/doctor" for cmd, _desc in tui_mod.SLASH_PALETTE)
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+    app = create_tui_app()
+    history = app.layout.container.content.children[1]
+    accept = app.current_buffer.accept_handler
+    monkeypatch.setattr(tui_mod, "get_app", lambda: _FakeApp())
+
+    accept(SimpleNamespace(text="/doctor"))
+    tui_out = history.content.buffer.text
+    assert "Memory:" in tui_out
+    assert "Skills:" in tui_out
+    assert "Routines:     1/1 enabled (failures=1)" in tui_out
+    assert "MCP Servers:  1 (echo-srv)" in tui_out
+    assert "PTY Sessions:" in tui_out
+
+    assert "/doctor" in repl_mod.COMMANDS
+    completions = {
+        c.text
+        for c in repl_mod.slash_completer.get_completions(
+            Document("/doc", cursor_position=len("/doc")),
+            None,
+        )
+    }
+    assert "/doctor" in completions
+
+    repl = repl_mod.InlineRepl.__new__(repl_mod.InlineRepl)
+    repl.config = cfg
+    repl.orchestrator = None
+    repl.session_id = "session-doctor-telemetry"
+    repl.session_mgr = SimpleNamespace(update_model_name=lambda sid, name: None)
+    monkeypatch.setattr(repl_mod, "get_config", lambda: cfg)
+    buf = io.StringIO()
+    monkeypatch.setattr(
+        repl_mod,
+        "console",
+        Console(file=buf, force_terminal=False, color_system=None, width=140),
+    )
+    assert repl.handle_command("/doctor") is True
+    repl_out = buf.getvalue()
+    assert "Subsystem Telemetry:" in repl_out
+    assert "1/1 enabled (failures=1)" in repl_out
+    assert "1 (echo-srv)" in repl_out
+    assert "PTY Sessions:" in repl_out

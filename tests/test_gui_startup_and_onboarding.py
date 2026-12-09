@@ -1536,3 +1536,64 @@ def test_skills_memory_drawer_mcp_add_and_remove_controls(qapp, tmp_path):
         drawer.close_drawer()
         drawer.deleteLater()
         qapp.processEvents()
+
+
+def test_mainwindow_routine_telemetry_pill_alert_and_click_opens_tab(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MainWindow routineTelemetryLabel shows active count/alerts and opens Routines tab."""
+    from zelyr.engine.skills_and_memory import (
+        SkillRoutineStore,
+        append_routine_history,
+        create_skill_template,
+    )
+    from zelyr.gui.styles.theme_manager import get_theme_manager
+
+    window, bridge, _cfg = _build_main_window(qapp, tmp_path, monkeypatch)
+    try:
+        get_theme_manager().apply_theme(qapp, "zelyr_pro")
+        assert "#routineTelemetryLabel" in qapp.styleSheet()
+
+        pill = window.routine_telemetry_label
+        assert pill.objectName() == "routineTelemetryLabel"
+        assert pill.text() == "Routines: 0"
+        assert pill.property("alert") == "false"
+
+        drawer = window._skills_memory_drawer
+        cfg_dir = drawer.config_dir
+        create_skill_template("health-check", description="Verify health", config_dir=cfg_dir)
+        store = SkillRoutineStore(config_dir=cfg_dir)
+        routine = store.add_routine("health-check", "every 1h")
+
+        pill.click()
+        qapp.processEvents()
+
+        current_tab = drawer.tabs.tabText(drawer.tabs.currentIndex())
+        assert current_tab == "Routines"
+        assert pill.text() == "Routines: 1 active"
+        assert pill.property("alert") == "false"
+
+        append_routine_history(
+            {
+                "timestamp": 1700000000.0,
+                "routine_id": routine.id,
+                "skill_name": "health-check",
+                "schedule": "every 1h",
+                "status": "error",
+                "dry_run": False,
+                "blocked_steps": [],
+                "summary": "simulated failure",
+            },
+            config_dir=cfg_dir,
+        )
+        drawer.close_drawer()
+        qapp.processEvents()
+
+        assert pill.text() == "Routines: 1 active (1 alert)"
+        assert pill.property("alert") == "true"
+    finally:
+        window.deleteLater()
+        bridge.deleteLater()
+        qapp.processEvents()

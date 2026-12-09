@@ -1888,12 +1888,8 @@ def cmd_doctor(args: argparse.Namespace) -> None:
 
     try:
         from zelyr.engine.skills_and_memory import (
-            MEMORY_CHAR_LIMIT,
-            SkillEngine,
-            SkillRoutineStore,
             build_context_snapshot,
-            get_memory_budget_stats,
-            read_routine_history,
+            collect_subsystem_telemetry,
         )
 
         snapshot = build_context_snapshot(config=cfg, config_dir=cfg_dir)
@@ -1910,57 +1906,9 @@ def cmd_doctor(args: argparse.Namespace) -> None:
             f"MEMORY.md={mem['used_chars']}/{mem['max_chars']} "
             f"skills={snapshot['skills']['count']} mcp={snapshot['mcp_servers']['count']}",
         )
-
-        mem_stats = get_memory_budget_stats(cfg_dir)
-        subsystems["memory"] = {
-            "used_chars": int(mem_stats.get("used_chars", 0) or 0),
-            "budget_chars": int(mem_stats.get("max_chars", MEMORY_CHAR_LIMIT) or MEMORY_CHAR_LIMIT),
-            "pct_used": float(mem_stats.get("pct_used", 0.0) or 0.0),
-        }
-
-        skill_count = len(SkillEngine(config_dir=cfg_dir).list_skills())
-        subsystems["skills"] = {"count": skill_count}
-
-        all_routines = SkillRoutineStore(config_dir=cfg_dir).list_routines(include_disabled=True)
-        history_entries = read_routine_history(config_dir=cfg_dir, limit=25)
-        recent_failures = sum(
-            1
-            for entry in history_entries
-            if str(entry.get("status") or "").strip().lower() in {"blocked", "error", "failed"}
-        )
-        subsystems["routines"] = {
-            "total": len(all_routines),
-            "enabled": sum(1 for r in all_routines if bool(getattr(r, "enabled", False))),
-            "recent_failures": recent_failures,
-        }
+        subsystems = collect_subsystem_telemetry(config_dir=cfg_dir, config=cfg)
     except Exception as exc:
         _add("context_kv_cache", False, f"snapshot unavailable: {exc}")
-
-    try:
-        from zelyr.tools.mcp_client import _load_raw_config_json, get_mcp_servers
-
-        servers = get_mcp_servers(cfg)
-        cfg_file = Path(cfg_dir).expanduser() / "config.json"
-        if cfg_file.is_file():
-            raw_cfg = _load_raw_config_json(cfg_file)
-            disk_servers = raw_cfg.get("mcp_servers") or raw_cfg.get("mcpServers")
-            if isinstance(disk_servers, dict):
-                servers = dict(disk_servers)
-        server_names = sorted(str(name) for name in servers.keys())
-        subsystems["mcp_servers"] = {
-            "configured": len(server_names),
-            "names": server_names,
-        }
-    except Exception:
-        pass
-
-    try:
-        from zelyr.engine.pty_sessions import get_default_pty_manager
-
-        active_pty = get_default_pty_manager().list_sessions()
-        subsystems["pty_sessions"] = {"active": len(active_pty)}
-    except Exception:
-        pass
 
     passed = all(c["success"] for c in checks)
     if want_json:

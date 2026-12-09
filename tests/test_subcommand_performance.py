@@ -372,6 +372,29 @@ class TestDoctorContextSummary(unittest.TestCase):
             pty_info = payload["pty_sessions"]
             self.assertEqual(pty_info["active"], 0)
 
+            from zelyr.engine.skills_and_memory import collect_subsystem_telemetry
+
+            direct = collect_subsystem_telemetry(config_dir=config_dir)
+            self.assertEqual(payload["subsystems"], direct)
+            self.assertEqual(payload["memory"], direct["memory"])
+            self.assertEqual(payload["routines"], direct["routines"])
+            self.assertEqual(payload["mcp_servers"], direct["mcp_servers"])
+
+            # Importing skills_and_memory directly must keep mcp_client lazy.
+            lazy_check = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import sys, zelyr.engine.skills_and_memory; "
+                        "assert 'zelyr.tools.mcp_client' not in sys.modules"
+                    ),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(lazy_check.returncode, 0, lazy_check.stderr)
+
 
 class TestRoutineAndRecallSubcommands(unittest.TestCase):
     """Verify zelyr routine and zelyr recall CLI subcommands stay isolated, fast, and scriptable."""

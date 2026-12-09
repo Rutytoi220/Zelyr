@@ -2732,6 +2732,93 @@ class SkillRoutineRunner:
         return results
 
 
+def collect_subsystem_telemetry(
+    config_dir: Optional[Any] = None,
+    pty_manager: Optional[Any] = None,
+    *,
+    config: Any = None,
+) -> Dict[str, Any]:
+    """Collect unified telemetry across memory, skills, routines, MCP, and PTY lazily."""
+    if config_dir is not None:
+        resolved_dir = Path(config_dir).expanduser()
+    else:
+        from zelyr.config import get_config_dir
+
+        resolved_dir = Path(get_config_dir()).expanduser()
+
+    mem_stats = get_memory_budget_stats(resolved_dir)
+    memory_info: Dict[str, Any] = {
+        "used_chars": int(mem_stats.get("used_chars", 0) or 0),
+        "budget_chars": int(mem_stats.get("max_chars", MEMORY_CHAR_LIMIT) or MEMORY_CHAR_LIMIT),
+        "pct_used": float(mem_stats.get("pct_used", 0.0) or 0.0),
+    }
+
+    skills_list = SkillEngine(config_dir=resolved_dir).list_skills()
+    skills_info: Dict[str, Any] = {
+        "count": len(skills_list),
+        "names": [s.name for s in skills_list],
+    }
+
+    all_routines = SkillRoutineStore(config_dir=resolved_dir).list_routines(include_disabled=True)
+    history_entries = read_routine_history(config_dir=resolved_dir, limit=25)
+    recent_failures = sum(
+        1
+        for entry in history_entries
+        if str(entry.get("status") or "").strip().lower() in {"blocked", "error", "failed"}
+    )
+    routines_info: Dict[str, Any] = {
+        "total": len(all_routines),
+        "enabled": sum(1 for r in all_routines if bool(getattr(r, "enabled", False))),
+        "recent_failures": recent_failures,
+    }
+
+    server_names: List[str] = []
+    try:
+        from zelyr.tools.mcp_client import _load_raw_config_json, get_mcp_servers
+
+        cfg_obj = config
+        if cfg_obj is None and config_dir is None:
+            from zelyr.config import get_config
+
+            cfg_obj = get_config()
+        servers = get_mcp_servers(cfg_obj) if cfg_obj is not None else {}
+        cfg_file = resolved_dir / "config.json"
+        if cfg_file.is_file():
+            raw_cfg = _load_raw_config_json(cfg_file)
+            disk_servers = raw_cfg.get("mcp_servers") or raw_cfg.get("mcpServers")
+            if isinstance(disk_servers, dict):
+                servers = dict(disk_servers)
+        server_names = sorted(str(name) for name in servers.keys())
+    except Exception:
+        server_names = []
+    mcp_info: Dict[str, Any] = {
+        "configured": len(server_names),
+        "names": server_names,
+    }
+
+    active_pty = 0
+    try:
+        if pty_manager is not None:
+            mgr = pty_manager
+        else:
+            from zelyr.engine.pty_sessions import get_default_pty_manager
+
+            mgr = get_default_pty_manager()
+        sessions = mgr.list_sessions()
+        active_pty = sum(1 for s in sessions if s.get("alive", True))
+    except Exception:
+        active_pty = 0
+    pty_info: Dict[str, Any] = {"active": active_pty}
+
+    return {
+        "memory": memory_info,
+        "skills": skills_info,
+        "routines": routines_info,
+        "mcp_servers": mcp_info,
+        "pty_sessions": pty_info,
+    }
+
+
 __all__ = [
     "MEMORY_FILENAME",
     "MEMORY_CHAR_LIMIT",
@@ -2746,6 +2833,7 @@ __all__ = [
     "run_doctor_auto_fixes",
     "search_local_knowledge",
     "build_context_snapshot",
+    "collect_subsystem_telemetry",
     "UserMemory",
     "UserMemoryStore",
     "MemoryManager",

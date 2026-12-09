@@ -2812,7 +2812,10 @@ def create_tui_app() -> Application[None]:
                 except Exception as exc:
                     cache_text = f"Ollama KV-Cache Diagnostics:\n  unavailable ({exc})"
                 try:
-                    from zelyr.engine.skills_and_memory import build_context_snapshot
+                    from zelyr.engine.skills_and_memory import (
+                        build_context_snapshot,
+                        collect_subsystem_telemetry,
+                    )
 
                     snapshot = build_context_snapshot(
                         config=cfg,
@@ -2831,8 +2834,21 @@ def create_tui_app() -> Application[None]:
                         f"skills={snapshot['skills']['count']} "
                         f"mcp={snapshot['mcp_servers']['count']}\n"
                     )
+                    sub_t = collect_subsystem_telemetry(config=cfg)
+                    sm = sub_t["memory"]
+                    sr = sub_t["routines"]
+                    smcp = sub_t["mcp_servers"]
+                    mcp_names = ", ".join(smcp["names"][:6]) or "none"
+                    telemetry_block = (
+                        f"  Memory:       {sm['used_chars']:,}/{sm['budget_chars']:,} chars ({sm['pct_used']:.0f}%)\n"
+                        f"  Skills:       {sub_t['skills']['count']}\n"
+                        f"  Routines:     {sr['enabled']}/{sr['total']} enabled (failures={sr['recent_failures']})\n"
+                        f"  MCP Servers:  {smcp['configured']} ({mcp_names})\n"
+                        f"  PTY Sessions: {sub_t['pty_sessions']['active']} active\n"
+                    )
                 except Exception as exc:
                     context_line = f"  context: unavailable ({exc})\n"
+                    telemetry_block = ""
                 chat_history.text += (
                     "\n[Doctor]\n"
                     f"  python=PASS  ollama={'PASS' if ollama_ok else 'FAIL'}  "
@@ -2842,6 +2858,7 @@ def create_tui_app() -> Application[None]:
                     f"  ledger={getattr(cfg, 'db_path', 'zelyr.db')}\n"
                     f"{fix_text}"
                     f"{context_line}"
+                    f"{telemetry_block}"
                     f"{cache_text}\n"
                 )
                 chat_history.buffer.cursor_position = len(chat_history.text)
