@@ -1799,3 +1799,153 @@ def test_mainwindow_context_pill_click_opens_recall_and_live_syncs(
         window.deleteLater()
         bridge.deleteLater()
         qapp.processEvents()
+
+
+def test_skills_memory_drawer_skill_editor_save_and_schedule_shortcut(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    """User SKILL.md is editable/saveable at 0o600 and Schedule -> jumps to Routines."""
+    import stat
+    from PySide6.QtWidgets import (
+        QComboBox,
+        QLabel,
+        QListWidget,
+        QPushButton,
+        QTextBrowser,
+    )
+
+    from zelyr.engine.skills_and_memory import SkillEngine, create_skill_template
+    from zelyr.gui.widgets.skills_memory_drawer import SkillsMemoryDrawer
+
+    config_root = tmp_path / "config" / "zelyr"
+    skill_path = create_skill_template(
+        "release-audit",
+        description="Initial release audit",
+        config_dir=config_root,
+    )
+
+    drawer = SkillsMemoryDrawer(config_dir=config_root)
+    context_events: list[bool] = []
+    drawer.context_changed.connect(lambda: context_events.append(True))
+    try:
+        skill_list = drawer.findChild(QListWidget, "skillList")
+        skill_view = drawer.findChild(QTextBrowser, "skillView")
+        save_btn = drawer.findChild(QPushButton, "skillSaveBtn")
+        sched_btn = drawer.findChild(QPushButton, "skillScheduleBtn")
+        status_label = drawer.findChild(QLabel, "skillStatusLabel")
+        routine_combo = drawer.findChild(QComboBox, "routineSkillCombo")
+        assert skill_list is not None
+        assert skill_view is not None
+        assert save_btn is not None
+        assert sched_btn is not None
+        assert status_label is not None
+        assert routine_combo is not None
+
+        # Built-in read-only skill (if discovered) stays read-only & cannot be overwritten.
+        builtin_items = [
+            i for i in range(skill_list.count()) if skill_list.item(i).text() == "pc-system-health"
+        ]
+        if builtin_items:
+            skill_list.setCurrentRow(builtin_items[0])
+            qapp.processEvents()
+            assert skill_view.isReadOnly() is True
+            assert save_btn.isEnabled() is False
+            assert drawer.save_selected_skill() is False
+
+        # Select user-owned 'release-audit' skill -> editable, saveable at 0o600.
+        user_row = next(
+            i for i in range(skill_list.count()) if skill_list.item(i).text() == "release-audit"
+        )
+        skill_list.setCurrentRow(user_row)
+        qapp.processEvents()
+        assert skill_view.isReadOnly() is False
+        assert save_btn.isEnabled() is True
+        assert sched_btn.isEnabled() is True
+
+        updated_md = (
+            "---\n"
+            "name: release-audit\n"
+            'description: "Edited release verification"\n'
+            'triggers: "release-audit"\n'
+            "---\n\n"
+            "## Goal\nEdited release verification\n\n"
+            "## Steps\n1. Run smoke checks cleanly.\n"
+        )
+        skill_view.setPlainText(updated_md)
+        save_btn.click()
+        qapp.processEvents()
+
+        assert stat.S_IMODE(skill_path.stat().st_mode) == 0o600
+        assert "Edited release verification" in skill_path.read_text(encoding="utf-8")
+        assert status_label.text() == "✓ Saved skill 'release-audit'."
+        assert len(context_events) >= 1
+
+        # Fresh SkillEngine reload sees edited description and body.
+        reloaded = SkillEngine(config_dir=config_root).get_skill("release-audit")
+        assert reloaded is not None
+        assert reloaded.description == "Edited release verification"
+        assert "Run smoke checks cleanly." in reloaded.body
+
+        # Clicking 'Schedule ->' pre-selects skill in routineSkillCombo and switches tab.
+        sched_btn.click()
+        qapp.processEvents()
+        assert drawer.tabs.tabText(drawer.tabs.currentIndex()) == "Routines"
+        assert routine_combo.currentText() == "release-audit"
+    finally:
+        drawer.close_drawer()
+        drawer.deleteLater()
+        qapp.processEvents()
+
+
+def test_mainwindow_preset_selector_switches_persists_and_updates_header(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MainWindow presetSelector switches presets, writes 0o600 config, and updates header."""
+    import json
+    import stat
+    from PySide6.QtWidgets import QComboBox
+    from zelyr.gui.styles.theme_manager import get_theme_manager
+
+    config_root = tmp_path / "config" / "zelyr"
+    config_root.mkdir(parents=True, exist_ok=True)
+    cfg_path = config_root / "config.json"
+    cfg_path.write_text(json.dumps({"preserve_me": "keep-this"}), encoding="utf-8")
+
+    window, bridge, cfg = _build_main_window(qapp, tmp_path, monkeypatch)
+    try:
+        get_theme_manager().apply_theme(qapp, "zelyr_pro")
+        assert "#presetSelector" in qapp.styleSheet()
+
+        cfg.apply_model_preset("fast-local", persist=False)
+        window._populate_preset_selector(cfg)
+        window._refresh_context_telemetry()
+
+        selector = window.findChild(QComboBox, "presetSelector")
+        assert selector is not None
+        assert selector.currentData() == "fast-local"
+        assert "fast-local" in window.context_telemetry_label.text()
+
+        deep_idx = selector.findData("deep-local")
+        assert deep_idx >= 0
+        selector.setCurrentIndex(deep_idx)
+        qapp.processEvents()
+
+        assert cfg.active_preset == "deep-local"
+        assert cfg.ollama_model == "qwen3.5:9b"
+        assert window.model_combo.currentText() == "qwen3.5:9b"
+        assert "deep-local" in window.context_telemetry_label.text()
+
+        assert stat.S_IMODE(cfg_path.stat().st_mode) == 0o600
+        stored = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert stored["preserve_me"] == "keep-this"
+        assert stored["active_preset"] == "deep-local"
+        assert stored["ollama_model"] == "qwen3.5:9b"
+    finally:
+        for worker in list(getattr(window._skills_memory_drawer, "_mcp_probe_workers", [])):
+            worker.wait(5000)
+        window.deleteLater()
+        bridge.deleteLater()
+        qapp.processEvents()

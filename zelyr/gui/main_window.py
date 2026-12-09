@@ -512,10 +512,18 @@ class MainWindow(QMainWindow):
         self.title_edit.editingFinished.connect(self._rename_active_from_title)
         layout.addWidget(self.title_edit)
 
+        cfg = get_config()
+        self.preset_selector = QComboBox()
+        self.preset_selector.setObjectName("presetSelector")
+        self.preset_selector.setMinimumWidth(115)
+        self.preset_selector.setToolTip("Switch model and context window preset")
+        self._populate_preset_selector(cfg)
+        self.preset_selector.currentIndexChanged.connect(self._on_preset_selected)
+        layout.addWidget(self.preset_selector)
+
         self.model_combo = QComboBox()
         self.model_combo.setObjectName("workspaceModelCombo")
         self.model_combo.setMinimumWidth(160)
-        cfg = get_config()
         model_names = [cfg.ollama_model] + [m for m in getattr(cfg, "model_usage_counts", {}) if m != cfg.ollama_model]
         for name in dict.fromkeys(model_names):
             if name:
@@ -610,6 +618,82 @@ class MainWindow(QMainWindow):
         self._skills_memory_drawer.setParent(self)
         self._refresh_endpoint_badge()
         return bar
+
+    def _populate_preset_selector(self, cfg: Any = None) -> None:
+        """Populate `presetSelector` with available model presets cleanly."""
+        combo = getattr(self, "preset_selector", None)
+        if combo is None:
+            return
+        if cfg is None:
+            cfg = get_config()
+        presets = dict(getattr(cfg, "model_presets", {}) or {})
+        active = str(getattr(cfg, "active_preset", "") or "").strip()
+        names = sorted(str(k) for k in presets.keys())
+
+        combo.blockSignals(True)
+        combo.clear()
+        if not active or active not in names:
+            combo.addItem("custom", "")
+        for pname in names:
+            combo.addItem(pname, pname)
+        if active and active in names:
+            idx = combo.findData(active)
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+        else:
+            combo.setCurrentIndex(0)
+        combo.blockSignals(False)
+
+    @Slot(int)
+    def _on_preset_selected(self, index: int) -> None:
+        """Apply and atomically persist (`0o600`) the chosen preset in `presetSelector`."""
+        combo = getattr(self, "preset_selector", None)
+        if combo is None or index < 0:
+            return
+        preset_name = str(combo.itemData(index) or "").strip()
+        if not preset_name:
+            return
+        try:
+            from pathlib import Path
+            from zelyr.config import get_config_dir
+            from zelyr.tools.mcp_client import _load_raw_config_json, _write_raw_config_json
+
+            cfg = get_config()
+            applied = cfg.apply_model_preset(preset_name, persist=False)
+
+            drawer = getattr(self, "_skills_memory_drawer", None)
+            cfg_dir = getattr(drawer, "config_dir", None) or get_config_dir()
+            cfg_path = Path(cfg_dir).expanduser() / "config.json"
+            raw_data = _load_raw_config_json(cfg_path) if cfg_path.is_file() else {}
+            raw_data["active_preset"] = cfg.active_preset
+            raw_data["provider"] = cfg.provider
+            raw_data["ollama_model"] = cfg.ollama_model
+            raw_data["ollama_base_url"] = cfg.ollama_base_url
+            raw_data["ollama_num_ctx"] = cfg.ollama_num_ctx
+            _write_raw_config_json(cfg_path, raw_data)
+
+            self._populate_preset_selector(cfg)
+            if hasattr(self, "model_combo"):
+                self.model_combo.blockSignals(True)
+                if self.model_combo.findText(applied["model"]) < 0:
+                    self.model_combo.addItem(applied["model"])
+                self.model_combo.setCurrentText(applied["model"])
+                self.model_combo.blockSignals(False)
+            if hasattr(self, "context_combo"):
+                ctx_val = int(applied["ollama_num_ctx"])
+                ctx_lbl = "32k" if ctx_val <= 32768 else "64k" if ctx_val <= 65536 else "128k"
+                self.context_combo.blockSignals(True)
+                self.context_combo.setCurrentText(ctx_lbl)
+                self.context_combo.blockSignals(False)
+            if self._bridge and hasattr(self._bridge, "_engine"):
+                llm = getattr(self._bridge._engine, "ollama", None)
+                if llm and hasattr(llm, "config"):
+                    llm.config.model = applied["model"]
+                    llm.config.num_ctx = int(applied["ollama_num_ctx"])
+            self._refresh_endpoint_badge()
+            self._refresh_context_telemetry()
+        except Exception as exc:
+            logger.warning(f"Could not apply preset '{preset_name}': {exc}")
 
     def _refresh_endpoint_badge(self) -> None:
         if not hasattr(self, "endpoint_badge"):

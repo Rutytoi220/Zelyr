@@ -295,6 +295,14 @@ class SkillsMemoryDrawer(QFrame):
         self.skill_status_label.setObjectName("skillStatusLabel")
         self.skill_status_label.setWordWrap(True)
         skill_action_row.addWidget(self.skill_status_label, 1)
+        self.skill_save_btn = QPushButton("Save Skill")
+        self.skill_save_btn.setObjectName("skillSaveBtn")
+        self.skill_save_btn.clicked.connect(lambda _checked=False: self.save_selected_skill())
+        skill_action_row.addWidget(self.skill_save_btn)
+        self.skill_schedule_btn = QPushButton("Schedule \u2192")
+        self.skill_schedule_btn.setObjectName("skillScheduleBtn")
+        self.skill_schedule_btn.clicked.connect(lambda _checked=False: self.schedule_selected_skill())
+        skill_action_row.addWidget(self.skill_schedule_btn)
         self.skill_remove_btn = QPushButton("Delete Skill")
         self.skill_remove_btn.setObjectName("skillRemoveBtn")
         self.skill_remove_btn.clicked.connect(lambda _checked=False: self.remove_selected_skill())
@@ -636,7 +644,7 @@ class SkillsMemoryDrawer(QFrame):
             self.skill_list.setCurrentRow(row)
             self._show_skill(names[row])
         else:
-            self.skill_view.clear()
+            self._show_skill("")
 
         combo = getattr(self, "routine_skill_combo", None)
         if combo is not None:
@@ -714,12 +722,132 @@ class SkillsMemoryDrawer(QFrame):
         self.context_changed.emit()
         return True
 
+    def _is_user_owned_skill(self, skill: Any) -> bool:
+        """Return True only when `skill.path` is a non-symlink SKILL.md inside `<config_dir>/skills/`."""
+        if skill is None:
+            return False
+        path = getattr(skill, "path", None)
+        if path is None:
+            return False
+        try:
+            skill_path = Path(path)
+            if not skill_path.is_file() or skill_path.is_symlink():
+                return False
+            resolved_path = skill_path.resolve()
+            skills_root = self.skills.user_dir.resolve()
+            return resolved_path.parent.parent == skills_root and resolved_path.name == "SKILL.md"
+        except OSError:
+            return False
+
+    def save_selected_skill(self) -> bool:
+        """Atomically persist `skillView` edits to a user-owned SKILL.md file (`0o600`)."""
+        from zelyr.engine.skills_and_memory import _atomic_write_private_text
+
+        slug = self._selected_skill_name()
+        if not slug:
+            if hasattr(self, "skill_status_label"):
+                self.skill_status_label.setText("No skill selected.")
+            return False
+
+        skill = self.skills.get_skill(slug)
+        if skill is None:
+            if hasattr(self, "skill_status_label"):
+                self.skill_status_label.setProperty("status", "danger")
+                self.skill_status_label.style().unpolish(self.skill_status_label)
+                self.skill_status_label.style().polish(self.skill_status_label)
+                self.skill_status_label.setText(f"✗ Skill '{slug}' not found.")
+            return False
+
+        if not self._is_user_owned_skill(skill):
+            if hasattr(self, "skill_status_label"):
+                self.skill_status_label.setProperty("status", "danger")
+                self.skill_status_label.style().unpolish(self.skill_status_label)
+                self.skill_status_label.style().polish(self.skill_status_label)
+                self.skill_status_label.setText(
+                    f"✗ Cannot modify read-only or built-in skill '{skill.name}'."
+                )
+            return False
+
+        content = self.skill_view.toPlainText()
+        if not content.strip():
+            if hasattr(self, "skill_status_label"):
+                self.skill_status_label.setProperty("status", "danger")
+                self.skill_status_label.style().unpolish(self.skill_status_label)
+                self.skill_status_label.style().polish(self.skill_status_label)
+                self.skill_status_label.setText("✗ Skill content cannot be empty.")
+            return False
+
+        _atomic_write_private_text(skill.path.resolve(), content, prefix=".skill")
+        saved_slug = skill.name
+        self.refresh_skills(select_name=saved_slug)
+        if hasattr(self, "skill_status_label"):
+            self.skill_status_label.setProperty("status", "ok")
+            self.skill_status_label.style().unpolish(self.skill_status_label)
+            self.skill_status_label.style().polish(self.skill_status_label)
+            self.skill_status_label.setText(f"✓ Saved skill '{saved_slug}'.")
+        self.context_changed.emit()
+        return True
+
+    def schedule_selected_skill(self) -> bool:
+        """Jump to the Routines tab with the selected skill pre-selected and input focused."""
+        slug = self._selected_skill_name()
+        if not slug and hasattr(self, "routine_skill_combo"):
+            slug = self.routine_skill_combo.currentText().strip()
+        if not slug:
+            if hasattr(self, "skill_status_label"):
+                self.skill_status_label.setText("No skill selected.")
+            return False
+
+        combo = getattr(self, "routine_skill_combo", None)
+        if combo is not None:
+            idx = combo.findText(slug, Qt.MatchFlag.MatchFixedString)
+            if idx < 0:
+                self.refresh_skills(select_name=slug)
+                idx = combo.findText(slug, Qt.MatchFlag.MatchFixedString)
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+
+        self.select_tab("Routines")
+        sched_input = getattr(self, "routine_schedule_input", None)
+        if sched_input is not None:
+            sched_input.setFocus()
+        return True
+
     def _show_skill(self, name: str) -> None:
         if not name:
             self.skill_view.clear()
+            self.skill_view.setReadOnly(True)
+            if hasattr(self, "skill_save_btn"):
+                self.skill_save_btn.setEnabled(False)
+            if hasattr(self, "skill_schedule_btn"):
+                self.skill_schedule_btn.setEnabled(False)
             return
+
         skill = self.skills.get_skill(name)
-        self.skill_view.setPlainText(skill.prompt_block() if skill else "Skill not found.")
+        if skill is None:
+            self.skill_view.setPlainText("Skill not found.")
+            self.skill_view.setReadOnly(True)
+            if hasattr(self, "skill_save_btn"):
+                self.skill_save_btn.setEnabled(False)
+            if hasattr(self, "skill_schedule_btn"):
+                self.skill_schedule_btn.setEnabled(False)
+            return
+
+        writable = self._is_user_owned_skill(skill)
+        if writable:
+            try:
+                raw_text = skill.path.read_text(encoding="utf-8")
+            except OSError:
+                raw_text = skill.prompt_block()
+        else:
+            raw_text = skill.prompt_block()
+
+        self.skill_view.setPlainText(raw_text)
+        self.skill_view.setReadOnly(not writable)
+        if hasattr(self, "skill_save_btn"):
+            self.skill_save_btn.setEnabled(writable)
+        if hasattr(self, "skill_schedule_btn"):
+            self.skill_schedule_btn.setEnabled(True)
 
     def _selected_pty_session_id(self) -> str:
         item = self.pty_session_list.currentItem()
