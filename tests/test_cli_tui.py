@@ -3114,3 +3114,86 @@ def test_tui_and_repl_skill_match_and_completion(
     repl_out = buf.getvalue()
     assert "postgres-backup-check" in repl_out
     assert "cached" in repl_out
+
+
+def test_tui_and_repl_skill_replay_and_completion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TUI & REPL /skill replay [--dry-run] executes cleanly and exposes tab completion."""
+    import io
+    from prompt_toolkit.document import Document
+    from rich.console import Console
+    from zelyr.cli import repl as repl_mod
+    from zelyr.config import ZelyrConfig
+    from zelyr.engine.pty_sessions import get_default_pty_manager
+    from zelyr.engine.skills_and_memory import SkillEngine, create_skill_template
+
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    config_root = tmp_path / "config" / "zelyr"
+    config_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_root))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+
+    completions = {
+        c.text
+        for c in repl_mod.slash_completer.get_completions(
+            Document("/skill r", cursor_position=len("/skill r")),
+            None,
+        )
+    }
+    assert "/skill replay" in completions
+
+    engine = SkillEngine(config_dir=config_root)
+    engine.save_skill(
+        "echo-traj-demo",
+        "Replay sh echo check",
+        "## Goal\nEcho demo.\n\n## Cached Trajectory\n```json\n"
+        '[{"action": "open", "command": "/bin/sh", "args": []}, '
+        '{"action": "send", "inputs": "echo TUI_REPLAY_PING", "keys": ["Enter"], "expected": "TUI_REPLAY_PING"}]\n```\n',
+    )
+    create_skill_template("plain-skill", description="No trajectory", config_dir=config_root)
+
+    cfg = ZelyrConfig()
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+    mgr = get_default_pty_manager()
+    mgr.close_all()
+    try:
+        app = create_tui_app()
+        history = app.layout.container.content.children[1]
+        accept = app.current_buffer.accept_handler
+        monkeypatch.setattr(tui_mod, "get_app", lambda: _FakeApp())
+
+        accept(SimpleNamespace(text="/skill replay echo-traj-demo --dry-run"))
+        assert "Dry-run OK 'echo-traj-demo'" in history.content.buffer.text
+
+        accept(SimpleNamespace(text="/skill replay echo-traj-demo"))
+        assert "Replayed 'echo-traj-demo'" in history.content.buffer.text
+        assert "TUI_REPLAY_PING" in history.content.buffer.text
+
+        accept(SimpleNamespace(text="/skill replay plain-skill"))
+        assert "no cached trajectory" in history.content.buffer.text
+
+        repl = repl_mod.InlineRepl.__new__(repl_mod.InlineRepl)
+        repl.config = cfg
+        repl.orchestrator = None
+        repl.session_id = "session-skill-replay"
+        repl.session_mgr = SimpleNamespace(update_model_name=lambda sid, name: None)
+        monkeypatch.setattr(repl_mod, "get_config", lambda: cfg)
+        buf = io.StringIO()
+        monkeypatch.setattr(
+            repl_mod,
+            "console",
+            Console(file=buf, force_terminal=False, color_system=None, width=140),
+        )
+
+        assert repl.handle_command("/skill replay echo-traj-demo --dry-run") is True
+        assert "Dry-run OK 'echo-traj-demo'" in buf.getvalue()
+
+        buf.seek(0)
+        buf.truncate(0)
+        assert repl.handle_command("/skill replay plain-skill") is True
+        assert "no cached trajectory" in buf.getvalue()
+    finally:
+        mgr.close_all()

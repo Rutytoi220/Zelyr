@@ -2150,3 +2150,79 @@ def test_skills_memory_drawer_pty_key_picker_and_save_and_schedule(
         mgr.close_all()
         drawer.deleteLater()
         qapp.processEvents()
+
+
+def test_skills_memory_drawer_cached_trajectory_badge_and_replay_button(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    """Skills tab displays Cached Trajectory step badge and replays distilled trajectories off-thread."""
+    import sys
+    import time
+    from PySide6.QtWidgets import QLabel, QListWidget, QPushButton
+    from zelyr.engine.pty_sessions import PTYSessionManager
+    from zelyr.engine.skills_and_memory import create_skill_template
+    from zelyr.gui.widgets.skills_memory_drawer import SkillsMemoryDrawer
+
+    config_root = tmp_path / "config" / "zelyr"
+    create_skill_template("plain-manual-skill", description="No trajectory here", config_dir=config_root)
+
+    mgr = PTYSessionManager()
+    drawer = SkillsMemoryDrawer(config_dir=config_root, pty_manager=mgr)
+    try:
+        # Distill a live python PTY session into a cached-trajectory skill.
+        mgr.open_session_sync(
+            sys.executable,
+            args=["-i", "-q"],
+            name="gui-replay-src",
+            wait_for=">>>",
+        )
+        mgr.send_sync(
+            "gui-replay-src",
+            text="print('GUI_REPLAY_VERIFIED')",
+            keys=["Enter"],
+            wait_for="GUI_REPLAY_VERIFIED",
+        )
+        mgr.distill_to_skill("gui-replay-src", skill_name="gui-cached-skill", config_dir=config_root)
+        mgr.close_all()
+
+        drawer.refresh_skills(select_name="plain-manual-skill")
+        qapp.processEvents()
+
+        traj_label = drawer.findChild(QLabel, "skillTrajectoryLabel")
+        replay_btn = drawer.findChild(QPushButton, "skillReplayBtn")
+        status_label = drawer.findChild(QLabel, "skillStatusLabel")
+        skill_list = drawer.findChild(QListWidget, "skillList")
+        assert traj_label is not None
+        assert replay_btn is not None
+        assert status_label is not None
+        assert skill_list is not None
+
+        assert traj_label.text() == "No cached trajectory"
+        assert replay_btn.isEnabled() is False
+
+        # Select cached-trajectory skill -> badge shows step count and Replay Trajectory enables.
+        drawer.refresh_skills(select_name="gui-cached-skill")
+        qapp.processEvents()
+        assert "Cached Trajectory:" in traj_label.text()
+        assert "step(s)" in traj_label.text()
+        assert replay_btn.isEnabled() is True
+
+        replay_btn.click()
+        qapp.processEvents()
+        deadline = time.monotonic() + 8.0
+        while getattr(drawer, "_skill_replay_workers", []) and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.02)
+        qapp.processEvents()
+
+        assert getattr(drawer, "_skill_replay_workers", []) == []
+        assert replay_btn.isEnabled() is True
+        assert "Replayed 'gui-cached-skill'" in status_label.text()
+        assert "GUI_REPLAY_VERIFIED" in status_label.text()
+    finally:
+        for worker in list(getattr(drawer, "_skill_replay_workers", [])):
+            worker.wait(5000)
+        mgr.close_all()
+        drawer.deleteLater()
+        qapp.processEvents()

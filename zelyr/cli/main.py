@@ -3918,12 +3918,13 @@ def cmd_recall(args: argparse.Namespace) -> None:
 
 
 def cmd_skill(args: argparse.Namespace) -> None:
-    """Manage SKILL.md playbooks (list, show, match, new, remove) with lazy imports."""
+    """Manage SKILL.md playbooks (list, show, match, replay, new, remove) with lazy imports."""
     from zelyr.engine.skills_and_memory import (
         SkillEngine,
         create_skill_template,
         match_local_skills,
         remove_skill,
+        replay_cached_trajectory,
     )
 
     sub = getattr(args, "skill_cmd", None) or "list"
@@ -4073,6 +4074,28 @@ def cmd_skill(args: argparse.Namespace) -> None:
             for idx, m in enumerate(matches, start=1):
                 traj_tag = " [trajectory]" if m.get("has_cached_trajectory") else ""
                 print(f"{idx}. {m['name']} (score={m['score']}{traj_tag}): {m.get('description', '')}")
+        return
+
+    if sub == "replay":
+        dry_run = bool(getattr(args, "dry_run", False))
+        try:
+            res = replay_cached_trajectory(args.name, dry_run=dry_run)
+        except ValueError as exc:
+            _routine_error(args, str(exc))
+            return
+        status_val = str(res.get("status") or "error")
+        if want_json:
+            print(json.dumps({"ok": status_val == "ok", **res}, ensure_ascii=False, indent=2))
+        elif status_val == "ok":
+            verb = "Dry run verified" if dry_run else "Replayed"
+            _print(
+                f"[green]✓[/green] {verb} [bold]{res.get('skill_name')}[/bold] "
+                f"({len(res.get('steps') or [])} step(s)): {res.get('output', '')}"
+            )
+        else:
+            _print(f"[bold red]Replay {status_val}:[/bold red] {res.get('output', '')}")
+        if status_val != "ok":
+            sys.exit(1)
         return
 
     _build_parser().parse_args(["skill", "--help"])
@@ -5171,7 +5194,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pty_close.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
 
     # ── SKILL.md playbook management ─────────────────────────────────────────
-    p_skill = sub.add_parser("skill", help="Manage SKILL.md playbooks (list, show, match, new, remove)")
+    p_skill = sub.add_parser("skill", help="Manage SKILL.md playbooks (list, show, match, replay, new, remove)")
     skill_sub = p_skill.add_subparsers(dest="skill_cmd")
 
     p_sk_list = skill_sub.add_parser("list", aliases=["ls"], help="List installed SKILL.md playbooks")
@@ -5185,6 +5208,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sk_match.add_argument("query", nargs="+", help="Task description or search query")
     p_sk_match.add_argument("--limit", "-n", type=int, default=3, help="Maximum matched playbooks (default: 3)")
     p_sk_match.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+
+    p_sk_replay = skill_sub.add_parser("replay", help="Deterministically replay a SKILL.md Cached Trajectory")
+    p_sk_replay.add_argument("name", help="Skill name or slug")
+    p_sk_replay.add_argument("--dry-run", action="store_true", default=False, help="Validate policy without spawning")
+    p_sk_replay.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
 
     p_sk_new = skill_sub.add_parser("new", aliases=["create"], help="Scaffold a new SKILL.md playbook template")
     p_sk_new.add_argument("name", help="Skill name (normalized to safe kebab-case)")

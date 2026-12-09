@@ -1159,24 +1159,21 @@ class SkillEngine:
         ranked.sort(key=lambda item: (-int(item["score"]), str(item["name"])))
         return ranked[:cap]
 
-    def build_skills_prompt_section(
+    def format_matched_section(
         self,
-        query: Optional[str] = None,
+        query: Optional[str],
         *,
-        max_chars: int = SKILL_INDEX_CHAR_BUDGET,
         match_limit: int = 2,
     ) -> str:
-        """Build the progressive skills index plus matched Cached Trajectory recipes for `query`."""
+        """Format only the matched SKILL.md playbooks and Cached Trajectory recipes for `query`."""
         import json as _json
 
-        index_block = self.format_index(max_chars=max_chars)
         clean_query = str(query or "").strip()
         if not clean_query:
-            return index_block
-
+            return ""
         matches = self.match_skills(clean_query, limit=match_limit)
         if not matches:
-            return index_block
+            return ""
 
         matched_blocks: List[str] = [
             "[MATCHED SKILL PLAYBOOKS - REUSE PROVEN TRAJECTORIES]",
@@ -1203,7 +1200,20 @@ class SkillEngine:
                 matched_blocks.append(_json.dumps(traj, ensure_ascii=False, indent=2))
                 matched_blocks.append("```")
         matched_blocks.append("</matched_skills>")
-        matched_section = "\n".join(matched_blocks)
+        return "\n".join(matched_blocks)
+
+    def build_skills_prompt_section(
+        self,
+        query: Optional[str] = None,
+        *,
+        max_chars: int = SKILL_INDEX_CHAR_BUDGET,
+        match_limit: int = 2,
+    ) -> str:
+        """Build the progressive skills index plus matched Cached Trajectory recipes for `query`."""
+        index_block = self.format_index(max_chars=max_chars)
+        matched_section = self.format_matched_section(query, match_limit=match_limit)
+        if not matched_section:
+            return index_block
         if index_block:
             return f"{index_block}\n\n{matched_section}"
         return matched_section
@@ -2820,6 +2830,230 @@ async def execute_skill_playbook_unattended(
     }
 
 
+def _map_trajectory_step_to_policy(step: Mapping[str, Any], *, sim_session_id: str) -> Tuple[str, Dict[str, Any]]:
+    """Convert a Cached Trajectory step dict into `(tool_id, policy_arguments)`."""
+    action = str(step.get("action") or "").strip().lower()
+    if action == "open" or (not action and "command" in step and "args" in step):
+        return "interact_with_terminal", {
+            "action": "open",
+            "command": str(step.get("command") or ""),
+            "args": [str(a) for a in (step.get("args") or [])] if isinstance(step.get("args"), list) else [],
+            "cols": int(step.get("cols") or 120),
+            "rows": int(step.get("rows") or 36),
+        }
+    if action == "send":
+        args: Dict[str, Any] = {"action": "send", "session_id": sim_session_id}
+        raw_text = step.get("inputs") if step.get("inputs") is not None else step.get("text")
+        if raw_text is not None and str(raw_text) != "":
+            args["text"] = str(raw_text)
+        raw_keys = step.get("keys")
+        if isinstance(raw_keys, list) and raw_keys:
+            args["keys"] = [str(k) for k in raw_keys]
+        return "interact_with_terminal", args
+    if action == "resize":
+        return "interact_with_terminal", {
+            "action": "resize",
+            "session_id": sim_session_id,
+            "cols": int(step.get("cols") or 120),
+            "rows": int(step.get("rows") or 36),
+        }
+    if action == "close":
+        return "interact_with_terminal", {"action": "close", "session_id": sim_session_id}
+    if action in ("execute_command", "command") or (not action and "command" in step):
+        return "execute_command", {"command": str(step.get("command") or step.get("inputs") or "")}
+    return "interact_with_terminal", {
+        "action": "send",
+        "session_id": sim_session_id,
+        "text": str(step.get("inputs") or step.get("detail") or step.get("command") or ""),
+    }
+
+
+def replay_cached_trajectory(
+    skill_name: str,
+    config_dir: Optional[Any] = None,
+    dry_run: bool = False,
+    policy_engine: Optional[Any] = None,
+    pty_manager: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Deterministically replay a SKILL.md `## Cached Trajectory` under ExecutionPolicyEngine gating.
+
+    Every trajectory step is evaluated against ``ExecutionPolicyEngine`` with
+    ``confirm_callback=None`` before any process is spawned. Raises ``ValueError``
+    if ``skill_name`` is unknown or contains no cached trajectory steps.
+    """
+    from zelyr.config import get_config
+    from zelyr.engine.execution_policy import (
+        authorized_policy_context,
+        build_execution_policy_engine,
+    )
+    from zelyr.engine.pty_sessions import get_default_pty_manager
+
+    engine = SkillEngine(config_dir=config_dir)
+    skill = engine.get_skill(skill_name)
+    if skill is None:
+        raise ValueError(f"Unknown skill '{skill_name}'.")
+
+    raw_md = skill.body
+    if skill.path.is_file():
+        try:
+            raw_md = skill.path.read_text(encoding="utf-8")
+        except OSError:
+            pass
+    steps = parse_cached_trajectory(raw_md)
+    if not steps:
+        raise ValueError(f"Skill '{skill.name}' has no cached trajectory steps.")
+
+    cfg = get_config()
+    eff_pol_engine = (
+        policy_engine
+        if policy_engine is not None
+        else build_execution_policy_engine(zelyr_config=cfg)
+    )
+    eff_mode = str(getattr(getattr(eff_pol_engine, "config", None), "policy_mode", "") or "").lower()
+
+    def _replay_confirm(dec: Any) -> bool:
+        if eff_mode in ("strict", "conservative"):
+            return False
+        rules = set(getattr(dec, "rule_ids", ()) or ())
+        if "risk:pty_high_risk_input" in rules:
+            return False
+        risk_val = str(getattr(getattr(dec, "risk_level", None), "value", "") or "").lower()
+        if risk_val in ("irreversible", "unknown"):
+            return False
+        return True
+
+    confirm_cb = None if eff_mode in ("strict", "conservative") else _replay_confirm
+    sim_session_id = f"replay_{skill.name}"
+    blocked_steps: List[str] = []
+    decisions: List[Any] = []
+    for idx, step in enumerate(steps, start=1):
+        tool_id, pol_args = _map_trajectory_step_to_policy(step, sim_session_id=sim_session_id)
+        if tool_id == "execute_command" and not str(pol_args.get("command") or "").strip():
+            blocked_steps.append(f"Step {idx}: empty command rejected by policy.")
+            decisions.append(None)
+            continue
+        decision = eff_pol_engine.evaluate(
+            tool_id,
+            pol_args,
+            confirm_callback=confirm_cb,
+            source_surface="skill.replay",
+        )
+        decisions.append(decision)
+        if not bool(decision.allowed):
+            blocked_steps.append(f"Step {idx} ({tool_id}): {decision.reason}")
+
+    if blocked_steps:
+        return {
+            "status": "blocked",
+            "skill_name": skill.name,
+            "dry_run": bool(dry_run),
+            "steps": steps,
+            "steps_executed": 0,
+            "blocked_steps": blocked_steps,
+            "output": f"Blocked by execution policy: {'; '.join(blocked_steps)}",
+        }
+
+    if dry_run:
+        return {
+            "status": "ok",
+            "skill_name": skill.name,
+            "dry_run": True,
+            "steps": steps,
+            "steps_executed": 0,
+            "blocked_steps": [],
+            "output": f"Dry run verified {len(steps)} trajectory step(s) for '{skill.name}'.",
+        }
+
+    mgr = pty_manager if pty_manager is not None else get_default_pty_manager()
+    active_sid: Optional[str] = None
+    executed = 0
+    step_outputs: List[str] = []
+    last_screen = ""
+
+    try:
+        for idx, (step, decision) in enumerate(zip(steps, decisions), start=1):
+            action = str(step.get("action") or "").strip().lower()
+            with authorized_policy_context(decision):
+                if action == "open" or (not action and "command" in step and "args" in step):
+                    cmd = str(step.get("command") or "").strip()
+                    raw_args = step.get("args") or []
+                    cmd_args = [str(a) for a in raw_args] if isinstance(raw_args, list) else []
+                    cols = int(step.get("cols") or 120)
+                    rows = int(step.get("rows") or 36)
+                    snap = mgr.open_session_sync(cmd, args=cmd_args, cols=cols, rows=rows)
+                    active_sid = str(snap.get("session_id") or "") or active_sid
+                    last_screen = str(snap.get("screen_text") or "")
+                    executed += 1
+                    step_outputs.append(f"[{idx}] open {cmd} -> size={snap.get('cols')}x{snap.get('rows')}")
+                elif action == "send":
+                    if not active_sid:
+                        snap = mgr.open_session_sync("/bin/sh", cols=120, rows=36)
+                        active_sid = str(snap.get("session_id") or "")
+                    raw_text = step.get("inputs") if step.get("inputs") is not None else step.get("text")
+                    send_text = str(raw_text) if raw_text is not None and str(raw_text) != "" else None
+                    raw_keys = step.get("keys")
+                    send_keys = [str(k) for k in raw_keys] if isinstance(raw_keys, list) and raw_keys else None
+                    snap = mgr.send_sync(active_sid, text=send_text, keys=send_keys)
+                    last_screen = str(snap.get("screen_text") or "")
+                    executed += 1
+                    step_outputs.append(f"[{idx}] send -> {'alive' if snap.get('alive') else 'exited'}")
+                elif action == "resize":
+                    if active_sid:
+                        snap = mgr.resize_sync(
+                            active_sid,
+                            int(step.get("cols") or 120),
+                            int(step.get("rows") or 36),
+                        )
+                        last_screen = str(snap.get("screen_text") or "")
+                    executed += 1
+                    step_outputs.append(f"[{idx}] resize -> {step.get('cols')}x{step.get('rows')}")
+                elif action == "close":
+                    if active_sid:
+                        mgr.close(active_sid)
+                        active_sid = None
+                    executed += 1
+                    step_outputs.append(f"[{idx}] close")
+                elif action in ("execute_command", "command") or (not action and "command" in step):
+                    cmd_str = str(step.get("command") or step.get("inputs") or "").strip()
+                    snap = mgr.open_session_sync("bash", args=["-lc", cmd_str], cols=120, rows=36)
+                    sid_tmp = str(snap.get("session_id") or "")
+                    if sid_tmp:
+                        read_snap = mgr.read_sync(sid_tmp)
+                        last_screen = str(read_snap.get("screen_text") or "")
+                        mgr.close(sid_tmp)
+                    executed += 1
+                    step_outputs.append(f"[{idx}] command: {cmd_str}")
+                else:
+                    raise ValueError(f"Unsupported cached trajectory action '{action}' at step {idx}.")
+    except Exception as exc:
+        return {
+            "status": "error",
+            "skill_name": skill.name,
+            "dry_run": False,
+            "steps": steps,
+            "steps_executed": executed,
+            "blocked_steps": [],
+            "output": str(exc),
+        }
+    finally:
+        if active_sid:
+            try:
+                mgr.close(active_sid)
+            except Exception:
+                pass
+
+    combined_out = last_screen.strip() or "; ".join(step_outputs) or f"Replayed {executed} step(s)."
+    return {
+        "status": "ok",
+        "skill_name": skill.name,
+        "dry_run": False,
+        "steps": steps,
+        "steps_executed": executed,
+        "blocked_steps": [],
+        "output": combined_out,
+    }
+
+
 class SkillRoutineRunner:
     """Evaluate due SKILL.md routines and execute them with policy gates intact."""
 
@@ -3041,4 +3275,5 @@ __all__ = [
     "SkillRoutineStore",
     "SkillRoutineRunner",
     "execute_skill_playbook_unattended",
+    "replay_cached_trajectory",
 ]

@@ -1162,3 +1162,60 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
             self.assertEqual(top["name"], "nginx-reload-check")
             self.assertTrue(top["has_cached_trajectory"])
             self.assertGreater(top["score"], 0)
+
+    def test_skill_replay_cli_dry_run_blocked_and_missing_json(self):
+        """zelyr skill replay --dry-run --json validates policy, returns exit 1 when blocked/missing."""
+        import json
+        import tempfile
+        from pathlib import Path
+        from zelyr.engine.skills_and_memory import SkillEngine, create_skill_template
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            cfg_dir = Path(env["ZELYR_CONFIG_DIR"])
+            engine = SkillEngine(config_dir=cfg_dir)
+            engine.save_skill(
+                "safe-echo-traj",
+                "Replay safe shell echo check",
+                "## Goal\nEcho health.\n\n## Cached Trajectory\n```json\n"
+                '[{"action": "open", "command": "/bin/sh", "args": []}, '
+                '{"action": "send", "inputs": "echo CLI_REPLAY_OK", "keys": ["Enter"], "expected": "CLI_REPLAY_OK"}]\n```\n',
+            )
+            engine.save_skill(
+                "blocked-rm-traj",
+                "Unsafe rm trajectory",
+                "## Goal\nBlocked.\n\n## Cached Trajectory\n```json\n"
+                '[{"action": "open", "command": "/bin/sh"}, {"action": "send", "inputs": "sudo rm -rf /", "keys": ["Enter"]}]\n```\n',
+            )
+            create_skill_template("no-traj-skill", description="No trajectory yet", config_dir=cfg_dir)
+
+            def _run_cli(*cli_args: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", *cli_args],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=60,
+                )
+
+            res_help = _run_cli("--help")
+            self.assertEqual(res_help.returncode, 0, res_help.stderr)
+
+            res_dry = _run_cli("skill", "replay", "safe-echo-traj", "--dry-run", "--json")
+            self.assertEqual(res_dry.returncode, 0, res_dry.stderr + res_dry.stdout)
+            dry_payload = json.loads(res_dry.stdout)
+            self.assertTrue(dry_payload["ok"])
+            self.assertEqual(dry_payload["status"], "ok")
+            self.assertTrue(dry_payload["dry_run"])
+            self.assertEqual(len(dry_payload["steps"]), 2)
+
+            res_blocked = _run_cli("skill", "replay", "blocked-rm-traj", "--dry-run", "--json")
+            self.assertEqual(res_blocked.returncode, 1)
+            blocked_payload = json.loads(res_blocked.stdout)
+            self.assertFalse(blocked_payload["ok"])
+            self.assertEqual(blocked_payload["status"], "blocked")
+            self.assertTrue(blocked_payload["blocked_steps"])
+
+            res_missing = _run_cli("skill", "replay", "no-traj-skill", "--json")
+            self.assertEqual(res_missing.returncode, 1)
+            self.assertFalse(json.loads(res_missing.stdout)["ok"])

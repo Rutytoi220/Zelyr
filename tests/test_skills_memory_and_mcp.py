@@ -1454,3 +1454,124 @@ def test_parse_cached_trajectory_matching_and_prompt_injection(tmp_path: Path) -
     assert "systemd-triage" in prompt_with_query
     assert "## Cached Trajectory" in prompt_with_query
     assert "systemctl --failed" in prompt_with_query
+
+
+def test_replay_cached_trajectory_live_dry_run_policy_block_and_runtime_injection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """replay_cached_trajectory gates on policy, replays live via PTY, and runtime injects matched skills."""
+    import sys
+    from unittest.mock import patch
+    from zelyr.agents.native_orchestrator import NativeOrchestrator
+    from zelyr.engine.pty_sessions import PTYSessionManager
+    from zelyr.engine.skills_and_memory import (
+        SkillEngine,
+        create_skill_template,
+        replay_cached_trajectory,
+    )
+
+    config_root = tmp_path / "config" / "zelyr"
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_root))
+    create_skill_template("plain-no-traj", description="No trajectory section", config_dir=config_root)
+
+    with pytest.raises(ValueError, match="Unknown skill"):
+        replay_cached_trajectory("missing-skill-name", config_dir=config_root)
+    with pytest.raises(ValueError, match="no cached trajectory"):
+        replay_cached_trajectory("plain-no-traj", config_dir=config_root)
+
+    mgr = PTYSessionManager()
+    try:
+        mgr.open_session_sync(
+            sys.executable,
+            args=["-i", "-q"],
+            name="replay-src",
+            wait_for=">>>",
+        )
+        mgr.send_sync(
+            "replay-src",
+            text="print('REPLAY_DETERMINISTIC_OK')",
+            keys=["Enter"],
+            wait_for="REPLAY_DETERMINISTIC_OK",
+        )
+        mgr.distill_to_skill("replay-src", skill_name="python-greet-check", config_dir=config_root)
+    finally:
+        mgr.close_all()
+
+    dry = replay_cached_trajectory("python-greet-check", config_dir=config_root, dry_run=True)
+    assert dry["status"] == "ok"
+    assert dry["dry_run"] is True
+    assert len(dry["steps"]) >= 2
+
+    live_mgr = PTYSessionManager()
+    try:
+        live = replay_cached_trajectory("python-greet-check", config_dir=config_root, pty_manager=live_mgr)
+        assert live["status"] == "ok"
+        assert live["dry_run"] is False
+        assert live["steps_executed"] >= 2
+        assert "REPLAY_DETERMINISTIC_OK" in live["output"]
+        assert live_mgr.list_sessions() == []
+    finally:
+        live_mgr.close_all()
+
+    # Destructive step inside Cached Trajectory must block deterministically before spawning anything.
+    engine = SkillEngine(config_dir=config_root)
+    engine.save_skill(
+        "blocked-wipe-traj",
+        "Unsafe trajectory step test",
+        "## Goal\nBlocked demo.\n\n## Cached Trajectory\n```json\n"
+        '[{"action": "open", "command": "/bin/sh"}, {"action": "send", "inputs": "sudo rm -rf /", "keys": ["Enter"]}]\n```\n',
+    )
+    blocked = replay_cached_trajectory("blocked-wipe-traj", config_dir=config_root, dry_run=True)
+    assert blocked["status"] == "blocked"
+    assert blocked["steps_executed"] == 0
+    assert blocked["blocked_steps"]
+
+    # Runtime NativeOrchestrator injects matched SKILL.md + Cached Trajectory on Run #2+.
+    captured_bodies: list[dict] = []
+
+    class _MockResp:
+        status_code = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return None
+
+        async def aread(self):
+            return b""
+
+        async def aiter_lines(self):
+            yield f"data: {json.dumps({'choices': [{'delta': {'content': 'Reused playbook.'}}]})}"
+            yield "data: [DONE]"
+
+    class _MockClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return None
+
+        def stream(self, _m, _u, **kw):
+            captured_bodies.append(kw.get("json") or {})
+            return _MockResp()
+
+    orch = NativeOrchestrator(max_context_tokens=8192)
+
+    async def _run_orch() -> None:
+        with patch("httpx.AsyncClient", _MockClient):
+            async for _ in orch.generate_stream(
+                {"messages": [{"role": "user", "content": "Run python-greet-check playbook"}]}
+            ):
+                pass
+
+    asyncio.run(_run_orch())
+    assert captured_bodies
+    sys_msg = captured_bodies[0]["messages"][0]["content"]
+    assert "<matched_skills>" in sys_msg
+    assert "python-greet-check" in sys_msg
+    assert "REPLAY_DETERMINISTIC_OK" in sys_msg

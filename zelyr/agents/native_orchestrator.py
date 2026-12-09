@@ -2725,6 +2725,17 @@ class NativeOrchestrator:
                 except Exception:
                     pass
 
+                # Automatically inject matching SKILL.md playbooks (and Cached Trajectory
+                # JSON recipes) per turn on Run #2+ without mutating the cached session prefix.
+                try:
+                    from zelyr.engine.skills_and_memory import SkillEngine
+
+                    matched_skills_block = SkillEngine().format_matched_section(clean_search)
+                    if matched_skills_block and matched_skills_block not in system_prompt_content:
+                        system_prompt_content += f"\n\n{matched_skills_block}"
+                except Exception:
+                    pass
+
             # Multi-step task progress injection ([TASK PROGRESS]) keeps the root
             # objective and unfinished milestones visible across turns.
             try:

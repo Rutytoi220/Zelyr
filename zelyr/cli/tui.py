@@ -609,7 +609,7 @@ COMMAND_REGISTRY: dict[str, str] = {
     "/mouse": "Toggle terminal mouse capture for native drag selection",
     "/vim": "Toggle Vim keybindings (on/off)",
     "/skills": "List installed PC skill playbooks",
-    "/skill": "Manage SKILL.md playbooks (list, show, match, new, remove)",
+    "/skill": "Manage SKILL.md playbooks (list, show, match, replay, new, remove)",
     "/memory": "Show MEMORY.md profile budget and usage",
     "/recall": "Search MEMORY.md, SKILL.md playbooks, and past sessions",
     "/learn": "Distill the current session into a reusable SKILL.md playbook",
@@ -2040,6 +2040,7 @@ def create_tui_app() -> Application[None]:
                     create_skill_template,
                     match_local_skills,
                     remove_skill,
+                    replay_cached_trajectory,
                 )
 
                 engine = SkillEngine()
@@ -2083,6 +2084,30 @@ def create_tui_app() -> Application[None]:
                                     f"  {idx}. {m['name']} (score={m['score']}{traj}) — {m['description']}"
                                 )
                             chat_history.text += "\n".join(lines) + "\n"
+                elif sub == "replay":
+                    if len(parts) < 3:
+                        chat_history.text += "\n[Skill] Usage: /skill replay <name> [--dry-run]\n"
+                    else:
+                        replay_tokens = parts[2:]
+                        dry_run_flag = any(tok == "--dry-run" for tok in replay_tokens)
+                        target_tokens = [tok for tok in replay_tokens if tok != "--dry-run"]
+                        if not target_tokens:
+                            chat_history.text += "\n[Skill] Usage: /skill replay <name> [--dry-run]\n"
+                        else:
+                            try:
+                                res = replay_cached_trajectory(target_tokens[0], dry_run=dry_run_flag)
+                            except ValueError as exc:
+                                chat_history.text += f"\n[Skill] {exc}\n"
+                            else:
+                                status_val = str(res.get("status") or "error")
+                                if status_val == "ok":
+                                    verb = "Dry-run OK" if dry_run_flag else "Replayed"
+                                    chat_history.text += (
+                                        f"\n[Skill] ✓ {verb} '{res.get('skill_name')}' "
+                                        f"({len(res.get('steps') or [])} step(s)): {res.get('output', '')}\n"
+                                    )
+                                else:
+                                    chat_history.text += f"\n[Skill] ✗ Replay {status_val}: {res.get('output', '')}\n"
                 elif sub in ("new", "create"):
                     if len(parts) < 3:
                         chat_history.text += "\n[Skill] Usage: /skill new <name> [description]\n"
@@ -2101,7 +2126,7 @@ def create_tui_app() -> Application[None]:
                     else:
                         chat_history.text += f"\n[Skill] No user skill matching '{parts[2]}'.\n"
                 else:
-                    chat_history.text += "\n[Skill] Usage: /skill [list|show <name>|match <query>|new <name> [description]|remove <name>]\n"
+                    chat_history.text += "\n[Skill] Usage: /skill [list|show <name>|match <query>|replay <name> [--dry-run]|new <name> [description]|remove <name>]\n"
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 get_app().invalidate()
                 return False

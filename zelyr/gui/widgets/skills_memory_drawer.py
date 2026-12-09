@@ -32,9 +32,42 @@ from zelyr.engine.skills_and_memory import (
     compact_memory_file,
     format_memory_budget,
     get_memory_budget_stats,
+    parse_cached_trajectory,
+    replay_cached_trajectory,
     search_local_knowledge,
 )
 from zelyr.engine.pty_sessions import get_default_pty_manager
+
+
+class _SkillReplayWorker(QThread):
+    """Deterministically replay a skill's Cached Trajectory off the Qt main thread."""
+
+    replay_completed = Signal(dict)
+    replay_failed = Signal(str)
+
+    def __init__(
+        self,
+        skill_name: str,
+        *,
+        config_dir: Optional[Any] = None,
+        pty_manager: Any = None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._skill_name = skill_name
+        self._config_dir = config_dir
+        self._pty_manager = pty_manager
+
+    def run(self) -> None:
+        try:
+            res = replay_cached_trajectory(
+                self._skill_name,
+                config_dir=self._config_dir,
+                pty_manager=self._pty_manager,
+            )
+            self.replay_completed.emit(res)
+        except Exception as exc:
+            self.replay_failed.emit(str(exc))
 
 
 class _RoutineRunWorker(QThread):
@@ -319,11 +352,19 @@ class SkillsMemoryDrawer(QFrame):
         skills_layout.addWidget(self.skill_view, 2)
         skills_outer.addLayout(skills_layout, 1)
 
+        self.skill_trajectory_label = QLabel("")
+        self.skill_trajectory_label.setObjectName("skillTrajectoryLabel")
+        skills_outer.addWidget(self.skill_trajectory_label)
+
         skill_action_row = QHBoxLayout()
         self.skill_status_label = QLabel("")
         self.skill_status_label.setObjectName("skillStatusLabel")
         self.skill_status_label.setWordWrap(True)
         skill_action_row.addWidget(self.skill_status_label, 1)
+        self.skill_replay_btn = QPushButton("Replay Trajectory")
+        self.skill_replay_btn.setObjectName("skillReplayBtn")
+        self.skill_replay_btn.clicked.connect(lambda _checked=False: self.replay_selected_skill())
+        skill_action_row.addWidget(self.skill_replay_btn)
         self.skill_save_btn = QPushButton("Save Skill")
         self.skill_save_btn.setObjectName("skillSaveBtn")
         self.skill_save_btn.clicked.connect(lambda _checked=False: self.save_selected_skill())
@@ -882,6 +923,10 @@ class SkillsMemoryDrawer(QFrame):
         if not name:
             self.skill_view.clear()
             self.skill_view.setReadOnly(True)
+            if hasattr(self, "skill_trajectory_label"):
+                self.skill_trajectory_label.setText("")
+            if hasattr(self, "skill_replay_btn"):
+                self.skill_replay_btn.setEnabled(False)
             if hasattr(self, "skill_save_btn"):
                 self.skill_save_btn.setEnabled(False)
             if hasattr(self, "skill_schedule_btn"):
@@ -892,6 +937,10 @@ class SkillsMemoryDrawer(QFrame):
         if skill is None:
             self.skill_view.setPlainText("Skill not found.")
             self.skill_view.setReadOnly(True)
+            if hasattr(self, "skill_trajectory_label"):
+                self.skill_trajectory_label.setText("No cached trajectory")
+            if hasattr(self, "skill_replay_btn"):
+                self.skill_replay_btn.setEnabled(False)
             if hasattr(self, "skill_save_btn"):
                 self.skill_save_btn.setEnabled(False)
             if hasattr(self, "skill_schedule_btn"):
@@ -899,20 +948,100 @@ class SkillsMemoryDrawer(QFrame):
             return
 
         writable = self._is_user_owned_skill(skill)
-        if writable:
+        if skill.path.is_file():
             try:
-                raw_text = skill.path.read_text(encoding="utf-8")
+                raw_file = skill.path.read_text(encoding="utf-8")
             except OSError:
-                raw_text = skill.prompt_block()
+                raw_file = skill.prompt_block()
         else:
-            raw_text = skill.prompt_block()
+            raw_file = skill.prompt_block()
+        raw_text = raw_file if writable else skill.prompt_block()
+        traj_steps = parse_cached_trajectory(raw_file)
 
         self.skill_view.setPlainText(raw_text)
         self.skill_view.setReadOnly(not writable)
+        if hasattr(self, "skill_trajectory_label"):
+            if traj_steps:
+                self.skill_trajectory_label.setText(f"Cached Trajectory: {len(traj_steps)} step(s)")
+            else:
+                self.skill_trajectory_label.setText("No cached trajectory")
+        if hasattr(self, "skill_replay_btn"):
+            self.skill_replay_btn.setEnabled(bool(traj_steps) and not getattr(self, "_skill_replay_workers", []))
         if hasattr(self, "skill_save_btn"):
             self.skill_save_btn.setEnabled(writable)
         if hasattr(self, "skill_schedule_btn"):
             self.skill_schedule_btn.setEnabled(True)
+
+    def replay_selected_skill(self) -> Optional[_SkillReplayWorker]:
+        """Deterministically replay the selected skill's Cached Trajectory off the UI thread."""
+        slug = self._selected_skill_name()
+        if not slug:
+            if hasattr(self, "skill_status_label"):
+                self.skill_status_label.setText("No skill selected.")
+            return None
+        skill = self.skills.get_skill(slug)
+        if skill is None:
+            if hasattr(self, "skill_status_label"):
+                self.skill_status_label.setText(f"Skill '{slug}' not found.")
+            return None
+        raw_file = skill.path.read_text(encoding="utf-8") if skill.path.is_file() else skill.prompt_block()
+        if not parse_cached_trajectory(raw_file):
+            if hasattr(self, "skill_status_label"):
+                self.skill_status_label.setText(f"Skill '{slug}' has no cached trajectory.")
+            return None
+
+        if not hasattr(self, "_skill_replay_workers"):
+            self._skill_replay_workers: list[_SkillReplayWorker] = []
+        if hasattr(self, "skill_replay_btn"):
+            self.skill_replay_btn.setEnabled(False)
+        if hasattr(self, "skill_status_label"):
+            self.skill_status_label.setText(f"Replaying '{slug}'...")
+
+        worker = _SkillReplayWorker(
+            slug,
+            config_dir=self.config_dir,
+            pty_manager=self._pty_manager,
+            parent=self,
+        )
+
+        def _cleanup() -> None:
+            if worker in self._skill_replay_workers:
+                self._skill_replay_workers.remove(worker)
+            if hasattr(self, "skill_replay_btn"):
+                self.skill_replay_btn.setEnabled(not self._skill_replay_workers)
+            worker.deleteLater()
+
+        def _on_done(result: dict) -> None:
+            _cleanup()
+            status_val = str(result.get("status") or "error")
+            out_snippet = str(result.get("output") or "").strip().splitlines()[0:2]
+            preview = " | ".join(line.strip() for line in out_snippet if line.strip())[:160]
+            if hasattr(self, "skill_status_label"):
+                prop = "ok" if status_val == "ok" else "err"
+                self.skill_status_label.setProperty("status", prop)
+                self.skill_status_label.style().unpolish(self.skill_status_label)
+                self.skill_status_label.style().polish(self.skill_status_label)
+                if status_val == "ok":
+                    self.skill_status_label.setText(
+                        f"✓ Replayed '{slug}' ({int(result.get('steps_executed') or 0)} step(s))"
+                        + (f": {preview}" if preview else ".")
+                    )
+                else:
+                    self.skill_status_label.setText(f"✗ Replay {status_val}: {preview or 'policy/runtime failure'}")
+
+        def _on_err(err: str) -> None:
+            _cleanup()
+            if hasattr(self, "skill_status_label"):
+                self.skill_status_label.setProperty("status", "err")
+                self.skill_status_label.style().unpolish(self.skill_status_label)
+                self.skill_status_label.style().polish(self.skill_status_label)
+                self.skill_status_label.setText(f"✗ Replay failed: {err}")
+
+        worker.replay_completed.connect(_on_done)
+        worker.replay_failed.connect(_on_err)
+        self._skill_replay_workers.append(worker)
+        worker.start()
+        return worker
 
     def _selected_pty_session_id(self) -> str:
         item = self.pty_session_list.currentItem()
