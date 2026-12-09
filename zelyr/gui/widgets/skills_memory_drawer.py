@@ -171,6 +171,7 @@ class SkillsMemoryDrawer(QFrame):
     pty_sessions_changed = Signal()
     routines_changed = Signal()
     mcp_servers_changed = Signal()
+    context_changed = Signal()
 
     def __init__(
         self,
@@ -221,7 +222,7 @@ class SkillsMemoryDrawer(QFrame):
         layout.addWidget(self.recall_search_input)
 
         self.recall_results = QListWidget()
-        self.recall_results.setObjectName("recallResultsList")
+        self.recall_results.setObjectName("quickRecallResultsList")
         self.recall_results.setMaximumHeight(150)
         self.recall_results.setVisible(False)
         layout.addWidget(self.recall_results)
@@ -506,10 +507,46 @@ class SkillsMemoryDrawer(QFrame):
         mcp_layout.addLayout(mcp_btn_row)
         self.tabs.addTab(mcp_page, "MCP Servers")
 
+        recall_page = QWidget()
+        recall_layout = QVBoxLayout(recall_page)
+        recall_layout.setContentsMargins(0, 8, 0, 0)
+        recall_layout.setSpacing(8)
+        recall_bar = QHBoxLayout()
+        recall_bar.setSpacing(6)
+        self.recall_query_input = QLineEdit()
+        self.recall_query_input.setObjectName("recallQueryInput")
+        self.recall_query_input.setPlaceholderText(
+            "Search MEMORY.md, skills, and session history..."
+        )
+        self.recall_query_input.returnPressed.connect(lambda: self.run_recall_tab_search())
+        recall_bar.addWidget(self.recall_query_input, 1)
+        self.recall_search_btn = QPushButton("Search")
+        self.recall_search_btn.setObjectName("recallSearchBtn")
+        self.recall_search_btn.clicked.connect(lambda _checked=False: self.run_recall_tab_search())
+        recall_bar.addWidget(self.recall_search_btn)
+        recall_layout.addLayout(recall_bar)
+
+        self.recall_tab_results = QListWidget()
+        self.recall_tab_results.setObjectName("recallResultsList")
+        self.recall_tab_results.currentRowChanged.connect(
+            lambda _row: self._on_recall_tab_selection_changed()
+        )
+        self.recall_tab_results.itemActivated.connect(self._on_recall_result_activated)
+        self.recall_tab_results.itemDoubleClicked.connect(self._on_recall_result_activated)
+        recall_layout.addWidget(self.recall_tab_results, 1)
+
+        self.recall_preview = QPlainTextEdit()
+        self.recall_preview.setObjectName("recallPreview")
+        self.recall_preview.setReadOnly(True)
+        self.recall_preview.setPlaceholderText("Select a recall match to preview its full passage...")
+        recall_layout.addWidget(self.recall_preview, 2)
+        self.tabs.addTab(recall_page, "Recall")
+
         self.refresh_skills()
         self.refresh_routines()
         self.refresh_pty_sessions()
         self.refresh_mcp_servers()
+        self._reset_recall_tab()
 
         self.anim = QPropertyAnimation(self, b"maximumWidth")
         self.anim.setDuration(240)
@@ -535,6 +572,7 @@ class SkillsMemoryDrawer(QFrame):
         self.memory.path.parent.mkdir(parents=True, exist_ok=True)
         self.memory.path.write_text(memory, encoding="utf-8")
         self._refresh_memory_budget()
+        self.context_changed.emit()
 
     def _run_recall_search(self, text: str) -> None:
         """Live-search MEMORY.md, skills, and FTS5 sessions into the results list."""
@@ -572,6 +610,7 @@ class SkillsMemoryDrawer(QFrame):
             pass
         self.memory_edit.setPlainText(self.memory.read())
         self._refresh_memory_budget()
+        self.context_changed.emit()
 
     def _selected_skill_name(self) -> str:
         item = self.skill_list.currentItem()
@@ -642,6 +681,7 @@ class SkillsMemoryDrawer(QFrame):
             self.skill_status_label.style().unpolish(self.skill_status_label)
             self.skill_status_label.style().polish(self.skill_status_label)
             self.skill_status_label.setText(f"✓ Created skill '{slug}' -> {created}")
+        self.context_changed.emit()
         return created
 
     def remove_selected_skill(self) -> bool:
@@ -671,6 +711,7 @@ class SkillsMemoryDrawer(QFrame):
             self.skill_status_label.style().unpolish(self.skill_status_label)
             self.skill_status_label.style().polish(self.skill_status_label)
             self.skill_status_label.setText(f"✓ Removed skill '{slug}'.")
+        self.context_changed.emit()
         return True
 
     def _show_skill(self, name: str) -> None:
@@ -1137,11 +1178,111 @@ class SkillsMemoryDrawer(QFrame):
     def select_tab(self, title: str) -> bool:
         """Activate the tab whose label matches `title` (case-insensitive)."""
         needle = str(title or "").strip().lower()
+        aliases = {needle}
+        if needle == "memory":
+            aliases.add("memory.md")
+        elif needle == "memory.md":
+            aliases.add("memory")
         for index in range(self.tabs.count()):
-            if self.tabs.tabText(index).strip().lower() == needle:
+            if self.tabs.tabText(index).strip().lower() in aliases:
                 self.tabs.setCurrentIndex(index)
                 return True
         return False
+
+    def _reset_recall_tab(self) -> None:
+        if not hasattr(self, "recall_tab_results"):
+            return
+        self.recall_tab_results.clear()
+        placeholder = QListWidgetItem("Enter a query to search memories, skills, and sessions.")
+        placeholder.setData(Qt.ItemDataRole.UserRole, None)
+        self.recall_tab_results.addItem(placeholder)
+        if hasattr(self, "recall_preview"):
+            self.recall_preview.clear()
+
+    def run_recall_tab_search(self, query_override: Optional[str] = None) -> int:
+        """Search MEMORY.md, SKILL.md playbooks, and session history into the Recall tab."""
+        if not hasattr(self, "recall_tab_results"):
+            return 0
+        raw_query = (
+            query_override
+            if query_override is not None
+            else (self.recall_query_input.text() if hasattr(self, "recall_query_input") else "")
+        )
+        query = str(raw_query or "").strip()
+        if not query:
+            self._reset_recall_tab()
+            return 0
+
+        cfg_root = self.config_dir if self.config_dir is not None else self.memory.config_dir
+        try:
+            hits = search_local_knowledge(query, config_dir=cfg_root, limit=25)
+        except Exception:
+            hits = []
+
+        self.recall_tab_results.blockSignals(True)
+        self.recall_tab_results.clear()
+        if not hits:
+            empty_item = QListWidgetItem("No matching entries found.")
+            empty_item.setData(Qt.ItemDataRole.UserRole, None)
+            self.recall_tab_results.addItem(empty_item)
+            self.recall_tab_results.blockSignals(False)
+            self.recall_preview.clear()
+            return 0
+
+        for hit in hits:
+            src = str(hit.get("source") or "").upper()
+            title = str(hit.get("title") or "")
+            snippet = str(hit.get("snippet") or "")
+            item = QListWidgetItem(f"[{src}] {title} — {snippet}")
+            item.setData(Qt.ItemDataRole.UserRole, dict(hit))
+            self.recall_tab_results.addItem(item)
+        self.recall_tab_results.setCurrentRow(0)
+        self.recall_tab_results.blockSignals(False)
+        self._on_recall_tab_selection_changed()
+        return len(hits)
+
+    def _on_recall_tab_selection_changed(self) -> None:
+        if not hasattr(self, "recall_tab_results") or not hasattr(self, "recall_preview"):
+            return
+        item = self.recall_tab_results.currentItem()
+        data = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+        if not isinstance(data, dict):
+            self.recall_preview.clear()
+            return
+        src = str(data.get("source") or "").upper()
+        title = str(data.get("title") or "")
+        location = str(data.get("location") or "")
+        snippet = str(data.get("snippet") or "")
+        lines = [f"[{src}] {title}"]
+        if location:
+            lines.append(f"Location: {location}")
+        lines.append("")
+        lines.append(snippet)
+        if src == "SKILL":
+            skill = self.skills.get_skill(title)
+            if skill is not None:
+                lines.append("")
+                lines.append(skill.prompt_block())
+        elif src == "MEMORY":
+            mem_text = self.memory.read().strip()
+            if mem_text and mem_text not in snippet:
+                lines.append("")
+                lines.append(mem_text)
+        self.recall_preview.setPlainText("\n".join(lines).strip())
+
+    def _on_recall_result_activated(self, item: QListWidgetItem) -> None:
+        if item is None:
+            return
+        data = item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(data, dict):
+            return
+        src = str(data.get("source") or "").strip().lower()
+        title = str(data.get("title") or "").strip()
+        if src == "skill" and title:
+            self.select_tab("Skills")
+            self.refresh_skills(select_name=title)
+        elif src == "memory":
+            self.select_tab("Memory")
 
     def _load_mcp_config(self) -> Any:
         import json
@@ -1412,3 +1553,4 @@ class SkillsMemoryDrawer(QFrame):
         self.pty_sessions_changed.emit()
         self.routines_changed.emit()
         self.mcp_servers_changed.emit()
+        self.context_changed.emit()

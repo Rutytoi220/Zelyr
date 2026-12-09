@@ -536,9 +536,16 @@ class MainWindow(QMainWindow):
         self.endpoint_badge.setObjectName("endpointBadge")
         layout.addWidget(self.endpoint_badge)
 
-        self.context_telemetry_label = QLabel("context: …")
+        self.context_telemetry_label = QPushButton("context: …")
         self.context_telemetry_label.setObjectName("contextTelemetryLabel")
-        self.context_telemetry_label.setToolTip("Active preset, context window usage, and KV-cache state")
+        self.context_telemetry_label.setFlat(True)
+        self.context_telemetry_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.context_telemetry_label.setToolTip(
+            "Active preset, context window usage, and KV-cache state — click to open Recall"
+        )
+        self.context_telemetry_label.clicked.connect(
+            lambda _checked=False: self._open_recall_drawer_tab()
+        )
         layout.addWidget(self.context_telemetry_label)
 
         self.pty_telemetry_label = QPushButton("PTY: 0")
@@ -598,6 +605,7 @@ class MainWindow(QMainWindow):
         self._skills_memory_drawer.pty_sessions_changed.connect(self._refresh_pty_telemetry)
         self._skills_memory_drawer.routines_changed.connect(self._refresh_routine_telemetry)
         self._skills_memory_drawer.mcp_servers_changed.connect(self._refresh_mcp_telemetry)
+        self._skills_memory_drawer.context_changed.connect(self._refresh_context_telemetry)
         self._skills_memory_drawer.hide()
         self._skills_memory_drawer.setParent(self)
         self._refresh_endpoint_badge()
@@ -621,7 +629,9 @@ class MainWindow(QMainWindow):
         try:
             from zelyr.engine.skills_and_memory import build_context_snapshot
 
-            snapshot = build_context_snapshot(config=get_config())
+            drawer = getattr(self, "_skills_memory_drawer", None)
+            cfg_dir = getattr(drawer, "config_dir", None)
+            snapshot = build_context_snapshot(config=get_config(), config_dir=cfg_dir)
             ctx = snapshot["context"]
             kv = snapshot["kv_cache"]
             preset = snapshot["active_preset"] or "custom"
@@ -799,6 +809,7 @@ class MainWindow(QMainWindow):
             drawer.pty_sessions_changed.connect(self._refresh_pty_telemetry)
             drawer.routines_changed.connect(self._refresh_routine_telemetry)
             drawer.mcp_servers_changed.connect(self._refresh_mcp_telemetry)
+            drawer.context_changed.connect(self._refresh_context_telemetry)
             self._skills_memory_drawer = drawer
         return drawer
 
@@ -811,30 +822,29 @@ class MainWindow(QMainWindow):
         else:
             drawer.close_drawer()
 
-    def _open_pty_drawer_tab(self) -> None:
+    def _open_drawer_tab(self, tab_title: str) -> SkillsMemoryDrawer:
+        """Show the Skills & Memory drawer and switch to `tab_title`."""
         drawer = self._ensure_skills_memory_drawer()
         if drawer.maximumWidth() <= 0:
             self._chat_display.layout().addWidget(drawer)
             drawer.show()
-        drawer.select_tab("Terminals (PTY)")
+        drawer.select_tab(tab_title)
         drawer.open_drawer()
+        return drawer
+
+    def _open_recall_drawer_tab(self) -> None:
+        self._open_drawer_tab("Recall")
+        self._refresh_context_telemetry()
+
+    def _open_pty_drawer_tab(self) -> None:
+        self._open_drawer_tab("Terminals (PTY)")
 
     def _open_routine_drawer_tab(self) -> None:
-        drawer = self._ensure_skills_memory_drawer()
-        if drawer.maximumWidth() <= 0:
-            self._chat_display.layout().addWidget(drawer)
-            drawer.show()
-        drawer.select_tab("Routines")
-        drawer.open_drawer()
+        self._open_drawer_tab("Routines")
         self._refresh_routine_telemetry()
 
     def _open_mcp_drawer_tab(self) -> None:
-        drawer = self._ensure_skills_memory_drawer()
-        if drawer.maximumWidth() <= 0:
-            self._chat_display.layout().addWidget(drawer)
-            drawer.show()
-        drawer.select_tab("MCP Servers")
-        drawer.open_drawer()
+        self._open_drawer_tab("MCP Servers")
         self._refresh_mcp_telemetry()
 
     def _rename_active_from_title(self) -> None:

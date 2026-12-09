@@ -334,6 +334,7 @@ def test_skills_memory_drawer_routines_pause_resume_run_now_and_remove(
         assert "Routines" in tab_labels
         assert "Terminals (PTY)" in tab_labels
         assert "MCP Servers" in tab_labels
+        assert "Recall" in tab_labels
         assert drawer.routine_list.count() == 1
         row_text = drawer.routine_list.item(0).text()
         assert "nightly-audit" in row_text
@@ -1637,6 +1638,161 @@ def test_mainwindow_mcp_telemetry_pill_and_click_opens_tab(
         qapp.processEvents()
         assert pill.text() == "MCP: 0"
         assert pill.property("configured") == "false"
+    finally:
+        for worker in list(getattr(window._skills_memory_drawer, "_mcp_probe_workers", [])):
+            worker.wait(5000)
+        window.deleteLater()
+        bridge.deleteLater()
+        qapp.processEvents()
+
+
+def test_skills_memory_drawer_recall_tab_search_preview_and_jump(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recall tab searches MEMORY.md/SKILL.md/sessions, previews matches, and jumps to source."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QLineEdit, QListWidget, QPlainTextEdit, QPushButton
+
+    from zelyr.db.memory import add_message, create_session
+    from zelyr.gui.widgets.skills_memory_drawer import SkillsMemoryDrawer
+
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    config_root = tmp_path / "config" / "zelyr"
+    (config_root / "skills" / "arch-tune").mkdir(parents=True, exist_ok=True)
+    (config_root / "MEMORY.md").write_text(
+        "# Memory\n- Prefer fast zsh startup hooks\n",
+        encoding="utf-8",
+    )
+    (config_root / "skills" / "arch-tune" / "SKILL.md").write_text(
+        "---\nname: arch-tune\ndescription: Diagnose zsh startup latency\n---\n"
+        "## Steps\n- Benchmark zsh startup plugins\n",
+        encoding="utf-8",
+    )
+    db_file = tmp_path / "memory.db"
+    create_session("sess-recall-tab", "zsh startup tuning", db_path=str(db_file))
+    add_message("sess-recall-tab", "user", "Check zsh startup hooks today", db_path=str(db_file))
+
+    drawer = SkillsMemoryDrawer(config_dir=config_root)
+    try:
+        query_input = drawer.findChild(QLineEdit, "recallQueryInput")
+        search_btn = drawer.findChild(QPushButton, "recallSearchBtn")
+        results_list = drawer.findChild(QListWidget, "recallResultsList")
+        preview = drawer.findChild(QPlainTextEdit, "recallPreview")
+        assert query_input is not None
+        assert search_btn is not None
+        assert results_list is not None
+        assert preview is not None
+
+        assert results_list.count() == 1
+        assert "Enter a query" in results_list.item(0).text()
+
+        # Run unified search via Search button.
+        query_input.setText("zsh startup")
+        search_btn.click()
+        qapp.processEvents()
+
+        labels = [results_list.item(i).text() for i in range(results_list.count())]
+        joined = "\n".join(labels)
+        assert "[MEMORY]" in joined
+        assert "[SKILL]" in joined
+        assert "[SESSION]" in joined
+        assert preview.toPlainText().strip() != ""
+
+        # Activate [SKILL] item -> jumps to Skills tab and selects 'arch-tune'.
+        skill_row = next(
+            i
+            for i in range(results_list.count())
+            if isinstance(results_list.item(i).data(Qt.ItemDataRole.UserRole), dict)
+            and results_list.item(i).data(Qt.ItemDataRole.UserRole).get("source") == "skill"
+        )
+        results_list.setCurrentRow(skill_row)
+        qapp.processEvents()
+        assert "arch-tune" in preview.toPlainText()
+        results_list.itemActivated.emit(results_list.item(skill_row))
+        qapp.processEvents()
+        assert drawer.tabs.tabText(drawer.tabs.currentIndex()) == "Skills"
+        assert drawer.skill_list.currentItem() is not None
+        assert drawer.skill_list.currentItem().text() == "arch-tune"
+
+        # Activate [MEMORY] item -> jumps back to MEMORY.md tab.
+        drawer.select_tab("Recall")
+        mem_row = next(
+            i
+            for i in range(results_list.count())
+            if isinstance(results_list.item(i).data(Qt.ItemDataRole.UserRole), dict)
+            and results_list.item(i).data(Qt.ItemDataRole.UserRole).get("source") == "memory"
+        )
+        results_list.setCurrentRow(mem_row)
+        qapp.processEvents()
+        assert "Prefer fast zsh startup hooks" in preview.toPlainText()
+        results_list.itemDoubleClicked.emit(results_list.item(mem_row))
+        qapp.processEvents()
+        assert drawer.tabs.tabText(drawer.tabs.currentIndex()) == "MEMORY.md"
+
+        # Empty-match search renders clean placeholder.
+        query_input.setText("nonexistent-zzz-token")
+        query_input.returnPressed.emit()
+        qapp.processEvents()
+        assert results_list.count() == 1
+        assert results_list.item(0).text() == "No matching entries found."
+        assert preview.toPlainText() == ""
+    finally:
+        drawer.close_drawer()
+        drawer.deleteLater()
+        qapp.processEvents()
+
+
+def test_mainwindow_context_pill_click_opens_recall_and_live_syncs(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Clicking contextTelemetryLabel opens Recall tab and syncs on skill/memory changes."""
+    import re
+    from PySide6.QtWidgets import QLineEdit, QPushButton
+    from zelyr.gui.styles.theme_manager import get_theme_manager
+
+    window, bridge, _cfg = _build_main_window(qapp, tmp_path, monkeypatch)
+    try:
+        get_theme_manager().apply_theme(qapp, "zelyr_pro")
+        assert "#contextTelemetryLabel:hover" in qapp.styleSheet()
+
+        pill = window.context_telemetry_label
+        match_before = re.search(r"skills=(\d+)", pill.toolTip())
+        assert match_before is not None
+        count_before = int(match_before.group(1))
+
+        pill.click()
+        qapp.processEvents()
+
+        drawer = window._skills_memory_drawer
+        assert drawer.tabs.tabText(drawer.tabs.currentIndex()) == "Recall"
+
+        # Creating a skill via drawer emits context_changed and updates header pill tooltip.
+        name_input = drawer.findChild(QLineEdit, "skillNameInput")
+        new_btn = drawer.findChild(QPushButton, "skillNewBtn")
+        rm_btn = drawer.findChild(QPushButton, "skillRemoveBtn")
+        assert name_input is not None
+        assert new_btn is not None
+        assert rm_btn is not None
+
+        name_input.setText("sync-demo-skill")
+        new_btn.click()
+        qapp.processEvents()
+
+        match_after = re.search(r"skills=(\d+)", pill.toolTip())
+        assert match_after is not None
+        assert int(match_after.group(1)) == count_before + 1
+
+        # Deleting the skill immediately updates header pill back down.
+        rm_btn.click()
+        qapp.processEvents()
+
+        match_final = re.search(r"skills=(\d+)", pill.toolTip())
+        assert match_final is not None
+        assert int(match_final.group(1)) == count_before
     finally:
         for worker in list(getattr(window._skills_memory_drawer, "_mcp_probe_workers", [])):
             worker.wait(5000)
