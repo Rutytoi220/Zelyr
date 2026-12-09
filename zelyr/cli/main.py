@@ -1971,6 +1971,137 @@ def cmd_doctor(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def cmd_preset(args: argparse.Namespace) -> None:
+    """List, inspect, or switch model/hardware presets (`list`, `show`, `use`) lazily."""
+    from zelyr.config import ZelyrConfig, format_num_ctx_short, get_config_dir
+
+    preset_cmd = getattr(args, "preset_cmd", None) or "list"
+    want_json = bool(getattr(args, "json", False))
+
+    cfg_dir = Path(get_config_dir()).expanduser()
+    cfg_path = cfg_dir / "config.json"
+    cfg = ZelyrConfig.load(cfg_path) if cfg_path.is_file() else ZelyrConfig()
+    presets = dict(getattr(cfg, "model_presets", {}) or {})
+    active = str(getattr(cfg, "active_preset", "") or "")
+
+    if preset_cmd in ("list", "ls"):
+        items = [
+            {
+                "name": pname,
+                "active": pname == active,
+                "provider": str((entry or {}).get("provider", "ollama")),
+                "model": str((entry or {}).get("model", "")),
+                "num_ctx": int((entry or {}).get("ollama_num_ctx", 32768)),
+                "ollama_base_url": str((entry or {}).get("ollama_base_url", "")),
+            }
+            for pname, entry in sorted(presets.items())
+        ]
+        if want_json:
+            print(
+                json.dumps(
+                    {
+                        "active_preset": active,
+                        "count": len(items),
+                        "presets": items,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return
+        if not items:
+            _print("[dim]No model presets configured.[/dim]")
+            return
+        if _RICH and _console:
+            from rich.table import Table
+
+            table = Table(title="Model & Context Presets", box=box.ROUNDED)
+            table.add_column("", justify="center", width=2)
+            table.add_column("Name", style="bold cyan", no_wrap=True)
+            table.add_column("Provider", style="dim")
+            table.add_column("Model", style="yellow")
+            table.add_column("Context", justify="right", style="magenta")
+            table.add_column("Endpoint", style="green")
+            for item in items:
+                table.add_row(
+                    "*" if item["active"] else "",
+                    item["name"],
+                    item["provider"],
+                    item["model"],
+                    format_num_ctx_short(item["num_ctx"]),
+                    item["ollama_base_url"],
+                )
+            _console.print(table)
+        else:
+            for item in items:
+                mark = "*" if item["active"] else " "
+                print(
+                    f"{mark} {item['name']:<14} {item['provider']} / {item['model']} "
+                    f"({format_num_ctx_short(item['num_ctx'])}) @ {item['ollama_base_url']}"
+                )
+        return
+
+    if preset_cmd == "show":
+        eff_ctx = (
+            cfg.get_effective_num_ctx()
+            if hasattr(cfg, "get_effective_num_ctx")
+            else int(getattr(cfg, "ollama_num_ctx", 32768))
+        )
+        payload = {
+            "active_preset": active,
+            "provider": str(getattr(cfg, "provider", "ollama")),
+            "model": str(getattr(cfg, "ollama_model", "")),
+            "num_ctx": int(eff_ctx),
+            "ollama_base_url": str(getattr(cfg, "ollama_base_url", "")),
+        }
+        if want_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return
+        _print(
+            f"[bold cyan]Active Preset:[/bold cyan] {payload['active_preset'] or 'custom'} · "
+            f"{payload['provider']} / {payload['model']} "
+            f"({format_num_ctx_short(payload['num_ctx'])}) @ {payload['ollama_base_url']}"
+        )
+        return
+
+    if preset_cmd == "use":
+        target_name = str(getattr(args, "name", "") or "").strip()
+        try:
+            applied = cfg.apply_model_preset(target_name, persist=False)
+            from zelyr.tools.mcp_client import _load_raw_config_json, _write_raw_config_json
+
+            raw_data = _load_raw_config_json(cfg_path) if cfg_path.is_file() else {}
+            raw_data["active_preset"] = cfg.active_preset
+            raw_data["provider"] = cfg.provider
+            raw_data["ollama_model"] = cfg.ollama_model
+            raw_data["ollama_base_url"] = cfg.ollama_base_url
+            raw_data["ollama_num_ctx"] = cfg.ollama_num_ctx
+            _write_raw_config_json(cfg_path, raw_data)
+        except (ValueError, KeyError, OSError) as exc:
+            _routine_error(args, str(exc))
+            return
+
+        payload = {
+            "ok": True,
+            "active_preset": cfg.active_preset,
+            "provider": applied["provider"],
+            "model": applied["model"],
+            "num_ctx": int(applied["ollama_num_ctx"]),
+            "ollama_base_url": applied["ollama_base_url"],
+            "config_path": str(cfg_path),
+        }
+        if want_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return
+        _print(
+            f"[green]✓[/green] Activated preset [bold]{cfg.active_preset}[/bold] "
+            f"({applied['provider']} / {applied['model']} · {format_num_ctx_short(applied['ollama_num_ctx'])}) -> {cfg_path}"
+        )
+        return
+
+    _print("[yellow]Usage: zelyr preset [list|show|use <name>] [--json][/yellow]")
+
+
 def cmd_env(args: argparse.Namespace) -> None:
     """Inspect the structured runtime environment manifest via the CLI."""
     from zelyr.engine.environment import RuntimeEnvironmentManifest
@@ -4479,6 +4610,20 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Safely auto-repair common local configuration and memory budget issues",
     )
 
+    p_preset = sub.add_parser("preset", help="List, inspect, or switch model/context presets")
+    p_preset.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+    preset_sub = p_preset.add_subparsers(dest="preset_cmd")
+
+    p_preset_list = preset_sub.add_parser("list", aliases=["ls"], help="List available model/context presets")
+    p_preset_list.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+
+    p_preset_show = preset_sub.add_parser("show", help="Show active preset and inference settings")
+    p_preset_show.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+
+    p_preset_use = preset_sub.add_parser("use", help="Activate and persist a model/context preset")
+    p_preset_use.add_argument("name", help="Preset name (e.g. fast-local, deep-local)")
+    p_preset_use.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+
     p_env = sub.add_parser(
         "env",
         aliases=["manifest"],
@@ -4985,6 +5130,7 @@ def main() -> None:
         "send":     cmd_send,
         "status":   cmd_status,
         "context":  cmd_context,
+        "preset":   cmd_preset,
         "recall":   cmd_recall,
         "doctor":   cmd_doctor,
         "env":      cmd_env,

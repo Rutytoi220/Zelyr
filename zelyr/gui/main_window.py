@@ -495,6 +495,7 @@ class MainWindow(QMainWindow):
         self._refresh_context_telemetry()
         self._refresh_pty_telemetry()
         self._refresh_routine_telemetry()
+        self._refresh_mcp_telemetry()
 
     def _build_workspace_bar(self) -> QFrame:
         bar = QFrame()
@@ -556,6 +557,14 @@ class MainWindow(QMainWindow):
         self.routine_telemetry_label.clicked.connect(lambda _checked=False: self._open_routine_drawer_tab())
         layout.addWidget(self.routine_telemetry_label)
 
+        self.mcp_telemetry_label = QPushButton("MCP: 0")
+        self.mcp_telemetry_label.setObjectName("mcpTelemetryLabel")
+        self.mcp_telemetry_label.setFlat(True)
+        self.mcp_telemetry_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.mcp_telemetry_label.setToolTip("Configured MCP servers — click to open MCP Servers")
+        self.mcp_telemetry_label.clicked.connect(lambda _checked=False: self._open_mcp_drawer_tab())
+        layout.addWidget(self.mcp_telemetry_label)
+
         layout.addStretch()
 
         policy_frame = QFrame()
@@ -588,6 +597,7 @@ class MainWindow(QMainWindow):
         self._skills_memory_drawer = SkillsMemoryDrawer(self)
         self._skills_memory_drawer.pty_sessions_changed.connect(self._refresh_pty_telemetry)
         self._skills_memory_drawer.routines_changed.connect(self._refresh_routine_telemetry)
+        self._skills_memory_drawer.mcp_servers_changed.connect(self._refresh_mcp_telemetry)
         self._skills_memory_drawer.hide()
         self._skills_memory_drawer.setParent(self)
         self._refresh_endpoint_badge()
@@ -706,6 +716,34 @@ class MainWindow(QMainWindow):
         except Exception:
             pill.setText("Routines: unavailable")
 
+    def _refresh_mcp_telemetry(self) -> None:
+        """Update the workspace header pill with configured MCP server count & names."""
+        pill = getattr(self, "mcp_telemetry_label", None)
+        if pill is None:
+            return
+        try:
+            from zelyr.engine.skills_and_memory import collect_subsystem_telemetry
+
+            drawer = getattr(self, "_skills_memory_drawer", None)
+            cfg_dir = getattr(drawer, "config_dir", None)
+            mcp_info = collect_subsystem_telemetry(config_dir=cfg_dir).get("mcp_servers") or {}
+            count = int(mcp_info.get("configured", 0) or 0)
+            names = [str(n) for n in (mcp_info.get("names") or []) if str(n).strip()]
+            if count == 0:
+                pill.setText("MCP: 0")
+                pill.setToolTip("No MCP servers configured — click to open MCP Servers")
+            else:
+                suffix = "server" if count == 1 else "servers"
+                pill.setText(f"MCP: {count} {suffix}")
+                pill.setToolTip(
+                    f"Configured MCP servers: {', '.join(names[:8])}\nClick to open MCP Servers"
+                )
+            pill.setProperty("configured", "true" if count > 0 else "false")
+            pill.style().unpolish(pill)
+            pill.style().polish(pill)
+        except Exception:
+            pill.setText("MCP: unavailable")
+
     def _refresh_thinking_toggle(self) -> None:
         enabled = self.thinking_toggle.isChecked()
         self.thinking_toggle.setText("Thinking: On" if enabled else "Thinking: Off")
@@ -760,6 +798,7 @@ class MainWindow(QMainWindow):
             drawer = SkillsMemoryDrawer(self)
             drawer.pty_sessions_changed.connect(self._refresh_pty_telemetry)
             drawer.routines_changed.connect(self._refresh_routine_telemetry)
+            drawer.mcp_servers_changed.connect(self._refresh_mcp_telemetry)
             self._skills_memory_drawer = drawer
         return drawer
 
@@ -788,6 +827,15 @@ class MainWindow(QMainWindow):
         drawer.select_tab("Routines")
         drawer.open_drawer()
         self._refresh_routine_telemetry()
+
+    def _open_mcp_drawer_tab(self) -> None:
+        drawer = self._ensure_skills_memory_drawer()
+        if drawer.maximumWidth() <= 0:
+            self._chat_display.layout().addWidget(drawer)
+            drawer.show()
+        drawer.select_tab("MCP Servers")
+        drawer.open_drawer()
+        self._refresh_mcp_telemetry()
 
     def _rename_active_from_title(self) -> None:
         title = self.title_edit.text().strip()
@@ -1446,6 +1494,7 @@ class MainWindow(QMainWindow):
         self._refresh_context_telemetry()
         self._refresh_pty_telemetry()
         self._refresh_routine_telemetry()
+        self._refresh_mcp_telemetry()
 
     def _on_remote_server_error(self, prompt: str, bubble, error_msg: str) -> None:
         if bubble:
@@ -1507,6 +1556,7 @@ class MainWindow(QMainWindow):
         self._refresh_context_telemetry()
         self._refresh_pty_telemetry()
         self._refresh_routine_telemetry()
+        self._refresh_mcp_telemetry()
 
     @Slot(str)
     def _on_fastapi_error(self, error_msg: str, bubble) -> None:
@@ -1541,6 +1591,7 @@ class MainWindow(QMainWindow):
         self._refresh_context_telemetry()
         self._refresh_pty_telemetry()
         self._refresh_routine_telemetry()
+        self._refresh_mcp_telemetry()
 
     @Slot(str)
     def _on_model_changed(self, model: str) -> None:
@@ -1695,6 +1746,7 @@ class MainWindow(QMainWindow):
         self._refresh_context_telemetry()
         self._refresh_pty_telemetry()
         self._refresh_routine_telemetry()
+        self._refresh_mcp_telemetry()
 
     @Slot(str)
     def _on_error(self, message: str) -> None:

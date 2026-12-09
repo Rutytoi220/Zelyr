@@ -1597,3 +1597,49 @@ def test_mainwindow_routine_telemetry_pill_alert_and_click_opens_tab(
         window.deleteLater()
         bridge.deleteLater()
         qapp.processEvents()
+
+
+def test_mainwindow_mcp_telemetry_pill_and_click_opens_tab(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MainWindow header mcpTelemetryLabel tracks MCP servers and opens MCP Servers tab."""
+    import sys
+    from zelyr.gui.styles.theme_manager import get_theme_manager
+    from zelyr.tools.mcp_client import upsert_mcp_server
+
+    window, bridge, _cfg = _build_main_window(qapp, tmp_path, monkeypatch)
+    try:
+        get_theme_manager().apply_theme(qapp, "zelyr_pro")
+        assert "#mcpTelemetryLabel" in qapp.styleSheet()
+
+        pill = window.mcp_telemetry_label
+        assert pill.objectName() == "mcpTelemetryLabel"
+        assert pill.text() == "MCP: 0"
+        assert pill.property("configured") == "false"
+
+        drawer = window._skills_memory_drawer
+        cfg_dir = drawer.config_dir
+        upsert_mcp_server("echo-srv", sys.executable, args=["-V"], config_dir=cfg_dir)
+
+        pill.click()
+        qapp.processEvents()
+
+        current_tab = drawer.tabs.tabText(drawer.tabs.currentIndex())
+        assert current_tab == "MCP Servers"
+        assert pill.text() == "MCP: 1 server"
+        assert pill.property("configured") == "true"
+        assert drawer.mcp_server_list.count() == 1
+        assert "echo-srv" in drawer.mcp_server_list.item(0).text()
+
+        assert drawer.remove_selected_mcp_server() is True
+        qapp.processEvents()
+        assert pill.text() == "MCP: 0"
+        assert pill.property("configured") == "false"
+    finally:
+        for worker in list(getattr(window._skills_memory_drawer, "_mcp_probe_workers", [])):
+            worker.wait(5000)
+        window.deleteLater()
+        bridge.deleteLater()
+        qapp.processEvents()

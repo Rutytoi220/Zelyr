@@ -917,3 +917,60 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
             res_missing = _run_cli("mcp", "remove", "echo-srv", "--json")
             self.assertEqual(res_missing.returncode, 1)
             self.assertFalse(json.loads(res_missing.stdout)["ok"])
+
+    def test_preset_cli_list_use_show_json_and_help_hygiene(self):
+        """zelyr preset list/use/show --json switches presets safely (`0o600`) and rejects unknown names."""
+        import json
+        import stat
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            cfg_dir = env["ZELYR_CONFIG_DIR"]
+            os.makedirs(cfg_dir, exist_ok=True)
+            cfg_file = os.path.join(cfg_dir, "config.json")
+            with open(cfg_file, "w", encoding="utf-8") as fh:
+                json.dump({"preserve_me": "keep-me", "mcp_servers": {"echo": {"command": "echo"}}}, fh)
+
+            def _run_cli(*cli_args: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", *cli_args],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=60,
+                )
+
+            res_help = _run_cli("--help")
+            self.assertEqual(res_help.returncode, 0, res_help.stderr)
+
+            res_list = _run_cli("preset", "list", "--json")
+            self.assertEqual(res_list.returncode, 0, res_list.stderr + res_list.stdout)
+            list_payload = json.loads(res_list.stdout)
+            preset_names = {p["name"] for p in list_payload["presets"]}
+            self.assertTrue({"fast-local", "deep-local"}.issubset(preset_names))
+
+            res_use = _run_cli("preset", "use", "deep-local", "--json")
+            self.assertEqual(res_use.returncode, 0, res_use.stderr + res_use.stdout)
+            use_payload = json.loads(res_use.stdout)
+            self.assertTrue(use_payload["ok"])
+            self.assertEqual(use_payload["active_preset"], "deep-local")
+            self.assertEqual(use_payload["model"], "qwen3.5:9b")
+            self.assertEqual(stat.S_IMODE(os.stat(cfg_file).st_mode), 0o600)
+
+            with open(cfg_file, "r", encoding="utf-8") as fh:
+                stored = json.load(fh)
+            self.assertEqual(stored["preserve_me"], "keep-me")
+            self.assertIn("echo", stored["mcp_servers"])
+            self.assertEqual(stored["active_preset"], "deep-local")
+
+            res_show = _run_cli("preset", "show", "--json")
+            self.assertEqual(res_show.returncode, 0, res_show.stderr + res_show.stdout)
+            show_payload = json.loads(res_show.stdout)
+            self.assertEqual(show_payload["active_preset"], "deep-local")
+            self.assertEqual(show_payload["model"], "qwen3.5:9b")
+            self.assertEqual(show_payload["num_ctx"], 32768)
+
+            res_bad = _run_cli("preset", "use", "does-not-exist", "--json")
+            self.assertEqual(res_bad.returncode, 1)
+            self.assertFalse(json.loads(res_bad.stdout)["ok"])

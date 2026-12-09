@@ -170,6 +170,7 @@ class _MCPProbeWorker(QThread):
 class SkillsMemoryDrawer(QFrame):
     pty_sessions_changed = Signal()
     routines_changed = Signal()
+    mcp_servers_changed = Signal()
 
     def __init__(
         self,
@@ -1146,23 +1147,25 @@ class SkillsMemoryDrawer(QFrame):
         import json
 
         if self.config_dir is not None:
-            cfg_path = Path(self.config_dir).expanduser() / "config.json"
-            if not cfg_path.is_file():
-                return {"mcp_servers": {}}
-            try:
-                raw = json.loads(cfg_path.read_text(encoding="utf-8"))
-            except Exception as exc:
-                if hasattr(self, "mcp_status_label"):
-                    self.mcp_status_label.setText(f"✗ Failed to parse config.json: {exc}")
-                return {"mcp_servers": {}}
-            if isinstance(raw, dict):
-                servers = raw.get("mcp_servers") or raw.get("mcpServers") or {}
-                return {"mcp_servers": dict(servers) if isinstance(servers, dict) else {}}
+            cfg_dir = Path(self.config_dir).expanduser()
+        else:
+            from zelyr.config import get_config_dir
+
+            cfg_dir = Path(get_config_dir()).expanduser()
+
+        cfg_path = cfg_dir / "config.json"
+        if not cfg_path.is_file():
             return {"mcp_servers": {}}
-
-        from zelyr.config import get_config
-
-        return get_config()
+        try:
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            if hasattr(self, "mcp_status_label"):
+                self.mcp_status_label.setText(f"✗ Failed to parse config.json: {exc}")
+            return {"mcp_servers": {}}
+        if isinstance(raw, dict):
+            servers = raw.get("mcp_servers") or raw.get("mcpServers") or {}
+            return {"mcp_servers": dict(servers) if isinstance(servers, dict) else {}}
+        return {"mcp_servers": {}}
 
     def _selected_mcp_server_name(self) -> str:
         if not hasattr(self, "mcp_server_list"):
@@ -1285,6 +1288,7 @@ class SkillsMemoryDrawer(QFrame):
             self.mcp_server_list.blockSignals(False)
             self.mcp_status_label.setText("No MCP servers configured.")
             self._sync_mcp_controls()
+            self.mcp_servers_changed.emit()
             return
 
         target_row = 0
@@ -1313,6 +1317,7 @@ class SkillsMemoryDrawer(QFrame):
         if not self._mcp_probe_workers:
             self.mcp_status_label.setText(f"{len(servers)} configured MCP server(s).")
         self._sync_mcp_controls()
+        self.mcp_servers_changed.emit()
 
     def _start_mcp_probe(self, server_name: Optional[str] = None) -> Optional[_MCPProbeWorker]:
         from zelyr.tools.mcp_client import get_mcp_servers
@@ -1406,3 +1411,4 @@ class SkillsMemoryDrawer(QFrame):
         self.anim.start()
         self.pty_sessions_changed.emit()
         self.routines_changed.emit()
+        self.mcp_servers_changed.emit()
