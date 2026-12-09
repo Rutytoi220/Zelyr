@@ -85,7 +85,7 @@ COMMANDS = {
     "/provider": "Set cloud provider and optional base URL",
     "/key": "Store an API key for a cloud provider",
     "/skills": "List installed PC skill playbooks or show one (/skills <name>)",
-    "/skill": "Manage SKILL.md playbooks (/skill [list|show <name>|new <name> [desc]|remove <name>])",
+    "/skill": "Manage SKILL.md playbooks (/skill [list|show <name>|match <query>|new <name> [desc]|remove <name>])",
     "/learn": "Distill the current session into a reusable SKILL.md playbook (/learn [name])",
     "/mcp": "Manage stdio MCP servers and curated presets (/mcp list|add <name> <command> [args...]|add <preset>|remove <name>|probe [name])",
     "/session": "Display session stats or switch/create conversation sessions",
@@ -153,6 +153,7 @@ slash_completer = WordCompleter(
         "/skill",
         "/skill list",
         "/skill show",
+        "/skill match",
         "/skill new",
         "/skill remove",
         "/learn",
@@ -212,6 +213,7 @@ slash_completer = WordCompleter(
         "/policy history": "List recent redacted authorization decisions from ledger",
         "/skill list": "List installed SKILL.md playbooks with descriptions and paths",
         "/skill show": "Display full SKILL.md contents (/skill show <name>)",
+        "/skill match": "Rank installed SKILL.md playbooks against a task query (/skill match <query>)",
         "/skill new": "Scaffold a new SKILL.md template (/skill new <name> [description])",
         "/skill remove": "Delete a user SKILL.md playbook (/skill remove <name>)",
         "/routine list": "Display active/paused SKILL.md routines and last run status",
@@ -840,6 +842,7 @@ class InlineRepl:
             from zelyr.engine.skills_and_memory import (
                 SkillEngine,
                 create_skill_template,
+                match_local_skills,
                 remove_skill,
             )
 
@@ -875,6 +878,32 @@ class InlineRepl:
                 console.print(_rich_escape(raw_md.rstrip()))
                 console.print()
                 return True
+            if sub == "match":
+                query_txt = " ".join(parts[2:]).strip()
+                if not query_txt:
+                    console.print("[label]Usage:[/label] /skill match <query>\n")
+                    return True
+                matches = match_local_skills(query_txt)
+                if not matches:
+                    console.print(f"[dim]No SKILL.md playbooks matched '{_rich_escape(query_txt)}'.[/dim]\n")
+                else:
+                    table = Table(title=f"Matched SKILL.md Playbooks ({len(matches)})", box=rich.box.SIMPLE)
+                    table.add_column("Rank", style="dim", justify="right")
+                    table.add_column("Skill", style="#a78bfa")
+                    table.add_column("Score", style="#9ece6a", justify="right")
+                    table.add_column("Trajectory", style="#bb9af7", justify="center")
+                    table.add_column("Description", style="#d4d4dc")
+                    for idx, m in enumerate(matches, start=1):
+                        traj_badge = "cached" if m.get("has_cached_trajectory") else "-"
+                        table.add_row(
+                            str(idx),
+                            str(m["name"]),
+                            str(m["score"]),
+                            traj_badge,
+                            _rich_escape(str(m.get("description") or "")),
+                        )
+                    console.print(table)
+                return True
             if sub in ("new", "create"):
                 if len(parts) < 3:
                     console.print("[label]Usage:[/label] /skill new <name> [description]\n")
@@ -895,7 +924,7 @@ class InlineRepl:
                 else:
                     console.print(f"[warning]No user skill matching '{parts[2]}'.[/warning]\n")
                 return True
-            console.print("[dim]Usage: /skill [list|show <name>|new <name> [description]|remove <name>][/dim]\n")
+            console.print("[dim]Usage: /skill [list|show <name>|match <query>|new <name> [description]|remove <name>][/dim]\n")
             return True
 
         elif cmd == "/learn":

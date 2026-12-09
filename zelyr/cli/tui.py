@@ -609,7 +609,7 @@ COMMAND_REGISTRY: dict[str, str] = {
     "/mouse": "Toggle terminal mouse capture for native drag selection",
     "/vim": "Toggle Vim keybindings (on/off)",
     "/skills": "List installed PC skill playbooks",
-    "/skill": "Manage SKILL.md playbooks (list, show, new, remove)",
+    "/skill": "Manage SKILL.md playbooks (list, show, match, new, remove)",
     "/memory": "Show MEMORY.md profile budget and usage",
     "/recall": "Search MEMORY.md, SKILL.md playbooks, and past sessions",
     "/learn": "Distill the current session into a reusable SKILL.md playbook",
@@ -2038,6 +2038,7 @@ def create_tui_app() -> Application[None]:
                 from zelyr.engine.skills_and_memory import (
                     SkillEngine,
                     create_skill_template,
+                    match_local_skills,
                     remove_skill,
                 )
 
@@ -2066,6 +2067,22 @@ def create_tui_app() -> Application[None]:
                                 else skill.prompt_block()
                             )
                             chat_history.text += f"\n[Skill: {skill.name} ({skill.path})]\n{raw_md.rstrip()}\n"
+                elif sub == "match":
+                    query_txt = " ".join(parts[2:]).strip()
+                    if not query_txt:
+                        chat_history.text += "\n[Skill] Usage: /skill match <query>\n"
+                    else:
+                        matches = match_local_skills(query_txt)
+                        if not matches:
+                            chat_history.text += f"\n[Skill] No SKILL.md playbooks matched '{query_txt}'.\n"
+                        else:
+                            lines = [f"\n[Skill] Matched playbooks for '{query_txt}':"]
+                            for idx, m in enumerate(matches, start=1):
+                                traj = " [cached-trajectory]" if m.get("has_cached_trajectory") else ""
+                                lines.append(
+                                    f"  {idx}. {m['name']} (score={m['score']}{traj}) — {m['description']}"
+                                )
+                            chat_history.text += "\n".join(lines) + "\n"
                 elif sub in ("new", "create"):
                     if len(parts) < 3:
                         chat_history.text += "\n[Skill] Usage: /skill new <name> [description]\n"
@@ -2084,7 +2101,7 @@ def create_tui_app() -> Application[None]:
                     else:
                         chat_history.text += f"\n[Skill] No user skill matching '{parts[2]}'.\n"
                 else:
-                    chat_history.text += "\n[Skill] Usage: /skill [list|show <name>|new <name> [description]|remove <name>]\n"
+                    chat_history.text += "\n[Skill] Usage: /skill [list|show <name>|match <query>|new <name> [description]|remove <name>]\n"
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 get_app().invalidate()
                 return False

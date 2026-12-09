@@ -1156,3 +1156,62 @@ def test_parse_pty_send_command_supports_keys_sequence_and_rejects_malformed() -
     ):
         with pytest.raises(ValueError):
             parse_pty_send_command(bad)
+
+
+def test_distill_to_skill_serializes_redacted_cached_trajectory_and_parses_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """distill_to_skill() writes 0o600 SKILL.md with Goal/Steps/Verification and redacted Cached Trajectory."""
+    import stat
+    from zelyr.engine.skills_and_memory import parse_cached_trajectory
+
+    cfg_dir = tmp_path / "config" / "zelyr"
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(cfg_dir))
+    mgr = PTYSessionManager()
+    try:
+        mgr.open_session_sync(
+            sys.executable,
+            args=["-i", "-q", "-", "--password", "hunter2-cli", "--token=tok_arg_secret"],
+            name="secret-trajectory-demo",
+            wait_for=">>>",
+        )
+        mgr.send_sync(
+            "secret-trajectory-demo",
+            text="print('TOKEN=topsecret123 API_KEY=ak_live_999 SECRET=xyz --password=inlinepass OK_MARK')",
+            keys=["Enter"],
+            wait_for="OK_MARK",
+        )
+        mgr.resize_sync("secret-trajectory-demo", 110, 32)
+
+        skill_path = mgr.distill_to_skill(
+            "secret-trajectory-demo",
+            skill_name="secure-traj-skill",
+            config_dir=cfg_dir,
+        )
+        assert skill_path.is_file()
+        assert stat.S_IMODE(skill_path.stat().st_mode) == 0o600
+        raw_md = skill_path.read_text(encoding="utf-8")
+
+        for heading in ("## Goal", "## Steps", "## Verification", "## Cached Trajectory"):
+            assert heading in raw_md
+
+        # Secrets must never leak into SKILL.md or trajectory JSON.
+        for leak in ("hunter2-cli", "tok_arg_secret", "topsecret123", "ak_live_999", "inlinepass"):
+            assert leak not in raw_md
+        assert "[REDACTED]" in raw_md
+
+        traj = parse_cached_trajectory(raw_md)
+        assert len(traj) >= 3
+        actions = [step.get("action") for step in traj]
+        assert actions[0] == "open"
+        assert "send" in actions
+        assert "resize" in actions
+        send_steps = [s for s in traj if s.get("action") == "send"]
+        assert send_steps[0]["keys"] == ["Enter"]
+        assert "TOKEN=[REDACTED]" in send_steps[0]["inputs"]
+        assert "API_KEY=[REDACTED]" in send_steps[0]["inputs"]
+        assert "--password=[REDACTED]" in send_steps[0]["inputs"]
+        assert "OK_MARK" in send_steps[0].get("expected", "")
+    finally:
+        mgr.close_all()

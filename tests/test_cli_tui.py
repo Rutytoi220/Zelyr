@@ -3043,3 +3043,74 @@ def test_tui_and_repl_pty_resize_validation_and_completion(
         assert "Usage:" in buf.getvalue()
     finally:
         mgr.close_all()
+
+
+def test_tui_and_repl_skill_match_and_completion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TUI & REPL /skill match ranks matching playbooks and exposes tab completion."""
+    import io
+    from prompt_toolkit.document import Document
+    from rich.console import Console
+    from zelyr.cli import repl as repl_mod
+    from zelyr.config import ZelyrConfig
+    from zelyr.engine.skills_and_memory import SkillEngine
+
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    config_root = tmp_path / "config" / "zelyr"
+    config_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_root))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+
+    engine = SkillEngine(config_dir=config_root)
+    engine.save_skill(
+        "postgres-backup-check",
+        "Verify pg_dump backups and PostgreSQL cluster status",
+        "## Goal\nVerify PostgreSQL backups.\n\n## Cached Trajectory\n```json\n"
+        '[{"action": "send", "inputs": "pg_isready", "keys": ["Enter"], "expected": "accepting connections"}]\n```\n',
+        triggers=["postgres", "backup", "pg_dump"],
+    )
+
+    completions = {
+        c.text
+        for c in repl_mod.slash_completer.get_completions(
+            Document("/skill m", cursor_position=len("/skill m")),
+            None,
+        )
+    }
+    assert "/skill match" in completions
+
+    cfg = ZelyrConfig()
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+    app = create_tui_app()
+    history = app.layout.container.content.children[1]
+    accept = app.current_buffer.accept_handler
+    monkeypatch.setattr(tui_mod, "get_app", lambda: _FakeApp())
+
+    accept(SimpleNamespace(text="/skill match verify postgres backup"))
+    tui_out = history.content.buffer.text
+    assert "postgres-backup-check" in tui_out
+    assert "[cached-trajectory]" in tui_out
+
+    accept(SimpleNamespace(text="/skill match"))
+    assert "Usage: /skill match <query>" in history.content.buffer.text
+
+    repl = repl_mod.InlineRepl.__new__(repl_mod.InlineRepl)
+    repl.config = cfg
+    repl.orchestrator = None
+    repl.session_id = "session-skill-match"
+    repl.session_mgr = SimpleNamespace(update_model_name=lambda sid, name: None)
+    monkeypatch.setattr(repl_mod, "get_config", lambda: cfg)
+    buf = io.StringIO()
+    monkeypatch.setattr(
+        repl_mod,
+        "console",
+        Console(file=buf, force_terminal=False, color_system=None, width=140),
+    )
+
+    assert repl.handle_command("/skill match postgres backup") is True
+    repl_out = buf.getvalue()
+    assert "postgres-backup-check" in repl_out
+    assert "cached" in repl_out

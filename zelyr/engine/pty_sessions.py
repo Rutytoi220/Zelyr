@@ -72,6 +72,47 @@ _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _RESIDUAL_ANSI_RE = re.compile(
     r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_].*?\x1b\\|[@-Z\\-_])"
 )
+_SECRET_FLAG_VALUE_RE = re.compile(
+    r"(--(?:password|passwd|token|secret|api-key|apikey))(?:\s+|=)([^\s'\"]+)",
+    re.IGNORECASE,
+)
+_SECRET_ASSIGNMENT_RE = re.compile(
+    r"\b([A-Za-z0-9_]*(?:TOKEN|API_KEY|SECRET|PASSWORD|PASSWD))\s*=\s*([^\s'\"]+)",
+    re.IGNORECASE,
+)
+
+
+def _redact_secret_text(value: Any) -> str:
+    """Redact common CLI secret flags and env-style token/password assignments."""
+    text = str(value or "")
+    if not text:
+        return ""
+    redacted = _SECRET_FLAG_VALUE_RE.sub(
+        lambda m: f"{m.group(1)}=[REDACTED]" if "=" in m.group(0) else f"{m.group(1)} [REDACTED]",
+        text,
+    )
+    redacted = _SECRET_ASSIGNMENT_RE.sub(lambda m: f"{m.group(1)}=[REDACTED]", redacted)
+    return redacted
+
+
+def _redact_secret_args(args: Sequence[str]) -> List[str]:
+    """Redact flag/value secret pairs across an argument list."""
+    redacted: List[str] = []
+    redact_next = False
+    for raw in args:
+        item = str(raw)
+        if redact_next:
+            redacted.append("[REDACTED]")
+            redact_next = False
+            continue
+        low = item.lower()
+        if low in ("--password", "--passwd", "--token", "--secret", "--api-key", "--apikey"):
+            redacted.append(item)
+            redact_next = True
+            continue
+        redacted.append(_redact_secret_text(item))
+    return redacted
+
 
 _HAS_PYTE = importlib.util.find_spec("pyte") is not None
 
@@ -1078,9 +1119,13 @@ class PTYSessionManager:
             pass
         target = skill_dir / "SKILL.md"
 
-        cmd_args = list(sess.argv[1:]) if len(sess.argv) > 1 else []
-        desc = f"Replay recorded PTY workflow for {Path(sess.command or 'terminal').name} ({len(entries)} step(s))."
-        triggers = f"pty, {Path(sess.command or 'terminal').stem}, {slug}"
+        exec_command = str(sess.argv[0]) if sess.argv else _redact_secret_text(sess.command or "terminal")
+        raw_cmd_args = list(sess.argv[1:]) if len(sess.argv) > 1 else []
+        cmd_args = _redact_secret_args(raw_cmd_args)
+        cmd_basename = Path(exec_command or "terminal").name
+        cmd_stem = Path(exec_command or "terminal").stem
+        desc = f"Replay recorded PTY workflow for {cmd_basename} ({len(entries)} step(s))."
+        triggers = f"pty, {cmd_stem}, {slug}"
         lines = [
             "---",
             f"name: {slug}",
@@ -1090,43 +1135,98 @@ class PTYSessionManager:
             "",
             f"# {slug}",
             "",
-            f"Distilled from PTY session `{sid}` (`{sess.command}`, {sess.cols}x{sess.rows}).",
+            "## Goal",
             "",
-            "## Reproduction Steps",
+            f"Replay and verify the `{cmd_basename}` PTY workflow distilled from session `{sid}` ({sess.cols}x{sess.rows}).",
+            "",
+            "## Steps",
             "",
         ]
+        trajectory: List[Dict[str, Any]] = []
         step_num = 1
         has_open = any(ev.get("event") == "open" for ev in entries)
         if not has_open:
             lines.append(
                 f"{step_num}. **Open PTY session:** `interact_with_terminal(action=\"open\", "
-                f"command={sess.command!r}, args={cmd_args!r}, cols={sess.cols}, rows={sess.rows})`"
+                f"command={exec_command!r}, args={cmd_args!r}, cols={sess.cols}, rows={sess.rows})`"
+            )
+            trajectory.append(
+                {
+                    "action": "open",
+                    "command": exec_command,
+                    "args": cmd_args,
+                    "cols": sess.cols,
+                    "rows": sess.rows,
+                }
             )
             step_num += 1
+        last_marker = ""
         for ev in entries:
             ev_name = str(ev.get("event") or "").lower()
-            detail = str(ev.get("detail") or "").strip()
-            summary = str(ev.get("summary") or "").strip()
+            detail = _redact_secret_text(str(ev.get("detail") or "").strip())
+            summary = _redact_secret_text(str(ev.get("summary") or "").strip())
+            if summary and summary != "(empty screen)":
+                last_marker = summary
             if ev_name == "open":
                 line = (
                     f"{step_num}. **Open PTY session:** `interact_with_terminal(action=\"open\", "
-                    f"command={sess.command!r}, args={cmd_args!r}, cols={sess.cols}, rows={sess.rows})`"
+                    f"command={exec_command!r}, args={cmd_args!r}, cols={sess.cols}, rows={sess.rows})`"
                 )
+                step_obj: Dict[str, Any] = {
+                    "action": "open",
+                    "command": exec_command,
+                    "args": cmd_args,
+                    "cols": sess.cols,
+                    "rows": sess.rows,
+                }
             elif ev_name == "send":
                 line = f"{step_num}. **Send input:** `interact_with_terminal(action=\"send\", ...)` ({detail})"
+                raw_text = ev.get("text")
+                raw_keys = ev.get("keys")
+                step_obj = {
+                    "action": "send",
+                    "inputs": _redact_secret_text(raw_text) if raw_text is not None else "",
+                    "keys": [str(k) for k in raw_keys] if isinstance(raw_keys, list) else [],
+                }
             elif ev_name == "resize":
                 line = f"{step_num}. **Resize terminal:** `interact_with_terminal(action=\"resize\", ...)` ({detail})"
+                step_obj = {
+                    "action": "resize",
+                    "cols": int(ev.get("cols") or sess.cols),
+                    "rows": int(ev.get("rows") or sess.rows),
+                }
             elif ev_name == "close":
                 line = f"{step_num}. **Close PTY session:** `interact_with_terminal(action=\"close\")` ({detail})"
+                step_obj = {"action": "close"}
             else:
                 line = f"{step_num}. **{ev_name or 'step'}:** {detail}"
+                step_obj = {"action": ev_name or "step", "detail": detail}
+            if summary and summary != "(empty screen)":
+                step_obj["expected"] = summary
+            trajectory.append(step_obj)
             if summary:
                 line += f"\n   - Screen checkpoint: `{summary}`"
             lines.append(line)
             step_num += 1
 
+        verification_note = (
+            f"Confirm terminal output displays expected marker `{last_marker}` and session exits or settles cleanly."
+            if last_marker
+            else f"Confirm `{cmd_basename}` settles cleanly with expected prompt/status."
+        )
+        trajectory_json = _json.dumps(trajectory, ensure_ascii=False, indent=2)
         lines.extend(
             [
+                "",
+                "## Verification",
+                "",
+                f"- {verification_note}",
+                "",
+                "## Cached Trajectory",
+                "",
+                "```json",
+                trajectory_json,
+                "```",
                 "",
                 "## Usage",
                 "",

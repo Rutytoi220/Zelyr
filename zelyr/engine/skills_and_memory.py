@@ -1101,6 +1101,113 @@ class SkillEngine:
     def format_prompt_block(self) -> str:
         return self.format_index()
 
+    def match_skills(self, query: str, limit: int = 3) -> List[Dict[str, Any]]:
+        """Score and rank discovered SKILL.md playbooks by overlap across name/description/Goal/Steps."""
+        clean_query = str(query or "").strip()
+        q_terms = _tokenize_skill_terms(clean_query)
+        if not q_terms:
+            return []
+        q_low = clean_query.lower()
+        cap = max(1, int(limit))
+        ranked: List[Dict[str, Any]] = []
+        for skill in self.discover():
+            raw_md = ""
+            if skill.path.is_file():
+                try:
+                    raw_md = skill.path.read_text(encoding="utf-8")
+                except OSError:
+                    raw_md = ""
+            trajectory = parse_cached_trajectory(raw_md or skill.body)
+            name_low = skill.name.lower()
+            name_terms = _tokenize_skill_terms(name_low)
+            trigger_terms = _tokenize_skill_terms(" ".join(skill.triggers))
+            desc_terms = _tokenize_skill_terms(skill.description)
+            goal_text = _extract_markdown_section(skill.body, "Goal")
+            steps_text = (
+                _extract_markdown_section(skill.body, "Steps")
+                or _extract_markdown_section(skill.body, "Reproduction Steps")
+                or skill.body
+            )
+            goal_terms = _tokenize_skill_terms(goal_text)
+            steps_terms = _tokenize_skill_terms(steps_text)
+
+            score = 0
+            if name_low in q_low or q_low in name_low:
+                score += 20
+            score += 12 * len(q_terms & name_terms)
+            score += 10 * len(q_terms & trigger_terms)
+            score += 6 * len(q_terms & desc_terms)
+            score += 5 * len(q_terms & goal_terms)
+            score += 4 * len(q_terms & steps_terms)
+
+            if score <= 0:
+                continue
+            if trajectory:
+                score += 2
+
+            ranked.append(
+                {
+                    "name": skill.name,
+                    "description": skill.description,
+                    "source": skill.source,
+                    "path": str(skill.path),
+                    "score": score,
+                    "has_cached_trajectory": bool(trajectory),
+                    "trajectory": trajectory,
+                }
+            )
+        ranked.sort(key=lambda item: (-int(item["score"]), str(item["name"])))
+        return ranked[:cap]
+
+    def build_skills_prompt_section(
+        self,
+        query: Optional[str] = None,
+        *,
+        max_chars: int = SKILL_INDEX_CHAR_BUDGET,
+        match_limit: int = 2,
+    ) -> str:
+        """Build the progressive skills index plus matched Cached Trajectory recipes for `query`."""
+        import json as _json
+
+        index_block = self.format_index(max_chars=max_chars)
+        clean_query = str(query or "").strip()
+        if not clean_query:
+            return index_block
+
+        matches = self.match_skills(clean_query, limit=match_limit)
+        if not matches:
+            return index_block
+
+        matched_blocks: List[str] = [
+            "[MATCHED SKILL PLAYBOOKS - REUSE PROVEN TRAJECTORIES]",
+            "<matched_skills>",
+        ]
+        for match in matches:
+            skill = self.get_skill(match["name"])
+            traj = match.get("trajectory") or []
+            matched_blocks.append(f"## Skill: {match['name']} (score={match['score']})")
+            matched_blocks.append(f"Description: {match['description']}")
+            if skill is not None:
+                goal_txt = _extract_markdown_section(skill.body, "Goal")
+                steps_txt = (
+                    _extract_markdown_section(skill.body, "Steps")
+                    or _extract_markdown_section(skill.body, "Reproduction Steps")
+                )
+                if goal_txt:
+                    matched_blocks.append(f"Goal: {goal_txt[:300]}")
+                if steps_txt:
+                    matched_blocks.append(f"Steps:\n{steps_txt[:900]}")
+            if traj:
+                matched_blocks.append("## Cached Trajectory")
+                matched_blocks.append("```json")
+                matched_blocks.append(_json.dumps(traj, ensure_ascii=False, indent=2))
+                matched_blocks.append("```")
+        matched_blocks.append("</matched_skills>")
+        matched_section = "\n".join(matched_blocks)
+        if index_block:
+            return f"{index_block}\n\n{matched_section}"
+        return matched_section
+
 
 def json_dumps_scalar(value: str) -> str:
     """Quote a frontmatter scalar safely without importing YAML."""
@@ -1125,6 +1232,64 @@ _STOPWORDS = frozenset(
         "could", "will", "work", "working", "now", "up", "out", "via", "run", "running",
     }
 )
+
+
+def _extract_markdown_section(markdown: str, heading: str) -> str:
+    """Extract content under a `## <heading>` section up to the next `##` heading or EOF."""
+    if not markdown:
+        return ""
+    pattern = re.compile(
+        rf"^##\s+{re.escape(heading)}\b[^\n]*\n(.*?)(?=^##\s+|\Z)",
+        re.IGNORECASE | re.MULTILINE | re.DOTALL,
+    )
+    match = pattern.search(markdown)
+    return match.group(1).strip() if match else ""
+
+
+def _tokenize_skill_terms(text: Any) -> set[str]:
+    """Tokenize free text and hyphenated identifiers into normalized non-stopword search terms."""
+    raw = str(text or "").lower()
+    if not raw:
+        return set()
+    tokens: set[str] = set()
+    for chunk in re.findall(r"[a-z0-9][a-z0-9_.-]*", raw):
+        if len(chunk) > 1 and chunk not in _STOPWORDS:
+            tokens.add(chunk)
+        for sub in re.split(r"[_.-]+", chunk):
+            if len(sub) > 1 and sub not in _STOPWORDS:
+                tokens.add(sub)
+    return tokens
+
+
+def parse_cached_trajectory(skill_markdown: str) -> List[Dict[str, Any]]:
+    """Extract and validate the fenced JSON `## Cached Trajectory` list from a SKILL.md document."""
+    import json as _json
+
+    section = _extract_markdown_section(str(skill_markdown or ""), "Cached Trajectory")
+    if not section:
+        return []
+    fence_match = re.search(r"```(?:json)?\s*\n(.*?)```", section, re.IGNORECASE | re.DOTALL)
+    if not fence_match:
+        return []
+    raw_json = fence_match.group(1).strip()
+    if not raw_json:
+        return []
+    try:
+        parsed = _json.loads(raw_json)
+    except Exception:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [dict(item) for item in parsed if isinstance(item, Mapping) and item]
+
+
+def match_local_skills(
+    query: str,
+    config_dir: Optional[Any] = None,
+    limit: int = 3,
+) -> List[Dict[str, Any]]:
+    """Rank installed SKILL.md playbooks for `query` cleanly against `config_dir`."""
+    return SkillEngine(config_dir=config_dir).match_skills(query, limit=limit)
 
 
 def _normalize_skill_slug_strict(name: Any) -> str:
@@ -1741,13 +1906,17 @@ def distill_session_to_skill(
     }
 
 
-def build_skills_and_memory_prompt(config_dir: Optional[Any] = None) -> str:
+def build_skills_and_memory_prompt(
+    config_dir: Optional[Any] = None,
+    *,
+    query: Optional[str] = None,
+) -> str:
     """Build the session-start ``<user_memory>`` + ``<available_skills>`` block."""
     chunks: List[str] = []
     memory_block = UserMemory(config_dir=config_dir).format_prompt_block()
     if memory_block:
         chunks.append(memory_block)
-    skills_block = SkillEngine(config_dir=config_dir).format_index()
+    skills_block = SkillEngine(config_dir=config_dir).build_skills_prompt_section(query=query)
     if skills_block:
         chunks.append(skills_block)
         chunks.append(
@@ -2850,6 +3019,8 @@ __all__ = [
     "SkillStore",
     "create_skill_template",
     "remove_skill",
+    "parse_cached_trajectory",
+    "match_local_skills",
     "build_skills_and_memory_prompt",
     "distill_session_to_skill",
     "format_learn_hint",

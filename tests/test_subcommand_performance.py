@@ -1117,3 +1117,48 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
             self.assertEqual(len(hist), 1)
             self.assertEqual(hist[0]["skill_name"], "due-check")
             self.assertTrue(hist[0]["dry_run"])
+
+    def test_skill_match_cli_json_and_help_hygiene(self):
+        """zelyr skill match --json ranks playbooks cleanly while keeping --help lazy."""
+        import json
+        import tempfile
+        from pathlib import Path
+        from zelyr.engine.skills_and_memory import SkillEngine, create_skill_template
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            cfg_dir = Path(env["ZELYR_CONFIG_DIR"])
+            engine = SkillEngine(config_dir=cfg_dir)
+            engine.save_skill(
+                "nginx-reload-check",
+                "Validate nginx config syntax and reload service cleanly",
+                "## Goal\nCheck nginx -t and reload.\n\n## Cached Trajectory\n```json\n"
+                '[{"action": "send", "inputs": "nginx -t", "keys": ["Enter"], "expected": "syntax is ok"}]\n```\n',
+                triggers=["nginx", "reload"],
+            )
+            create_skill_template("disk-cleanup", description="Clean temporary cache directories", config_dir=cfg_dir)
+
+            res_help = subprocess.run(
+                [sys.executable, "-m", "zelyr.cli.main", "--help"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=60,
+            )
+            self.assertEqual(res_help.returncode, 0, res_help.stderr)
+
+            res_match = subprocess.run(
+                [sys.executable, "-m", "zelyr.cli.main", "skill", "match", "reload", "nginx", "config", "--json"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=60,
+            )
+            self.assertEqual(res_match.returncode, 0, res_match.stderr + res_match.stdout)
+            payload = json.loads(res_match.stdout)
+            self.assertTrue(payload["ok"])
+            self.assertGreaterEqual(payload["count"], 1)
+            top = payload["matches"][0]
+            self.assertEqual(top["name"], "nginx-reload-check")
+            self.assertTrue(top["has_cached_trajectory"])
+            self.assertGreater(top["score"], 0)

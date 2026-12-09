@@ -3918,10 +3918,11 @@ def cmd_recall(args: argparse.Namespace) -> None:
 
 
 def cmd_skill(args: argparse.Namespace) -> None:
-    """Manage SKILL.md playbooks (list, show, new, remove) with lazy imports."""
+    """Manage SKILL.md playbooks (list, show, match, new, remove) with lazy imports."""
     from zelyr.engine.skills_and_memory import (
         SkillEngine,
         create_skill_template,
+        match_local_skills,
         remove_skill,
     )
 
@@ -4014,6 +4015,64 @@ def cmd_skill(args: argparse.Namespace) -> None:
             print(json.dumps({"ok": True, "removed": args.name}, ensure_ascii=False, indent=2))
             return
         _print(f"[green]✓[/green] Removed skill [bold]{args.name}[/bold].")
+        return
+
+    if sub == "match":
+        raw_query = getattr(args, "query", None)
+        query_text = (
+            " ".join(str(part) for part in raw_query if str(part).strip()).strip()
+            if isinstance(raw_query, list)
+            else str(raw_query or "").strip()
+        )
+        if not query_text:
+            _routine_error(args, "Match query cannot be empty.")
+            return
+        limit_val = getattr(args, "limit", 3)
+        try:
+            limit_int = int(limit_val)
+        except (TypeError, ValueError):
+            _routine_error(args, f"Invalid limit {limit_val!r}; expected a positive integer.")
+            return
+        if limit_int <= 0:
+            _routine_error(args, f"Invalid limit {limit_val!r}; expected a positive integer.")
+            return
+        matches = match_local_skills(query_text, limit=limit_int)
+        if want_json:
+            print(
+                json.dumps(
+                    {"ok": True, "query": query_text, "count": len(matches), "matches": matches},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return
+        if not matches:
+            _print(f"[dim]No SKILL.md playbooks matched '{query_text}'.[/dim]")
+            return
+        if _RICH and _console:
+            from rich.markup import escape as _rich_escape
+            from rich.table import Table
+
+            table = Table(title=f"Matched SKILL.md Playbooks ({len(matches)})", box=box.ROUNDED)
+            table.add_column("Rank", style="dim", justify="right")
+            table.add_column("Name", style="bold cyan", no_wrap=True)
+            table.add_column("Score", style="green", justify="right")
+            table.add_column("Trajectory", style="magenta", justify="center")
+            table.add_column("Description", style="yellow")
+            for idx, m in enumerate(matches, start=1):
+                traj_badge = "cached" if m.get("has_cached_trajectory") else "-"
+                table.add_row(
+                    str(idx),
+                    str(m["name"]),
+                    str(m["score"]),
+                    traj_badge,
+                    _rich_escape(str(m.get("description") or "")),
+                )
+            _console.print(table)
+        else:
+            for idx, m in enumerate(matches, start=1):
+                traj_tag = " [trajectory]" if m.get("has_cached_trajectory") else ""
+                print(f"{idx}. {m['name']} (score={m['score']}{traj_tag}): {m.get('description', '')}")
         return
 
     _build_parser().parse_args(["skill", "--help"])
@@ -5112,7 +5171,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pty_close.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
 
     # ── SKILL.md playbook management ─────────────────────────────────────────
-    p_skill = sub.add_parser("skill", help="Manage SKILL.md playbooks (list, show, new, remove)")
+    p_skill = sub.add_parser("skill", help="Manage SKILL.md playbooks (list, show, match, new, remove)")
     skill_sub = p_skill.add_subparsers(dest="skill_cmd")
 
     p_sk_list = skill_sub.add_parser("list", aliases=["ls"], help="List installed SKILL.md playbooks")
@@ -5121,6 +5180,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sk_show = skill_sub.add_parser("show", help="Show the full SKILL.md content for a playbook")
     p_sk_show.add_argument("name", help="Skill name or slug")
     p_sk_show.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+
+    p_sk_match = skill_sub.add_parser("match", help="Match a task query against installed SKILL.md playbooks")
+    p_sk_match.add_argument("query", nargs="+", help="Task description or search query")
+    p_sk_match.add_argument("--limit", "-n", type=int, default=3, help="Maximum matched playbooks (default: 3)")
+    p_sk_match.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
 
     p_sk_new = skill_sub.add_parser("new", aliases=["create"], help="Scaffold a new SKILL.md playbook template")
     p_sk_new.add_argument("name", help="Skill name (normalized to safe kebab-case)")

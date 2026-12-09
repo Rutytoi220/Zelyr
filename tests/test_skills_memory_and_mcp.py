@@ -1406,3 +1406,51 @@ def test_upsert_and_remove_mcp_server_atomic_secure_persistence(tmp_path: Path) 
     assert after_rm["custom_flag"] is True
     assert "echo.srv-1" not in after_rm["mcp_servers"]
     assert remove_mcp_server("echo.srv-1", config_dir=config_root) is False
+
+
+def test_parse_cached_trajectory_matching_and_prompt_injection(tmp_path: Path) -> None:
+    """match_local_skills ranks playbooks and build_skills_prompt_section injects Cached Trajectory."""
+    from zelyr.engine.skills_and_memory import (
+        SkillEngine,
+        create_skill_template,
+        match_local_skills,
+        parse_cached_trajectory,
+    )
+
+    assert parse_cached_trajectory("# Plain skill\n\n## Steps\n- do nothing\n") == []
+    assert parse_cached_trajectory("## Cached Trajectory\n```json\n{bad json\n```\n") == []
+    assert parse_cached_trajectory('## Cached Trajectory\n```json\n{"not": "a list"}\n```\n') == []
+
+    config_root = tmp_path / "config" / "zelyr"
+    engine = SkillEngine(config_dir=config_root)
+    traj_body = (
+        "## Goal\n\nAudit systemd units and journalctl errors across production services.\n\n"
+        "## Steps\n\n1. Inspect failing units via systemctl.\n2. Tail journalctl.\n\n"
+        "## Cached Trajectory\n\n```json\n"
+        '[\n  {"action": "open", "command": "bash", "args": ["-lc", "systemctl --failed"]},\n'
+        '  {"action": "send", "inputs": "journalctl -p err -n 20", "keys": ["Enter"], "expected": "No entries"}\n'
+        "]\n```\n"
+    )
+    engine.save_skill(
+        "systemd-triage",
+        "Audit failed systemd services and inspect journalctl errors",
+        traj_body,
+        triggers=["systemd", "journalctl", "service"],
+    )
+    create_skill_template("unrelated-backup", description="Archive local backup tarballs", config_dir=config_root)
+
+    matches = match_local_skills("check failed systemd service logs", config_dir=config_root, limit=3)
+    assert matches
+    assert matches[0]["name"] == "systemd-triage"
+    assert matches[0]["has_cached_trajectory"] is True
+    assert matches[0]["score"] > 0
+    assert Path(matches[0]["path"]).is_file()
+
+    prompt_no_query = engine.build_skills_prompt_section()
+    assert "<matched_skills>" not in prompt_no_query
+
+    prompt_with_query = engine.build_skills_prompt_section(query="check failed systemd service")
+    assert "<matched_skills>" in prompt_with_query
+    assert "systemd-triage" in prompt_with_query
+    assert "## Cached Trajectory" in prompt_with_query
+    assert "systemctl --failed" in prompt_with_query
