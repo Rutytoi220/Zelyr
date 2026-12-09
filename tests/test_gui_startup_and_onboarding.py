@@ -2076,3 +2076,77 @@ def test_mainwindow_command_palette_ctrl_k_filters_and_executes(
         window.deleteLater()
         bridge.deleteLater()
         qapp.processEvents()
+
+
+def test_skills_memory_drawer_pty_key_picker_and_save_and_schedule(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    """Terminals (PTY) tab key picker sends selected keys and Save & Schedule jumps to Routines."""
+    import sys
+    import time
+    from PySide6.QtWidgets import QComboBox, QListWidget, QPushButton
+    from zelyr.engine.pty_sessions import PTYSessionManager
+    from zelyr.gui.widgets.skills_memory_drawer import SkillsMemoryDrawer
+
+    config_root = tmp_path / "config" / "zelyr"
+    mgr = PTYSessionManager()
+    drawer = SkillsMemoryDrawer(config_dir=config_root, pty_manager=mgr)
+    try:
+        mgr.open_session_sync(
+            sys.executable,
+            args=["-i", "-q"],
+            name="drawer-key-flow",
+            wait_for=">>>",
+        )
+        drawer.refresh_pty_sessions()
+        qapp.processEvents()
+
+        key_combo = drawer.findChild(QComboBox, "ptyKeyCombo")
+        send_key_btn = drawer.findChild(QPushButton, "ptySendKeyBtn")
+        learn_sched_btn = drawer.findChild(QPushButton, "ptyLearnScheduleBtn")
+        routine_combo = drawer.findChild(QComboBox, "routineSkillCombo")
+        skill_list = drawer.findChild(QListWidget, "skillList")
+        assert key_combo is not None
+        assert send_key_btn is not None
+        assert learn_sched_btn is not None
+        assert routine_combo is not None
+        assert skill_list is not None
+
+        # Verify expected navigation keys are populated and send Ctrl+L off-thread.
+        items = [key_combo.itemText(i) for i in range(key_combo.count())]
+        for expected_key in ("Tab", "Up", "Down", "PgUp", "PgDn", "Ctrl+L"):
+            assert expected_key in items
+
+        # Put recognizable text in session first, then send Ctrl+L via picker + Send Key.
+        mgr.send_sync("drawer-key-flow", text="print('KEY_PICKER_MARK')", keys=["Enter"], wait_for="KEY_PICKER_MARK")
+        ctrl_l_idx = key_combo.findText("Ctrl+L")
+        assert ctrl_l_idx >= 0
+        key_combo.setCurrentIndex(ctrl_l_idx)
+        send_key_btn.click()
+        qapp.processEvents()
+
+        deadline = time.monotonic() + 8.0
+        while drawer._pty_send_workers and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.02)
+        qapp.processEvents()
+        assert drawer._pty_send_workers == []
+        transcript_events = mgr.get_transcript("drawer-key-flow", limit=20)
+        assert any("Ctrl+L" in str(ev.get("detail") or "") for ev in transcript_events)
+
+        # Save & Schedule -> distills to SKILL.md, selects it in routineSkillCombo, and opens Routines.
+        learn_sched_btn.click()
+        qapp.processEvents()
+
+        skill_file = config_root / "skills" / "drawer-key-flow" / "SKILL.md"
+        assert skill_file.is_file()
+        assert (skill_file.stat().st_mode & 0o777) == 0o600
+        assert drawer.tabs.tabText(drawer.tabs.currentIndex()) == "Routines"
+        assert routine_combo.currentText() == "drawer-key-flow"
+    finally:
+        for worker in list(getattr(drawer, "_pty_send_workers", [])):
+            worker.wait(5000)
+        mgr.close_all()
+        drawer.deleteLater()
+        qapp.processEvents()

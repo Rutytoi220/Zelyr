@@ -103,7 +103,7 @@ COMMANDS = {
     "/thought": "Display the last reasoning trace (or toggle with Ctrl+O)",
     "/tools": "List active Three-Tier and built-in tools in registry",
     "/routine": "Schedule and run SKILL.md playbooks (/routine [list|add|run|pause|resume|history|remove])",
-    "/pty": "Inspect and control active PTY terminal sessions (/pty [list|open [--name <alias>] <cmd...>|send <id> <text>|read <id>|log <id> [limit]|save <id> [path]|learn <id> [skill]|close <id|all>])",
+    "/pty": "Inspect and control active PTY terminal sessions (/pty [list|open [--name <alias>] <cmd...>|send <id> <text>|read <id>|resize <id> <cols> <rows>|log <id> [limit]|save <id> [path]|learn <id> [skill]|close <id|all>])",
     "/memory": "Manage MEMORY.md and semantic memories (/memory show|add|remove|compact|list)",
     "/recall": "Search MEMORY.md, SKILL.md, and past sessions (/recall <query>)",
     "/rules": "Display active global and local project instructions",
@@ -172,6 +172,7 @@ slash_completer = WordCompleter(
         "/pty open",
         "/pty send",
         "/pty read",
+        "/pty resize",
         "/pty log",
         "/pty save",
         "/pty learn",
@@ -230,6 +231,7 @@ slash_completer = WordCompleter(
         "/pty open": "Open a new interactive PTY session (/pty open [--name <alias>] <command...>)",
         "/pty send": "Send text (+Enter) or --key <KeyName> to a PTY session",
         "/pty read": "Render the clean virtual screen buffer for a PTY session",
+        "/pty resize": "Resize a PTY session terminal (/pty resize <id_or_name> <cols> <rows>)",
         "/pty log": "Show recent recorded events and screen summaries for a PTY session",
         "/pty save": "Export recorded PTY transcript and screen snapshot to Markdown",
         "/pty learn": "Distill a recorded PTY session into a reusable SKILL.md playbook",
@@ -1069,7 +1071,7 @@ class InlineRepl:
                             str(sess.get("command", "")),
                         )
                     console.print(table)
-                console.print("[dim]Usage: /pty [list|open [--name <alias>] <command...>|send <session_id> <text>|read <session_id>|log <session_id> [limit]|save <session_id> [path]|learn <session_id> [skill_name]|close <session_id|all>][/dim]\n")
+                console.print("[dim]Usage: /pty [list|open [--name <alias>] <command...>|send <session_id> <text>|read <session_id>|resize <session_id> <cols> <rows>|log <session_id> [limit]|save <session_id> [path]|learn <session_id> [skill_name]|close <session_id|all>][/dim]\n")
                 return True
             if sub == "learn":
                 if len(parts) < 3:
@@ -1189,6 +1191,29 @@ class InlineRepl:
                 console.print(snap.get("screen_text") or "(empty screen)")
                 console.print()
                 return True
+            if sub == "resize":
+                if len(parts) < 5:
+                    console.print("[label]Usage:[/label] /pty resize <session_id> <cols> <rows>\n")
+                    return True
+                try:
+                    cols_val = int(parts[3])
+                    rows_val = int(parts[4])
+                except ValueError:
+                    console.print("[warning]Invalid dimensions: cols and rows must be positive integers.[/warning]\n")
+                    return True
+                if cols_val <= 0 or rows_val <= 0:
+                    console.print("[warning]Invalid dimensions: cols and rows must be positive integers.[/warning]\n")
+                    return True
+                try:
+                    snap = mgr.resize_sync(parts[2], cols=cols_val, rows=rows_val)
+                except PTYSessionError as exc:
+                    console.print(f"[warning]{exc}[/warning]\n")
+                    return True
+                console.print(
+                    f"[success]✓ Resized PTY session '{snap.get('session_id')}' "
+                    f"to {snap.get('cols')}x{snap.get('rows')}.[/success]\n"
+                )
+                return True
             if sub == "close":
                 if len(parts) < 3:
                     console.print("[label]Usage:[/label] /pty close <session_id|all>\n")
@@ -1203,7 +1228,7 @@ class InlineRepl:
                 except PTYSessionError as exc:
                     console.print(f"[warning]{exc}[/warning]\n")
                 return True
-            console.print("[dim]Usage: /pty [list|open <command...>|send <session_id> <text>|read <session_id>|log <session_id> [limit]|save <session_id> [path]|learn <session_id> [skill_name]|close <session_id|all>][/dim]\n")
+            console.print("[dim]Usage: /pty [list|open [--name <alias>] <command...>|send <session_id> <text>|read <session_id>|resize <session_id> <cols> <rows>|log <session_id> [limit]|save <session_id> [path]|learn <session_id> [skill_name]|close <session_id|all>][/dim]\n")
             return True
 
         elif cmd in ("/conversations", "/sessions"):

@@ -456,6 +456,31 @@ class SkillsMemoryDrawer(QFrame):
         self.pty_key_esc_btn.setObjectName("ptyKeyEscBtn")
         self.pty_key_esc_btn.clicked.connect(lambda _checked=False: self.send_selected_pty_keys(["Esc"]))
         pty_input_row.addWidget(self.pty_key_esc_btn)
+        self.pty_key_combo = QComboBox()
+        self.pty_key_combo.setObjectName("ptyKeyCombo")
+        self.pty_key_combo.addItems(
+            [
+                "Tab",
+                "Up",
+                "Down",
+                "Left",
+                "Right",
+                "PgUp",
+                "PgDn",
+                "Home",
+                "End",
+                "Backspace",
+                "Delete",
+                "Ctrl+D",
+                "Ctrl+Z",
+                "Ctrl+L",
+            ]
+        )
+        pty_input_row.addWidget(self.pty_key_combo)
+        self.pty_send_key_btn = QPushButton("Send Key")
+        self.pty_send_key_btn.setObjectName("ptySendKeyBtn")
+        self.pty_send_key_btn.clicked.connect(lambda _checked=False: self.send_selected_pty_picker_key())
+        pty_input_row.addWidget(self.pty_send_key_btn)
         pty_layout.addLayout(pty_input_row)
         self.pty_status_label = QLabel("")
         self.pty_status_label.setObjectName("ptyStatusLabel")
@@ -478,6 +503,12 @@ class SkillsMemoryDrawer(QFrame):
         self.pty_learn_btn.setObjectName("ptyLearnBtn")
         self.pty_learn_btn.clicked.connect(lambda _checked=False: self.learn_selected_pty_session())
         pty_btn_row.addWidget(self.pty_learn_btn)
+        self.pty_learn_schedule_btn = QPushButton("Save & Schedule →")
+        self.pty_learn_schedule_btn.setObjectName("ptyLearnScheduleBtn")
+        self.pty_learn_schedule_btn.clicked.connect(
+            lambda _checked=False: self.learn_and_schedule_selected_pty_session()
+        )
+        pty_btn_row.addWidget(self.pty_learn_schedule_btn)
         self.pty_close_btn = QPushButton("Close Session")
         self.pty_close_btn.setObjectName("ptyCloseBtn")
         self.pty_close_btn.clicked.connect(lambda _checked=False: self.close_selected_pty_session())
@@ -900,6 +931,8 @@ class SkillsMemoryDrawer(QFrame):
             "pty_key_enter_btn",
             "pty_key_ctrl_c_btn",
             "pty_key_esc_btn",
+            "pty_key_combo",
+            "pty_send_key_btn",
         ):
             widget = getattr(self, widget_name, None)
             if widget is not None:
@@ -1046,6 +1079,15 @@ class SkillsMemoryDrawer(QFrame):
             return None
         return self._start_pty_send(sid, text=None, keys=list(keys))
 
+    def send_selected_pty_picker_key(self) -> Optional[_PTYSendWorker]:
+        """Send the currently selected navigation/control key from `ptyKeyCombo`."""
+        combo = getattr(self, "pty_key_combo", None)
+        key_name = combo.currentText().strip() if combo is not None else ""
+        if not key_name:
+            self.pty_status_label.setText("Select a key to send.")
+            return None
+        return self.send_selected_pty_keys([key_name])
+
     def _update_pty_preview(self) -> None:
         sid = self._selected_pty_session_id()
         if not sid:
@@ -1122,12 +1164,30 @@ class SkillsMemoryDrawer(QFrame):
             return None
         try:
             saved = self._pty_manager.distill_to_skill(sid, config_dir=self.config_dir)
-            self.refresh_skills()
+            self.refresh_skills(select_name=saved.parent.name)
+            self.context_changed.emit()
             self.pty_status_label.setText(f"Saved skill '{saved.parent.name}' to {saved}")
             return saved
         except Exception as exc:
             self.pty_status_label.setText(f"✗ {exc}")
             return None
+
+    def learn_and_schedule_selected_pty_session(self) -> Optional[Path]:
+        """Distill the selected PTY session into SKILL.md and jump to Routines with it selected."""
+        saved = self.learn_selected_pty_session()
+        if saved is None:
+            return None
+        slug = saved.parent.name
+        combo = getattr(self, "routine_skill_combo", None)
+        if combo is not None:
+            idx = combo.findText(slug, Qt.MatchFlag.MatchFixedString)
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+        self.select_tab("Routines")
+        sched_input = getattr(self, "routine_schedule_input", None)
+        if sched_input is not None:
+            sched_input.setFocus()
+        return saved
 
     def close_selected_pty_session(self) -> None:
         sid = self._selected_pty_session_id()

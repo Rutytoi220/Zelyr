@@ -1090,3 +1090,40 @@ async def test_interact_with_terminal_named_session_alias() -> None:
         assert mgr.list_sessions() == []
     finally:
         mgr.close_all()
+
+
+def test_pty_session_manager_resize_sync_updates_dimensions_and_rejects_unknown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PTYSessionManager.resize_sync() updates cols/rows synchronously by ID or alias."""
+    from zelyr.engine.pty_sessions import PTYSessionError
+
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config" / "zelyr"))
+    mgr = PTYSessionManager()
+    try:
+        opened = mgr.open_session_sync(
+            sys.executable,
+            args=["-i", "-q"],
+            name="resize-sync-demo",
+            cols=80,
+            rows=24,
+            wait_for=">>>",
+        )
+        sid = opened["session_id"]
+        assert opened["cols"] == 80
+        assert opened["rows"] == 24
+
+        resized = mgr.resize_sync("resize-sync-demo", 132, 42)
+        assert resized["session_id"] == sid
+        assert resized["cols"] == 132
+        assert resized["rows"] == 42
+
+        read_after = mgr.read_sync(sid)
+        assert read_after["cols"] == 132
+        assert read_after["rows"] == 42
+
+        with pytest.raises(PTYSessionError):
+            mgr.resize_sync("does-not-exist", 100, 30)
+    finally:
+        mgr.close_all()

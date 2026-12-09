@@ -2416,7 +2416,7 @@ def create_tui_app() -> Application[None]:
                                 f"idle={sess.get('idle_seconds', 0):.1f}s "
                                 f"{sess.get('command', '')}"
                             )
-                    lines.append("  Usage: /pty [list|open [--name <alias>] <command...>|send <session_id> <text>|read <session_id>|log <session_id> [limit]|save <session_id> [path]|learn <session_id> [skill_name]|close <session_id|all>]")
+                    lines.append("  Usage: /pty [list|open [--name <alias>] <command...>|send <session_id> <text>|read <session_id>|resize <session_id> <cols> <rows>|log <session_id> [limit]|save <session_id> [path]|learn <session_id> [skill_name]|close <session_id|all>]")
                     chat_history.text += "\n".join(lines) + "\n"
                 elif sub == "log":
                     if len(parts) < 3:
@@ -2531,6 +2531,27 @@ def create_tui_app() -> Application[None]:
                         )
                     except (PTYSessionError, ValueError, OSError) as exc:
                         chat_history.text += f"\n[PTY] {exc}\n"
+                elif sub == "resize":
+                    if len(parts) < 5:
+                        chat_history.text += "\n[PTY] Usage: /pty resize <session_id> <cols> <rows>\n"
+                    else:
+                        try:
+                            cols_val = int(parts[3])
+                            rows_val = int(parts[4])
+                        except ValueError:
+                            chat_history.text += "\n[PTY] Invalid dimensions: cols and rows must be positive integers.\n"
+                        else:
+                            if cols_val <= 0 or rows_val <= 0:
+                                chat_history.text += "\n[PTY] Invalid dimensions: cols and rows must be positive integers.\n"
+                            else:
+                                try:
+                                    snap = mgr.resize_sync(parts[2], cols=cols_val, rows=rows_val)
+                                    chat_history.text += (
+                                        f"\n[PTY] Resized session '{snap.get('session_id')}' "
+                                        f"to {snap.get('cols')}x{snap.get('rows')}.\n"
+                                    )
+                                except PTYSessionError as exc:
+                                    chat_history.text += f"\n[PTY] {exc}\n"
                 elif sub == "close":
                     if len(parts) < 3:
                         chat_history.text += "\n[PTY] Usage: /pty close <session_id|all>\n"
@@ -2544,7 +2565,7 @@ def create_tui_app() -> Application[None]:
                         except PTYSessionError as exc:
                             chat_history.text += f"\n[PTY] {exc}\n"
                 else:
-                    chat_history.text += "\n[PTY] Usage: /pty [list|open <command...>|send <session_id> <text>|read <session_id>|log <session_id> [limit]|save <session_id> [path]|learn <session_id> [skill_name]|close <session_id|all>]\n"
+                    chat_history.text += "\n[PTY] Usage: /pty [list|open [--name <alias>] <command...>|send <session_id> <text>|read <session_id>|resize <session_id> <cols> <rows>|log <session_id> [limit]|save <session_id> [path]|learn <session_id> [skill_name]|close <session_id|all>]\n"
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 get_app().invalidate()
                 return False

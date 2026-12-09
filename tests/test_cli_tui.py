@@ -2955,3 +2955,91 @@ def test_tui_and_repl_doctor_subsystem_telemetry_and_registration(
     assert "1/1 enabled (failures=1)" in repl_out
     assert "1 (echo-srv)" in repl_out
     assert "PTY Sessions:" in repl_out
+
+
+def test_tui_and_repl_pty_resize_validation_and_completion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TUI & REPL /pty resize updates dimensions, rejects invalid inputs, and exposes completion."""
+    import io
+    import shlex
+    import sys
+    from prompt_toolkit.document import Document
+    from rich.console import Console
+    from zelyr.cli import repl as repl_mod
+    from zelyr.config import ZelyrConfig
+    from zelyr.engine.pty_sessions import get_default_pty_manager
+
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    config_root = tmp_path / "config" / "zelyr"
+    config_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_root))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+
+    completions = {
+        c.text
+        for c in repl_mod.slash_completer.get_completions(
+            Document("/pty res", cursor_position=len("/pty res")),
+            None,
+        )
+    }
+    assert "/pty resize" in completions
+
+    cfg = ZelyrConfig()
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+
+    mgr = get_default_pty_manager()
+    mgr.close_all()
+    try:
+        app = create_tui_app()
+        history = app.layout.container.content.children[1]
+        accept = app.current_buffer.accept_handler
+        fake_app = _FakeApp()
+        monkeypatch.setattr(tui_mod, "get_app", lambda: fake_app)
+
+        accept(SimpleNamespace(text=f"/pty open --name rsz {shlex.quote(sys.executable)} -i -q"))
+        accept(SimpleNamespace(text="/pty resize rsz 104 38"))
+        assert "104x38" in history.content.buffer.text
+        assert mgr.read_sync("rsz")["cols"] == 104
+        assert mgr.read_sync("rsz")["rows"] == 38
+
+        accept(SimpleNamespace(text="/pty resize rsz 0 30"))
+        assert "positive integers" in history.content.buffer.text
+
+        accept(SimpleNamespace(text="/pty resize rsz nope 30"))
+        assert "positive integers" in history.content.buffer.text
+
+        accept(SimpleNamespace(text="/pty resize missing-pty 90 25"))
+        assert "No active PTY session" in history.content.buffer.text
+
+        repl = repl_mod.InlineRepl.__new__(repl_mod.InlineRepl)
+        repl.config = cfg
+        repl.orchestrator = None
+        repl.session_id = "session-pty-resize"
+        repl.session_mgr = SimpleNamespace(update_model_name=lambda sid, name: None)
+        monkeypatch.setattr(repl_mod, "get_config", lambda: cfg)
+        buf = io.StringIO()
+        monkeypatch.setattr(
+            repl_mod,
+            "console",
+            Console(file=buf, force_terminal=False, color_system=None, width=140),
+        )
+
+        assert repl.handle_command("/pty resize rsz 112 44") is True
+        assert "112x44" in buf.getvalue()
+        assert mgr.read_sync("rsz")["cols"] == 112
+        assert mgr.read_sync("rsz")["rows"] == 44
+
+        buf.seek(0)
+        buf.truncate(0)
+        assert repl.handle_command("/pty resize rsz -5 20") is True
+        assert "positive integers" in buf.getvalue()
+
+        buf.seek(0)
+        buf.truncate(0)
+        assert repl.handle_command("/pty resize rsz") is True
+        assert "Usage:" in buf.getvalue()
+    finally:
+        mgr.close_all()

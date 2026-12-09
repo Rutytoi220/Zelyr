@@ -1591,6 +1591,22 @@ class PTYSessionManager:
         )
         return snap
 
+    def resize_sync(
+        self,
+        session_id: str,
+        cols: int,
+        rows: int,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Synchronously update TIOCSWINSZ and virtual terminal dimensions for `session_id`."""
+        coro = self.resize(
+            session_id,
+            cols=cols,
+            rows=rows,
+            timeout=timeout,
+        )
+        return self._run_coro_sync(coro)
+
     def list_sessions(self) -> List[Dict[str, Any]]:
         """Return summary metadata for all tracked PTY sessions."""
         self.cleanup_idle_sessions()
