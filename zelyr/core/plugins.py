@@ -917,7 +917,7 @@ def load_plugins() -> None:
         except Exception as exc:
             logger.warning(f"Error provisioning tool {target_file}: {exc}")
 
-    for path in TOOLS_DIR.glob("*.py"):
+    for path in sorted(TOOLS_DIR.glob("*.py")):
         if path.name.startswith("__"):
             continue
             
