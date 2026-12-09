@@ -974,3 +974,56 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
             res_bad = _run_cli("preset", "use", "does-not-exist", "--json")
             self.assertEqual(res_bad.returncode, 1)
             self.assertFalse(json.loads(res_bad.stdout)["ok"])
+
+    def test_routine_run_due_dry_run_json_and_help_hygiene(self):
+        """zelyr routine run-due --dry-run --json executes only due routines and keeps --help lazy."""
+        import json
+        import tempfile
+        import time
+        from pathlib import Path
+
+        from zelyr.engine.skills_and_memory import (
+            SkillRoutineStore,
+            create_skill_template,
+            read_routine_history,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            cfg_dir = Path(env["ZELYR_CONFIG_DIR"])
+            create_skill_template("due-check", description="Verify due run", config_dir=cfg_dir)
+            create_skill_template("future-check", description="Future schedule", config_dir=cfg_dir)
+            now_ts = time.time()
+            store = SkillRoutineStore(config_dir=cfg_dir)
+            store.add_routine("due-check", "every 30s", now=now_ts - 60)
+            r_future = store.add_routine("future-check", "every 1h", now=now_ts)
+
+            def _run_cli(*cli_args: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", *cli_args],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=60,
+                )
+
+            res_help = _run_cli("--help")
+            self.assertEqual(res_help.returncode, 0, res_help.stderr)
+
+            res_due = _run_cli("routine", "run-due", "--dry-run", "--json")
+            self.assertEqual(res_due.returncode, 0, res_due.stderr + res_due.stdout)
+            payload = json.loads(res_due.stdout)
+            self.assertTrue(payload["ok"])
+            self.assertTrue(payload["dry_run"])
+            self.assertEqual(payload["executed"], 1)
+            self.assertEqual(payload["skipped"], 1)
+            self.assertEqual(payload["results"][0]["routine"]["skill_name"], "due-check")
+
+            reloaded_future = SkillRoutineStore(config_dir=cfg_dir).get_routine(r_future.id)
+            self.assertIsNotNone(reloaded_future)
+            self.assertIsNone(reloaded_future.last_run_at)
+
+            hist = read_routine_history(config_dir=cfg_dir, limit=10)
+            self.assertEqual(len(hist), 1)
+            self.assertEqual(hist[0]["skill_name"], "due-check")
+            self.assertTrue(hist[0]["dry_run"])

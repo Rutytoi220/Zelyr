@@ -1949,3 +1949,130 @@ def test_mainwindow_preset_selector_switches_persists_and_updates_header(
         window.deleteLater()
         bridge.deleteLater()
         qapp.processEvents()
+
+
+def test_skills_memory_drawer_run_due_now_button_updates_history(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    """Routines tab Run Due Now button executes only overdue routines off-thread."""
+    import time
+    from PySide6.QtWidgets import QLabel, QListWidget, QPushButton
+
+    from zelyr.engine.skills_and_memory import SkillRoutineStore, create_skill_template
+    from zelyr.gui.widgets.skills_memory_drawer import SkillsMemoryDrawer
+
+    config_root = tmp_path / "config" / "zelyr"
+    create_skill_template("due-health", description="Due health check", config_dir=config_root)
+    create_skill_template("future-health", description="Future check", config_dir=config_root)
+    now_ts = time.time()
+    store = SkillRoutineStore(config_dir=config_root)
+    store.add_routine("due-health", "every 30s", now=now_ts - 60)
+    store.add_routine("future-health", "every 1h", now=now_ts)
+
+    class _DueOrch:
+        confirm_callback = None
+
+        async def generate_stream(self, payload: dict):
+            yield {"choices": [{"delta": {"content": "Due audit green."}}]}
+
+    drawer = SkillsMemoryDrawer(config_dir=config_root, orchestrator=_DueOrch())
+    events: list[bool] = []
+    drawer.routines_changed.connect(lambda: events.append(True))
+    try:
+        run_due_btn = drawer.findChild(QPushButton, "routineRunDueBtn")
+        status_label = drawer.findChild(QLabel, "routineStatusLabel")
+        history_list = drawer.findChild(QListWidget, "routineHistoryList")
+        assert run_due_btn is not None
+        assert status_label is not None
+        assert history_list is not None
+        assert run_due_btn.isEnabled() is True
+
+        run_due_btn.click()
+        qapp.processEvents()
+
+        deadline = time.monotonic() + 8.0
+        while drawer._routine_workers and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.02)
+
+        assert not drawer._routine_workers
+        assert run_due_btn.isEnabled() is True
+        assert "Ran 1 due routine(s)" in status_label.text()
+        hist_texts = [history_list.item(i).text() for i in range(history_list.count())]
+        assert any("due-health" in txt for txt in hist_texts)
+        assert not any("future-health" in txt for txt in hist_texts)
+        assert len(events) >= 1
+    finally:
+        for worker in list(getattr(drawer, "_routine_workers", [])):
+            worker.wait(5000)
+        drawer.close_drawer()
+        drawer.deleteLater()
+        qapp.processEvents()
+
+
+def test_mainwindow_command_palette_ctrl_k_filters_and_executes(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ctrl+K / open_command_palette() filters actions live and dispatches tabs/presets."""
+    from PySide6.QtWidgets import QDialog, QLineEdit, QListWidget
+
+    window, bridge, cfg = _build_main_window(qapp, tmp_path, monkeypatch)
+    try:
+        assert window._command_palette_shortcut.key().toString() == "Ctrl+K"
+        cfg.apply_model_preset("fast-local", persist=False)
+        window._populate_preset_selector(cfg)
+        window._refresh_context_telemetry()
+
+        dlg = window.open_command_palette()
+        assert isinstance(dlg, QDialog)
+        assert dlg.objectName() == "commandPaletteDialog"
+        search_input = dlg.findChild(QLineEdit, "paletteSearchInput")
+        action_list = dlg.findChild(QListWidget, "paletteActionList")
+        assert search_input is not None
+        assert action_list is not None
+        assert action_list.count() >= 8
+
+        # Filter '/pty' and activate via Return -> opens Terminals (PTY) tab and closes dialog.
+        search_input.setText("/pty")
+        qapp.processEvents()
+        assert action_list.count() == 1
+        assert "/pty" in action_list.item(0).text()
+        search_input.returnPressed.emit()
+        qapp.processEvents()
+        assert dlg.isVisible() is False
+        drawer = window._skills_memory_drawer
+        assert drawer.tabs.tabText(drawer.tabs.currentIndex()) == "Terminals (PTY)"
+
+        # Filter '/preset deep-local' -> switches preset & updates contextTelemetryLabel.
+        dlg2 = window.open_command_palette()
+        search2 = dlg2.findChild(QLineEdit, "paletteSearchInput")
+        list2 = dlg2.findChild(QListWidget, "paletteActionList")
+        assert search2 is not None and list2 is not None
+        search2.setText("/preset deep-local")
+        qapp.processEvents()
+        assert list2.count() == 1
+        list2.itemActivated.emit(list2.item(0))
+        qapp.processEvents()
+        assert cfg.active_preset == "deep-local"
+        assert "deep-local" in window.context_telemetry_label.text()
+
+        # Filter '/doctor' -> refreshes telemetry & updates startup status label.
+        dlg3 = window.open_command_palette()
+        search3 = dlg3.findChild(QLineEdit, "paletteSearchInput")
+        list3 = dlg3.findChild(QListWidget, "paletteActionList")
+        assert search3 is not None and list3 is not None
+        search3.setText("/doctor")
+        qapp.processEvents()
+        assert list3.count() == 1
+        search3.returnPressed.emit()
+        qapp.processEvents()
+        assert "Telemetry Refreshed" in window._startup_status.text()
+    finally:
+        for worker in list(getattr(window._skills_memory_drawer, "_mcp_probe_workers", [])):
+            worker.wait(5000)
+        window.deleteLater()
+        bridge.deleteLater()
+        qapp.processEvents()

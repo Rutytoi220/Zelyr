@@ -68,6 +68,35 @@ class _RoutineRunWorker(QThread):
             self.run_failed.emit(str(exc))
 
 
+class _RoutineDueWorker(QThread):
+    """Execute all due SKILL.md routines off the Qt main thread."""
+
+    run_completed = Signal(list)
+    run_failed = Signal(str)
+
+    def __init__(
+        self,
+        *,
+        config_dir: Optional[Any] = None,
+        orchestrator: Any = None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._config_dir = config_dir
+        self._orchestrator = orchestrator
+
+    def run(self) -> None:
+        try:
+            runner = SkillRoutineRunner(
+                config_dir=self._config_dir,
+                orchestrator=self._orchestrator,
+            )
+            results = asyncio.run(runner.run_due())
+            self.run_completed.emit(list(results))
+        except Exception as exc:
+            self.run_failed.emit(str(exc))
+
+
 class _PTYOpenWorker(QThread):
     """Open a live PTY session off the Qt main thread."""
 
@@ -191,7 +220,7 @@ class SkillsMemoryDrawer(QFrame):
         self.routine_store = SkillRoutineStore(config_dir=config_dir)
         self._pty_manager = pty_manager if pty_manager is not None else get_default_pty_manager()
         self._orchestrator = orchestrator
-        self._routine_workers: list[_RoutineRunWorker] = []
+        self._routine_workers: list[QThread] = []
         self._pty_open_workers: list[_PTYOpenWorker] = []
         self._pty_send_workers: list[_PTYSendWorker] = []
         self._mcp_probe_workers: list[_MCPProbeWorker] = []
@@ -351,6 +380,11 @@ class SkillsMemoryDrawer(QFrame):
         self.routine_run_btn.setObjectName("routineRunBtn")
         self.routine_run_btn.clicked.connect(self.run_selected_routine)
         routine_btn_row.addWidget(self.routine_run_btn)
+
+        self.routine_run_due_btn = QPushButton("Run Due Now")
+        self.routine_run_due_btn.setObjectName("routineRunDueBtn")
+        self.routine_run_due_btn.clicked.connect(lambda _checked=False: self.run_due_routines())
+        routine_btn_row.addWidget(self.routine_run_due_btn)
 
         self.routine_remove_btn = QPushButton("Remove")
         self.routine_remove_btn.setObjectName("routineRemoveBtn")
@@ -1222,9 +1256,13 @@ class SkillsMemoryDrawer(QFrame):
         rid = self._selected_routine_id()
         routine = self.routine_store.get_routine(rid) if rid else None
         has_sel = routine is not None
-        self.routine_toggle_btn.setEnabled(has_sel)
-        self.routine_run_btn.setEnabled(has_sel)
-        self.routine_remove_btn.setEnabled(has_sel)
+        running = bool(getattr(self, "_routine_workers", []))
+        self.routine_toggle_btn.setEnabled(has_sel and not running)
+        self.routine_run_btn.setEnabled(has_sel and not running)
+        self.routine_remove_btn.setEnabled(has_sel and not running)
+        if hasattr(self, "routine_run_due_btn"):
+            has_any = self.routine_list.count() > 0
+            self.routine_run_due_btn.setEnabled(has_any and not running)
         if routine is None:
             self.routine_toggle_btn.setText("Pause")
             if self.routine_list.count() == 0:
@@ -1275,19 +1313,63 @@ class SkillsMemoryDrawer(QFrame):
         def _cleanup() -> None:
             if worker in self._routine_workers:
                 self._routine_workers.remove(worker)
+            self._sync_routine_controls()
             worker.deleteLater()
 
         def _on_done(result: dict) -> None:
+            _cleanup()
             self.refresh_routines(select_id=rid)
             self.routine_status_label.setText(
                 f"{result.get('skill_name', '')} -> {result.get('status', '')}: {result.get('summary', '')}"
             )
-            _cleanup()
 
         def _on_err(err: str) -> None:
+            _cleanup()
             self.refresh_routines(select_id=rid)
             self.routine_status_label.setText(f"Run failed: {err}")
+
+        worker.run_completed.connect(_on_done)
+        worker.run_failed.connect(_on_err)
+        self._sync_routine_controls()
+        worker.start()
+        return worker
+
+    def run_due_routines(self) -> Optional[_RoutineDueWorker]:
+        """Run all currently due SKILL.md routines off the Qt main thread."""
+        self.routine_status_label.setText("Running due routines...")
+        worker = _RoutineDueWorker(
+            config_dir=self.routine_store.config_dir,
+            orchestrator=self._orchestrator,
+            parent=self,
+        )
+        self._routine_workers.append(worker)
+        self._sync_routine_controls()
+
+        def _cleanup() -> None:
+            if worker in self._routine_workers:
+                self._routine_workers.remove(worker)
+            worker.deleteLater()
+            self._sync_routine_controls()
+
+        def _on_done(results: list) -> None:
             _cleanup()
+            self.refresh_routines()
+            if not results:
+                self.routine_status_label.setText("No routines currently due.")
+            else:
+                issues = sum(
+                    1
+                    for r in results
+                    if str(r.get("status") or "").lower() in ("blocked", "error", "timeout")
+                )
+                self.routine_status_label.setText(
+                    f"Ran {len(results)} due routine(s) ({len(results) - issues} ok, {issues} issue(s))."
+                )
+
+        def _on_err(err: str) -> None:
+            _cleanup()
+            self.refresh_routines()
+            self.routine_status_label.setText(f"Due run failed: {err}")
 
         worker.run_completed.connect(_on_done)
         worker.run_failed.connect(_on_err)

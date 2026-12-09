@@ -3915,6 +3915,8 @@ def cmd_routine(args: argparse.Namespace) -> None:
         cmd_routine_add(args)
     elif cmd == "run":
         cmd_routine_run(args)
+    elif cmd == "run-due":
+        cmd_routine_run_due(args)
     elif cmd in ("pause", "resume"):
         cmd_routine_toggle(args, enabled=(cmd == "resume"))
     elif cmd in ("remove", "delete", "rm"):
@@ -4205,6 +4207,55 @@ def cmd_routine_run(args: argparse.Namespace) -> None:
         _print(f"[bold red]✗ Execution failed[/bold red] ({run.duration_seconds:.2f}s)")
         if run.error:
             _print(f"[red]{run.error}[/red]")
+        sys.exit(1)
+
+
+def cmd_routine_run_due(args: argparse.Namespace) -> None:
+    """Execute all currently due SKILL.md routines immediately via SkillRoutineRunner."""
+    from zelyr.engine.skills_and_memory import SkillRoutineRunner, SkillRoutineStore
+
+    want_json = bool(getattr(args, "json", False))
+    dry_run = bool(getattr(args, "dry_run", False))
+    try:
+        store = SkillRoutineStore()
+        all_count = len(store.list_routines(include_disabled=True))
+        results = asyncio.run(SkillRoutineRunner().run_due(dry_run=dry_run))
+    except Exception as exc:
+        _routine_error(args, str(exc))
+        return
+
+    failures = [
+        r
+        for r in results
+        if str(r.get("status") or "").strip().lower() in ("error", "timeout", "blocked")
+    ]
+    payload = {
+        "ok": len(failures) == 0,
+        "dry_run": dry_run,
+        "executed": len(results),
+        "skipped": max(0, all_count - len(results)),
+        "failed": len(failures),
+        "results": results,
+    }
+    if want_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        if not results:
+            _print(
+                f"[dim]No routines currently due ({payload['skipped']} scheduled skipped).[/dim]"
+            )
+        else:
+            for item in results:
+                rtn = item.get("routine") or {}
+                _print(
+                    f"[cyan]▶[/cyan] Routine [bold]{rtn.get('skill_name', '?')}[/bold] "
+                    f"({rtn.get('id', '')}) -> {item.get('status')}: {item.get('summary')}"
+                )
+            _print(
+                f"[bold]Due summary:[/bold] {payload['executed']} executed, "
+                f"{payload['skipped']} skipped, {payload['failed']} failed."
+            )
+    if failures:
         sys.exit(1)
 
 
@@ -5009,6 +5060,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rt_run.add_argument("name_or_id", help="Skill name, routine name, or ID")
     p_rt_run.add_argument("--dry-run", action="store_true", default=False, help="Verify playbook without executing tools")
     p_rt_run.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+
+    p_rt_run_due = routine_sub.add_parser("run-due", help="Run all currently due SKILL.md routines")
+    p_rt_run_due.add_argument("--dry-run", action="store_true", default=False, help="Verify due playbooks without executing tools")
+    p_rt_run_due.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
 
     p_rt_pause = routine_sub.add_parser("pause", help="Pause a scheduled SKILL.md routine")
     p_rt_pause.add_argument("name_or_id", help="Routine ID or skill name")

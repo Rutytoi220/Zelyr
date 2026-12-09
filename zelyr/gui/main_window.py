@@ -1169,11 +1169,10 @@ class MainWindow(QMainWindow):
             logger.error('pynput not found. Global hotkey disabled.')
 
     def _register_local_shortcuts(self) -> None:
-        """Create QShortcut bindings for every non-global entry in SHORTCUTS."""
+        """Create QShortcut bindings for every non-global entry in SHORTCUTS plus Ctrl+K palette."""
         actions = {
             "new_chat":       lambda: self._on_new_chat(),
             "new_project":    lambda: self._on_new_project_requested(),
-            "focus_input":    lambda: self._chat_display.input_bar.input_area.setFocus(),
             "toggle_sidebar": lambda: self._toggle_sidebar(),
             "clear_chat":     lambda: self._on_clear_chat(),
             "open_settings":  lambda: self.settings_drawer.toggle(),
@@ -1185,7 +1184,7 @@ class MainWindow(QMainWindow):
             if spec.get("global"):
                 continue
             key = spec.get("default")
-            if not key:
+            if not key or str(key).lower() == "ctrl+k":
                 continue
             handler = actions.get(action_id)
             if handler is None:
@@ -1193,6 +1192,119 @@ class MainWindow(QMainWindow):
             sc = QShortcut(QKeySequence(key), self)
             sc.activated.connect(handler)
             print(f"[GUI] Registered local shortcut: {action_id} -> {key}")
+
+        self._command_palette_shortcut = QShortcut(QKeySequence("Ctrl+K"), self)
+        self._command_palette_shortcut.activated.connect(self.open_command_palette)
+
+    def _run_palette_doctor_refresh(self) -> None:
+        """Refresh all header subsystem telemetry pills and report in the status bar."""
+        self._refresh_context_telemetry()
+        self._refresh_pty_telemetry()
+        self._refresh_routine_telemetry()
+        self._refresh_mcp_telemetry()
+        if hasattr(self, "_startup_status"):
+            self._startup_status.setText("● Subsystem Telemetry Refreshed")
+        self.statusBar().showMessage("Subsystem telemetry refreshed.", 4000)
+
+    def _palette_actions(self) -> list[tuple[str, Any]]:
+        """Build ordered command palette actions matching Zelyr's slash-command surface."""
+        items: list[tuple[str, Any]] = [
+            ("/recall — Search Memory, Skills & Sessions", self._open_recall_drawer_tab),
+            ("/skills — Manage & Edit SKILL.md Playbooks", lambda: self._open_drawer_tab("Skills")),
+            ("/routines — Schedule & Inspect Routines", self._open_routine_drawer_tab),
+            ("/pty — Interactive Terminals (PTY)", self._open_pty_drawer_tab),
+            ("/mcp — Probe & Configure MCP Servers", self._open_mcp_drawer_tab),
+            ("/memory — View & Compact MEMORY.md", lambda: self._open_drawer_tab("MEMORY.md")),
+            ("/doctor — Refresh Subsystem Telemetry", self._run_palette_doctor_refresh),
+        ]
+        selector = getattr(self, "preset_selector", None)
+        if selector is not None:
+            for idx in range(selector.count()):
+                pname = str(selector.itemData(idx) or "").strip()
+                if not pname:
+                    continue
+                def _activate_preset(target_name: str = pname) -> None:
+                    cur_selector = getattr(self, "preset_selector", None)
+                    if cur_selector is None:
+                        return
+                    target_idx = cur_selector.findData(target_name)
+                    if target_idx < 0:
+                        return
+                    if cur_selector.currentIndex() != target_idx:
+                        cur_selector.setCurrentIndex(target_idx)
+                    else:
+                        self._on_preset_selected(target_idx)
+                items.append((f"/preset {pname} — Switch Model Preset", _activate_preset))
+        return items
+
+    def open_command_palette(self) -> Any:
+        """Open a lightweight non-blocking Ctrl+K quick command palette dialog."""
+        from PySide6.QtWidgets import QDialog, QListWidget, QListWidgetItem, QVBoxLayout
+
+        existing = getattr(self, "_command_palette_dialog", None)
+        if existing is not None:
+            try:
+                existing.close()
+                existing.deleteLater()
+            except RuntimeError:
+                pass
+
+        dialog = QDialog(self)
+        dialog.setObjectName("commandPaletteDialog")
+        dialog.setWindowTitle("Zelyr Command Palette")
+        dialog.setModal(False)
+        dialog.resize(480, 340)
+
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(8)
+
+        search_input = QLineEdit(dialog)
+        search_input.setObjectName("paletteSearchInput")
+        search_input.setPlaceholderText(
+            "Type a command (/recall, /skills, /routines, /pty, /mcp, /memory, /doctor, /preset)..."
+        )
+        layout.addWidget(search_input)
+
+        action_list = QListWidget(dialog)
+        action_list.setObjectName("paletteActionList")
+        layout.addWidget(action_list, 1)
+
+        all_actions = self._palette_actions()
+        executed = {"done": False}
+
+        def _populate(query: str = "") -> None:
+            tokens = [t for t in str(query or "").strip().lower().split() if t]
+            action_list.clear()
+            for label, callback in all_actions:
+                low = label.lower()
+                if tokens and not all(tok in low for tok in tokens):
+                    continue
+                item = QListWidgetItem(label)
+                item.setData(Qt.ItemDataRole.UserRole, callback)
+                action_list.addItem(item)
+            if action_list.count() > 0:
+                action_list.setCurrentRow(0)
+
+        def _trigger(item: QListWidgetItem | None) -> None:
+            if item is None or executed["done"]:
+                return
+            cb = item.data(Qt.ItemDataRole.UserRole)
+            if callable(cb):
+                executed["done"] = True
+                dialog.accept()
+                cb()
+
+        search_input.textChanged.connect(_populate)
+        search_input.returnPressed.connect(lambda: _trigger(action_list.currentItem()))
+        action_list.itemActivated.connect(_trigger)
+        action_list.itemDoubleClicked.connect(_trigger)
+
+        _populate("")
+        self._command_palette_dialog = dialog
+        dialog.show()
+        search_input.setFocus()
+        return dialog
 
     def _toggle_sidebar(self) -> None:
         """Collapse or restore the sidebar via the splitter with smooth Notion OutExpo animation."""

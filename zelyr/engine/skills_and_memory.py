@@ -2712,11 +2712,16 @@ class SkillRoutineRunner:
             "history_entry": history_entry,
         }
 
-    async def run_due(self, *, now: Optional[float] = None) -> List[Dict[str, Any]]:
+    async def run_due(
+        self,
+        *,
+        now: Optional[float] = None,
+        dry_run: bool = False,
+    ) -> List[Dict[str, Any]]:
         results: List[Dict[str, Any]] = []
         for routine in self.store.due_routines(now=now):
-            res = await self.run_routine(routine.id, now=now)
-            if str(res.get("status") or "").lower() in ("blocked", "error"):
+            res = await self.run_routine(routine.id, dry_run=dry_run, now=now)
+            if not dry_run and str(res.get("status") or "").lower() in ("blocked", "error"):
                 entry = res.get("history_entry") or {
                     "timestamp": now,
                     "routine_id": routine.id,
