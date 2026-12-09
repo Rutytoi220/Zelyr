@@ -1127,3 +1127,32 @@ def test_pty_session_manager_resize_sync_updates_dimensions_and_rejects_unknown(
             mgr.resize_sync("does-not-exist", 100, 30)
     finally:
         mgr.close_all()
+
+
+def test_parse_pty_send_command_supports_keys_sequence_and_rejects_malformed() -> None:
+    """parse_pty_send_command() supports --keys Key1,Key2,... and rejects empty key tokens."""
+    from zelyr.engine.pty_sessions import parse_pty_send_command
+
+    sid, text, keys = parse_pty_send_command("menu-tui --keys Down,Down,Enter")
+    assert sid == "menu-tui"
+    assert text is None
+    assert keys == ["Down", "Down", "Enter"]
+
+    sid2, text2, keys2 = parse_pty_send_command("menu-tui --keys=Tab,Ctrl+L")
+    assert sid2 == "menu-tui"
+    assert text2 is None
+    assert keys2 == ["Tab", "Ctrl+L"]
+
+    sid3, text3, keys3 = parse_pty_send_command("menu-tui --key Up --keys Down,Enter")
+    assert sid3 == "menu-tui"
+    assert text3 is None
+    assert keys3 == ["Up", "Down", "Enter"]
+
+    for bad in (
+        "menu-tui --keys Down,,Enter",
+        "menu-tui --keys ,Enter",
+        "menu-tui --keys= ",
+        "menu-tui --keys",
+    ):
+        with pytest.raises(ValueError):
+            parse_pty_send_command(bad)

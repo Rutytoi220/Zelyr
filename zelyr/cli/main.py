@@ -3636,7 +3636,7 @@ def cmd_mcp(args: argparse.Namespace) -> None:
 
 
 def cmd_pty(args: argparse.Namespace) -> None:
-    """Inspect and manage active PTY terminal sessions (`list`, `read`, `close`) lazily."""
+    """Inspect and manage active PTY terminal sessions (`list`, `read`, `log`, `save`, `learn`, `resize`, `close`) lazily."""
     from zelyr.engine.pty_sessions import PTYSessionError, get_default_pty_manager
 
     mgr = get_default_pty_manager()
@@ -3703,6 +3703,117 @@ def cmd_pty(args: argparse.Namespace) -> None:
         print(snap.get("screen_text") or "(empty screen)")
         return
 
+    if pty_cmd == "log":
+        raw_limit = getattr(args, "limit", 50)
+        try:
+            limit_val = int(raw_limit)
+        except (TypeError, ValueError):
+            _routine_error(args, f"Invalid limit {raw_limit!r}; expected a positive integer.")
+            return
+        if limit_val <= 0:
+            _routine_error(args, f"Invalid limit {raw_limit!r}; expected a positive integer.")
+            return
+        try:
+            entries = mgr.get_transcript(args.target, limit=limit_val)
+        except PTYSessionError as exc:
+            _routine_error(args, str(exc))
+            return
+        if want_json:
+            print(
+                json.dumps(
+                    {"ok": True, "target": args.target, "count": len(entries), "events": entries},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return
+        _print(f"[bold cyan]PTY Transcript[/bold cyan] ({args.target}, {len(entries)} event(s)):")
+        if not entries:
+            _print("  [dim](no recorded transcript events yet)[/dim]")
+            return
+        for entry in entries:
+            ts = str(entry.get("timestamp", ""))[11:19]
+            kind = entry.get("kind", "event")
+            detail = entry.get("detail", "")
+            summary = str(entry.get("summary", "") or "").strip()
+            line = f"  [{ts}] {kind}: {detail}"
+            if summary:
+                first_line = summary.splitlines()[0][:80]
+                line += f" | {first_line}"
+            print(line)
+        return
+
+    if pty_cmd == "save":
+        output_path = getattr(args, "output_path", None)
+        try:
+            saved = mgr.export_transcript(args.target, output_path=output_path)
+        except (PTYSessionError, ValueError, OSError) as exc:
+            _routine_error(args, str(exc))
+            return
+        if want_json:
+            print(
+                json.dumps(
+                    {"ok": True, "target": args.target, "path": str(saved)},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return
+        _print(f"[green]✓[/green] Saved PTY transcript to [bold]{saved}[/bold]")
+        return
+
+    if pty_cmd == "learn":
+        skill_name = getattr(args, "skill_name", None)
+        try:
+            saved = mgr.distill_to_skill(args.target, skill_name=skill_name)
+        except (PTYSessionError, ValueError, OSError) as exc:
+            _routine_error(args, str(exc))
+            return
+        slug = saved.parent.name
+        if want_json:
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "target": args.target,
+                        "slug": slug,
+                        "skill": slug,
+                        "path": str(saved),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return
+        _print(f"[green]✓[/green] Distilled PTY session to skill [bold]{slug}[/bold] ({saved})")
+        return
+
+    if pty_cmd == "resize":
+        raw_cols = getattr(args, "cols", None)
+        raw_rows = getattr(args, "rows", None)
+        try:
+            cols_val = int(str(raw_cols))
+            rows_val = int(str(raw_rows))
+        except (TypeError, ValueError):
+            _routine_error(args, "Invalid dimensions: cols and rows must be positive integers.")
+            return
+        if cols_val <= 0 or rows_val <= 0:
+            _routine_error(args, "Invalid dimensions: cols and rows must be positive integers.")
+            return
+        try:
+            snap = mgr.resize_sync(args.target, cols_val, rows_val)
+        except PTYSessionError as exc:
+            _routine_error(args, str(exc))
+            return
+        if want_json:
+            print(json.dumps({"ok": True, **snap}, ensure_ascii=False, indent=2))
+            return
+        _print(
+            f"[green]✓[/green] Resized PTY session [bold]{snap.get('session_id')}[/bold] "
+            f"to {snap.get('cols')}x{snap.get('rows')}."
+        )
+        return
+
     if pty_cmd == "close":
         target = str(getattr(args, "target", "") or "").strip()
         if target.lower() == "all":
@@ -3729,7 +3840,9 @@ def cmd_pty(args: argparse.Namespace) -> None:
         _print(f"[green]✓[/green] Closed PTY session [bold]{res.get('session_id')}[/bold].")
         return
 
-    _print("[yellow]Usage: zelyr pty [list|read <id_or_name>|close <id_or_name|all>] [--json][/yellow]")
+    _print(
+        "[yellow]Usage: zelyr pty [list|read <id_or_name>|log <id_or_name> [--limit N]|save <id_or_name> [path]|learn <id_or_name> [skill_name]|resize <id_or_name> <cols> <rows>|close <id_or_name|all>] [--json][/yellow]"
+    )
 
 
 def _notify_daemon_reload_routines() -> None:
@@ -4962,7 +5075,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     # ── PTY terminal session management ─────────────────────────────────────
-    p_pty = sub.add_parser("pty", help="List, read, and close active PTY terminal sessions")
+    p_pty = sub.add_parser("pty", help="Inspect, resize, export, distill, and close active PTY terminal sessions")
     p_pty.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
     pty_sub = p_pty.add_subparsers(dest="pty_cmd")
 
@@ -4972,6 +5085,27 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pty_read = pty_sub.add_parser("read", help="Read clean virtual terminal screen buffer for a session")
     p_pty_read.add_argument("target", help="Session ID or name alias")
     p_pty_read.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+
+    p_pty_log = pty_sub.add_parser("log", help="Show recorded transcript events for a PTY session")
+    p_pty_log.add_argument("target", help="Session ID or name alias")
+    p_pty_log.add_argument("--limit", "-n", type=int, default=50, help="Maximum recent events (default: 50)")
+    p_pty_log.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+
+    p_pty_save = pty_sub.add_parser("save", help="Export PTY transcript and screen snapshot to Markdown (0o600)")
+    p_pty_save.add_argument("target", help="Session ID or name alias")
+    p_pty_save.add_argument("output_path", nargs="?", default=None, help="Optional output Markdown path")
+    p_pty_save.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+
+    p_pty_learn = pty_sub.add_parser("learn", help="Distill a PTY session into a reusable SKILL.md playbook (0o600)")
+    p_pty_learn.add_argument("target", help="Session ID or name alias")
+    p_pty_learn.add_argument("skill_name", nargs="?", default=None, help="Optional target SKILL.md slug")
+    p_pty_learn.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+
+    p_pty_resize = pty_sub.add_parser("resize", help="Resize virtual terminal dimensions for an active PTY session")
+    p_pty_resize.add_argument("target", help="Session ID or name alias")
+    p_pty_resize.add_argument("cols", help="Positive column count")
+    p_pty_resize.add_argument("rows", help="Positive row count")
+    p_pty_resize.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
 
     p_pty_close = pty_sub.add_parser("close", help="Terminate a PTY session (or all active sessions)")
     p_pty_close.add_argument("target", help="Session ID, name alias, or 'all'")

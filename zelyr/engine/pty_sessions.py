@@ -2013,13 +2013,20 @@ def parse_pty_open_command(raw_command: str) -> tuple[str, list[str], Optional[s
 
 
 def parse_pty_send_command(raw_args: str) -> tuple[str, Optional[str], list[str]]:
-    """Parse `<session_id> (<text> | --key <KeyName>)` for `/pty send`."""
+    """Parse `<session_id> (<text> | --key <KeyName> | --keys <K1,K2,...>)` for `/pty send`."""
     head_tail = str(raw_args or "").strip().split(None, 1)
     if len(head_tail) < 2 or not head_tail[1].strip():
-        raise ValueError("Usage: /pty send <session_id> <text|--key KeyName>")
+        raise ValueError("Usage: /pty send <session_id> <text|--key KeyName|--keys K1,K2,...>")
     session_id = head_tail[0]
     payload = head_tail[1].strip()
-    if payload == "--key" or payload.startswith("--key ") or payload.startswith("--key="):
+
+    def _split_csv_keys(raw_csv: str) -> list[str]:
+        parts = [part.strip() for part in str(raw_csv).split(",")]
+        if not parts or any(not part for part in parts):
+            raise ValueError("Usage: /pty send <session_id> --keys <Key1,Key2,...> (non-empty keys required)")
+        return parts
+
+    if payload in ("--key", "--keys") or payload.startswith(("--key ", "--key=", "--keys ", "--keys=")):
         tokens = shlex.split(payload)
         keys: list[str] = []
         idx = 0
@@ -2036,8 +2043,16 @@ def parse_pty_send_command(raw_args: str) -> tuple[str, Optional[str], list[str]
                     raise ValueError("Usage: /pty send <session_id> --key <KeyName>")
                 keys.append(val)
                 idx += 1
+            elif tok == "--keys":
+                if idx + 1 >= len(tokens) or not tokens[idx + 1].strip():
+                    raise ValueError("Usage: /pty send <session_id> --keys <Key1,Key2,...>")
+                keys.extend(_split_csv_keys(tokens[idx + 1]))
+                idx += 2
+            elif tok.startswith("--keys="):
+                keys.extend(_split_csv_keys(tok.split("=", 1)[1]))
+                idx += 1
             else:
-                raise ValueError(f"Unexpected argument with --key: {tok}")
+                raise ValueError(f"Unexpected argument with --key/--keys: {tok}")
         if not keys:
             raise ValueError("Usage: /pty send <session_id> --key <KeyName>")
         return session_id, None, keys

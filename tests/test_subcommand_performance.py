@@ -851,6 +851,96 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
                     os.environ["ZELYR_CONFIG_DIR"] = old_cfg
                 mgr.close_all()
 
+    def test_pty_cli_resize_log_save_and_learn_inprocess_json(self):
+        """zelyr pty resize/log/save/learn --json work end-to-end and enforce 0o600 + validation."""
+        import contextlib
+        import io
+        import json
+        import stat
+        import tempfile
+        from pathlib import Path
+        import zelyr.cli.main as cli_main
+        from zelyr.engine.pty_sessions import get_default_pty_manager
+        from zelyr.engine.skills_and_memory import SkillEngine
+
+        mgr = get_default_pty_manager()
+        mgr.close_all()
+        old_argv = sys.argv
+        with tempfile.TemporaryDirectory() as tmp:
+            old_cfg = os.environ.get("ZELYR_CONFIG_DIR")
+            cfg_dir = os.path.join(tmp, "config")
+            os.environ["ZELYR_CONFIG_DIR"] = cfg_dir
+            try:
+                mgr.open_session_sync(
+                    sys.executable,
+                    args=["-i", "-q"],
+                    name="cli-parity",
+                    wait_for=">>>",
+                )
+                mgr.send_sync(
+                    "cli-parity",
+                    text="print('CLI_PARITY_OK')",
+                    keys=["Enter"],
+                    wait_for="CLI_PARITY_OK",
+                )
+
+                def _invoke(*cli_args: str) -> tuple[int, dict]:
+                    buf = io.StringIO()
+                    sys.argv = ["zelyr", *cli_args]
+                    code = 0
+                    with contextlib.redirect_stdout(buf):
+                        try:
+                            cli_main.main()
+                        except SystemExit as exc:
+                            code = int(exc.code) if exc.code is not None else 0
+                    return code, json.loads(buf.getvalue())
+
+                code, resized = _invoke("pty", "resize", "cli-parity", "100", "30", "--json")
+                self.assertEqual(code, 0)
+                self.assertTrue(resized["ok"])
+                self.assertEqual(resized["cols"], 100)
+                self.assertEqual(resized["rows"], 30)
+
+                code, bad_dim = _invoke("pty", "resize", "cli-parity", "0", "30", "--json")
+                self.assertEqual(code, 1)
+                self.assertFalse(bad_dim["ok"])
+
+                code, bad_target = _invoke("pty", "resize", "no-such-pty", "100", "30", "--json")
+                self.assertEqual(code, 1)
+                self.assertFalse(bad_target["ok"])
+
+                code, logged = _invoke("pty", "log", "cli-parity", "--limit", "5", "--json")
+                self.assertEqual(code, 0)
+                self.assertTrue(logged["ok"])
+                self.assertGreaterEqual(logged["count"], 1)
+                self.assertIsInstance(logged["events"], list)
+
+                code, saved = _invoke("pty", "save", "cli-parity", "--json")
+                self.assertEqual(code, 0)
+                self.assertTrue(saved["ok"])
+                saved_path = Path(saved["path"])
+                self.assertTrue(saved_path.is_file())
+                self.assertEqual(stat.S_IMODE(saved_path.stat().st_mode), 0o600)
+                self.assertIn("CLI_PARITY_OK", saved_path.read_text(encoding="utf-8"))
+
+                code, learned = _invoke("pty", "learn", "cli-parity", "my-pty-skill", "--json")
+                self.assertEqual(code, 0)
+                self.assertTrue(learned["ok"])
+                self.assertEqual(learned["slug"], "my-pty-skill")
+                skill_path = Path(learned["path"])
+                self.assertTrue(skill_path.is_file())
+                self.assertEqual(stat.S_IMODE(skill_path.stat().st_mode), 0o600)
+
+                discovered = SkillEngine(config_dir=cfg_dir).names()
+                self.assertIn("my-pty-skill", discovered)
+            finally:
+                sys.argv = old_argv
+                if old_cfg is None:
+                    os.environ.pop("ZELYR_CONFIG_DIR", None)
+                else:
+                    os.environ["ZELYR_CONFIG_DIR"] = old_cfg
+                mgr.close_all()
+
     def test_mcp_cli_add_list_remove_json_and_help_hygiene(self):
         """zelyr mcp add/list/remove --json persists 0o600 config and keeps --help fast."""
         import json
