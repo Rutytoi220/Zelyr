@@ -292,6 +292,86 @@ class TestDoctorContextSummary(unittest.TestCase):
             payload2 = json.loads(res2.stdout)
             self.assertEqual(payload2["fixes_applied"], [])
 
+    def test_doctor_json_reports_unified_subsystem_telemetry(self):
+        """zelyr doctor --json emits memory, skills, routines, mcp_servers, and pty_sessions."""
+        import json
+        from pathlib import Path
+        import tempfile
+
+        from zelyr.engine.skills_and_memory import (
+            SkillRoutineStore,
+            append_routine_history,
+            create_skill_template,
+        )
+        from zelyr.tools.mcp_client import upsert_mcp_server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config_dir = Path(tmp) / "config"
+            config_dir.mkdir(parents=True, exist_ok=True)
+            (config_dir / "MEMORY.md").write_text("- User prefers concise output\n", encoding="utf-8")
+            create_skill_template("doctor-check", description="Health check", config_dir=config_dir)
+            create_skill_template("doctor-audit", description="Daily audit", config_dir=config_dir)
+            store = SkillRoutineStore(config_dir=config_dir)
+            r1 = store.add_routine("doctor-check", "every 1h")
+            r2 = store.add_routine("doctor-audit", "daily 09:00")
+            store.set_enabled(r2.id, enabled=False)
+            append_routine_history(
+                {
+                    "timestamp": 1700000000.0,
+                    "routine_id": r1.id,
+                    "skill_name": "doctor-check",
+                    "schedule": "every 1h",
+                    "status": "error",
+                    "dry_run": False,
+                    "blocked_steps": [],
+                    "summary": "simulated failure",
+                },
+                config_dir=config_dir,
+            )
+            upsert_mcp_server("echo-srv", sys.executable, args=["-V"], config_dir=config_dir)
+
+            env = os.environ.copy()
+            env["ZELYR_CONFIG_DIR"] = str(config_dir)
+            env["ZELYR_MEMORY_DB"] = os.path.join(tmp, "memory.db")
+            env["XDG_CONFIG_HOME"] = os.path.join(tmp, "xdg-config")
+            env["XDG_DATA_HOME"] = os.path.join(tmp, "xdg-data")
+            env["QT_QPA_PLATFORM"] = "offscreen"
+            env.pop("COV_CORE_SOURCE", None)
+            env.pop("COVERAGE_PROCESS_START", None)
+
+            res = subprocess.run(
+                [sys.executable, "-m", "zelyr.cli.main", "doctor", "--json"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=90,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            payload = json.loads(res.stdout)
+
+            for key in ("memory", "skills", "routines", "mcp_servers", "pty_sessions"):
+                self.assertIn(key, payload)
+                self.assertIn(key, payload["subsystems"])
+
+            mem = payload["memory"]
+            self.assertGreater(mem["used_chars"], 0)
+            self.assertEqual(mem["budget_chars"], 2000)
+            self.assertIsInstance(mem["pct_used"], (int, float))
+
+            self.assertGreaterEqual(payload["skills"]["count"], 1)
+
+            routines = payload["routines"]
+            self.assertEqual(routines["total"], 2)
+            self.assertEqual(routines["enabled"], 1)
+            self.assertEqual(routines["recent_failures"], 1)
+
+            mcp = payload["mcp_servers"]
+            self.assertEqual(mcp["configured"], 1)
+            self.assertEqual(mcp["names"], ["echo-srv"])
+
+            pty_info = payload["pty_sessions"]
+            self.assertEqual(pty_info["active"], 0)
+
 
 class TestRoutineAndRecallSubcommands(unittest.TestCase):
     """Verify zelyr routine and zelyr recall CLI subcommands stay isolated, fast, and scriptable."""

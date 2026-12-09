@@ -235,50 +235,71 @@ class TestHardenedCommandOutputBoundary:
         if sys.platform == "win32":
             pytest.skip("Process group testing with SIGKILL is POSIX-specific")
 
-        # Create a harmless script that spawns a background child process that sleeps
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_path = Path(tmp_dir)
-            script_file = tmp_path / "test_runner_proc.py"
             child_pid_file = tmp_path / "child.pid"
-            script_file.write_text(f"""
-import subprocess, sys, time
-proc = subprocess.Popen(['sleep', '30'])
-with open('{child_pid_file}', 'w') as f:
-    f.write(str(proc.pid))
-time.sleep(30)
-""", encoding="utf-8")
+            child_pid_tmp = tmp_path / "child.pid.tmp"
 
-            # Run via allowlisted python module unittest/pytest running this script as a test
+            # Use fast stdlib unittest (~35ms startup) + atomic os.replace PID write so
+            # short timeout teardown cannot race pytest startup or partial empty writes.
             test_file = tmp_path / "test_timeout_tree.py"
-            test_file.write_text(f"""
-import subprocess, time
-def test_long():
-    proc = subprocess.Popen(['sleep', '30'])
-    with open('{child_pid_file}', 'w') as f:
-        f.write(str(proc.pid))
-    time.sleep(30)
-""", encoding="utf-8")
+            test_file.write_text(
+                f"""
+import os
+import subprocess
+import time
+import unittest
 
-            # Execute with short timeout (0.3s)
+
+class TimeoutTreeTest(unittest.TestCase):
+    def test_long(self):
+        proc = subprocess.Popen(["sleep", "30"])
+        with open({str(child_pid_tmp)!r}, "w", encoding="utf-8") as fh:
+            fh.write(str(proc.pid))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace({str(child_pid_tmp)!r}, {str(child_pid_file)!r})
+        time.sleep(30)
+""",
+                encoding="utf-8",
+            )
+
             res = verify_command_output(
-                f"{sys.executable} -m pytest {test_file.name}",
-                expected_pattern="passed",
-                timeout=0.3,
+                f"{sys.executable} -m unittest {test_file.stem}",
+                expected_pattern="OK",
+                timeout=1.2,
                 cwd=tmp_path,
             )
             assert res.success is False
             assert res.observed.get("timeout") is True
 
-            # Check if child process was terminated
-            if child_pid_file.exists():
-                c_pid = int(child_pid_file.read_text().strip())
-                time.sleep(0.1)
+            # Wait deterministically (up to 2.0s in 20ms steps) for atomic PID file visibility.
+            pid_deadline = time.monotonic() + 2.0
+            pid_text = ""
+            while time.monotonic() < pid_deadline:
+                if child_pid_file.is_file():
+                    pid_text = child_pid_file.read_text(encoding="utf-8").strip()
+                    if pid_text.isdigit():
+                        break
+                time.sleep(0.02)
+
+            assert pid_text.isdigit(), (
+                f"Expected numeric PID in {child_pid_file}, got {pid_text!r}"
+            )
+            c_pid = int(pid_text)
+
+            # Poll child process termination up to 2.0s in 20ms steps instead of fixed sleep.
+            kill_deadline = time.monotonic() + 2.0
+            is_alive = True
+            while time.monotonic() < kill_deadline:
                 try:
                     os.kill(c_pid, 0)
                     is_alive = True
                 except (ProcessLookupError, PermissionError):
                     is_alive = False
-                assert not is_alive, f"Child process {c_pid} outlived the timeout!"
+                    break
+                time.sleep(0.02)
+            assert not is_alive, f"Child process {c_pid} outlived the timeout!"
 
     def test_10_git_external_helper_and_pager_disarmed(self):
         """Git commands cannot trigger external diff drivers, pagers, or hooks."""
