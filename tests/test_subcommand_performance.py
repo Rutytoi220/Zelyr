@@ -1219,3 +1219,50 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
             res_missing = _run_cli("skill", "replay", "no-traj-skill", "--json")
             self.assertEqual(res_missing.returncode, 1)
             self.assertFalse(json.loads(res_missing.stdout)["ok"])
+
+    def test_routine_run_llm_flag_and_history_execution_mode_tags(self):
+        """zelyr routine run [--llm] and history display [cached]/[llm] tags and execution_mode JSON."""
+        import json
+        import tempfile
+        from pathlib import Path
+        from zelyr.engine.skills_and_memory import SkillEngine, SkillRoutineStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            cfg_dir = Path(env["ZELYR_CONFIG_DIR"])
+            SkillEngine(config_dir=cfg_dir).save_skill(
+                "traj-routine-flag",
+                "Echo trajectory",
+                "## Goal\nEcho check.\n\n## Cached Trajectory\n```json\n"
+                '[{"action": "open", "command": "/bin/sh"}, {"action": "send", "inputs": "echo OK", "keys": ["Enter"]}]\n```\n',
+            )
+            SkillRoutineStore(cfg_dir).add_routine("traj-routine-flag", "every 1h")
+
+            def _run_cli(*cli_args: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", *cli_args],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=60,
+                )
+
+            res_cached = _run_cli("routine", "run", "traj-routine-flag", "--dry-run", "--json")
+            self.assertEqual(res_cached.returncode, 0, res_cached.stderr + res_cached.stdout)
+            self.assertEqual(json.loads(res_cached.stdout)["execution_mode"], "cached_trajectory")
+
+            res_llm = _run_cli("routine", "run", "traj-routine-flag", "--llm", "--dry-run", "--json")
+            self.assertEqual(res_llm.returncode, 0, res_llm.stderr + res_llm.stdout)
+            self.assertEqual(json.loads(res_llm.stdout)["execution_mode"], "llm")
+
+            res_hist_json = _run_cli("routine", "history", "--json")
+            self.assertEqual(res_hist_json.returncode, 0, res_hist_json.stderr)
+            hist_items = json.loads(res_hist_json.stdout)["history"]
+            modes = [item["execution_mode"] for item in hist_items]
+            self.assertIn("cached_trajectory", modes)
+            self.assertIn("llm", modes)
+
+            res_hist_txt = _run_cli("routine", "history")
+            self.assertEqual(res_hist_txt.returncode, 0, res_hist_txt.stderr)
+            self.assertIn("[cached]", res_hist_txt.stdout)
+            self.assertIn("[llm]", res_hist_txt.stdout)

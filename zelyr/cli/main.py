@@ -4338,11 +4338,12 @@ def cmd_routine_run(args: argparse.Namespace) -> None:
 
     want_json = bool(getattr(args, "json", False))
     dry_run = bool(getattr(args, "dry_run", False))
+    use_llm = bool(getattr(args, "llm", False))
     store = SkillRoutineStore()
     if store.get_routine(args.name_or_id) is not None:
         runner = SkillRoutineRunner()
         try:
-            res = asyncio.run(runner.run_routine(args.name_or_id, dry_run=dry_run))
+            res = asyncio.run(runner.run_routine(args.name_or_id, dry_run=dry_run, use_llm=use_llm))
         except Exception as exc:
             _routine_error(args, str(exc))
             return
@@ -4515,9 +4516,13 @@ def cmd_routine_history(args: argparse.Namespace) -> None:
         legacy_runs = RoutineDatabase().sync_get_history(name_or_id=target, limit=limit)
 
     if want_json:
+        normalized_history = [
+            {**entry, "execution_mode": str(entry.get("execution_mode") or "llm")}
+            for entry in skill_entries
+        ]
         payload: Dict[str, Any] = {
-            "count": len(skill_entries),
-            "history": skill_entries,
+            "count": len(normalized_history),
+            "history": normalized_history,
         }
         if legacy_runs:
             payload["legacy_runs"] = legacy_runs
@@ -4547,13 +4552,15 @@ def cmd_routine_history(args: argparse.Namespace) -> None:
                     else "-"
                 )
                 st_raw = str(entry.get("status") or "unknown")
+                mode_tag = "[cached]" if str(entry.get("execution_mode") or "").lower() == "cached_trajectory" else "[llm]"
+                rich_mode_tag = f"\\{mode_tag}"
                 dry_suffix = " (dry-run)" if entry.get("dry_run") else ""
                 if st_raw in ("success", "dry_run"):
-                    status_str = f"[green]{st_raw}{dry_suffix}[/green]"
+                    status_str = f"[green]{st_raw}{dry_suffix}[/green] [dim]{rich_mode_tag}[/dim]"
                 elif st_raw in ("blocked", "timeout"):
-                    status_str = f"[yellow]{st_raw}{dry_suffix}[/yellow]"
+                    status_str = f"[yellow]{st_raw}{dry_suffix}[/yellow] [dim]{rich_mode_tag}[/dim]"
                 else:
-                    status_str = f"[red]{st_raw}{dry_suffix}[/red]"
+                    status_str = f"[red]{st_raw}{dry_suffix}[/red] [dim]{rich_mode_tag}[/dim]"
                 blocked = entry.get("blocked_steps") or []
                 summary = str(entry.get("summary") or "")
                 if blocked:
@@ -4577,7 +4584,8 @@ def cmd_routine_history(args: argparse.Namespace) -> None:
                     else "-"
                 )
                 st_raw = str(entry.get("status") or "unknown")
-                st_lbl = f"{st_raw} (dry-run)" if entry.get("dry_run") else st_raw
+                mode_tag = "[cached]" if str(entry.get("execution_mode") or "").lower() == "cached_trajectory" else "[llm]"
+                st_lbl = f"{st_raw} (dry-run) {mode_tag}" if entry.get("dry_run") else f"{st_raw} {mode_tag}"
                 print(
                     f"{ts_str:<20} {str(entry.get('routine_id') or '-'):<14} "
                     f"{str(entry.get('skill_name') or '-'):<22} {st_lbl:<16} {str(entry.get('summary') or '')}"
@@ -5285,6 +5293,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rt_run = routine_sub.add_parser("run", help="Trigger immediate execution of a routine")
     p_rt_run.add_argument("name_or_id", help="Skill name, routine name, or ID")
     p_rt_run.add_argument("--dry-run", action="store_true", default=False, help="Verify playbook without executing tools")
+    p_rt_run.add_argument("--llm", action="store_true", default=False, help="Force LLM execution even when a Cached Trajectory is present")
     p_rt_run.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
 
     p_rt_run_due = routine_sub.add_parser("run-due", help="Run all currently due SKILL.md routines")

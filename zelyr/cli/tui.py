@@ -2304,11 +2304,12 @@ def create_tui_app() -> Application[None]:
                                 else "-"
                             )
                             st_lbl = str(entry.get("status") or "unknown")
+                            mode_tag = "[cached]" if str(entry.get("execution_mode") or "").lower() == "cached_trajectory" else "[llm]"
                             if entry.get("dry_run"):
                                 st_lbl += " (dry-run)"
                             lines.append(
                                 f"  {ts_str}  {entry.get('skill_name')} ({entry.get('routine_id')})  "
-                                f"[{st_lbl}] — {entry.get('summary', '')}"
+                                f"[{st_lbl}] {mode_tag} — {entry.get('summary', '')}"
                             )
                         chat_history.text += "\n".join(lines) + "\n"
                 else:
@@ -2458,7 +2459,7 @@ def create_tui_app() -> Application[None]:
                                 f"idle={sess.get('idle_seconds', 0):.1f}s "
                                 f"{sess.get('command', '')}"
                             )
-                    lines.append("  Usage: /pty [list|open [--name <alias>] <command...>|send <session_id> <text>|read <session_id>|resize <session_id> <cols> <rows>|log <session_id> [limit]|save <session_id> [path]|learn <session_id> [skill_name]|close <session_id|all>]")
+                    lines.append("  Usage: /pty [list|open [--name <alias>] <command...>|send <session_id> <text|--key K|--keys K1,K2,...>|read <session_id>|resize <session_id> <cols> <rows>|log <session_id> [limit]|save <session_id> [path]|learn <session_id> [skill_name]|close <session_id|all>]")
                     chat_history.text += "\n".join(lines) + "\n"
                 elif sub == "log":
                     if len(parts) < 3:
@@ -2607,7 +2608,7 @@ def create_tui_app() -> Application[None]:
                         except PTYSessionError as exc:
                             chat_history.text += f"\n[PTY] {exc}\n"
                 else:
-                    chat_history.text += "\n[PTY] Usage: /pty [list|open [--name <alias>] <command...>|send <session_id> <text>|read <session_id>|resize <session_id> <cols> <rows>|log <session_id> [limit]|save <session_id> [path]|learn <session_id> [skill_name]|close <session_id|all>]\n"
+                    chat_history.text += "\n[PTY] Usage: /pty [list|open [--name <alias>] <command...>|send <session_id> <text|--key K|--keys K1,K2,...>|read <session_id>|resize <session_id> <cols> <rows>|log <session_id> [limit]|save <session_id> [path]|learn <session_id> [skill_name]|close <session_id|all>]\n"
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 get_app().invalidate()
                 return False

@@ -1189,12 +1189,23 @@ class SkillsMemoryDrawer(QFrame):
         self.pty_status_label.setText(f"✗ {err}")
 
     def send_selected_pty_input(self) -> Optional[_PTYSendWorker]:
-        """Send text from ptySendInput (+ Enter), or Enter alone if empty, off the UI thread."""
+        """Send text from ptySendInput (+ Enter), --key/--keys sequences, or Enter if empty."""
         sid = self._selected_pty_session_id()
         if not sid:
             self.pty_status_label.setText("No PTY session selected.")
             return None
         raw_text = self.pty_send_input.text()
+        stripped = raw_text.lstrip()
+        if stripped in ("--key", "--keys") or stripped.startswith(("--key ", "--key=", "--keys ", "--keys=")):
+            from zelyr.engine.pty_sessions import parse_pty_send_command
+
+            try:
+                _sid, parsed_text, parsed_keys = parse_pty_send_command(f"{sid} {stripped}")
+            except ValueError as exc:
+                self.pty_status_label.setText(f"✗ {exc}")
+                return None
+            self.pty_send_input.clear()
+            return self._start_pty_send(sid, text=parsed_text, keys=parsed_keys)
         if raw_text:
             self.pty_send_input.clear()
             return self._start_pty_send(sid, text=raw_text, keys=["Enter"])
@@ -1430,8 +1441,9 @@ class SkillsMemoryDrawer(QFrame):
             status_lbl = str(entry.get("status") or "unknown")
             if entry.get("dry_run"):
                 status_lbl = f"{status_lbl} [dry-run]"
+            mode_tag = "[cached]" if str(entry.get("execution_mode") or "").lower() == "cached_trajectory" else "[llm]"
             summary_lbl = str(entry.get("summary") or "").strip()
-            label = f"{ts_str} · {target_lbl} · [{status_lbl}]"
+            label = f"{ts_str} · {target_lbl} · [{status_lbl}] {mode_tag}"
             if summary_lbl:
                 label += f" — {summary_lbl}"
             item = QListWidgetItem(label)

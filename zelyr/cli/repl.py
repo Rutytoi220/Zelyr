@@ -233,7 +233,7 @@ slash_completer = WordCompleter(
         "/pty": "Inspect and control active PTY terminal sessions",
         "/pty list": "List active PTY sessions with dimensions and idle time",
         "/pty open": "Open a new interactive PTY session (/pty open [--name <alias>] <command...>)",
-        "/pty send": "Send text (+Enter) or --key <KeyName> to a PTY session",
+        "/pty send": "Send text (+Enter), --key <KeyName>, or --keys <Key1,Key2,...> to a PTY session",
         "/pty read": "Render the clean virtual screen buffer for a PTY session",
         "/pty resize": "Resize a PTY session terminal (/pty resize <id_or_name> <cols> <rows>)",
         "/pty log": "Show recent recorded events and screen summaries for a PTY session",
@@ -1131,7 +1131,7 @@ class InlineRepl:
                             str(sess.get("command", "")),
                         )
                     console.print(table)
-                console.print("[dim]Usage: /pty [list|open [--name <alias>] <command...>|send <session_id> <text>|read <session_id>|resize <session_id> <cols> <rows>|log <session_id> [limit]|save <session_id> [path]|learn <session_id> [skill_name]|close <session_id|all>][/dim]\n")
+                console.print("[dim]Usage: /pty [list|open [--name <alias>] <command...>|send <session_id> <text|--key K|--keys K1,K2,...>|read <session_id>|resize <session_id> <cols> <rows>|log <session_id> [limit]|save <session_id> [path]|learn <session_id> [skill_name]|close <session_id|all>][/dim]\n")
                 return True
             if sub == "learn":
                 if len(parts) < 3:
@@ -1288,7 +1288,7 @@ class InlineRepl:
                 except PTYSessionError as exc:
                     console.print(f"[warning]{exc}[/warning]\n")
                 return True
-            console.print("[dim]Usage: /pty [list|open [--name <alias>] <command...>|send <session_id> <text>|read <session_id>|resize <session_id> <cols> <rows>|log <session_id> [limit]|save <session_id> [path]|learn <session_id> [skill_name]|close <session_id|all>][/dim]\n")
+            console.print("[dim]Usage: /pty [list|open [--name <alias>] <command...>|send <session_id> <text|--key K|--keys K1,K2,...>|read <session_id>|resize <session_id> <cols> <rows>|log <session_id> [limit]|save <session_id> [path]|learn <session_id> [skill_name]|close <session_id|all>][/dim]\n")
             return True
 
         elif cmd in ("/conversations", "/sessions"):
@@ -1995,7 +1995,8 @@ class InlineRepl:
                             else "-"
                         )
                         st_raw = str(entry.get("status") or "unknown")
-                        st_lbl = f"{st_raw} (dry-run)" if entry.get("dry_run") else st_raw
+                        mode_tag = "\\[cached]" if str(entry.get("execution_mode") or "").lower() == "cached_trajectory" else "\\[llm]"
+                        st_lbl = f"{st_raw} (dry-run) {mode_tag}" if entry.get("dry_run") else f"{st_raw} {mode_tag}"
                         table.add_row(
                             ts_str,
                             str(entry.get("skill_name") or "-"),

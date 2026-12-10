@@ -2291,3 +2291,89 @@ def test_mainwindow_command_palette_skill_replay_action(
         window.deleteLater()
         bridge.deleteLater()
         qapp.processEvents()
+
+
+def test_skills_memory_drawer_history_execution_mode_and_pty_keys_input(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    """Drawer routineHistoryList shows [cached]/[llm] and ptySendInput supports --keys sequences."""
+    import sys
+    import time
+    from PySide6.QtWidgets import QLabel, QLineEdit, QListWidget
+    from zelyr.engine.pty_sessions import PTYSessionManager
+    from zelyr.engine.skills_and_memory import append_routine_history
+    from zelyr.gui.widgets.skills_memory_drawer import SkillsMemoryDrawer
+
+    config_root = tmp_path / "config" / "zelyr"
+    append_routine_history(
+        {
+            "routine_id": "rtn_c",
+            "skill_name": "cached-skill",
+            "schedule": "every 1h",
+            "status": "success",
+            "execution_mode": "cached_trajectory",
+            "summary": "Cached run ok",
+        },
+        config_dir=config_root,
+    )
+    append_routine_history(
+        {
+            "routine_id": "rtn_l",
+            "skill_name": "llm-skill",
+            "schedule": "every 1h",
+            "status": "success",
+            "execution_mode": "llm",
+            "summary": "LLM run ok",
+        },
+        config_dir=config_root,
+    )
+
+    mgr = PTYSessionManager()
+    drawer = SkillsMemoryDrawer(config_dir=config_root, pty_manager=mgr)
+    try:
+        hist_list = drawer.findChild(QListWidget, "routineHistoryList")
+        send_input = drawer.findChild(QLineEdit, "ptySendInput")
+        pty_status = drawer.findChild(QLabel, "ptyStatusLabel")
+        assert hist_list is not None
+        assert send_input is not None
+        assert pty_status is not None
+
+        hist_texts = [hist_list.item(i).text() for i in range(hist_list.count())]
+        assert any("[cached]" in t for t in hist_texts)
+        assert any("[llm]" in t for t in hist_texts)
+
+        mgr.open_session_sync(
+            sys.executable,
+            args=["-i", "-q"],
+            name="gui-keys-input",
+            wait_for=">>>",
+        )
+        drawer.refresh_pty_sessions()
+        qapp.processEvents()
+
+        # Malformed --keys surfaces ValueError cleanly in ptyStatusLabel without clearing input.
+        send_input.setText("--keys Down,,Enter")
+        assert drawer.send_selected_pty_input() is None
+        assert "✗" in pty_status.text()
+        assert send_input.text() == "--keys Down,,Enter"
+
+        # Valid --keys sequence dispatches off-thread via _PTYSendWorker.
+        send_input.setText("--keys Down,Enter")
+        worker = drawer.send_selected_pty_input()
+        assert worker is not None
+        qapp.processEvents()
+        deadline = time.monotonic() + 8.0
+        while drawer._pty_send_workers and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.02)
+        qapp.processEvents()
+        assert drawer._pty_send_workers == []
+        events = mgr.get_transcript("gui-keys-input", limit=20)
+        assert any("['Down', 'Enter']" in str(ev.get("detail") or "") for ev in events)
+    finally:
+        for worker in list(getattr(drawer, "_pty_send_workers", [])):
+            worker.wait(5000)
+        mgr.close_all()
+        drawer.deleteLater()
+        qapp.processEvents()

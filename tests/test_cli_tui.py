@@ -3197,3 +3197,84 @@ def test_tui_and_repl_skill_replay_and_completion(
         assert "no cached trajectory" in buf.getvalue()
     finally:
         mgr.close_all()
+
+
+def test_tui_and_repl_routine_history_execution_mode_and_pty_keys_help(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TUI & REPL /routine history show [cached]/[llm] and /pty help documents --keys."""
+    import io
+    from rich.console import Console
+    from zelyr.cli import repl as repl_mod
+    from zelyr.config import ZelyrConfig
+    from zelyr.engine.skills_and_memory import append_routine_history
+
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    config_root = tmp_path / "config" / "zelyr"
+    config_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_root))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+
+    append_routine_history(
+        {
+            "routine_id": "rtn_cached1",
+            "skill_name": "cached-skill",
+            "schedule": "every 1h",
+            "status": "success",
+            "execution_mode": "cached_trajectory",
+            "summary": "Replayed ok",
+        },
+        config_dir=config_root,
+    )
+    append_routine_history(
+        {
+            "routine_id": "rtn_llm1",
+            "skill_name": "prose-skill",
+            "schedule": "every 1h",
+            "status": "success",
+            "execution_mode": "llm",
+            "summary": "Completed via LLM",
+        },
+        config_dir=config_root,
+    )
+
+    cfg = ZelyrConfig()
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+    app = create_tui_app()
+    history = app.layout.container.content.children[1]
+    accept = app.current_buffer.accept_handler
+    monkeypatch.setattr(tui_mod, "get_app", lambda: _FakeApp())
+
+    accept(SimpleNamespace(text="/routine history"))
+    tui_hist = history.content.buffer.text
+    assert "[cached]" in tui_hist
+    assert "[llm]" in tui_hist
+
+    accept(SimpleNamespace(text="/pty list"))
+    assert "--keys" in history.content.buffer.text
+
+    repl = repl_mod.InlineRepl.__new__(repl_mod.InlineRepl)
+    repl.config = cfg
+    repl.orchestrator = None
+    repl.session_id = "session-routine-hist-modes"
+    repl.session_mgr = SimpleNamespace(update_model_name=lambda sid, name: None)
+    monkeypatch.setattr(repl_mod, "get_config", lambda: cfg)
+    buf = io.StringIO()
+    monkeypatch.setattr(
+        repl_mod,
+        "console",
+        Console(file=buf, force_terminal=False, color_system=None, width=140),
+    )
+
+    assert repl.handle_command("/routine history") is True
+    repl_hist = buf.getvalue()
+    assert "[cached]" in repl_hist
+    assert "[llm]" in repl_hist
+
+    buf.seek(0)
+    buf.truncate(0)
+    assert repl.handle_command("/pty help") is True
+    assert "--keys" in buf.getvalue()
+    assert "--keys" in repl_mod.slash_completer.meta_dict["/pty send"]
