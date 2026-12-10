@@ -1748,7 +1748,7 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
         self.assertTrue(_is_fast_path_invocation(["preset"]))
         self.assertTrue(_is_fast_path_invocation(["preset", "list", "--json"]))
         self.assertTrue(_is_fast_path_invocation(["preset", "show", "--json"]))
-        self.assertFalse(_is_fast_path_invocation(["preset", "use", "deep-local"]))
+        self.assertTrue(_is_fast_path_invocation(["preset", "use", "deep-local"]))
         self.assertFalse(_is_fast_path_invocation(["systemd", "--write"]))
 
         fast_bin = Path(__file__).resolve().parents[1] / "rust" / "zelyr-fast" / "target" / "release" / "zelyr-fast"
@@ -1876,3 +1876,89 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
             )
             self.assertEqual(res_help.returncode, 0, res_help.stderr)
             self.assertIn("systemd", res_help.stdout)
+
+    def test_preset_use_fast_path_0600_parity_and_shell_completions(self):
+        import json
+        import stat
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from zelyr.cli.main import _is_fast_path_invocation
+
+        self.assertTrue(_is_fast_path_invocation(["preset", "use", "deep-local", "--json"]))
+        self.assertFalse(_is_fast_path_invocation(["completion", "bash"]))
+
+        fast_bin = Path(__file__).resolve().parents[1] / "rust" / "zelyr-fast" / "target" / "release" / "zelyr-fast"
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            cfg_dir = Path(env["ZELYR_CONFIG_DIR"])
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            cfg_file = cfg_dir / "config.json"
+            cfg_file.write_text(
+                json.dumps({"preserve_key": "keep-value", "mcp_servers": {"echo": {"command": "echo"}}}),
+                encoding="utf-8",
+            )
+
+            env_py = dict(env, ZELYR_NO_RUST_FAST="1")
+            py_use = subprocess.run(
+                [sys.executable, "-m", "zelyr.cli.main", "preset", "use", "deep-local", "--json"],
+                capture_output=True,
+                text=True,
+                env=env_py,
+                timeout=30,
+            )
+            self.assertEqual(py_use.returncode, 0, py_use.stderr + py_use.stdout)
+            py_payload = json.loads(py_use.stdout)
+
+            if fast_bin.is_file():
+                # Reset to fast-local via zelyr-fast fast-path and verify 0o600 + unrelated key preservation + parity.
+                env_fast = dict(env)
+                env_fast.pop("ZELYR_NO_RUST_FAST", None)
+                fast_use = subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", "preset", "use", "deep-local", "--json"],
+                    capture_output=True,
+                    text=True,
+                    env=env_fast,
+                    timeout=30,
+                )
+                self.assertEqual(fast_use.returncode, 0, fast_use.stderr + fast_use.stdout)
+                fast_payload = json.loads(fast_use.stdout)
+                self.assertEqual(fast_payload, py_payload)
+                self.assertEqual(stat.S_IMODE(cfg_file.stat().st_mode), 0o600)
+                stored = json.loads(cfg_file.read_text(encoding="utf-8"))
+                self.assertEqual(stored["preserve_key"], "keep-value")
+                self.assertEqual(stored["mcp_servers"]["echo"]["command"], "echo")
+
+                bad_use = subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", "preset", "use", "unknown-preset-xyz", "--json"],
+                    capture_output=True,
+                    text=True,
+                    env=env_fast,
+                    timeout=30,
+                )
+                self.assertEqual(bad_use.returncode, 1)
+                self.assertFalse(json.loads(bad_use.stdout)["ok"])
+
+            for shell in ("bash", "zsh", "fish"):
+                res_comp = subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", "completion", shell],
+                    capture_output=True,
+                    text=True,
+                    env=env_py,
+                    timeout=30,
+                )
+                self.assertEqual(res_comp.returncode, 0, res_comp.stderr)
+                script = res_comp.stdout
+                self.assertTrue(len(script.strip()) > 100)
+                for expected_cmd in ("skill", "routine", "pty", "preset", "waybar", "systemd"):
+                    self.assertIn(expected_cmd, script)
+
+            res_help = subprocess.run(
+                [sys.executable, "-m", "zelyr.cli.main", "--help"],
+                capture_output=True,
+                text=True,
+                env=env_py,
+                timeout=30,
+            )
+            self.assertEqual(res_help.returncode, 0, res_help.stderr)
+            self.assertIn("completion", res_help.stdout)

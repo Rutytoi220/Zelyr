@@ -2090,6 +2090,130 @@ def cmd_systemd(args: argparse.Namespace) -> None:
     )
 
 
+def _collect_parser_completions(parser: argparse.ArgumentParser) -> tuple[List[str], Dict[str, List[str]], Dict[str, List[str]]]:
+    """Introspect argparse top-level commands, sub-actions, and long option flags."""
+    top_commands: List[str] = []
+    subcommands: Dict[str, List[str]] = {}
+    flags: Dict[str, List[str]] = {
+        "": sorted({opt for act in parser._actions for opt in act.option_strings if opt.startswith("-")})
+    }
+
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for cmd_name, sub_parser in sorted(action.choices.items()):
+                if cmd_name not in top_commands:
+                    top_commands.append(cmd_name)
+                cmd_flags = sorted(
+                    {opt for act in sub_parser._actions for opt in act.option_strings if opt.startswith("-")}
+                )
+                flags[cmd_name] = cmd_flags
+                nested_names: List[str] = []
+                for sub_act in sub_parser._actions:
+                    if isinstance(sub_act, argparse._SubParsersAction):
+                        for child_name, child_parser in sorted(sub_act.choices.items()):
+                            nested_names.append(child_name)
+                            child_flags = sorted(
+                                {
+                                    opt
+                                    for a in child_parser._actions
+                                    for opt in a.option_strings
+                                    if opt.startswith("-")
+                                }
+                            )
+                            flags[f"{cmd_name}:{child_name}"] = child_flags
+                if nested_names:
+                    subcommands[cmd_name] = sorted(set(nested_names))
+    return sorted(set(top_commands)), subcommands, flags
+
+
+def cmd_completion(args: argparse.Namespace) -> None:
+    """Emit shell completion scripts for bash, zsh, or fish by introspecting CLI parsers."""
+    shell = str(getattr(args, "shell", "bash") or "bash").strip().lower()
+    parser = _build_parser()
+    top_cmds, sub_map, flags_map = _collect_parser_completions(parser)
+    top_str = " ".join(top_cmds)
+    root_flags = " ".join(flags_map.get("", []))
+
+    if shell == "bash":
+        cases: List[str] = []
+        for cmd in top_cmds:
+            sub_words = " ".join(sub_map.get(cmd, []))
+            cmd_flags = " ".join(flags_map.get(cmd, []))
+            combined = " ".join(w for w in (sub_words, cmd_flags) if w)
+            cases.append(
+                f"        {cmd})\n"
+                f"            COMPREPLY=( $(compgen -W \"{combined}\" -- \"$cur\") )\n"
+                "            return 0\n"
+                "            ;;"
+            )
+        case_block = "\n".join(cases)
+        script = (
+            "# bash completion for zelyr / zelyr-fast\n"
+            "_zelyr_completions() {\n"
+            "    local cur cmd\n"
+            "    cur=\"${COMP_WORDS[COMP_CWORD]}\"\n"
+            "    if [[ ${COMP_CWORD} -eq 1 ]]; then\n"
+            f"        COMPREPLY=( $(compgen -W \"{top_str} {root_flags}\" -- \"$cur\") )\n"
+            "        return 0\n"
+            "    fi\n"
+            "    cmd=\"${COMP_WORDS[1]}\"\n"
+            "    case \"$cmd\" in\n"
+            f"{case_block}\n"
+            "    esac\n"
+            "}\n"
+            "complete -F _zelyr_completions zelyr zelyr-fast\n"
+        )
+        print(script, end="")
+        return
+
+    if shell == "zsh":
+        sub_lines: List[str] = []
+        for cmd in top_cmds:
+            subs = sub_map.get(cmd, [])
+            opts = flags_map.get(cmd, [])
+            words = " ".join([*subs, *opts])
+            sub_lines.append(f"            ({cmd}) compadd -- {words} ;;")
+        sub_case = "\n".join(sub_lines)
+        zsh_top = " ".join([f"'{c}'" for c in top_cmds])
+        script = (
+            "#compdef zelyr zelyr-fast\n"
+            "_zelyr() {\n"
+            "    if (( CURRENT == 2 )); then\n"
+            f"        local -a commands=({zsh_top})\n"
+            "        _describe 'command' commands\n"
+            "        return\n"
+            "    fi\n"
+            "    case \"${words[2]}\" in\n"
+            f"{sub_case}\n"
+            "    esac\n"
+            "}\n"
+            "compdef _zelyr zelyr zelyr-fast\n"
+        )
+        print(script, end="")
+        return
+
+    if shell == "fish":
+        lines = [
+            "# fish completions for zelyr / zelyr-fast",
+            "for bin in zelyr zelyr-fast",
+            "    complete -c $bin -e",
+        ]
+        for cmd in top_cmds:
+            lines.append(f"    complete -c $bin -f -n '__fish_use_subcommand' -a '{cmd}'")
+            for sub in sub_map.get(cmd, []):
+                lines.append(f"    complete -c $bin -f -n '__fish_seen_subcommand_from {cmd}' -a '{sub}'")
+            for opt in flags_map.get(cmd, []):
+                long_opt = opt.lstrip("-")
+                if len(opt) > 2 and opt.startswith("--"):
+                    lines.append(f"    complete -c $bin -f -n '__fish_seen_subcommand_from {cmd}' -l '{long_opt}'")
+        lines.append("end")
+        print("\n".join(lines))
+        return
+
+    _print(f"Unsupported shell '{shell}'. Choose bash, zsh, or fish.")
+    sys.exit(1)
+
+
 def cmd_context(args: argparse.Namespace) -> None:
     """Inspect the active context window, knowledge layers, and KV-cache prefix."""
     import json
@@ -5307,6 +5431,16 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_systemd.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
 
+    p_completion = sub.add_parser(
+        "completion",
+        help="Generate shell completion scripts (bash, zsh, fish)",
+    )
+    p_completion.add_argument(
+        "shell",
+        choices=["bash", "zsh", "fish"],
+        help="Target shell",
+    )
+
     p_context = sub.add_parser(
         "context",
         help="Inspect the active context window, knowledge layers, and KV-cache prefix",
@@ -5913,7 +6047,7 @@ def _is_fast_path_invocation(raw_args: List[str]) -> bool:
         return "--fix" not in rest
     if cmd == "preset":
         sub = rest[0] if rest and not rest[0].startswith("-") else "list"
-        return sub in ("list", "ls", "show")
+        return sub in ("list", "ls", "show", "use")
     if cmd in ("context", "recall"):
         return True
     if cmd == "skill":
@@ -5967,9 +6101,10 @@ def main(argv: Optional[List[str]] = None) -> None:
         "run":      cmd_run,
         "send":     cmd_send,
         "status":   cmd_status,
-        "waybar":   cmd_waybar,
-        "systemd":  cmd_systemd,
-        "context":  cmd_context,
+        "waybar":     cmd_waybar,
+        "systemd":    cmd_systemd,
+        "completion": cmd_completion,
+        "context":    cmd_context,
         "preset":   cmd_preset,
         "recall":   cmd_recall,
         "doctor":   cmd_doctor,

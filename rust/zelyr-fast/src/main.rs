@@ -6,6 +6,7 @@ use std::env;
 use std::ffi::CString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process;
 
@@ -1042,6 +1043,61 @@ fn build_preset_show_payload(config_dir: &Path) -> Value {
     })
 }
 
+fn apply_preset_use(config_dir: &Path, target_name: &str) -> Result<Value, String> {
+    let clean_name = target_name.trim().to_ascii_lowercase();
+    if clean_name.is_empty() {
+        return Err("Preset name cannot be empty.".to_string());
+    }
+    let cfg_path = config_dir.join("config.json");
+    let existing = read_json_file(&cfg_path);
+    let presets = build_preset_map(&existing);
+    let Some((_, entry)) = presets.into_iter().find(|(n, _)| n == &clean_name) else {
+        return Err(format!("Unknown preset '{target_name}'."));
+    };
+
+    if !config_dir.exists() {
+        fs::create_dir_all(config_dir)
+            .map_err(|e| format!("Failed creating {}: {e}", config_dir.display()))?;
+        let _ = fs::set_permissions(config_dir, fs::Permissions::from_mode(0o700));
+    }
+
+    let mut root_map = existing.as_object().cloned().unwrap_or_default();
+    root_map.insert("active_preset".to_string(), Value::String(clean_name.clone()));
+    root_map.insert("provider".to_string(), entry["provider"].clone());
+    root_map.insert("ollama_model".to_string(), entry["model"].clone());
+    root_map.insert("ollama_base_url".to_string(), entry["ollama_base_url"].clone());
+    root_map.insert("ollama_num_ctx".to_string(), entry["num_ctx"].clone());
+
+    let serialized = serde_json::to_string_pretty(&Value::Object(root_map))
+        .map_err(|e| format!("Failed serializing config JSON: {e}"))?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = config_dir.join(format!(".config.json.{}.{}.tmp", process::id(), nanos));
+    fs::write(&tmp_path, format!("{serialized}\n"))
+        .map_err(|e| format!("Failed writing {}: {e}", tmp_path.display()))?;
+    if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed setting 0o600 on temp config: {e}"));
+    }
+    if let Err(e) = fs::rename(&tmp_path, &cfg_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed replacing {}: {e}", cfg_path.display()));
+    }
+    let _ = fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600));
+
+    Ok(json!({
+        "ok": true,
+        "active_preset": clean_name,
+        "provider": entry["provider"],
+        "model": entry["model"],
+        "num_ctx": entry["num_ctx"],
+        "ollama_base_url": entry["ollama_base_url"],
+        "config_path": cfg_path.to_string_lossy(),
+    }))
+}
+
 fn print_help() {
     println!(
         "zelyr-fast {VERSION} — Instant Rust CLI fast-path for Zelyr\n\n\
@@ -1049,7 +1105,7 @@ fn print_help() {
            status [--waybar] [--json]       Show Waybar / status summary\n  \
            doctor [--json]                  Show subsystem telemetry\n  \
            context [--json]                 Show context window & KV-cache snapshot\n  \
-           preset [list|show] [--json]      Inspect model & context presets\n  \
+           preset [list|show|use] [--json]  Inspect or switch model & context presets\n  \
            recall <query> [--limit N] [--json]  Search MEMORY.md and SKILL.md\n  \
            skill list|show|match [--json]   Inspect local SKILL.md playbooks\n  \
            routine list|history|run-due [--json]  Inspect or fast-check due routines\n  \
@@ -1219,6 +1275,40 @@ fn main() {
                         payload["model"].as_str().unwrap_or(""),
                         payload["num_ctx"],
                     );
+                }
+            } else if sub == "use" {
+                let pos = positional_args(&rest[1..]);
+                let Some(target) = pos.first() else {
+                    eprintln!("Usage: zelyr-fast preset use <name> [--json]");
+                    process::exit(2);
+                };
+                match apply_preset_use(&config_dir, target) {
+                    Ok(payload) => {
+                        if want_json {
+                            println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+                        } else {
+                            println!(
+                                "Activated preset {} ({} / {}, ctx={}) -> {}",
+                                payload["active_preset"].as_str().unwrap_or(""),
+                                payload["provider"].as_str().unwrap_or(""),
+                                payload["model"].as_str().unwrap_or(""),
+                                payload["num_ctx"],
+                                payload["config_path"].as_str().unwrap_or(""),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        if want_json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&json!({ "ok": false, "error": err }))
+                                    .unwrap()
+                            );
+                        } else {
+                            eprintln!("Error: {err}");
+                        }
+                        process::exit(1);
+                    }
                 }
             } else {
                 exec_python_fallback(&raw_args);
@@ -1692,6 +1782,34 @@ mod tests {
         assert_eq!(show["active_preset"], "deep-local");
         assert_eq!(show["model"], "qwen3.5:9b");
         assert_eq!(show["num_ctx"], 32768);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_preset_use_atomic_0600_preserves_keys_and_rejects_unknown() {
+        let dir = make_temp_dir("preset_use");
+        let cfg_path = dir.join("config.json");
+        fs::write(
+            &cfg_path,
+            r#"{"preserve_me":"keep-123","mcp_servers":{"fs":{"command":"npx"}}}"#,
+        )
+        .unwrap();
+
+        let ok_res = apply_preset_use(&dir, "deep-local").unwrap();
+        assert_eq!(ok_res["ok"], true);
+        assert_eq!(ok_res["active_preset"], "deep-local");
+        assert_eq!(ok_res["model"], "qwen3.5:9b");
+
+        let mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let stored = read_json_file(&cfg_path);
+        assert_eq!(stored["preserve_me"], "keep-123");
+        assert_eq!(stored["mcp_servers"]["fs"]["command"], "npx");
+        assert_eq!(stored["active_preset"], "deep-local");
+
+        assert!(apply_preset_use(&dir, "no-such-preset").is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
