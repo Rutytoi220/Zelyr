@@ -1371,3 +1371,45 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
         self.assertEqual(captured["QT_OPENGL"], "software")
         self.assertEqual(captured["QT_QUICK_BACKEND"], "software")
         self.assertEqual(captured["LIBGL_ALWAYS_SOFTWARE"], "1")
+
+    def test_zelyr_fast_rust_binary_json_subcommands(self):
+        import json
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        fast_bin = Path(__file__).resolve().parents[1] / "rust" / "zelyr-fast" / "target" / "release" / "zelyr-fast"
+        if not fast_bin.is_file():
+            self.skipTest("zelyr-fast release binary not built")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            cfg_dir = Path(env["ZELYR_CONFIG_DIR"])
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            (cfg_dir / "MEMORY.md").write_text("- Rust fast-path memory note\n", encoding="utf-8")
+            (cfg_dir / "config.json").write_text(
+                json.dumps({"active_preset": "fast", "provider": "ollama", "model": "qwen2.5:7b", "num_ctx": 16384}),
+                encoding="utf-8",
+            )
+            skill_dir = cfg_dir / "skills" / "fast-check"
+            skill_dir.mkdir(parents=True, exist_ok=True)
+            (skill_dir / "SKILL.md").write_text(
+                '---\nname: fast-check\ndescription: "Fast check skill"\n---\n\n## Goal\nVerify fast-path\n',
+                encoding="utf-8",
+            )
+            (cfg_dir / "routines.json").write_text(
+                json.dumps([{"id": "r1", "skill_name": "fast-check", "schedule": "0 * * * *", "enabled": True}]),
+                encoding="utf-8",
+            )
+
+            for args, key in [
+                (["doctor", "--json"], "memory"),
+                (["context", "--json"], "kv_cache"),
+                (["recall", "fast", "--json"], "results"),
+                (["skill", "list", "--json"], "skills"),
+                (["routine", "list", "--json"], "routines"),
+            ]:
+                res = subprocess.run([str(fast_bin), *args], capture_output=True, text=True, env=env, timeout=15)
+                self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+                data = json.loads(res.stdout)
+                self.assertIn(key, data)
