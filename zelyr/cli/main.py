@@ -1805,24 +1805,93 @@ def cmd_status(args: argparse.Namespace) -> None:
         _print("[yellow]  Daemon: OFFLINE[/yellow]")
 
 
+def _strip_jsonc(raw: str) -> str:
+    """Strip JSONC line/block comments and trailing commas outside strings."""
+    out: List[str] = []
+    i = 0
+    n = len(raw)
+    in_str = False
+    escape = False
+    while i < n:
+        ch = raw[i]
+        if in_str:
+            out.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+        elif ch == "/" and i + 1 < n and raw[i + 1] == "/":
+            i += 2
+            while i < n and raw[i] != "\n":
+                i += 1
+        elif ch == "/" and i + 1 < n and raw[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (raw[i] == "*" and raw[i + 1] == "/"):
+                i += 1
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    no_comments = "".join(out)
+    import re as _re
+
+    return _re.sub(r",(\s*[}\]])", r"\1", no_comments)
+
+
+def _atomic_write_text_with_backup(target: Path, content: str) -> Optional[str]:
+    """Write ``content`` to ``target`` atomically, creating ``.bak`` if target exists."""
+    import shutil
+    import tempfile
+
+    backup_path: Optional[str] = None
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.is_file():
+        bak = target.with_name(f"{target.name}.bak")
+        shutil.copy2(target, bak)
+        backup_path = str(bak)
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return backup_path
+
+
 def cmd_waybar(args: argparse.Namespace) -> None:
-    """Install zelyr-fast binary (optional) and print Waybar + Hyprland zero-VRAM config."""
+    """Install zelyr-fast binary (optional), write Waybar/Hyprland configs, and emit snippets."""
     import shutil
     import stat
 
     want_json = bool(getattr(args, "json", False))
     install_bin = bool(getattr(args, "install_bin", False))
     bin_dir_arg = getattr(args, "bin_dir", None)
+    write_waybar_arg = getattr(args, "write_waybar", None)
+    write_hyprland_arg = getattr(args, "write_hyprland", None)
     target_dir = Path(bin_dir_arg).expanduser() if bin_dir_arg else Path(sys.executable).resolve().parent
 
     repo_root = Path(__file__).resolve().parents[2]
     compiled_fast = repo_root / "rust" / "zelyr-fast" / "target" / "release" / "zelyr-fast"
     installed_path: Optional[str] = None
-    install_error: Optional[str] = None
+    error_msg: Optional[str] = None
 
     if install_bin:
         if not compiled_fast.is_file():
-            install_error = f"Compiled zelyr-fast binary not found at {compiled_fast}"
+            error_msg = f"Compiled zelyr-fast binary not found at {compiled_fast}"
         else:
             target_dir.mkdir(parents=True, exist_ok=True)
             dest = target_dir / "zelyr-fast"
@@ -1842,26 +1911,78 @@ def cmd_waybar(args: argparse.Namespace) -> None:
         }
     }
     hyprland_keybind = "bind = $mainMod, Z, exec, zelyr ui --low-vram"
+
+    waybar_written: Optional[Dict[str, Any]] = None
+    if write_waybar_arg is not None and error_msg is None:
+        wb_target = (
+            Path("~/.config/waybar/config.jsonc").expanduser()
+            if write_waybar_arg == "__DEFAULT__"
+            else Path(write_waybar_arg).expanduser()
+        )
+        try:
+            if wb_target.is_file():
+                raw_wb = wb_target.read_text(encoding="utf-8")
+                parsed = json.loads(_strip_jsonc(raw_wb)) if raw_wb.strip() else {}
+            else:
+                parsed = {}
+            if not isinstance(parsed, dict):
+                raise ValueError(f"Expected JSON object in {wb_target}")
+            parsed["custom/zelyr"] = dict(waybar_module["custom/zelyr"])
+            mods_right = parsed.get("modules-right")
+            if not isinstance(mods_right, list):
+                parsed["modules-right"] = ["custom/zelyr"]
+            elif "custom/zelyr" not in mods_right:
+                mods_right.append("custom/zelyr")
+            bak = _atomic_write_text_with_backup(wb_target, json.dumps(parsed, indent=2) + "\n")
+            waybar_written = {"path": str(wb_target), "backup_path": bak}
+        except Exception as exc:
+            error_msg = f"Failed writing Waybar config {wb_target}: {exc}"
+
+    hyprland_written: Optional[Dict[str, Any]] = None
+    if write_hyprland_arg is not None and error_msg is None:
+        hp_target = (
+            Path("~/.config/hypr/hyprland.conf").expanduser()
+            if write_hyprland_arg == "__DEFAULT__"
+            else Path(write_hyprland_arg).expanduser()
+        )
+        try:
+            existing = hp_target.read_text(encoding="utf-8") if hp_target.is_file() else ""
+            if "zelyr ui --low-vram" in existing:
+                hyprland_written = {"path": str(hp_target), "backup_path": None, "updated": False}
+            else:
+                prefix = "" if (not existing or existing.endswith("\n")) else "\n"
+                new_text = f"{existing}{prefix}{hyprland_keybind}\n"
+                bak = _atomic_write_text_with_backup(hp_target, new_text)
+                hyprland_written = {"path": str(hp_target), "backup_path": bak, "updated": True}
+        except Exception as exc:
+            error_msg = f"Failed writing Hyprland config {hp_target}: {exc}"
+
     payload = {
-        "ok": install_error is None,
+        "ok": error_msg is None,
         "fast_bin_source": str(compiled_fast) if compiled_fast.is_file() else None,
         "installed_path": installed_path,
-        "error": install_error,
+        "waybar_written": waybar_written,
+        "hyprland_written": hyprland_written,
+        "error": error_msg,
         "waybar_config": waybar_module,
         "hyprland_keybind": hyprland_keybind,
     }
 
     if want_json:
         print(json.dumps(payload, indent=2))
-        if install_error:
+        if error_msg:
             sys.exit(1)
         return
 
-    if install_error:
-        _print(f"[#f7768e]Error:[/#f7768e] {install_error}")
+    if error_msg:
+        _print(f"[#f7768e]Error:[/#f7768e] {error_msg}")
         sys.exit(1)
     if installed_path:
         _print(f"[#9ece6a]Installed zelyr-fast:[/#9ece6a] {installed_path}")
+    if waybar_written:
+        _print(f"[#9ece6a]Updated Waybar config:[/#9ece6a] {waybar_written['path']}")
+    if hyprland_written:
+        _print(f"[#9ece6a]Updated Hyprland config:[/#9ece6a] {hyprland_written['path']}")
     _panel(
         "Zelyr Waybar & Hyprland Zero-VRAM Integration",
         "Waybar (~/.config/waybar/config.jsonc):\n"
@@ -5043,6 +5164,22 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Target directory for --install-bin (defaults to directory of sys.executable)",
     )
+    p_waybar.add_argument(
+        "--write-waybar",
+        nargs="?",
+        const="__DEFAULT__",
+        default=None,
+        metavar="PATH",
+        help="Merge custom/zelyr into Waybar config (default: ~/.config/waybar/config.jsonc) with .bak backup",
+    )
+    p_waybar.add_argument(
+        "--write-hyprland",
+        nargs="?",
+        const="__DEFAULT__",
+        default=None,
+        metavar="PATH",
+        help="Append zero-VRAM keybind to Hyprland config (default: ~/.config/hypr/hyprland.conf) with .bak backup",
+    )
     p_waybar.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
 
     p_context = sub.add_parser(
@@ -5656,7 +5793,7 @@ def _is_fast_path_invocation(raw_args: List[str]) -> bool:
         return sub in ("list", "ls", "show", "match")
     if cmd == "routine":
         sub = rest[0] if rest and not rest[0].startswith("-") else "list"
-        if sub in ("list", "ls"):
+        if sub in ("list", "ls", "run-due"):
             return True
         if sub == "history":
             return "--clear" not in rest

@@ -332,6 +332,109 @@ fn load_routines(config_dir: &Path) -> Vec<Value> {
     Vec::new()
 }
 
+fn current_epoch_secs() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn parse_iso8601_utc_secs(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if s.len() < 10 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: i64 = s[5..7].parse().ok()?;
+    let day: i64 = s[8..10].parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let mut hour = 0i64;
+    let mut min = 0i64;
+    let mut sec = 0i64;
+    let mut offset_secs = 0i64;
+    if s.len() > 10 && (bytes[10] == b'T' || bytes[10] == b't' || bytes[10] == b' ') {
+        let time_and_tz = &s[11..];
+        let (time_part, tz_part) = if let Some(stripped) = time_and_tz.strip_suffix('Z').or_else(|| time_and_tz.strip_suffix('z')) {
+            (stripped, "Z")
+        } else if let Some(pos) = time_and_tz.rfind(['+', '-']) {
+            if pos >= 5 {
+                (&time_and_tz[..pos], &time_and_tz[pos..])
+            } else {
+                (time_and_tz, "")
+            }
+        } else {
+            (time_and_tz, "")
+        };
+        let core_time = time_part.split('.').next().unwrap_or(time_part);
+        let parts: Vec<&str> = core_time.split(':').collect();
+        if parts.len() >= 2 {
+            hour = parts[0].parse().ok()?;
+            min = parts[1].parse().ok()?;
+            if parts.len() >= 3 {
+                sec = parts[2].parse().ok()?;
+            }
+        }
+        if tz_part.starts_with('+') || tz_part.starts_with('-') {
+            let sign = if tz_part.starts_with('-') { -1 } else { 1 };
+            let tz_digits = tz_part[1..].replace(':', "");
+            if tz_digits.len() >= 4 {
+                let th: i64 = tz_digits[0..2].parse().ok()?;
+                let tm: i64 = tz_digits[2..4].parse().ok()?;
+                offset_secs = sign * (th * 3600 + tm * 60);
+            }
+        }
+    }
+    let days = days_from_civil(year, month, day);
+    let total = days * 86400 + hour * 3600 + min * 60 + sec - offset_secs;
+    Some(total as f64)
+}
+
+fn is_routine_due(routine: &Value, now_epoch: f64) -> bool {
+    let enabled = routine.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+    if !enabled {
+        return false;
+    }
+    match routine.get("next_run_at") {
+        None | Some(Value::Null) => true,
+        Some(Value::Number(n)) => n.as_f64().map(|t| t <= now_epoch).unwrap_or(true),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                true
+            } else if let Ok(epoch) = trimmed.parse::<f64>() {
+                epoch <= now_epoch
+            } else if let Some(epoch) = parse_iso8601_utc_secs(trimmed) {
+                epoch <= now_epoch
+            } else {
+                true
+            }
+        }
+        _ => true,
+    }
+}
+
+fn count_due_routines(config_dir: &Path, now_epoch: f64) -> usize {
+    load_routines(config_dir)
+        .iter()
+        .filter(|r| is_routine_due(r, now_epoch))
+        .count()
+}
+
 fn load_routine_history(config_dir: &Path) -> Vec<Value> {
     let path = config_dir.join("routine_history.jsonl");
     let raw = match fs::read_to_string(&path) {
@@ -820,7 +923,7 @@ fn print_help() {
            context [--json]                 Show context window & KV-cache snapshot\n  \
            recall <query> [--limit N] [--json]  Search MEMORY.md and SKILL.md\n  \
            skill list|show|match [--json]   Inspect local SKILL.md playbooks\n  \
-           routine list|history [--json]    Inspect scheduled routines & history\n  \
+           routine list|history|run-due [--json]  Inspect or fast-check due routines\n  \
            memory [show] [--json]           Inspect MEMORY.md and budget\n  \
            mcp [list] [--json]              List configured MCP servers\n\n\
          All other commands transparently delegate to `zelyr`."
@@ -1050,6 +1153,29 @@ fn main() {
                         }
                     }
                 }
+                "run-due" => {
+                    let due_count = count_due_routines(&config_dir, current_epoch_secs());
+                    if due_count == 0 {
+                        let dry_run = has_flag(rest, "--dry-run");
+                        if want_json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&json!({
+                                    "ok": true,
+                                    "dry_run": dry_run,
+                                    "due_count": 0,
+                                    "executed": [],
+                                    "fast_path": true,
+                                }))
+                                .unwrap()
+                            );
+                        } else {
+                            println!("No due routines.");
+                        }
+                    } else {
+                        exec_python_fallback(&raw_args);
+                    }
+                }
                 _ => exec_python_fallback(&raw_args),
             }
         }
@@ -1106,6 +1232,29 @@ fn main() {
                             };
                             println!("{ts} [{status}] {mode_tag} {skill}");
                         }
+                    }
+                }
+                "run-due" => {
+                    let due_count = count_due_routines(&config_dir, current_epoch_secs());
+                    if due_count == 0 {
+                        let dry_run = has_flag(rest, "--dry-run");
+                        if want_json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&json!({
+                                    "ok": true,
+                                    "dry_run": dry_run,
+                                    "due_count": 0,
+                                    "executed": [],
+                                    "fast_path": true,
+                                }))
+                                .unwrap()
+                            );
+                        } else {
+                            println!("No due routines.");
+                        }
+                    } else {
+                        exec_python_fallback(&raw_args);
                     }
                 }
                 _ => exec_python_fallback(&raw_args),
@@ -1313,6 +1462,42 @@ mod tests {
         .unwrap();
         let (wb_alert, _) = build_status_payloads(&dir);
         assert_eq!(wb_alert["class"], "alert");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_routine_run_due_idle_fast_path_evaluations() {
+        let dir = make_temp_dir("routine_idle");
+        let now = 1_800_000_000.0;
+
+        // Empty / missing routines.json -> 0 due
+        assert_eq!(count_due_routines(&dir, now), 0);
+
+        // Disabled routine & future RFC3339 / numeric routines -> 0 due
+        fs::write(
+            dir.join("routines.json"),
+            serde_json::to_string(&json!([
+                {"id": "r_disabled", "skill_name": "s1", "schedule": "every 1h", "enabled": false, "next_run_at": null},
+                {"id": "r_future_num", "skill_name": "s2", "schedule": "every 1h", "enabled": true, "next_run_at": now + 3600.0},
+                {"id": "r_future_iso", "skill_name": "s3", "schedule": "daily 09:00", "enabled": true, "next_run_at": "2099-01-01T00:00:00Z"},
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(count_due_routines(&dir, now), 0);
+
+        // Enabled routine with past ISO timestamp -> 1 due
+        fs::write(
+            dir.join("routines.json"),
+            serde_json::to_string(&json!([
+                {"id": "r_future", "skill_name": "s2", "schedule": "every 1h", "enabled": true, "next_run_at": now + 3600.0},
+                {"id": "r_past", "skill_name": "s4", "schedule": "every 1h", "enabled": true, "next_run_at": "2020-01-01T00:00:00Z"},
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(count_due_routines(&dir, now), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

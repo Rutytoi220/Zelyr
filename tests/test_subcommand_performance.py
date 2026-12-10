@@ -1614,3 +1614,126 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
             )
             self.assertEqual(res_help.returncode, 0, res_help.stderr)
             self.assertIn("waybar", res_help.stdout)
+
+    def test_routine_run_due_idle_fast_path_and_waybar_config_writers(self):
+        import json
+        import subprocess
+        import tempfile
+        import time
+        from pathlib import Path
+        from zelyr.cli.main import _is_fast_path_invocation
+
+        self.assertTrue(_is_fast_path_invocation(["routine", "run-due", "--json"]))
+        self.assertTrue(_is_fast_path_invocation(["routine", "run-due", "--dry-run", "--json"]))
+
+        fast_bin = Path(__file__).resolve().parents[1] / "rust" / "zelyr-fast" / "target" / "release" / "zelyr-fast"
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            cfg_dir = Path(env["ZELYR_CONFIG_DIR"])
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            (cfg_dir / "routines.json").write_text(
+                json.dumps(
+                    [
+                        {
+                            "id": "r_future",
+                            "skill_name": "future-skill",
+                            "schedule": "every 1h",
+                            "enabled": True,
+                            "next_run_at": time.time() + 3600.0,
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            if fast_bin.is_file():
+                env_fast = dict(env)
+                env_fast.pop("ZELYR_NO_RUST_FAST", None)
+                res_idle = subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", "routine", "run-due", "--json"],
+                    capture_output=True,
+                    text=True,
+                    env=env_fast,
+                    timeout=30,
+                )
+                self.assertEqual(res_idle.returncode, 0, res_idle.stderr + res_idle.stdout)
+                idle_payload = json.loads(res_idle.stdout)
+                self.assertTrue(idle_payload["ok"])
+                self.assertTrue(idle_payload["fast_path"])
+                self.assertEqual(idle_payload["due_count"], 0)
+                self.assertEqual(idle_payload["executed"], [])
+
+            # Forced Python execution (`ZELYR_NO_RUST_FAST=1`) must still work cleanly with zero loop.
+            env_py = dict(env, ZELYR_NO_RUST_FAST="1")
+            res_py = subprocess.run(
+                [sys.executable, "-m", "zelyr.cli.main", "routine", "run-due", "--json"],
+                capture_output=True,
+                text=True,
+                env=env_py,
+                timeout=30,
+            )
+            self.assertEqual(res_py.returncode, 0, res_py.stderr)
+            self.assertEqual(json.loads(res_py.stdout)["executed"], 0)
+
+            # Safe Waybar + Hyprland config writers with .bak backups and idempotency.
+            wb_path = Path(tmp) / "waybar" / "config.jsonc"
+            hp_path = Path(tmp) / "hypr" / "hyprland.conf"
+            wb_path.parent.mkdir(parents=True, exist_ok=True)
+            hp_path.parent.mkdir(parents=True, exist_ok=True)
+            wb_path.write_text(
+                '// Waybar JSONC config\n{\n  "modules-right": ["clock",],\n}\n',
+                encoding="utf-8",
+            )
+            hp_path.write_text("# Hyprland config\n", encoding="utf-8")
+
+            res_write = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "zelyr.cli.main",
+                    "waybar",
+                    "--write-waybar",
+                    str(wb_path),
+                    "--write-hyprland",
+                    str(hp_path),
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                env=env_py,
+                timeout=30,
+            )
+            self.assertEqual(res_write.returncode, 0, res_write.stderr + res_write.stdout)
+            wr_payload = json.loads(res_write.stdout)
+            self.assertTrue(wr_payload["ok"])
+            self.assertTrue(wb_path.with_name("config.jsonc.bak").is_file())
+            self.assertTrue(hp_path.with_name("hyprland.conf.bak").is_file())
+
+            wb_data = json.loads(wb_path.read_text(encoding="utf-8"))
+            self.assertIn("custom/zelyr", wb_data)
+            self.assertIn("custom/zelyr", wb_data["modules-right"])
+            hp_text = hp_path.read_text(encoding="utf-8")
+            self.assertEqual(hp_text.count("zelyr ui --low-vram"), 1)
+
+            # Second write must be idempotent for Hyprland and modules-right.
+            res_write2 = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "zelyr.cli.main",
+                    "waybar",
+                    "--write-waybar",
+                    str(wb_path),
+                    "--write-hyprland",
+                    str(hp_path),
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                env=env_py,
+                timeout=30,
+            )
+            self.assertEqual(res_write2.returncode, 0, res_write2.stderr)
+            self.assertEqual(hp_path.read_text(encoding="utf-8").count("zelyr ui --low-vram"), 1)
+            wb_data2 = json.loads(wb_path.read_text(encoding="utf-8"))
+            self.assertEqual(wb_data2["modules-right"].count("custom/zelyr"), 1)
