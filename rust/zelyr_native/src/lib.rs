@@ -385,25 +385,29 @@ pub fn rank_text_snippets(
     entries: Vec<(String, String, String, String)>,
     limit: usize,
 ) -> Vec<(i64, String, String, String, String)> {
-    let q_terms = tokenize_terms(query);
-    if q_terms.is_empty() || limit == 0 {
+    let q_words: Vec<String> = query
+        .split_whitespace()
+        .map(|w| w.to_ascii_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if q_words.is_empty() || limit == 0 {
         return Vec::new();
     }
-    let phrase: String = {
-        let mut sorted: Vec<&str> = q_terms.iter().map(|s| s.as_str()).collect();
-        sorted.sort();
-        query.trim().to_ascii_lowercase()
-    };
+    let phrase = q_words.join(" ");
 
     let mut scored: Vec<(i64, String, String, String, String)> = Vec::new();
     for (source_type, title, path, content) in entries {
         let title_low = title.to_ascii_lowercase();
         let content_low = content.to_ascii_lowercase();
-        let title_terms = tokenize_terms(&title_low);
-        let content_terms = tokenize_terms(&content_low);
 
-        let content_overlap = q_terms.intersection(&content_terms).count() as i64;
-        let title_overlap = q_terms.intersection(&title_terms).count() as i64;
+        let content_overlap = q_words
+            .iter()
+            .filter(|w| content_low.contains(w.as_str()))
+            .count() as i64;
+        let title_overlap = q_words
+            .iter()
+            .filter(|w| title_low.contains(w.as_str()))
+            .count() as i64;
         if content_overlap == 0 && title_overlap == 0 {
             continue;
         }

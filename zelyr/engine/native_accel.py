@@ -114,19 +114,17 @@ def rank_text_snippets(
             (int(s), str(src), str(t), str(p), str(c))
             for s, src, t, p, c in _native.rank_text_snippets(query, entries, max(1, int(limit)))
         ]
-    q_tokens = {tok for tok in _TOKEN_RE.findall(str(query or "").lower()) if len(tok) >= 2}
-    if not q_tokens or limit <= 0:
+    q_words = [w for w in str(query or "").strip().lower().split() if w]
+    if not q_words or limit <= 0:
         return []
-    phrase = str(query or "").strip().lower()
+    phrase = " ".join(q_words)
     priority = {"memory": 0, "skill": 1, "session": 2}
     scored: list[tuple[int, str, str, str, str]] = []
     for source_type, title, path, content in entries:
         title_low = str(title or "").lower()
         content_low = str(content or "").lower()
-        title_tokens = set(_TOKEN_RE.findall(title_low))
-        content_tokens = set(_TOKEN_RE.findall(content_low))
-        content_overlap = len(q_tokens & content_tokens)
-        title_overlap = len(q_tokens & title_tokens)
+        content_overlap = sum(1 for w in q_words if w in content_low)
+        title_overlap = sum(1 for w in q_words if w in title_low)
         if content_overlap == 0 and title_overlap == 0:
             continue
         score = content_overlap * 4 + title_overlap * 6

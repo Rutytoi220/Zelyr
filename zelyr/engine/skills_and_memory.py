@@ -559,6 +559,8 @@ def search_local_knowledge(
             stripped = line.strip()
             if not stripped or stripped.startswith("#"):
                 continue
+            if _match_score(stripped, tokens, phrase) <= 0:
+                continue
             candidates.append(
                 (("memory", "MEMORY.md", str(memory_path), stripped), {"line": index})
             )
@@ -569,17 +571,18 @@ def search_local_knowledge(
     except Exception:
         skills = []
     for skill in skills:
-        best_line = skill.description or skill.name
+        best_line = ""
         best_line_score = 0.0
         for candidate in (skill.name, skill.description, *skill.body.splitlines()):
             sc = _match_score(candidate, tokens, phrase)
             if sc > best_line_score:
                 best_line_score = sc
                 best_line = candidate
-        content_text = best_line if best_line_score > 0 else f"{skill.name} {skill.description} {skill.body}"
+        if best_line_score <= 0:
+            continue
         candidates.append(
             (
-                ("skill", skill.name, str(skill.path), content_text),
+                ("skill", skill.name, str(skill.path), best_line or skill.description or skill.name),
                 {"source_kind": skill.source},
             )
         )
