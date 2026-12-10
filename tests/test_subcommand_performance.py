@@ -1577,3 +1577,40 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
                 wb_rs = json.loads(res_wb_rs.stdout.strip())
                 self.assertEqual(wb_rs["class"], "ok")
                 self.assertIn("fast-local", wb_rs["text"])
+
+    def test_waybar_subcommand_install_bin_json_and_help_hygiene(self):
+        import json
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        fast_bin = Path(__file__).resolve().parents[1] / "rust" / "zelyr-fast" / "target" / "release" / "zelyr-fast"
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            bin_dir = Path(tmp) / "custom_bin"
+            args = [sys.executable, "-m", "zelyr.cli.main", "waybar", "--bin-dir", str(bin_dir), "--json"]
+            if fast_bin.is_file():
+                args.insert(-1, "--install-bin")
+
+            res = subprocess.run(args, capture_output=True, text=True, env=env, timeout=30)
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            payload = json.loads(res.stdout)
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["waybar_config"]["custom/zelyr"]["exec"], "zelyr status --waybar")
+            self.assertEqual(payload["waybar_config"]["custom/zelyr"]["on-click"], "zelyr ui --low-vram")
+            self.assertIn("zelyr ui --low-vram", payload["hyprland_keybind"])
+            if fast_bin.is_file():
+                installed = bin_dir / "zelyr-fast"
+                self.assertTrue(installed.is_file())
+                self.assertTrue(os.access(installed, os.X_OK))
+                self.assertEqual(payload["installed_path"], str(installed))
+
+            res_help = subprocess.run(
+                [sys.executable, "-m", "zelyr.cli.main", "--help"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=30,
+            )
+            self.assertEqual(res_help.returncode, 0, res_help.stderr)
+            self.assertIn("waybar", res_help.stdout)

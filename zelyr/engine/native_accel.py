@@ -145,8 +145,83 @@ def rank_text_snippets(
     return scored[: max(1, int(limit))]
 
 
+def audit_command_safety(command: str) -> tuple[bool, str]:
+    """Audit raw shell/PTY commands for catastrophic destructive patterns."""
+    if HAS_RUST_ACCEL and _native is not None:
+        safe, reason = _native.audit_command_safety(command)
+        return bool(safe), str(reason)
+
+    trimmed = str(command or "").strip()
+    if not trimmed:
+        return True, "ok"
+
+    compact = "".join(trimmed.split())
+    if ":(){:|:&};:" in compact or "(){:|:&};:" in compact:
+        return False, "blocked shell fork bomb pattern"
+
+    if re.search(
+        r"\b(?:curl|wget)\b[^|]*\|\s*(?:sudo\s+)?(?:/[^\s]+/)?(?:sh|bash|zsh|dash|ksh)\b",
+        trimmed,
+        re.IGNORECASE,
+    ):
+        return False, "blocked remote pipe-to-shell execution (curl/wget | sh/bash)"
+
+    if re.search(r">\s*/dev/(?:sd|nvme|hd|vd)\S*", trimmed, re.IGNORECASE):
+        return False, "blocked raw block-device redirection target"
+
+    for seg in re.split(r"[;\n]|&&|\|\||\|", trimmed):
+        tokens = seg.strip().split()
+        if not tokens:
+            continue
+        idx = 1 if tokens[0] in ("sudo", "env") and len(tokens) > 1 else 0
+        bin_base = tokens[idx].rsplit("/", 1)[-1]
+        rest = tokens[idx + 1 :]
+
+        if bin_base.startswith("mkfs"):
+            return False, "blocked filesystem formatter command (mkfs)"
+        if bin_base == "dd" and any(arg.lower().startswith("if=") for arg in rest):
+            return False, "blocked raw disk copy command (dd if=)"
+        if bin_base == "rm":
+            has_r = False
+            has_f = False
+            targets: list[str] = []
+            for arg in rest:
+                if arg == "--recursive":
+                    has_r = True
+                elif arg == "--force":
+                    has_f = True
+                elif arg.startswith("-") and arg not in ("-", "--") and not arg.startswith("--"):
+                    has_r = has_r or ("r" in arg[1:] or "R" in arg[1:])
+                    has_f = has_f or ("f" in arg[1:])
+                elif arg != "--":
+                    targets.append(arg.strip().strip("'\""))
+            if has_r and has_f:
+                for tgt in targets:
+                    if tgt in ("/", "/*", "~", "~/", "$HOME", "${HOME}", "$HOME/", "${HOME}/") or (
+                        tgt == ".."
+                        or tgt.startswith("../")
+                        or "/../" in tgt
+                        or tgt.endswith("/..")
+                        or tgt.startswith("..\\")
+                        or "\\..\\" in tgt
+                    ):
+                        return (
+                            False,
+                            "blocked destructive recursive forced rm targeting root/home/traversal",
+                        )
+        if bin_base == "chmod":
+            has_r = any(a == "--recursive" or (a.startswith("-") and "R" in a[1:]) for a in rest)
+            has_777 = any(a in ("777", "0777") for a in rest)
+            targets_root = any(a in ("/", "/*") for a in rest)
+            if has_r and has_777 and targets_root:
+                return False, "blocked recursive root permission wipe (chmod -R 777 /)"
+
+    return True, "ok"
+
+
 __all__ = [
     "HAS_RUST_ACCEL",
+    "audit_command_safety",
     "is_path_within_root",
     "kv_prefix_hash",
     "rank_text_snippets",

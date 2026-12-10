@@ -2118,11 +2118,12 @@ class ExecutionPolicyEngine:
             )
 
         raw_paths = _extract_raw_paths(eff_args, ws_path)
-        cmd_str = str(eff_args.get("command") or eff_args.get("cmd") or "").strip().lower()
+        raw_cmd_str = str(eff_args.get("command") or eff_args.get("cmd") or eff_args.get("script") or "").strip()
         if tid == "interact_with_terminal":
-            pty_comp_low = _extract_pty_composite_text(eff_args).lower()
-            if pty_comp_low:
-                cmd_str = f"{cmd_str} {pty_comp_low}".strip()
+            pty_comp_raw = _extract_pty_composite_text(eff_args).strip()
+            if pty_comp_raw:
+                raw_cmd_str = f"{raw_cmd_str} {pty_comp_raw}".strip()
+        cmd_str = raw_cmd_str.lower()
         action = str(eff_args.get("action") or "").strip().lower()
         is_mutating_action = risk_level not in (RiskLevel.READ_ONLY,)
 
@@ -2136,6 +2137,21 @@ class ExecutionPolicyEngine:
                 determining_rule_id="rule1:restricted_credential_or_security_command",
                 remediation="Do not access or modify protected system or credential files.",
             )
+
+        if raw_cmd_str:
+            from zelyr.engine.native_accel import audit_command_safety
+
+            cmd_safe, cmd_reason = audit_command_safety(raw_cmd_str)
+            if not cmd_safe:
+                rule_ids.append("rule1:destructive_command_prefilter")
+                return _finalize(
+                    PolicyDecisionOutcome.DENY,
+                    f"Policy denied '{tid}': {cmd_reason}.",
+                    reason_code="destructive_command_prefilter",
+                    precedence_stage="rule1:hard_security",
+                    determining_rule_id="rule1:destructive_command_prefilter",
+                    remediation="Remove destructive root, block-device, fork-bomb, or pipe-to-shell operations.",
+                )
 
         for raw_p, canon_p in raw_paths:
             low_canon = canon_p.lower()

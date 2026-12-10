@@ -1805,6 +1805,73 @@ def cmd_status(args: argparse.Namespace) -> None:
         _print("[yellow]  Daemon: OFFLINE[/yellow]")
 
 
+def cmd_waybar(args: argparse.Namespace) -> None:
+    """Install zelyr-fast binary (optional) and print Waybar + Hyprland zero-VRAM config."""
+    import shutil
+    import stat
+
+    want_json = bool(getattr(args, "json", False))
+    install_bin = bool(getattr(args, "install_bin", False))
+    bin_dir_arg = getattr(args, "bin_dir", None)
+    target_dir = Path(bin_dir_arg).expanduser() if bin_dir_arg else Path(sys.executable).resolve().parent
+
+    repo_root = Path(__file__).resolve().parents[2]
+    compiled_fast = repo_root / "rust" / "zelyr-fast" / "target" / "release" / "zelyr-fast"
+    installed_path: Optional[str] = None
+    install_error: Optional[str] = None
+
+    if install_bin:
+        if not compiled_fast.is_file():
+            install_error = f"Compiled zelyr-fast binary not found at {compiled_fast}"
+        else:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            dest = target_dir / "zelyr-fast"
+            if dest.resolve(strict=False) != compiled_fast.resolve(strict=False):
+                shutil.copy2(compiled_fast, dest)
+                dest.chmod(dest.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            installed_path = str(dest)
+
+    waybar_module = {
+        "custom/zelyr": {
+            "exec": "zelyr status --waybar",
+            "interval": 5,
+            "return-type": "json",
+            "on-click": "zelyr ui --low-vram",
+            "format": "{}",
+            "tooltip": True,
+        }
+    }
+    hyprland_keybind = "bind = $mainMod, Z, exec, zelyr ui --low-vram"
+    payload = {
+        "ok": install_error is None,
+        "fast_bin_source": str(compiled_fast) if compiled_fast.is_file() else None,
+        "installed_path": installed_path,
+        "error": install_error,
+        "waybar_config": waybar_module,
+        "hyprland_keybind": hyprland_keybind,
+    }
+
+    if want_json:
+        print(json.dumps(payload, indent=2))
+        if install_error:
+            sys.exit(1)
+        return
+
+    if install_error:
+        _print(f"[#f7768e]Error:[/#f7768e] {install_error}")
+        sys.exit(1)
+    if installed_path:
+        _print(f"[#9ece6a]Installed zelyr-fast:[/#9ece6a] {installed_path}")
+    _panel(
+        "Zelyr Waybar & Hyprland Zero-VRAM Integration",
+        "Waybar (~/.config/waybar/config.jsonc):\n"
+        f"{json.dumps(waybar_module, indent=2)}\n\n"
+        "Hyprland (~/.config/hypr/hyprland.conf):\n"
+        f"  {hyprland_keybind}",
+        style="bold cyan",
+    )
+
+
 def cmd_context(args: argparse.Namespace) -> None:
     """Inspect the active context window, knowledge layers, and KV-cache prefix."""
     import json
@@ -4961,6 +5028,23 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Skip live endpoint probes when inspecting manifest",
     )
 
+    p_waybar = sub.add_parser(
+        "waybar",
+        help="Install zelyr-fast and print Waybar + Hyprland zero-VRAM config snippets",
+    )
+    p_waybar.add_argument(
+        "--install-bin",
+        action="store_true",
+        default=False,
+        help="Copy compiled zelyr-fast binary into --bin-dir (default: alongside python/zelyr)",
+    )
+    p_waybar.add_argument(
+        "--bin-dir",
+        default=None,
+        help="Target directory for --install-bin (defaults to directory of sys.executable)",
+    )
+    p_waybar.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+
     p_context = sub.add_parser(
         "context",
         help="Inspect the active context window, knowledge layers, and KV-cache prefix",
@@ -5618,6 +5702,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         "run":      cmd_run,
         "send":     cmd_send,
         "status":   cmd_status,
+        "waybar":   cmd_waybar,
         "context":  cmd_context,
         "preset":   cmd_preset,
         "recall":   cmd_recall,
