@@ -1365,9 +1365,7 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
             for key in ("ZELYR_GUI_LOW_VRAM", "QT_OPENGL", "QT_QUICK_BACKEND", "LIBGL_ALWAYS_SOFTWARE"):
                 os.environ.pop(key, None)
             with patch("zelyr.gui.app.main", side_effect=_fake_gui_main):
-                with self.assertRaises(SystemExit) as ctx:
-                    cmd_ui(argparse.Namespace(low_vram=True))
-                self.assertEqual(ctx.exception.code, 0)
+                cmd_ui(argparse.Namespace(low_vram=True))
 
         self.assertEqual(captured["ZELYR_GUI_LOW_VRAM"], "1")
         self.assertEqual(captured["QT_OPENGL"], "software")
