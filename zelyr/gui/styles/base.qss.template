@@ -1150,6 +1150,27 @@ QPushButton#settings_btn:pressed {
     color: #9898b0;
     border-color: #26283b;
 }
+#accelTelemetryLabel {
+    color: #9898b0;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 4px 10px;
+    border: 1px solid #26283b;
+    border-radius: 9px;
+    background: #181926;
+}
+#accelTelemetryLabel:hover {
+    border-color: #7c5cff;
+    color: #e2e4f0;
+}
+#accelTelemetryLabel[accelerated="true"] {
+    color: #9ece6a;
+    border-color: #263d2d;
+}
+#accelTelemetryLabel[low_vram="true"] {
+    color: #e0af68;
+    border-color: #5c4928;
+}
 #workspaceBar {
     background: #13141f;
     border-bottom: 1px solid #26283b;

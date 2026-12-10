@@ -2937,6 +2937,9 @@ def create_tui_app() -> Application[None]:
                     sm = sub_t["memory"]
                     sr = sub_t["routines"]
                     smcp = sub_t["mcp_servers"]
+                    srust = sub_t.get("rust_accel") or {}
+                    py_state = "on" if srust.get("py_extension") else "off"
+                    cli_state = "on" if srust.get("fast_cli") else "off"
                     mcp_names = ", ".join(smcp["names"][:6]) or "none"
                     telemetry_block = (
                         f"  Memory:       {sm['used_chars']:,}/{sm['budget_chars']:,} chars ({sm['pct_used']:.0f}%)\n"
@@ -2944,6 +2947,7 @@ def create_tui_app() -> Application[None]:
                         f"  Routines:     {sr['enabled']}/{sr['total']} enabled (failures={sr['recent_failures']})\n"
                         f"  MCP Servers:  {smcp['configured']} ({mcp_names})\n"
                         f"  PTY Sessions: {sub_t['pty_sessions']['active']} active\n"
+                        f"  Rust Accel:   py_extension={py_state}, fast_cli={cli_state}\n"
                     )
                 except Exception as exc:
                     context_line = f"  context: unavailable ({exc})\n"

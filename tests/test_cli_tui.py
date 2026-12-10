@@ -3399,3 +3399,51 @@ def test_tui_and_repl_routine_history_clear(
     assert repl.handle_command("/routine history clear") is True
     assert "Cleared 1" in buf.getvalue()
     assert read_routine_history(config_dir=config_root) == []
+
+
+def test_tui_and_repl_doctor_display_rust_accel_telemetry(monkeypatch, tmp_path):
+    import io
+    from types import SimpleNamespace
+    from rich.console import Console
+    from zelyr.cli import repl as repl_mod
+    from zelyr.cli import tui as tui_mod
+    from zelyr.config import ZelyrConfig
+
+    config_root = tmp_path / "zelyr"
+    config_root.mkdir(parents=True)
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_root))
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    cfg = ZelyrConfig(ollama_base_url="http://127.0.0.1:9")
+
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+    app = create_tui_app()
+    history = app.layout.container.content.children[1]
+    accept = app.current_buffer.accept_handler
+    monkeypatch.setattr(tui_mod, "get_app", lambda: _FakeApp())
+
+    accept(SimpleNamespace(text="/doctor"))
+    tui_text = history.content.buffer.text
+    assert "Rust Accel:" in tui_text
+    assert "py_extension=" in tui_text
+    assert "fast_cli=" in tui_text
+
+    repl = repl_mod.InlineRepl.__new__(repl_mod.InlineRepl)
+    repl.config = cfg
+    repl.orchestrator = None
+    repl.session_id = "session-doctor-rust"
+    repl.session_mgr = SimpleNamespace(update_model_name=lambda sid, name: None)
+    monkeypatch.setattr(repl_mod, "get_config", lambda: cfg)
+    buf = io.StringIO()
+    monkeypatch.setattr(
+        repl_mod,
+        "console",
+        Console(file=buf, force_terminal=False, color_system=None, width=140),
+    )
+
+    assert repl.handle_command("/doctor") is True
+    out = buf.getvalue()
+    assert "Rust Accel:" in out
+    assert "py_extension=" in out
+    assert "fast_cli=" in out

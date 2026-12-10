@@ -2521,3 +2521,39 @@ def test_skills_memory_drawer_low_vram_disables_slide_animation(qapp, tmp_path, 
     finally:
         drawer.deleteLater()
         qapp.processEvents()
+
+
+def test_mainwindow_accel_telemetry_pill_and_low_vram_badge(qapp, tmp_path, monkeypatch):
+    from zelyr.engine import skills_and_memory
+
+    monkeypatch.setenv("ZELYR_GUI_LOW_VRAM", "1")
+    monkeypatch.setattr(
+        skills_and_memory,
+        "collect_subsystem_telemetry",
+        lambda config_dir=None, pty_manager=None, config=None: {
+            "memory": {"used_chars": 0, "budget_chars": 2000, "pct_used": 0.0},
+            "skills": {"count": 0, "names": []},
+            "routines": {"total": 0, "enabled": 0, "recent_failures": 0},
+            "mcp_servers": {"configured": 0, "names": []},
+            "pty_sessions": {"active": 0},
+            "rust_accel": {"py_extension": True, "fast_cli": True},
+        },
+    )
+
+    win, _bridge, _cfg = _build_main_window(qapp, tmp_path, monkeypatch)
+    try:
+        pill = win.accel_telemetry_label
+        assert pill.objectName() == "accelTelemetryLabel"
+        assert pill.text() == "Rust: on · 0-VRAM"
+        assert pill.property("accelerated") == "true"
+        assert pill.property("low_vram") == "true"
+
+        monkeypatch.delenv("ZELYR_GUI_LOW_VRAM", raising=False)
+        pill.click()
+        qapp.processEvents()
+        assert pill.text() == "Rust: on"
+        assert pill.property("low_vram") == "false"
+    finally:
+        win.close()
+        win.deleteLater()
+        qapp.processEvents()

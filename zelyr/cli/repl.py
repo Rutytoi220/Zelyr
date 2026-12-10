@@ -2828,6 +2828,9 @@ class InlineRepl:
                 sm = sub_t["memory"]
                 sr = sub_t["routines"]
                 smcp = sub_t["mcp_servers"]
+                srust = sub_t.get("rust_accel") or {}
+                py_state = "on" if srust.get("py_extension") else "off"
+                cli_state = "on" if srust.get("fast_cli") else "off"
                 mcp_names = ", ".join(smcp["names"][:6]) or "none"
                 console.print(
                     "[label]Subsystem Telemetry:[/label]\n"
@@ -2836,6 +2839,7 @@ class InlineRepl:
                     f"  [dim]Routines:[/dim]     {sr['enabled']}/{sr['total']} enabled (failures={sr['recent_failures']})\n"
                     f"  [dim]MCP Servers:[/dim]  {smcp['configured']} ({mcp_names})\n"
                     f"  [dim]PTY Sessions:[/dim] {sub_t['pty_sessions']['active']} active\n"
+                    f"  [dim]Rust Accel:[/dim]   py_extension={py_state}, fast_cli={cli_state}\n"
                 )
             except Exception as exc:
                 console.print(f"[dim]Subsystem telemetry unavailable: {exc}[/dim]\n")

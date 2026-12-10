@@ -767,10 +767,55 @@ fn positional_args(args: &[String]) -> Vec<String> {
     out
 }
 
+fn build_status_payloads(config_dir: &Path) -> (Value, Value) {
+    let doc = build_doctor_payload(config_dir);
+    let ctx = build_context_payload(config_dir);
+    let active_preset = ctx["active_preset"].as_str().unwrap_or("");
+    let preset_label = if active_preset.is_empty() {
+        "custom"
+    } else {
+        active_preset
+    };
+    let model = ctx["model"].as_str().unwrap_or("unknown");
+    let used_chars = doc["memory"]["used_chars"].as_u64().unwrap_or(0);
+    let budget_chars = doc["memory"]["budget_chars"].as_u64().unwrap_or(MEMORY_BUDGET_CHARS as u64);
+    let pct_used = doc["memory"]["pct_used"].as_f64().unwrap_or(0.0);
+    let skills_count = doc["skills"]["count"].as_u64().unwrap_or(0);
+    let enabled = doc["routines"]["enabled"].as_u64().unwrap_or(0);
+    let total = doc["routines"]["total"].as_u64().unwrap_or(0);
+    let recent_failures = doc["routines"]["recent_failures"].as_u64().unwrap_or(0);
+    let mcp_count = doc["mcp_servers"]["configured"].as_u64().unwrap_or(0);
+    let py_ext = doc["rust_accel"]["py_extension"].as_bool().unwrap_or(false);
+    let fast_cli = doc["rust_accel"]["fast_cli"].as_bool().unwrap_or(true);
+
+    let waybar_class = if recent_failures > 0 { "alert" } else { "ok" };
+    let text = format!("Zelyr · {preset_label} · R:{enabled}/{total}");
+    let tooltip = format!(
+        "Preset: {preset_label} ({model})\nMemory: {used_chars}/{budget_chars} ({pct_used}%)\nSkills: {skills_count} | MCP: {mcp_count}\nRoutines: {enabled}/{total} (alerts={recent_failures})\nRust: py={py_ext} cli={fast_cli}"
+    );
+    let waybar = json!({
+        "text": text,
+        "tooltip": tooltip,
+        "class": waybar_class,
+    });
+    let structured = json!({
+        "active_preset": preset_label,
+        "provider": ctx["provider"],
+        "model": model,
+        "memory": doc["memory"],
+        "skills": doc["skills"],
+        "routines": doc["routines"],
+        "mcp_servers": doc["mcp_servers"],
+        "rust_accel": doc["rust_accel"],
+    });
+    (waybar, structured)
+}
+
 fn print_help() {
     println!(
         "zelyr-fast {VERSION} — Instant Rust CLI fast-path for Zelyr\n\n\
          Fast read-only subcommands:\n  \
+           status [--waybar] [--json]       Show Waybar / status summary\n  \
            doctor [--json]                  Show subsystem telemetry\n  \
            context [--json]                 Show context window & KV-cache snapshot\n  \
            recall <query> [--limit N] [--json]  Search MEMORY.md and SKILL.md\n  \
@@ -852,6 +897,26 @@ fn main() {
     let want_json = has_flag(rest, "--json");
 
     match cmd {
+        "status" if !has_flag(rest, "--manifest") && !has_flag(rest, "-m") && !has_flag(rest, "--no-probe") => {
+            let (waybar, structured) = build_status_payloads(&config_dir);
+            if has_flag(rest, "--waybar") {
+                println!("{}", serde_json::to_string(&waybar).unwrap());
+            } else if want_json {
+                println!("{}", serde_json::to_string_pretty(&structured).unwrap());
+            } else {
+                println!(
+                    "{} | Mem: {}/{} ({}%) | Skills: {} | MCP: {} | Rust: py={} cli={}",
+                    waybar["text"].as_str().unwrap_or("Zelyr"),
+                    structured["memory"]["used_chars"],
+                    structured["memory"]["budget_chars"],
+                    structured["memory"]["pct_used"],
+                    structured["skills"]["count"],
+                    structured["mcp_servers"]["configured"],
+                    structured["rust_accel"]["py_extension"],
+                    structured["rust_accel"]["fast_cli"],
+                );
+            }
+        }
         "doctor" if !has_flag(rest, "--fix") => {
             let payload = build_doctor_payload(&config_dir);
             if want_json {
@@ -1215,6 +1280,39 @@ mod tests {
 
         fs::remove_file(&py_exe).unwrap();
         assert_eq!(resolve_fallback_exe(Some(&fast_exe)), PathBuf::from("zelyr"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_status_waybar_and_json_alerts() {
+        let dir = make_temp_dir("status_waybar");
+        fs::write(dir.join("MEMORY.md"), "- Note 1\n").unwrap();
+        fs::write(
+            dir.join("config.json"),
+            r#"{"active_preset":"local-dev","provider":"ollama","model":"qwen3.5:4b","num_ctx":32768}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("routines.json"),
+            r#"[{"id":"r1","skill_name":"s1","schedule":"every 1h","enabled":true}]"#,
+        )
+        .unwrap();
+
+        let (wb_ok, st) = build_status_payloads(&dir);
+        assert_eq!(wb_ok["class"], "ok");
+        assert!(wb_ok["text"].as_str().unwrap().contains("Zelyr · local-dev · R:1/1"));
+        assert!(wb_ok["tooltip"].as_str().unwrap().contains("local-dev"));
+        assert_eq!(st["active_preset"], "local-dev");
+        assert_eq!(st["rust_accel"]["fast_cli"], true);
+
+        fs::write(
+            dir.join("routine_history.jsonl"),
+            "{\"timestamp\":1700000000,\"routine_id\":\"r1\",\"skill_name\":\"s1\",\"status\":\"blocked\"}\n",
+        )
+        .unwrap();
+        let (wb_alert, _) = build_status_payloads(&dir);
+        assert_eq!(wb_alert["class"], "alert");
 
         let _ = fs::remove_dir_all(&dir);
     }

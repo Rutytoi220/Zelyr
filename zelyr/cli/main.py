@@ -1700,9 +1700,54 @@ def cmd_tool_run(args: argparse.Namespace) -> None:
 
 
 def cmd_status(args: argparse.Namespace) -> None:
-    """Show system + daemon telemetry and optional extras status."""
-    if getattr(args, "manifest", False) or getattr(args, "json", False):
+    """Show system + daemon telemetry, optional extras, and Waybar/JSON status."""
+    if getattr(args, "manifest", False):
         cmd_env(args)
+        return
+
+    if getattr(args, "waybar", False) or getattr(args, "json", False):
+        from zelyr.config import get_config, get_config_dir
+        from zelyr.engine.skills_and_memory import build_context_snapshot, collect_subsystem_telemetry
+
+        cfg = get_config()
+        cfg_dir = get_config_dir()
+        snapshot = build_context_snapshot(config=cfg, config_dir=cfg_dir)
+        sub = collect_subsystem_telemetry(config_dir=cfg_dir, config=cfg)
+        preset_label = str(snapshot.get("active_preset") or "custom")
+        model = str(snapshot.get("model") or "unknown")
+        mem = sub["memory"]
+        rout = sub["routines"]
+        rust = sub["rust_accel"]
+        enabled = int(rout.get("enabled", 0) or 0)
+        total = int(rout.get("total", 0) or 0)
+        recent_failures = int(rout.get("recent_failures", 0) or 0)
+
+        if getattr(args, "waybar", False):
+            waybar_payload = {
+                "text": f"Zelyr · {preset_label} · R:{enabled}/{total}",
+                "tooltip": (
+                    f"Preset: {preset_label} ({model})\n"
+                    f"Memory: {mem['used_chars']}/{mem['budget_chars']} ({mem['pct_used']}%)\n"
+                    f"Skills: {sub['skills']['count']} | MCP: {sub['mcp_servers']['configured']}\n"
+                    f"Routines: {enabled}/{total} (alerts={recent_failures})\n"
+                    f"Rust: py={rust['py_extension']} cli={rust['fast_cli']}"
+                ),
+                "class": "alert" if recent_failures > 0 else "ok",
+            }
+            print(json.dumps(waybar_payload))
+            return
+
+        status_payload = {
+            "active_preset": preset_label,
+            "provider": snapshot.get("provider", "ollama"),
+            "model": model,
+            "memory": mem,
+            "skills": sub["skills"],
+            "routines": rout,
+            "mcp_servers": sub["mcp_servers"],
+            "rust_accel": rust,
+        }
+        print(json.dumps(status_payload, indent=2))
         return
 
     import psutil
@@ -4901,7 +4946,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "--json",
         action="store_true",
         default=False,
-        help="Output runtime environment manifest as JSON",
+        help="Output structured status JSON",
+    )
+    p_status.add_argument(
+        "--waybar",
+        action="store_true",
+        default=False,
+        help="Output single-line Waybar JSON (text, tooltip, class)",
     )
     p_status.add_argument(
         "--no-probe",
@@ -5508,6 +5559,10 @@ def _is_fast_path_invocation(raw_args: List[str]) -> bool:
         return False
     cmd = raw_args[0]
     rest = raw_args[1:]
+    if cmd == "status":
+        if any(f in rest for f in ("--manifest", "-m", "--no-probe")):
+            return False
+        return "--waybar" in rest or "--json" in rest
     if cmd == "doctor":
         return "--fix" not in rest
     if cmd in ("context", "recall"):

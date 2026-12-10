@@ -496,6 +496,7 @@ class MainWindow(QMainWindow):
         self._refresh_pty_telemetry()
         self._refresh_routine_telemetry()
         self._refresh_mcp_telemetry()
+        self._refresh_accel_telemetry()
 
     def _build_workspace_bar(self) -> QFrame:
         bar = QFrame()
@@ -579,6 +580,14 @@ class MainWindow(QMainWindow):
         self.mcp_telemetry_label.setToolTip("Configured MCP servers — click to open MCP Servers")
         self.mcp_telemetry_label.clicked.connect(lambda _checked=False: self._open_mcp_drawer_tab())
         layout.addWidget(self.mcp_telemetry_label)
+
+        self.accel_telemetry_label = QPushButton("Rust: off")
+        self.accel_telemetry_label.setObjectName("accelTelemetryLabel")
+        self.accel_telemetry_label.setFlat(True)
+        self.accel_telemetry_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.accel_telemetry_label.setToolTip("Native Rust acceleration & software rendering status — click to refresh")
+        self.accel_telemetry_label.clicked.connect(lambda _checked=False: self._run_palette_doctor_refresh())
+        layout.addWidget(self.accel_telemetry_label)
 
         layout.addStretch()
 
@@ -837,6 +846,37 @@ class MainWindow(QMainWindow):
             pill.style().polish(pill)
         except Exception:
             pill.setText("MCP: unavailable")
+
+    def _refresh_accel_telemetry(self) -> None:
+        """Update the workspace header pill with Rust acceleration and 0-VRAM mode state."""
+        pill = getattr(self, "accel_telemetry_label", None)
+        if pill is None:
+            return
+        try:
+            from zelyr.engine.skills_and_memory import collect_subsystem_telemetry
+
+            drawer = getattr(self, "_skills_memory_drawer", None)
+            cfg_dir = getattr(drawer, "config_dir", None)
+            rust_info = collect_subsystem_telemetry(config_dir=cfg_dir).get("rust_accel") or {}
+            py_ext = bool(rust_info.get("py_extension", False))
+            fast_cli = bool(rust_info.get("fast_cli", False))
+            low_vram = os.environ.get("ZELYR_GUI_LOW_VRAM") == "1"
+            accelerated = py_ext or fast_cli
+            base = "Rust: on" if accelerated else "Rust: off"
+            label = f"{base} · 0-VRAM" if low_vram else base
+            pill.setText(label)
+            pill.setToolTip(
+                f"Rust PyO3 extension: {'on' if py_ext else 'off'}\n"
+                f"Rust fast CLI: {'on' if fast_cli else 'off'}\n"
+                f"Low-VRAM software UI: {'on (0 MB GPU VRAM)' if low_vram else 'off'}\n"
+                "Click to refresh telemetry"
+            )
+            pill.setProperty("accelerated", "true" if accelerated else "false")
+            pill.setProperty("low_vram", "true" if low_vram else "false")
+            pill.style().unpolish(pill)
+            pill.style().polish(pill)
+        except Exception:
+            pill.setText("Rust: unavailable")
 
     def _refresh_thinking_toggle(self) -> None:
         enabled = self.thinking_toggle.isChecked()
@@ -1202,6 +1242,7 @@ class MainWindow(QMainWindow):
         self._refresh_pty_telemetry()
         self._refresh_routine_telemetry()
         self._refresh_mcp_telemetry()
+        self._refresh_accel_telemetry()
         if hasattr(self, "_startup_status"):
             self._startup_status.setText("● Subsystem Telemetry Refreshed")
         self.statusBar().showMessage("Subsystem telemetry refreshed.", 4000)
@@ -1732,6 +1773,7 @@ class MainWindow(QMainWindow):
         self._refresh_pty_telemetry()
         self._refresh_routine_telemetry()
         self._refresh_mcp_telemetry()
+        self._refresh_accel_telemetry()
 
     def _on_remote_server_error(self, prompt: str, bubble, error_msg: str) -> None:
         if bubble:
@@ -1794,6 +1836,7 @@ class MainWindow(QMainWindow):
         self._refresh_pty_telemetry()
         self._refresh_routine_telemetry()
         self._refresh_mcp_telemetry()
+        self._refresh_accel_telemetry()
 
     @Slot(str)
     def _on_fastapi_error(self, error_msg: str, bubble) -> None:
@@ -1829,6 +1872,7 @@ class MainWindow(QMainWindow):
         self._refresh_pty_telemetry()
         self._refresh_routine_telemetry()
         self._refresh_mcp_telemetry()
+        self._refresh_accel_telemetry()
 
     @Slot(str)
     def _on_model_changed(self, model: str) -> None:
@@ -1984,6 +2028,7 @@ class MainWindow(QMainWindow):
         self._refresh_pty_telemetry()
         self._refresh_routine_telemetry()
         self._refresh_mcp_telemetry()
+        self._refresh_accel_telemetry()
 
     @Slot(str)
     def _on_error(self, message: str) -> None:

@@ -1507,3 +1507,73 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
                 )
                 self.assertEqual(res_noloop.returncode, 0, res_noloop.stderr + res_noloop.stdout)
                 self.assertIn("new", res_noloop.stdout)
+
+    def test_status_waybar_and_json_fast_path_and_python_fallback(self):
+        import json
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from zelyr.cli.main import _is_fast_path_invocation
+
+        self.assertTrue(_is_fast_path_invocation(["status", "--waybar"]))
+        self.assertTrue(_is_fast_path_invocation(["status", "--json"]))
+        self.assertFalse(_is_fast_path_invocation(["status"]))
+        self.assertFalse(_is_fast_path_invocation(["status", "--manifest"]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            cfg_dir = Path(env["ZELYR_CONFIG_DIR"])
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            (cfg_dir / "MEMORY.md").write_text("- Waybar note\n", encoding="utf-8")
+            (cfg_dir / "config.json").write_text(
+                json.dumps({"active_preset": "fast-local", "model": "qwen3.5:4b"}),
+                encoding="utf-8",
+            )
+            (cfg_dir / "routines.json").write_text(
+                json.dumps([{"id": "r1", "skill_name": "s1", "schedule": "every 1h", "enabled": True}]),
+                encoding="utf-8",
+            )
+
+            # Force Python fallback (`ZELYR_NO_RUST_FAST=1`)
+            env_py = dict(env, ZELYR_NO_RUST_FAST="1")
+            res_wb_py = subprocess.run(
+                [sys.executable, "-m", "zelyr.cli.main", "status", "--waybar"],
+                capture_output=True,
+                text=True,
+                env=env_py,
+                timeout=30,
+            )
+            self.assertEqual(res_wb_py.returncode, 0, res_wb_py.stderr + res_wb_py.stdout)
+            wb_py = json.loads(res_wb_py.stdout.strip())
+            self.assertEqual(wb_py["class"], "ok")
+            self.assertIn("fast-local", wb_py["text"])
+            self.assertIn("R:1/1", wb_py["text"])
+
+            res_json_py = subprocess.run(
+                [sys.executable, "-m", "zelyr.cli.main", "status", "--json"],
+                capture_output=True,
+                text=True,
+                env=env_py,
+                timeout=30,
+            )
+            self.assertEqual(res_json_py.returncode, 0, res_json_py.stderr)
+            st_py = json.loads(res_json_py.stdout)
+            self.assertEqual(st_py["active_preset"], "fast-local")
+            self.assertIn("rust_accel", st_py)
+
+            # Fast-path Rust CLI (`zelyr-fast` when built)
+            fast_bin = Path(__file__).resolve().parents[1] / "rust" / "zelyr-fast" / "target" / "release" / "zelyr-fast"
+            if fast_bin.is_file():
+                env_rust = dict(env)
+                env_rust.pop("ZELYR_NO_RUST_FAST", None)
+                res_wb_rs = subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", "status", "--waybar"],
+                    capture_output=True,
+                    text=True,
+                    env=env_rust,
+                    timeout=30,
+                )
+                self.assertEqual(res_wb_rs.returncode, 0, res_wb_rs.stderr)
+                wb_rs = json.loads(res_wb_rs.stdout.strip())
+                self.assertEqual(wb_rs["class"], "ok")
+                self.assertIn("fast-local", wb_rs["text"])
