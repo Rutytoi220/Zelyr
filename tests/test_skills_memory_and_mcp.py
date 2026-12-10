@@ -1797,3 +1797,24 @@ def test_native_accel_path_containment_and_rank_snippets_parity(monkeypatch, tmp
     monkeypatch.setattr(native_accel, "HAS_RUST_ACCEL", False)
     monkeypatch.setattr(native_accel, "_native", None)
     _run_assertions()
+
+
+def test_policy_path_containment_and_collect_telemetry_rust_accel(tmp_path):
+    from zelyr.engine.execution_policy import _is_path_within
+    from zelyr.engine.skills_and_memory import collect_subsystem_telemetry
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+    outside = tmp_path / "workspace_evil"
+    outside.mkdir()
+
+    assert _is_path_within(str(root / "src" / "main.py"), root) is True
+    assert _is_path_within(str(outside / "leak.txt"), root) is False
+    assert _is_path_within(str(root / ".." / "workspace_evil" / "leak.txt"), root) is False
+
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+    telemetry = collect_subsystem_telemetry(config_dir=cfg)
+    assert "rust_accel" in telemetry
+    assert isinstance(telemetry["rust_accel"]["py_extension"], bool)
+    assert isinstance(telemetry["rust_accel"]["fast_cli"], bool)

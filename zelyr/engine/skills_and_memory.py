@@ -3476,12 +3476,33 @@ def collect_subsystem_telemetry(
         active_pty = 0
     pty_info: Dict[str, Any] = {"active": active_pty}
 
+    py_accel = False
+    fast_cli = False
+    try:
+        import sys
+        from zelyr.engine.native_accel import HAS_RUST_ACCEL
+
+        py_accel = bool(HAS_RUST_ACCEL)
+        repo_root = Path(__file__).resolve().parents[2]
+        candidates = [
+            Path(sys.executable).resolve().parent / "zelyr-fast",
+            repo_root / "rust" / "zelyr-fast" / "target" / "release" / "zelyr-fast",
+        ]
+        fast_cli = any(p.is_file() for p in candidates)
+    except Exception:
+        pass
+    rust_info: Dict[str, bool] = {
+        "py_extension": py_accel,
+        "fast_cli": fast_cli,
+    }
+
     return {
         "memory": memory_info,
         "skills": skills_info,
         "routines": routines_info,
         "mcp_servers": mcp_info,
         "pty_sessions": pty_info,
+        "rust_accel": rust_info,
     }
 
 

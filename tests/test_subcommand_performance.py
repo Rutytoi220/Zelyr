@@ -1430,3 +1430,80 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
                 self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
                 data = json.loads(res.stdout)
                 self.assertIn(key, data)
+
+    def test_zelyr_fast_auto_delegation_and_anti_loop(self):
+        import json
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from zelyr.cli.main import _is_fast_path_invocation, main as cli_main
+
+        self.assertTrue(_is_fast_path_invocation(["doctor", "--json"]))
+        self.assertTrue(_is_fast_path_invocation(["context", "--json"]))
+        self.assertTrue(_is_fast_path_invocation(["recall", "docker"]))
+        self.assertTrue(_is_fast_path_invocation(["skill", "ls", "--json"]))
+        self.assertTrue(_is_fast_path_invocation(["routine", "history", "--json"]))
+        self.assertTrue(_is_fast_path_invocation(["memory"]))
+        self.assertTrue(_is_fast_path_invocation(["mcp", "ls"]))
+
+        self.assertFalse(_is_fast_path_invocation(["--help"]))
+        self.assertFalse(_is_fast_path_invocation(["doctor", "--fix", "--json"]))
+        self.assertFalse(_is_fast_path_invocation(["routine", "history", "--clear"]))
+        self.assertFalse(_is_fast_path_invocation(["routine", "add", "s", "0 * * * *"]))
+        self.assertFalse(_is_fast_path_invocation(["skill", "new", "x"]))
+
+        # When ZELYR_NO_RUST_FAST=1, main() must never os.execv even for fast-path commands.
+        with patch.dict(os.environ, {"ZELYR_NO_RUST_FAST": "1"}, clear=False):
+            with patch("os.execv") as mock_execv, patch("zelyr.cli.main._build_parser") as mock_bp:
+                mock_bp.return_value.parse_known_args.return_value = (
+                    type("Args", (), {"command": "status", "json": False})(),
+                    [],
+                )
+                with patch("zelyr.cli.main.cmd_status"):
+                    with patch.object(sys, "argv", ["zelyr", "doctor", "--json"]):
+                        cli_main(argv=None)
+                mock_execv.assert_not_called()
+
+        # When ZELYR_NO_RUST_FAST is unset and binary exists, main() delegates via os.execv with ZELYR_NO_RUST_FAST=1.
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ZELYR_NO_RUST_FAST", None)
+            with patch("zelyr.cli.main._find_zelyr_fast_bin", return_value="/tmp/fake-zelyr-fast"):
+                with patch("os.execv") as mock_execv, patch("zelyr.cli.main._build_parser") as mock_bp:
+                    mock_bp.return_value.parse_known_args.return_value = (
+                        type("Args", (), {"command": "status", "json": False})(),
+                        [],
+                    )
+                    with patch("zelyr.cli.main.cmd_status"):
+                        with patch.object(sys, "argv", ["zelyr", "doctor", "--json"]):
+                            cli_main(argv=None)
+                    mock_execv.assert_called_once_with("/tmp/fake-zelyr-fast", ["/tmp/fake-zelyr-fast", "doctor", "--json"])
+                    self.assertEqual(os.environ.get("ZELYR_NO_RUST_FAST"), "1")
+
+        fast_bin = Path(__file__).resolve().parents[1] / "rust" / "zelyr-fast" / "target" / "release" / "zelyr-fast"
+        if fast_bin.is_file():
+            with tempfile.TemporaryDirectory() as tmp:
+                env = self._env(tmp)
+                env.pop("ZELYR_NO_RUST_FAST", None)
+                res_delegated = subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", "doctor", "--json"],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=30,
+                )
+                self.assertEqual(res_delegated.returncode, 0, res_delegated.stderr + res_delegated.stdout)
+                payload = json.loads(res_delegated.stdout)
+                self.assertTrue(payload["rust_accel"]["fast_cli"])
+
+                # Stateful / fallback command routed from zelyr-fast -> zelyr must not loop (`zelyr-fast unknown-cmd-xyz` exits cleanly without recursion).
+                env["PATH"] = f"{Path(sys.executable).parent}:{env.get('PATH', '')}"
+                res_noloop = subprocess.run(
+                    [str(fast_bin), "skill", "--help"],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=30,
+                )
+                self.assertEqual(res_noloop.returncode, 0, res_noloop.stderr + res_noloop.stdout)
+                self.assertIn("new", res_noloop.stdout)

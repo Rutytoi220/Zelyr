@@ -33,24 +33,42 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-# ---------------------------------------------------------------------------
-# Optional rich integration — graceful degradation to plain print() if absent.
-# ---------------------------------------------------------------------------
-try:
-    from rich.console import Console
-    from rich.panel import Panel
-    from rich import box
-    import time as _time
+_console: Any = None
+_RICH: bool = False
+Console: Any = None
+Panel: Any = None
+box: Any = None
+_time: Any = None
 
-    _console = Console()
-    _RICH = True
-except ImportError:  # pragma: no cover
-    _RICH = False
-    _console = None  # type: ignore[assignment]
+
+def _ensure_rich() -> None:
+    """Lazily initialize Rich console formatting after CLI fast-path routing."""
+    global _console, _RICH, Console, Panel, box, _time
+    if Console is not None or _time is not None:
+        return
+    try:
+        from rich.console import Console as _Console
+        from rich.panel import Panel as _Panel
+        from rich import box as _box
+        import time as _t
+
+        Console = _Console
+        Panel = _Panel
+        box = _box
+        _time = _t
+        _console = Console()
+        _RICH = True
+    except ImportError:  # pragma: no cover
+        import time as _t
+
+        _time = _t
+        _RICH = False
+        _console = None
 
 
 def _print(msg: str) -> None:
     """Print via rich Console when available, otherwise plain print."""
+    _ensure_rich()
     if _RICH and _console:
         _console.print(msg, soft_wrap=True)
     else:
@@ -59,6 +77,7 @@ def _print(msg: str) -> None:
 
 def _panel(title: str, body: str, style: str = "bold violet") -> None:
     """Render a rich Panel, or a plain text fallback."""
+    _ensure_rich()
     if _RICH and _console:
         _console.print(Panel(body, title=title, border_style=style, box=box.HEAVY))
     else:
@@ -71,6 +90,7 @@ def _panel(title: str, body: str, style: str = "bold violet") -> None:
 
 def _spinner_context(label: str):
     """Return a context manager that shows a rich spinner or a no-op."""
+    _ensure_rich()
     if _RICH and _console:
         from rich.live import Live
         from rich.spinner import Spinner
@@ -5468,8 +5488,62 @@ def _build_parser() -> argparse.ArgumentParser:
 # Entry point
 # ===========================================================================
 
-def main() -> None:
-    if len(sys.argv) > 1 and sys.argv[1] in ("-v", "--version"):
+def _find_zelyr_fast_bin() -> Optional[str]:
+    """Locate the compiled ``zelyr-fast`` binary if available."""
+    exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    candidates = [
+        os.path.join(exe_dir, "zelyr-fast"),
+        os.path.join(repo_root, "rust", "zelyr-fast", "target", "release", "zelyr-fast"),
+    ]
+    for cand in candidates:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _is_fast_path_invocation(raw_args: List[str]) -> bool:
+    """Return True when raw CLI arguments match a pure read-only fast-path subcommand."""
+    if not raw_args or any(tok in ("-h", "--help") for tok in raw_args):
+        return False
+    cmd = raw_args[0]
+    rest = raw_args[1:]
+    if cmd == "doctor":
+        return "--fix" not in rest
+    if cmd in ("context", "recall"):
+        return True
+    if cmd == "skill":
+        sub = rest[0] if rest and not rest[0].startswith("-") else "list"
+        return sub in ("list", "ls", "show", "match")
+    if cmd == "routine":
+        sub = rest[0] if rest and not rest[0].startswith("-") else "list"
+        if sub in ("list", "ls"):
+            return True
+        if sub == "history":
+            return "--clear" not in rest
+        return False
+    if cmd == "memory":
+        sub = rest[0] if rest and not rest[0].startswith("-") else "show"
+        return sub == "show"
+    if cmd == "mcp":
+        sub = rest[0] if rest and not rest[0].startswith("-") else "list"
+        return sub in ("list", "ls")
+    return False
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    if argv is None and os.environ.get("ZELYR_NO_RUST_FAST") != "1":
+        raw_args = sys.argv[1:]
+        if _is_fast_path_invocation(raw_args):
+            fast_bin = _find_zelyr_fast_bin()
+            if fast_bin:
+                os.environ["ZELYR_NO_RUST_FAST"] = "1"
+                os.execv(fast_bin, [fast_bin, *raw_args])
+
+    _ensure_rich()
+
+    active_argv = sys.argv[1:] if argv is None else list(argv)
+    if active_argv and active_argv[0] in ("-v", "--version"):
         from zelyr import __version__
         print(f"zelyr {__version__}")
         return
@@ -5478,7 +5552,7 @@ def main() -> None:
     initialize_directories()
 
     parser = _build_parser()
-    args, extra = parser.parse_known_args()
+    args, extra = parser.parse_known_args(active_argv)
 
     dispatch = {
         "repl":   cmd_repl,

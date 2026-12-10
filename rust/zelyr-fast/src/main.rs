@@ -1,7 +1,7 @@
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::CString;
 use std::fs;
@@ -10,8 +10,15 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 const MEMORY_BUDGET_CHARS: usize = 2000;
-const DEFAULT_NUM_CTX: u64 = 32768;
+const DEFAULT_NUM_CTX: u64 = 131072;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const BUILTIN_SKILL_ORDER: &[&str] = &[
+    "pc-system-health",
+    "pc-file-organizer",
+    "pc-window-workspace",
+    "pc-browser-research",
+    "pc-port-debug",
+];
 
 #[derive(Debug, Clone, Serialize)]
 struct SkillEntry {
@@ -52,6 +59,105 @@ fn read_json_file(path: &Path) -> Value {
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .unwrap_or_else(|| json!({}))
+}
+
+fn find_builtin_skills_dir() -> Option<PathBuf> {
+    if let Ok(exe) = env::current_exe() {
+        let mut cur = exe.parent();
+        for _ in 0..5 {
+            if let Some(dir) = cur {
+                let candidate = dir.join("zelyr").join("skills_builtin");
+                if candidate.is_dir() {
+                    return Some(candidate);
+                }
+                let venv_lib = dir.join("lib");
+                if venv_lib.is_dir() {
+                    if let Ok(entries) = fs::read_dir(&venv_lib) {
+                        for ent in entries.flatten() {
+                            let sp = ent.path().join("site-packages").join("zelyr").join("skills_builtin");
+                            if sp.is_dir() {
+                                return Some(sp);
+                            }
+                        }
+                    }
+                }
+                cur = dir.parent();
+            } else {
+                break;
+            }
+        }
+    }
+    if let Ok(cwd) = env::current_dir() {
+        let candidate = cwd.join("zelyr").join("skills_builtin");
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn detect_py_extension() -> bool {
+    let mut lib_roots: Vec<PathBuf> = Vec::new();
+    if let Ok(venv) = env::var("VIRTUAL_ENV") {
+        let trimmed = venv.trim();
+        if !trimmed.is_empty() {
+            lib_roots.push(PathBuf::from(trimmed).join("lib"));
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        let mut cur = exe.parent();
+        for _ in 0..5 {
+            if let Some(dir) = cur {
+                let venv_lib = dir.join(".venv").join("lib");
+                if venv_lib.is_dir() {
+                    lib_roots.push(venv_lib);
+                }
+                let direct_lib = dir.join("lib");
+                if direct_lib.is_dir() {
+                    lib_roots.push(direct_lib);
+                }
+                cur = dir.parent();
+            } else {
+                break;
+            }
+        }
+    }
+    if let Ok(cwd) = env::current_dir() {
+        let cwd_venv = cwd.join(".venv").join("lib");
+        if cwd_venv.is_dir() {
+            lib_roots.push(cwd_venv);
+        }
+    }
+    for lib_dir in lib_roots {
+        if let Ok(entries) = fs::read_dir(&lib_dir) {
+            for ent in entries.flatten() {
+                let sp = ent.path().join("site-packages");
+                if let Ok(pkgs) = fs::read_dir(&sp) {
+                    for pkg in pkgs.flatten() {
+                        if let Some(fname) = pkg.file_name().to_str() {
+                            if fname.starts_with("zelyr_native")
+                                && (fname.ends_with(".so") || fname.ends_with(".pyd"))
+                            {
+                                return true;
+                            }
+                            if fname == "zelyr_native" && pkg.path().is_dir() {
+                                if let Ok(inner) = fs::read_dir(pkg.path()) {
+                                    for sub in inner.flatten() {
+                                        if let Some(sf) = sub.file_name().to_str() {
+                                            if sf.ends_with(".so") || sf.ends_with(".pyd") {
+                                                return true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 fn tokenize(text: &str) -> HashSet<String> {
@@ -124,46 +230,76 @@ fn parse_frontmatter(raw: &str) -> (Option<String>, Option<String>, String) {
     (None, None, raw.to_string())
 }
 
-fn load_skills(config_dir: &Path) -> Vec<SkillEntry> {
-    let skills_dir = config_dir.join("skills");
-    let mut out = Vec::new();
-    let entries = match fs::read_dir(&skills_dir) {
-        Ok(e) => e,
-        Err(_) => return out,
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let skill_md = path.join("SKILL.md");
-        if !skill_md.is_file() {
-            continue;
-        }
-        let raw = match fs::read_to_string(&skill_md) {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        let folder_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("unknown")
-            .to_string();
-        let (fm_name, fm_desc, body) = parse_frontmatter(&raw);
-        let name = fm_name.filter(|s| !s.is_empty()).unwrap_or(folder_name);
-        let description = fm_desc.unwrap_or_default();
-        let has_cached_trajectory = raw.contains("## Cached Trajectory") && raw.contains("```json");
-        out.push(SkillEntry {
-            name,
-            description,
-            source: "user".to_string(),
-            path: skill_md.to_string_lossy().to_string(),
-            body,
-            has_cached_trajectory,
-        });
+fn load_one_skill(skill_md: &Path, source: &str) -> Option<SkillEntry> {
+    if !skill_md.is_file() {
+        return None;
     }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
-    out
+    let raw = fs::read_to_string(skill_md).ok()?;
+    let folder_name = skill_md
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let (fm_name, fm_desc, body) = parse_frontmatter(&raw);
+    let name = fm_name.filter(|s| !s.is_empty()).unwrap_or(folder_name);
+    let description = fm_desc.unwrap_or_default();
+    let has_cached_trajectory = raw.contains("## Cached Trajectory") && raw.contains("```json");
+    Some(SkillEntry {
+        name,
+        description,
+        source: source.to_string(),
+        path: skill_md.to_string_lossy().to_string(),
+        body,
+        has_cached_trajectory,
+    })
+}
+
+fn load_skills(config_dir: &Path) -> Vec<SkillEntry> {
+    let mut order: Vec<String> = Vec::new();
+    let mut map: HashMap<String, SkillEntry> = HashMap::new();
+
+    if let Some(builtin_dir) = find_builtin_skills_dir() {
+        for name in BUILTIN_SKILL_ORDER {
+            let md = builtin_dir.join(name).join("SKILL.md");
+            if let Some(sk) = load_one_skill(&md, "builtin") {
+                if !map.contains_key(&sk.name) {
+                    order.push(sk.name.clone());
+                }
+                map.insert(sk.name.clone(), sk);
+            }
+        }
+        if let Ok(entries) = fs::read_dir(&builtin_dir) {
+            let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+            dirs.sort();
+            for p in dirs {
+                let md = p.join("SKILL.md");
+                if let Some(sk) = load_one_skill(&md, "builtin") {
+                    if !map.contains_key(&sk.name) {
+                        order.push(sk.name.clone());
+                        map.insert(sk.name.clone(), sk);
+                    }
+                }
+            }
+        }
+    }
+
+    let user_dir = config_dir.join("skills");
+    if let Ok(entries) = fs::read_dir(&user_dir) {
+        let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        dirs.sort();
+        for path in dirs {
+            let md = path.join("SKILL.md");
+            if let Some(sk) = load_one_skill(&md, "user") {
+                if !map.contains_key(&sk.name) {
+                    order.push(sk.name.clone());
+                }
+                map.insert(sk.name.clone(), sk);
+            }
+        }
+    }
+
+    order.into_iter().filter_map(|k| map.remove(&k)).collect()
 }
 
 fn load_memory_stats(config_dir: &Path) -> (PathBuf, String, usize, usize, usize, f64, bool) {
@@ -249,34 +385,57 @@ fn kv_prefix_hash(prefix: &str) -> String {
     digest.chars().take(12).collect()
 }
 
+fn format_ts_value(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
 fn build_doctor_payload(config_dir: &Path) -> Value {
     let config = read_json_file(&config_dir.join("config.json"));
+    let active_preset = config
+        .get("active_preset")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let model = config
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("qwen3.5:4b");
+    let num_ctx = config
+        .get("num_ctx")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(DEFAULT_NUM_CTX);
+
     let (_, _, used_chars, budget_chars, _, pct_used, _) = load_memory_stats(config_dir);
     let skills = load_skills(config_dir);
     let skill_names: Vec<String> = skills.iter().map(|s| s.name.clone()).collect();
     let routines = load_routines(config_dir);
     let enabled_routines = routines
         .iter()
-        .filter(|r| r.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true))
+        .filter(|r| r.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false))
         .count();
     let history = load_routine_history(config_dir);
     let recent_failures = history
         .iter()
         .rev()
-        .take(20)
+        .take(25)
         .filter(|h| {
             matches!(
                 h.get("status").and_then(|s| s.as_str()),
-                Some("blocked") | Some("error")
+                Some("blocked") | Some("error") | Some("failed")
             )
         })
         .count();
     let mcp = load_mcp_servers(&config);
     let mcp_names: Vec<String> = mcp.iter().map(|(n, _)| n.clone()).collect();
+    let rust_accel = json!({
+        "py_extension": detect_py_extension(),
+        "fast_cli": true,
+    });
 
-    json!({
-        "ready": true,
-        "config_dir": config_dir.to_string_lossy(),
+    let subsystems = json!({
         "memory": {
             "used_chars": used_chars,
             "budget_chars": budget_chars,
@@ -294,7 +453,45 @@ fn build_doctor_payload(config_dir: &Path) -> Value {
         "mcp_servers": {
             "configured": mcp_names.len(),
             "names": mcp_names,
-        }
+        },
+        "pty_sessions": {
+            "active": 0,
+        },
+        "rust_accel": rust_accel,
+    });
+
+    let est_tokens = if used_chars == 0 { 0 } else { (used_chars / 4).max(1) };
+    let preset_label = if active_preset.is_empty() { "custom" } else { active_preset };
+    let ctx_detail = format!(
+        "preset={} model={} ctx={} used~{} (0%) KV=cold MEMORY.md={}/{} skills={} mcp={}",
+        preset_label,
+        model,
+        num_ctx,
+        est_tokens,
+        used_chars,
+        budget_chars,
+        subsystems["skills"]["count"],
+        subsystems["mcp_servers"]["configured"],
+    );
+
+    json!({
+        "ready": true,
+        "config_dir": config_dir.to_string_lossy(),
+        "checks": [
+            {
+                "check": "context_kv_cache",
+                "success": true,
+                "detail": ctx_detail,
+            }
+        ],
+        "fixes_applied": [],
+        "subsystems": subsystems,
+        "memory": subsystems["memory"],
+        "skills": subsystems["skills"],
+        "routines": subsystems["routines"],
+        "mcp_servers": subsystems["mcp_servers"],
+        "pty_sessions": subsystems["pty_sessions"],
+        "rust_accel": subsystems["rust_accel"],
     })
 }
 
@@ -340,6 +537,12 @@ fn build_context_payload(config_dir: &Path) -> Value {
         "{active_preset}:{provider}:{model}:{used_chars}:{}",
         skills.len()
     );
+    let remaining_tokens = num_ctx.saturating_sub(estimated_tokens as u64);
+    let pct_ctx_used = if num_ctx > 0 {
+        ((estimated_tokens as f64 / num_ctx as f64) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
 
     json!({
         "active_preset": active_preset,
@@ -363,6 +566,17 @@ fn build_context_payload(config_dir: &Path) -> Value {
         "mcp_servers": {
             "count": mcp_names.len(),
             "names": mcp_names,
+        },
+        "conversation": {
+            "message_count": 0,
+            "estimated_tokens": 0,
+        },
+        "context": {
+            "system_prompt_chars": used_chars,
+            "system_prompt_tokens": estimated_tokens,
+            "total_estimated_tokens": estimated_tokens,
+            "remaining_tokens": remaining_tokens,
+            "pct_context_used": pct_ctx_used,
         },
         "kv_cache": {
             "prefix_hash": kv_prefix_hash(&prefix_seed),
@@ -581,11 +795,11 @@ fn resolve_fallback_exe(current_exe: Option<&Path>) -> PathBuf {
 }
 
 fn exec_python_fallback(raw_args: &[String]) -> ! {
+    env::set_var("ZELYR_NO_RUST_FAST", "1");
     let current = env::current_exe().ok();
     let exe_path = resolve_fallback_exe(current.as_deref());
-    let exe_cstr = CString::new(exe_path.as_os_str().as_bytes()).unwrap_or_else(|_| {
-        CString::new("zelyr").expect("static cstr")
-    });
+    let exe_cstr = CString::new(exe_path.as_os_str().as_bytes())
+        .unwrap_or_else(|_| CString::new("zelyr").expect("static cstr"));
     let mut c_args = Vec::with_capacity(raw_args.len() + 1);
     c_args.push(exe_cstr.clone());
     for arg in raw_args {
@@ -644,7 +858,7 @@ fn main() {
                 println!("{}", serde_json::to_string_pretty(&payload).unwrap());
             } else {
                 println!(
-                    "Memory: {}/{} chars ({}%) | Skills: {} | Routines: {}/{} | MCP: {}",
+                    "Memory: {}/{} chars ({}%) | Skills: {} | Routines: {}/{} | MCP: {} | Rust: py={} cli={}",
                     payload["memory"]["used_chars"],
                     payload["memory"]["budget_chars"],
                     payload["memory"]["pct_used"],
@@ -652,6 +866,8 @@ fn main() {
                     payload["routines"]["enabled"],
                     payload["routines"]["total"],
                     payload["mcp_servers"]["configured"],
+                    payload["rust_accel"]["py_extension"],
+                    payload["rust_accel"]["fast_cli"],
                 );
             }
         }
@@ -661,14 +877,18 @@ fn main() {
                 println!("{}", serde_json::to_string_pretty(&payload).unwrap());
             } else {
                 println!(
-                    "Preset: {} ({}/{}) | num_ctx: {} | Memory: {}% | Skills: {} | KV: {}",
-                    payload["active_preset"].as_str().unwrap_or("default"),
+                    "Preset: {} ({}/{}) | KV Cache: {} ({}) | MEMORY.md: {}/{} chars ({}%) | Skills: {} | Prompt Budget: ~{} / {} tokens",
+                    payload["active_preset"].as_str().unwrap_or("custom"),
                     payload["provider"].as_str().unwrap_or("ollama"),
                     payload["model"].as_str().unwrap_or("unknown"),
-                    payload["num_ctx"],
+                    if payload["kv_cache"]["cache_warm"].as_bool().unwrap_or(false) { "warm" } else { "cold" },
+                    payload["kv_cache"]["prefix_hash"].as_str().unwrap_or(""),
+                    payload["memory"]["used_chars"],
+                    payload["memory"]["budget_chars"],
                     payload["memory"]["pct_used"],
                     payload["skills"]["count"],
-                    payload["kv_cache"]["prefix_hash"].as_str().unwrap_or(""),
+                    payload["context"]["total_estimated_tokens"],
+                    payload["num_ctx"],
                 );
             }
         }
@@ -707,7 +927,7 @@ fn main() {
         "skill" => {
             let sub = rest.first().map(|s| s.as_str()).unwrap_or("list");
             match sub {
-                "list" => {
+                "list" | "ls" => {
                     let skills = load_skills(&config_dir);
                     if want_json {
                         println!(
@@ -771,7 +991,7 @@ fn main() {
         "routine" => {
             let sub = rest.first().map(|s| s.as_str()).unwrap_or("list");
             match sub {
-                "list" => {
+                "list" | "ls" => {
                     let routines = load_routines(&config_dir);
                     if want_json {
                         println!(
@@ -809,10 +1029,17 @@ fn main() {
                         );
                     } else {
                         for e in entries {
-                            let ts = e.get("timestamp").and_then(|v| v.as_str()).unwrap_or("");
+                            let ts = format_ts_value(e.get("timestamp"));
                             let skill = e.get("skill_name").and_then(|v| v.as_str()).unwrap_or("");
                             let status = e.get("status").and_then(|v| v.as_str()).unwrap_or("");
-                            println!("{ts} [{status}] {skill}");
+                            let mode_tag = if e.get("execution_mode").and_then(|v| v.as_str())
+                                == Some("cached_trajectory")
+                            {
+                                "[cached]"
+                            } else {
+                                "[llm]"
+                            };
+                            println!("{ts} [{status}] {mode_tag} {skill}");
                         }
                     }
                 }
@@ -834,7 +1061,7 @@ fn main() {
         }
         "mcp" => {
             let sub = rest.first().map(|s| s.as_str()).unwrap_or("list");
-            if sub == "list" || sub.starts_with("--") {
+            if sub == "list" || sub == "ls" || sub.starts_with("--") {
                 let payload = build_mcp_payload(&config_dir);
                 if want_json {
                     println!("{}", serde_json::to_string_pretty(&payload).unwrap());
@@ -889,14 +1116,18 @@ mod tests {
         .unwrap();
 
         let doc = build_doctor_payload(&dir);
-        assert_eq!(doc["skills"]["count"], 1);
+        assert!(doc["skills"]["count"].as_u64().unwrap() >= 1);
         assert_eq!(doc["mcp_servers"]["configured"], 1);
         assert!(doc["memory"]["used_chars"].as_u64().unwrap() > 0);
+        assert_eq!(doc["rust_accel"]["fast_cli"], true);
+        assert_eq!(doc["subsystems"]["rust_accel"]["fast_cli"], true);
 
         let ctx = build_context_payload(&dir);
         assert_eq!(ctx["active_preset"], "fast");
         assert_eq!(ctx["num_ctx"], 16384);
         assert_eq!(ctx["kv_cache"]["prefix_hash"].as_str().unwrap().len(), 12);
+        assert!(ctx["conversation"].is_object());
+        assert!(ctx["context"].is_object());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -933,7 +1164,7 @@ mod tests {
 
         let hits = search_recall(&dir, "docker", 5);
         assert_eq!(hits.len(), 2);
-        assert_eq!(load_skills(&dir).len(), 1);
+        assert!(load_skills(&dir).iter().any(|s| s.name == "docker-prune"));
         assert_eq!(load_routines(&dir).len(), 1);
         assert_eq!(load_routine_history(&dir).len(), 3);
 
@@ -957,14 +1188,13 @@ mod tests {
     fn test_memory_mcp_empty_defaults_and_sibling_exe_resolution() {
         let dir = make_temp_dir("empty_defaults");
         let doc = build_doctor_payload(&dir);
-        assert_eq!(doc["skills"]["count"], 0);
         assert_eq!(doc["routines"]["total"], 0);
         assert_eq!(doc["mcp_servers"]["configured"], 0);
         assert_eq!(doc["memory"]["used_chars"], 0);
+        assert_eq!(doc["rust_accel"]["fast_cli"], true);
 
         let ctx = build_context_payload(&dir);
         assert_eq!(ctx["num_ctx"], DEFAULT_NUM_CTX);
-        assert_eq!(ctx["skills"]["count"], 0);
 
         let mem = build_memory_payload(&dir);
         assert_eq!(mem["used_chars"], 0);
@@ -975,7 +1205,6 @@ mod tests {
         assert_eq!(mcp["count"], 0);
         assert_eq!(mcp["servers"].as_array().unwrap().len(), 0);
 
-        // Sibling `zelyr` exe takes precedence when present next to current_exe().
         let bin_dir = dir.join("venv_bin");
         fs::create_dir_all(&bin_dir).unwrap();
         let fast_exe = bin_dir.join("zelyr-fast");

@@ -1215,3 +1215,24 @@ def test_distill_to_skill_serializes_redacted_cached_trajectory_and_parses_clean
         assert "OK_MARK" in send_steps[0].get("expected", "")
     finally:
         mgr.close_all()
+
+
+def test_pty_render_text_delegates_to_native_accel_strip_ansi(monkeypatch):
+    from zelyr.engine import native_accel
+    from zelyr.engine.pty_sessions import BuiltinVT100Screen, _strip_ansi_clean
+
+    calls = []
+    orig = native_accel.strip_ansi_sequences
+
+    def _spy(text: str) -> str:
+        calls.append(text)
+        return orig(text)
+
+    monkeypatch.setattr(native_accel, "strip_ansi_sequences", _spy)
+    assert _strip_ansi_clean("\x1b[32mgreen\x1b[0m \x1b]0;title\x07ok") == "green ok"
+    assert len(calls) == 1
+
+    scr = BuiltinVT100Screen(cols=40, rows=5)
+    scr.feed("hello world")
+    assert "hello world" in scr.render_text()
+    assert len(calls) == 2

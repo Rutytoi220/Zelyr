@@ -576,10 +576,11 @@ def _canonicalize_path_str(raw: str, workspace_root: Optional[Path]) -> str:
 
 def _is_path_within(path_str: str, root: Path) -> bool:
     try:
-        target = Path(path_str).resolve(strict=False)
-        base = root.resolve(strict=False)
-        target.relative_to(base)
-        return True
+        from zelyr.engine.native_accel import is_path_within_root
+
+        target_str = str(Path(path_str).expanduser())
+        base_str = str(root.expanduser())
+        return is_path_within_root(target_str, base_str)
     except Exception:
         return False
 
@@ -3617,7 +3618,9 @@ def build_file_edit_diff_preview(
         candidate = Path(raw_path).expanduser()
         target_path = candidate.resolve() if candidate.is_absolute() else (base_dir / candidate).resolve()
         if workspace_root is not None and not candidate.is_absolute():
-            if not target_path.is_relative_to(base_dir):
+            from zelyr.engine.native_accel import is_path_within_root
+
+            if not is_path_within_root(str(target_path), str(base_dir)):
                 return None
     except Exception:
         return None

@@ -752,8 +752,7 @@ class BuiltinVT100Screen:
         lines = self.display_lines()
         while lines and not lines[-1]:
             lines.pop()
-        cleaned = _RESIDUAL_ANSI_RE.sub("", "\n".join(lines))
-        return cleaned
+        return _strip_ansi_clean("\n".join(lines))
 
 
 class _VirtualTerminalBuffer:
@@ -838,9 +837,16 @@ class _VirtualTerminalBuffer:
             lines = [str(line).rstrip() for line in self._pyte_screen.display]
             while lines and not lines[-1]:
                 lines.pop()
-            return _RESIDUAL_ANSI_RE.sub("", "\n".join(lines))
+            return _strip_ansi_clean("\n".join(lines))
         assert self._fallback is not None
         return self._fallback.render_text()
+
+
+def _strip_ansi_clean(text: str) -> str:
+    """Strip VT100/ANSI escape sequences using Rust native_accel when available."""
+    from zelyr.engine.native_accel import strip_ansi_sequences
+
+    return _RESIDUAL_ANSI_RE.sub("", strip_ansi_sequences(text))
 
 
 # ── Managed PTY Session & Manager ────────────────────────────────────────────
