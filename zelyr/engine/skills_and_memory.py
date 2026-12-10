@@ -546,7 +546,7 @@ def search_local_knowledge(
     if not tokens:
         return []
     cap = max(1, int(limit))
-    results: List[dict[str, Any]] = []
+    candidates: List[tuple[tuple[str, str, str, str], dict[str, Any]]] = []
 
     # 1. Curated MEMORY.md lines.
     memory_path = _memory_path(config_dir)
@@ -556,18 +556,11 @@ def search_local_knowledge(
         except Exception:
             memory_lines = []
         for index, line in enumerate(memory_lines, start=1):
-            score = _match_score(line, tokens, phrase)
-            if score <= 0:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
                 continue
-            results.append(
-                {
-                    "source": "memory",
-                    "title": "MEMORY.md",
-                    "location": str(memory_path),
-                    "snippet": _recall_snippet(line, phrase),
-                    "score": score,
-                    "metadata": {"line": index},
-                }
+            candidates.append(
+                (("memory", "MEMORY.md", str(memory_path), stripped), {"line": index})
             )
 
     # 2. SKILL.md playbooks (names, descriptions, body lines).
@@ -576,51 +569,70 @@ def search_local_knowledge(
     except Exception:
         skills = []
     for skill in skills:
-        best_score = 0.0
-        best_snippet = ""
+        best_line = skill.description or skill.name
+        best_line_score = 0.0
         for candidate in (skill.name, skill.description, *skill.body.splitlines()):
-            score = _match_score(candidate, tokens, phrase)
-            if score > best_score:
-                best_score = score
-                best_snippet = candidate
-        if best_score <= 0:
-            continue
-        if skill.name.casefold() == phrase:
-            best_score += 5.0
-        elif phrase in skill.name.casefold():
-            best_score += 2.0
-        results.append(
-            {
-                "source": "skill",
-                "title": skill.name,
-                "location": str(skill.path),
-                "snippet": _recall_snippet(best_snippet or skill.description, phrase),
-                "score": best_score,
-                "metadata": {"source_kind": skill.source},
-            }
+            sc = _match_score(candidate, tokens, phrase)
+            if sc > best_line_score:
+                best_line_score = sc
+                best_line = candidate
+        content_text = best_line if best_line_score > 0 else f"{skill.name} {skill.description} {skill.body}"
+        candidates.append(
+            (
+                ("skill", skill.name, str(skill.path), content_text),
+                {"source_kind": skill.source},
+            )
         )
 
     # 3. SQLite FTS5 past conversation transcripts.
-    results.extend(
-        _search_session_history(
-            query,
-            tokens,
-            phrase,
-            db_path=db_path,
-            limit=cap,
+    for session_hit in _search_session_history(
+        query,
+        tokens,
+        phrase,
+        db_path=db_path,
+        limit=cap,
+    ):
+        candidates.append(
+            (
+                (
+                    "session",
+                    str(session_hit.get("title") or "Session"),
+                    str(session_hit.get("location") or ""),
+                    str(session_hit.get("snippet") or ""),
+                ),
+                dict(session_hit.get("metadata") or {}),
+            )
         )
-    )
 
-    priority = {"memory": 0, "skill": 1, "session": 2}
-    results.sort(
-        key=lambda hit: (
-            -float(hit.get("score", 0.0)),
-            priority.get(str(hit.get("source")), 9),
-            str(hit.get("title", "")).casefold(),
-            str(hit.get("location", "")).casefold(),
+    if not candidates:
+        return []
+
+    from collections import deque
+    from zelyr.engine.native_accel import rank_text_snippets
+
+    meta_by_entry: Dict[tuple[str, str, str, str], deque[dict[str, Any]]] = {}
+    raw_entries: List[tuple[str, str, str, str]] = []
+    for entry_tuple, meta in candidates:
+        raw_entries.append(entry_tuple)
+        meta_by_entry.setdefault(entry_tuple, deque()).append(meta)
+
+    ranked = rank_text_snippets(query, raw_entries, cap)
+    results: List[dict[str, Any]] = []
+    for score, source, title, location, content in ranked:
+        key = (source, title, location, content)
+        meta_queue = meta_by_entry.get(key)
+        meta = meta_queue.popleft() if meta_queue else {}
+        results.append(
+            {
+                "source": source,
+                "title": title,
+                "location": location,
+                "snippet": _recall_snippet(content, phrase),
+                "score": float(score),
+                "metadata": meta,
+            }
         )
-    )
-    return results[:cap]
+    return results
 
 
 def _estimate_tokens(text: Any) -> int:

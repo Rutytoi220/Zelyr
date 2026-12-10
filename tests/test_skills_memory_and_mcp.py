@@ -1764,3 +1764,36 @@ def test_native_accel_pure_python_fallback_parity(monkeypatch):
     assert len(h1) == 12
     assert h1 == h2
     assert native_accel.kv_prefix_hash("") == ""
+
+
+def test_native_accel_path_containment_and_rank_snippets_parity(monkeypatch, tmp_path):
+    from zelyr.engine import native_accel
+
+    work_root = tmp_path / "work"
+    work_root.mkdir()
+    evil_root = tmp_path / "work_evil"
+    evil_root.mkdir()
+
+    def _run_assertions():
+        assert native_accel.is_path_within_root(str(work_root / "sub" / "a.txt"), str(work_root)) is True
+        assert native_accel.is_path_within_root(str(work_root), str(work_root)) is True
+        assert native_accel.is_path_within_root(str(evil_root / "x.txt"), str(work_root)) is False
+        assert native_accel.is_path_within_root(str(work_root / ".." / "work_evil" / "x.txt"), str(work_root)) is False
+        assert native_accel.is_path_within_root("../../etc/passwd", str(work_root)) is False
+
+        entries = [
+            ("memory", "MEMORY.md", str(tmp_path / "MEMORY.md"), "Docker registry on port 5000"),
+            ("skill", "docker-deploy", str(tmp_path / "SKILL.md"), "Deploy docker containers cleanly"),
+            ("session", "chat", "s1", "Unrelated bash note"),
+        ]
+        ranked = native_accel.rank_text_snippets("docker deploy", entries, 5)
+        assert len(ranked) == 2
+        assert ranked[0][2] == "docker-deploy"
+        assert ranked[0][0] > ranked[1][0]
+
+    if native_accel.HAS_RUST_ACCEL:
+        _run_assertions()
+
+    monkeypatch.setattr(native_accel, "HAS_RUST_ACCEL", False)
+    monkeypatch.setattr(native_accel, "_native", None)
+    _run_assertions()

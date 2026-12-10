@@ -17,9 +17,11 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 struct SkillEntry {
     name: String,
     description: String,
+    source: String,
     path: String,
     #[serde(skip_serializing)]
     body: String,
+    #[serde(skip_serializing)]
     has_cached_trajectory: bool,
 }
 
@@ -27,6 +29,7 @@ struct SkillEntry {
 struct RecallHit {
     source: String,
     title: String,
+    location: String,
     snippet: String,
     score: i64,
 }
@@ -76,10 +79,15 @@ fn score_skill(query: &str, name: &str, description: &str, body: &str) -> i64 {
     if q.is_empty() {
         return 0;
     }
+    let q_low = query.trim().to_ascii_lowercase();
+    let n_low = name.trim().to_ascii_lowercase();
     let n = tokenize(name);
     let d = tokenize(description);
     let b = tokenize(body);
     let mut score = 0i64;
+    if !n_low.is_empty() && !q_low.is_empty() && (n_low.contains(&q_low) || q_low.contains(&n_low)) {
+        score += 20;
+    }
     for tok in &q {
         if n.contains(tok) {
             score += 5;
@@ -148,6 +156,7 @@ fn load_skills(config_dir: &Path) -> Vec<SkillEntry> {
         out.push(SkillEntry {
             name,
             description,
+            source: "user".to_string(),
             path: skill_md.to_string_lossy().to_string(),
             body,
             has_cached_trajectory,
@@ -157,12 +166,22 @@ fn load_skills(config_dir: &Path) -> Vec<SkillEntry> {
     out
 }
 
-fn load_memory_stats(config_dir: &Path) -> (String, usize, usize, f64) {
+fn load_memory_stats(config_dir: &Path) -> (PathBuf, String, usize, usize, usize, f64, bool) {
     let mem_path = config_dir.join("MEMORY.md");
     let content = fs::read_to_string(&mem_path).unwrap_or_default();
     let used_chars = content.chars().count();
+    let remaining_chars = MEMORY_BUDGET_CHARS.saturating_sub(used_chars);
     let pct_used = ((used_chars as f64 / MEMORY_BUDGET_CHARS as f64) * 1000.0).round() / 10.0;
-    (content, used_chars, MEMORY_BUDGET_CHARS, pct_used)
+    let near_limit = pct_used >= 80.0;
+    (
+        mem_path,
+        content,
+        used_chars,
+        MEMORY_BUDGET_CHARS,
+        remaining_chars,
+        pct_used,
+        near_limit,
+    )
 }
 
 fn load_routines(config_dir: &Path) -> Vec<Value> {
@@ -187,6 +206,23 @@ fn load_routine_history(config_dir: &Path) -> Vec<Value> {
         .filter(|l| !l.trim().is_empty())
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .collect()
+}
+
+fn filter_routine_history(config_dir: &Path, filter: Option<&str>, limit: usize) -> Vec<Value> {
+    let mut entries: Vec<Value> = load_routine_history(config_dir)
+        .into_iter()
+        .rev()
+        .filter(|e| match filter {
+            None => true,
+            Some(f) => {
+                e.get("skill_name").and_then(|v| v.as_str()) == Some(f)
+                    || e.get("routine_id").and_then(|v| v.as_str()) == Some(f)
+            }
+        })
+        .take(limit.max(1))
+        .collect();
+    entries.reverse();
+    entries
 }
 
 fn load_mcp_servers(config: &Value) -> Vec<(String, Value)> {
@@ -215,8 +251,9 @@ fn kv_prefix_hash(prefix: &str) -> String {
 
 fn build_doctor_payload(config_dir: &Path) -> Value {
     let config = read_json_file(&config_dir.join("config.json"));
-    let (_, used_chars, budget_chars, pct_used) = load_memory_stats(config_dir);
+    let (_, _, used_chars, budget_chars, _, pct_used, _) = load_memory_stats(config_dir);
     let skills = load_skills(config_dir);
+    let skill_names: Vec<String> = skills.iter().map(|s| s.name.clone()).collect();
     let routines = load_routines(config_dir);
     let enabled_routines = routines
         .iter()
@@ -246,7 +283,8 @@ fn build_doctor_payload(config_dir: &Path) -> Value {
             "pct_used": pct_used,
         },
         "skills": {
-            "count": skills.len(),
+            "count": skill_names.len(),
+            "names": skill_names,
         },
         "routines": {
             "total": routines.len(),
@@ -265,7 +303,7 @@ fn build_context_payload(config_dir: &Path) -> Value {
     let active_preset = config
         .get("active_preset")
         .and_then(|v| v.as_str())
-        .unwrap_or("default")
+        .unwrap_or("")
         .to_string();
     let provider = config
         .get("provider")
@@ -275,30 +313,48 @@ fn build_context_payload(config_dir: &Path) -> Value {
     let model = config
         .get("model")
         .and_then(|v| v.as_str())
-        .unwrap_or("qwen2.5:7b")
+        .unwrap_or("qwen3.5:4b")
+        .to_string();
+    let ollama_base_url = config
+        .get("ollama_base_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("http://127.0.0.1:11434")
         .to_string();
     let num_ctx = config
         .get("num_ctx")
         .and_then(|v| v.as_u64())
         .unwrap_or(DEFAULT_NUM_CTX);
 
-    let (mem_content, used_chars, budget_chars, pct_used) = load_memory_stats(config_dir);
+    let (_, _, used_chars, budget_chars, remaining_chars, pct_used, near_limit) =
+        load_memory_stats(config_dir);
+    let estimated_tokens = if used_chars == 0 {
+        0
+    } else {
+        (used_chars / 4).max(1)
+    };
     let skills = load_skills(config_dir);
     let skill_names: Vec<String> = skills.iter().map(|s| s.name.clone()).collect();
     let mcp = load_mcp_servers(&config);
     let mcp_names: Vec<String> = mcp.iter().map(|(n, _)| n.clone()).collect();
-    let prefix_seed = format!("{active_preset}:{provider}:{model}:{used_chars}:{}", skills.len());
+    let prefix_seed = format!(
+        "{active_preset}:{provider}:{model}:{used_chars}:{}",
+        skills.len()
+    );
 
     json!({
         "active_preset": active_preset,
         "provider": provider,
         "model": model,
+        "ollama_base_url": ollama_base_url,
         "num_ctx": num_ctx,
         "memory": {
             "used_chars": used_chars,
+            "max_chars": budget_chars,
             "budget_chars": budget_chars,
+            "remaining_chars": remaining_chars,
             "pct_used": pct_used,
-            "has_content": !mem_content.trim().is_empty(),
+            "near_limit": near_limit,
+            "estimated_tokens": estimated_tokens,
         },
         "skills": {
             "count": skill_names.len(),
@@ -315,6 +371,93 @@ fn build_context_payload(config_dir: &Path) -> Value {
     })
 }
 
+fn build_memory_payload(config_dir: &Path) -> Value {
+    let (mem_path, content, used_chars, budget_chars, remaining_chars, pct_used, near_limit) =
+        load_memory_stats(config_dir);
+    json!({
+        "used_chars": used_chars,
+        "max_chars": budget_chars,
+        "remaining_chars": remaining_chars,
+        "pct_used": pct_used,
+        "near_limit": near_limit,
+        "path": mem_path.to_string_lossy(),
+        "budget_chars": budget_chars,
+        "content": content,
+    })
+}
+
+fn build_mcp_payload(config_dir: &Path) -> Value {
+    let config = read_json_file(&config_dir.join("config.json"));
+    let servers = load_mcp_servers(&config);
+    let items: Vec<Value> = servers
+        .iter()
+        .map(|(name, cfg)| {
+            let command = cfg.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            let args = cfg
+                .get("args")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let enabled = cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+            json!({
+                "name": name,
+                "command": command,
+                "args": args,
+                "enabled": enabled,
+                "config": cfg,
+            })
+        })
+        .collect();
+    json!({
+        "count": items.len(),
+        "servers": items,
+        "presets": ["git", "fetch", "filesystem"],
+    })
+}
+
+fn build_skill_show_payload(config_dir: &Path, target: &str) -> Option<Value> {
+    let found = load_skills(config_dir)
+        .into_iter()
+        .find(|s| s.name == target)?;
+    let content = fs::read_to_string(&found.path).unwrap_or_default();
+    Some(json!({
+        "name": found.name,
+        "description": found.description,
+        "source": found.source,
+        "path": found.path,
+        "content": content,
+    }))
+}
+
+fn build_skill_match_payload(config_dir: &Path, query: &str, limit: usize) -> Value {
+    let mut scored: Vec<(i64, SkillEntry)> = load_skills(config_dir)
+        .into_iter()
+        .map(|s| (score_skill(query, &s.name, &s.description, &s.body), s))
+        .filter(|(sc, _)| *sc > 0)
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+    scored.truncate(limit.max(1));
+    let items: Vec<Value> = scored
+        .iter()
+        .map(|(sc, s)| {
+            json!({
+                "name": s.name,
+                "description": s.description,
+                "source": s.source,
+                "path": s.path,
+                "score": sc,
+                "has_cached_trajectory": s.has_cached_trajectory,
+            })
+        })
+        .collect();
+    json!({
+        "ok": true,
+        "query": query,
+        "count": items.len(),
+        "matches": items,
+    })
+}
+
 fn search_recall(config_dir: &Path, query: &str, limit: usize) -> Vec<RecallHit> {
     let q_tokens = tokenize(query);
     if q_tokens.is_empty() {
@@ -322,7 +465,7 @@ fn search_recall(config_dir: &Path, query: &str, limit: usize) -> Vec<RecallHit>
     }
     let mut hits = Vec::new();
 
-    let (mem_content, _, _, _) = load_memory_stats(config_dir);
+    let (mem_path, mem_content, _, _, _, _, _) = load_memory_stats(config_dir);
     for line in mem_content.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -332,8 +475,9 @@ fn search_recall(config_dir: &Path, query: &str, limit: usize) -> Vec<RecallHit>
         let overlap = q_tokens.intersection(&line_tokens).count() as i64;
         if overlap > 0 {
             hits.push(RecallHit {
-                source: "MEMORY".to_string(),
+                source: "memory".to_string(),
                 title: "MEMORY.md".to_string(),
+                location: mem_path.to_string_lossy().to_string(),
                 snippet: trimmed.chars().take(160).collect(),
                 score: overlap * 4,
             });
@@ -346,11 +490,19 @@ fn search_recall(config_dir: &Path, query: &str, limit: usize) -> Vec<RecallHit>
             let snippet = if !skill.description.is_empty() {
                 skill.description.clone()
             } else {
-                skill.body.lines().next().unwrap_or("").chars().take(160).collect()
+                skill
+                    .body
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(160)
+                    .collect()
             };
             hits.push(RecallHit {
-                source: "SKILL".to_string(),
+                source: "skill".to_string(),
                 title: skill.name,
+                location: skill.path,
                 snippet,
                 score: sc,
             });
@@ -416,10 +568,26 @@ fn print_help() {
     );
 }
 
+fn resolve_fallback_exe(current_exe: Option<&Path>) -> PathBuf {
+    if let Some(cur) = current_exe {
+        if let Some(parent) = cur.parent() {
+            let sibling = parent.join("zelyr");
+            if sibling.is_file() && sibling != cur {
+                return sibling;
+            }
+        }
+    }
+    PathBuf::from("zelyr")
+}
+
 fn exec_python_fallback(raw_args: &[String]) -> ! {
-    let exe_name = CString::new("zelyr").expect("static cstr");
+    let current = env::current_exe().ok();
+    let exe_path = resolve_fallback_exe(current.as_deref());
+    let exe_cstr = CString::new(exe_path.as_os_str().as_bytes()).unwrap_or_else(|_| {
+        CString::new("zelyr").expect("static cstr")
+    });
     let mut c_args = Vec::with_capacity(raw_args.len() + 1);
-    c_args.push(exe_name.clone());
+    c_args.push(exe_cstr.clone());
     for arg in raw_args {
         if let Ok(c) = CString::new(arg.as_bytes()) {
             c_args.push(c);
@@ -431,13 +599,17 @@ fn exec_python_fallback(raw_args: &[String]) -> ! {
         .chain(std::iter::once(std::ptr::null()))
         .collect();
     unsafe {
-        libc_execvp(exe_name.as_ptr(), ptrs.as_ptr());
+        libc_execvp(exe_cstr.as_ptr(), ptrs.as_ptr());
     }
-    eprintln!("zelyr-fast: failed to exec `zelyr` fallback");
+    eprintln!(
+        "zelyr-fast: failed to exec `{}` fallback",
+        exe_path.display()
+    );
     process::exit(127);
 }
 
 mod libc_types {
+    #[allow(non_camel_case_types)]
     pub type c_char = std::os::raw::c_char;
 }
 
@@ -512,13 +684,23 @@ fn main() {
             if want_json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&json!({ "query": query, "results": hits })).unwrap()
+                    serde_json::to_string_pretty(&json!({
+                        "query": query,
+                        "count": hits.len(),
+                        "hits": hits,
+                    }))
+                    .unwrap()
                 );
             } else if hits.is_empty() {
                 println!("No matches found.");
             } else {
                 for h in hits {
-                    println!("[{}] {}: {}", h.source, h.title, h.snippet);
+                    println!(
+                        "[{}] {}: {}",
+                        h.source.to_ascii_uppercase(),
+                        h.title,
+                        h.snippet
+                    );
                 }
             }
         }
@@ -530,7 +712,11 @@ fn main() {
                     if want_json {
                         println!(
                             "{}",
-                            serde_json::to_string_pretty(&json!({ "skills": skills })).unwrap()
+                            serde_json::to_string_pretty(&json!({
+                                "count": skills.len(),
+                                "skills": skills,
+                            }))
+                            .unwrap()
                         );
                     } else if skills.is_empty() {
                         println!("No skills found.");
@@ -546,20 +732,11 @@ fn main() {
                         eprintln!("Usage: zelyr-fast skill show <name> [--json]");
                         process::exit(2);
                     };
-                    let skills = load_skills(&config_dir);
-                    if let Some(found) = skills.into_iter().find(|s| s.name == *target) {
-                        let content = fs::read_to_string(&found.path).unwrap_or_default();
+                    if let Some(payload) = build_skill_show_payload(&config_dir, target) {
                         if want_json {
-                            println!(
-                                "{}",
-                                serde_json::to_string_pretty(&json!({
-                                    "name": found.name,
-                                    "path": found.path,
-                                    "content": content,
-                                })).unwrap()
-                            );
+                            println!("{}", serde_json::to_string_pretty(&payload).unwrap());
                         } else {
-                            print!("{content}");
+                            print!("{}", payload["content"].as_str().unwrap_or(""));
                         }
                     } else {
                         eprintln!("Skill not found: {target}");
@@ -574,33 +751,17 @@ fn main() {
                     }
                     let query = pos.join(" ");
                     let limit = parse_limit(&rest[1..], 3);
-                    let mut scored: Vec<(i64, SkillEntry)> = load_skills(&config_dir)
-                        .into_iter()
-                        .map(|s| (score_skill(&query, &s.name, &s.description, &s.body), s))
-                        .filter(|(sc, _)| *sc > 0)
-                        .collect();
-                    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
-                    scored.truncate(limit);
+                    let payload = build_skill_match_payload(&config_dir, &query, limit);
                     if want_json {
-                        let items: Vec<Value> = scored
-                            .iter()
-                            .map(|(sc, s)| {
-                                json!({
-                                    "name": s.name,
-                                    "description": s.description,
-                                    "path": s.path,
-                                    "score": sc,
-                                    "has_cached_trajectory": s.has_cached_trajectory,
-                                })
-                            })
-                            .collect();
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&json!({ "query": query, "matches": items })).unwrap()
-                        );
+                        println!("{}", serde_json::to_string_pretty(&payload).unwrap());
                     } else {
-                        for (sc, s) in scored {
-                            println!("{} (score={}): {}", s.name, sc, s.description);
+                        for item in payload["matches"].as_array().into_iter().flatten() {
+                            println!(
+                                "{} (score={}): {}",
+                                item["name"].as_str().unwrap_or(""),
+                                item["score"],
+                                item["description"].as_str().unwrap_or(""),
+                            );
                         }
                     }
                 }
@@ -615,7 +776,11 @@ fn main() {
                     if want_json {
                         println!(
                             "{}",
-                            serde_json::to_string_pretty(&json!({ "routines": routines })).unwrap()
+                            serde_json::to_string_pretty(&json!({
+                                "count": routines.len(),
+                                "routines": routines,
+                            }))
+                            .unwrap()
                         );
                     } else if routines.is_empty() {
                         println!("No routines scheduled.");
@@ -632,23 +797,15 @@ fn main() {
                     let pos = positional_args(&rest[1..]);
                     let filter = pos.first().map(|s| s.as_str());
                     let limit = parse_limit(&rest[1..], 20);
-                    let mut entries: Vec<Value> = load_routine_history(&config_dir)
-                        .into_iter()
-                        .rev()
-                        .filter(|e| match filter {
-                            None => true,
-                            Some(f) => {
-                                e.get("skill_name").and_then(|v| v.as_str()) == Some(f)
-                                    || e.get("routine_id").and_then(|v| v.as_str()) == Some(f)
-                            }
-                        })
-                        .take(limit)
-                        .collect();
-                    entries.reverse();
+                    let entries = filter_routine_history(&config_dir, filter, limit);
                     if want_json {
                         println!(
                             "{}",
-                            serde_json::to_string_pretty(&json!({ "history": entries })).unwrap()
+                            serde_json::to_string_pretty(&json!({
+                                "count": entries.len(),
+                                "history": entries,
+                            }))
+                            .unwrap()
                         );
                     } else {
                         for e in entries {
@@ -665,19 +822,11 @@ fn main() {
         "memory" => {
             let sub = rest.first().map(|s| s.as_str()).unwrap_or("show");
             if sub == "show" || sub.starts_with("--") {
-                let (content, used_chars, budget_chars, pct_used) = load_memory_stats(&config_dir);
+                let payload = build_memory_payload(&config_dir);
                 if want_json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&json!({
-                            "content": content,
-                            "used_chars": used_chars,
-                            "budget_chars": budget_chars,
-                            "pct_used": pct_used,
-                        })).unwrap()
-                    );
+                    println!("{}", serde_json::to_string_pretty(&payload).unwrap());
                 } else {
-                    print!("{content}");
+                    print!("{}", payload["content"].as_str().unwrap_or(""));
                 }
             } else {
                 exec_python_fallback(&raw_args);
@@ -686,22 +835,17 @@ fn main() {
         "mcp" => {
             let sub = rest.first().map(|s| s.as_str()).unwrap_or("list");
             if sub == "list" || sub.starts_with("--") {
-                let config = read_json_file(&config_dir.join("config.json"));
-                let servers = load_mcp_servers(&config);
+                let payload = build_mcp_payload(&config_dir);
                 if want_json {
-                    let items: Vec<Value> = servers
-                        .iter()
-                        .map(|(name, cfg)| json!({ "name": name, "config": cfg }))
-                        .collect();
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&json!({ "servers": items })).unwrap()
-                    );
-                } else if servers.is_empty() {
-                    println!("No MCP servers configured.");
+                    println!("{}", serde_json::to_string_pretty(&payload).unwrap());
                 } else {
-                    for (name, _) in servers {
-                        println!("{name}");
+                    let servers = payload["servers"].as_array().map(|v| v.as_slice()).unwrap_or(&[]);
+                    if servers.is_empty() {
+                        println!("No MCP servers configured.");
+                    } else {
+                        for s in servers {
+                            println!("{}", s["name"].as_str().unwrap_or(""));
+                        }
                     }
                 }
             } else {
@@ -710,7 +854,6 @@ fn main() {
         }
         _ => exec_python_fallback(&raw_args),
     }
-    let _ = Path::new("").as_os_str().as_bytes();
 }
 
 #[cfg(test)]
@@ -761,7 +904,11 @@ mod tests {
     #[test]
     fn test_recall_and_skill_match_and_routines() {
         let dir = make_temp_dir("recall_skills");
-        fs::write(dir.join("MEMORY.md"), "- Docker registry runs on port 5000\n").unwrap();
+        fs::write(
+            dir.join("MEMORY.md"),
+            "- Docker registry runs on port 5000\n",
+        )
+        .unwrap();
         let skill_dir = dir.join("skills").join("docker-prune");
         fs::create_dir_all(&skill_dir).unwrap();
         fs::write(
@@ -776,7 +923,11 @@ mod tests {
         .unwrap();
         fs::write(
             dir.join("routine_history.jsonl"),
-            "{\"timestamp\":\"2026-12-10T00:00:00Z\",\"routine_id\":\"r1\",\"skill_name\":\"docker-prune\",\"status\":\"ok\"}\n",
+            concat!(
+                "{\"timestamp\":\"2026-12-10T00:00:00Z\",\"routine_id\":\"r1\",\"skill_name\":\"docker-prune\",\"status\":\"ok\"}\n",
+                "{\"timestamp\":\"2026-12-10T01:00:00Z\",\"routine_id\":\"r2\",\"skill_name\":\"other-skill\",\"status\":\"blocked\"}\n",
+                "{\"timestamp\":\"2026-12-10T02:00:00Z\",\"routine_id\":\"r1\",\"skill_name\":\"docker-prune\",\"status\":\"error\"}\n",
+            ),
         )
         .unwrap();
 
@@ -784,7 +935,57 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(load_skills(&dir).len(), 1);
         assert_eq!(load_routines(&dir).len(), 1);
-        assert_eq!(load_routine_history(&dir).len(), 1);
+        assert_eq!(load_routine_history(&dir).len(), 3);
+
+        let filtered = filter_routine_history(&dir, Some("docker-prune"), 1);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0]["status"], "error");
+
+        let show = build_skill_show_payload(&dir, "docker-prune").unwrap();
+        assert_eq!(show["name"], "docker-prune");
+        assert!(show["content"].as_str().unwrap().contains("docker system prune"));
+        assert!(build_skill_show_payload(&dir, "missing").is_none());
+
+        let matched = build_skill_match_payload(&dir, "docker prune", 3);
+        assert_eq!(matched["count"], 1);
+        assert_eq!(matched["matches"][0]["name"], "docker-prune");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_memory_mcp_empty_defaults_and_sibling_exe_resolution() {
+        let dir = make_temp_dir("empty_defaults");
+        let doc = build_doctor_payload(&dir);
+        assert_eq!(doc["skills"]["count"], 0);
+        assert_eq!(doc["routines"]["total"], 0);
+        assert_eq!(doc["mcp_servers"]["configured"], 0);
+        assert_eq!(doc["memory"]["used_chars"], 0);
+
+        let ctx = build_context_payload(&dir);
+        assert_eq!(ctx["num_ctx"], DEFAULT_NUM_CTX);
+        assert_eq!(ctx["skills"]["count"], 0);
+
+        let mem = build_memory_payload(&dir);
+        assert_eq!(mem["used_chars"], 0);
+        assert_eq!(mem["budget_chars"], MEMORY_BUDGET_CHARS);
+        assert_eq!(mem["content"], "");
+
+        let mcp = build_mcp_payload(&dir);
+        assert_eq!(mcp["count"], 0);
+        assert_eq!(mcp["servers"].as_array().unwrap().len(), 0);
+
+        // Sibling `zelyr` exe takes precedence when present next to current_exe().
+        let bin_dir = dir.join("venv_bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let fast_exe = bin_dir.join("zelyr-fast");
+        let py_exe = bin_dir.join("zelyr");
+        fs::write(&fast_exe, "#!/bin/sh\n").unwrap();
+        fs::write(&py_exe, "#!/bin/sh\n").unwrap();
+        assert_eq!(resolve_fallback_exe(Some(&fast_exe)), py_exe);
+
+        fs::remove_file(&py_exe).unwrap();
+        assert_eq!(resolve_fallback_exe(Some(&fast_exe)), PathBuf::from("zelyr"));
 
         let _ = fs::remove_dir_all(&dir);
     }

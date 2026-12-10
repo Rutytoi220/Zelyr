@@ -1,6 +1,7 @@
 use pyo3::prelude::*;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
 
 const SECRET_FLAGS: &[&str] = &[
     "--password",
@@ -293,12 +294,150 @@ pub fn kv_prefix_hash(prefix: &str) -> String {
     hex_str
 }
 
+fn normalize_path_for_containment(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+
+    // Lexical normalization first so `..` traversal is resolved cleanly even if leaf doesn't exist.
+    let mut stack: Vec<std::ffi::OsString> = Vec::new();
+    let mut has_root = false;
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => stack.push(p.as_os_str().to_os_string()),
+            Component::RootDir => {
+                has_root = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !stack.is_empty() {
+                    stack.pop();
+                } else if !has_root {
+                    return None;
+                }
+            }
+            Component::Normal(s) => stack.push(s.to_os_string()),
+        }
+    }
+
+    let mut normalized = if has_root {
+        PathBuf::from(std::path::MAIN_SEPARATOR_STR)
+    } else {
+        PathBuf::new()
+    };
+    for part in stack {
+        normalized.push(part);
+    }
+
+    // Walk up until an existing ancestor can be canonicalized to catch symlink escapes.
+    let mut probe = normalized.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(probe) {
+            let mut full = canon;
+            for part in tail.into_iter().rev() {
+                full.push(part);
+            }
+            return Some(full);
+        }
+        match (probe.file_name(), probe.parent()) {
+            (Some(name), Some(parent)) => {
+                tail.push(name.to_os_string());
+                probe = parent;
+            }
+            _ => return Some(normalized),
+        }
+    }
+}
+
+/// Lexical + canonical path-containment check rejecting `..` traversal and prefix collisions.
+#[pyfunction]
+pub fn is_path_within_root(candidate_path: &str, allowed_root: &str) -> bool {
+    let Some(cand) = normalize_path_for_containment(candidate_path) else {
+        return false;
+    };
+    let Some(root) = normalize_path_for_containment(allowed_root) else {
+        return false;
+    };
+    cand.starts_with(&root)
+}
+
+fn source_priority(source_type: &str) -> u8 {
+    match source_type.to_ascii_lowercase().as_str() {
+        "memory" => 0,
+        "skill" => 1,
+        "session" => 2,
+        _ => 9,
+    }
+}
+
+/// Fast Rust token-overlap ranker over `(source_type, title, path, content)` entries.
+#[pyfunction]
+pub fn rank_text_snippets(
+    query: &str,
+    entries: Vec<(String, String, String, String)>,
+    limit: usize,
+) -> Vec<(i64, String, String, String, String)> {
+    let q_terms = tokenize_terms(query);
+    if q_terms.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let phrase: String = {
+        let mut sorted: Vec<&str> = q_terms.iter().map(|s| s.as_str()).collect();
+        sorted.sort();
+        query.trim().to_ascii_lowercase()
+    };
+
+    let mut scored: Vec<(i64, String, String, String, String)> = Vec::new();
+    for (source_type, title, path, content) in entries {
+        let title_low = title.to_ascii_lowercase();
+        let content_low = content.to_ascii_lowercase();
+        let title_terms = tokenize_terms(&title_low);
+        let content_terms = tokenize_terms(&content_low);
+
+        let content_overlap = q_terms.intersection(&content_terms).count() as i64;
+        let title_overlap = q_terms.intersection(&title_terms).count() as i64;
+        if content_overlap == 0 && title_overlap == 0 {
+            continue;
+        }
+
+        let mut score = content_overlap * 4 + title_overlap * 6;
+        if !phrase.is_empty() && content_low.contains(&phrase) {
+            score += 10;
+        }
+        if !phrase.is_empty() && title_low.contains(&phrase) {
+            score += 8;
+        }
+        if score > 0 {
+            scored.push((score, source_type, title, path, content));
+        }
+    }
+
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| source_priority(&a.1).cmp(&source_priority(&b.1)))
+            .then_with(|| a.2.to_ascii_lowercase().cmp(&b.2.to_ascii_lowercase()))
+            .then_with(|| a.3.to_ascii_lowercase().cmp(&b.3.to_ascii_lowercase()))
+    });
+    scored.truncate(limit.max(1));
+    scored
+}
+
 #[pymodule]
 fn zelyr_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(redact_secret_text, m)?)?;
     m.add_function(wrap_pyfunction!(strip_ansi_sequences, m)?)?;
     m.add_function(wrap_pyfunction!(score_skill_match, m)?)?;
     m.add_function(wrap_pyfunction!(kv_prefix_hash, m)?)?;
+    m.add_function(wrap_pyfunction!(is_path_within_root, m)?)?;
+    m.add_function(wrap_pyfunction!(rank_text_snippets, m)?)?;
     Ok(())
 }
 
@@ -352,5 +491,43 @@ mod tests {
         assert_eq!(h.len(), 12);
         assert!(h.chars().all(|c| c.is_ascii_hexdigit()));
         assert_eq!(kv_prefix_hash(""), "");
+    }
+
+    #[test]
+    fn test_is_path_within_root_rejects_traversal_and_prefix_collision() {
+        assert!(is_path_within_root("/tmp/work/sub/file.txt", "/tmp/work"));
+        assert!(is_path_within_root("/tmp/work", "/tmp/work"));
+        assert!(!is_path_within_root("/tmp/work_evil/file.txt", "/tmp/work"));
+        assert!(!is_path_within_root("/tmp/work/../work_evil/file.txt", "/tmp/work"));
+        assert!(!is_path_within_root("../../etc/passwd", "/tmp/work"));
+        assert!(!is_path_within_root("", "/tmp/work"));
+    }
+
+    #[test]
+    fn test_rank_text_snippets_orders_by_score_and_truncates() {
+        let entries = vec![
+            (
+                "memory".to_string(),
+                "MEMORY.md".to_string(),
+                "/tmp/MEMORY.md".to_string(),
+                "Docker registry listens on port 5000".to_string(),
+            ),
+            (
+                "skill".to_string(),
+                "docker-deploy".to_string(),
+                "/tmp/skills/docker-deploy/SKILL.md".to_string(),
+                "Deploy docker containers cleanly".to_string(),
+            ),
+            (
+                "session".to_string(),
+                "misc chat".to_string(),
+                "sess-1".to_string(),
+                "Unrelated python notes".to_string(),
+            ),
+        ];
+        let ranked = rank_text_snippets("docker deploy", entries, 5);
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].2, "docker-deploy");
+        assert!(ranked[0].0 > ranked[1].0);
     }
 }

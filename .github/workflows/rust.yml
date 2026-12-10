@@ -53,4 +53,5 @@ jobs:
         run: |
           uv run --with maturin maturin build --release --manifest-path rust/zelyr_native/Cargo.toml --out /tmp/zelyr-native-dist
           uv pip install --python .venv/bin/python --force-reinstall /tmp/zelyr-native-dist/zelyr_native-*.whl
-          uv run pytest -v tests/test_skills_memory_and_mcp.py -k "native_accel"
+          uv run python -c "from zelyr.engine import native_accel; assert native_accel.HAS_RUST_ACCEL is True"
+          uv run pytest -p no:qt -v tests/test_skills_memory_and_mcp.py -k "native_accel"

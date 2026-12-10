@@ -1388,7 +1388,15 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
             cfg_dir.mkdir(parents=True, exist_ok=True)
             (cfg_dir / "MEMORY.md").write_text("- Rust fast-path memory note\n", encoding="utf-8")
             (cfg_dir / "config.json").write_text(
-                json.dumps({"active_preset": "fast", "provider": "ollama", "model": "qwen2.5:7b", "num_ctx": 16384}),
+                json.dumps(
+                    {
+                        "active_preset": "fast",
+                        "provider": "ollama",
+                        "model": "qwen2.5:7b",
+                        "num_ctx": 16384,
+                        "mcp_servers": {"fs": {"command": "npx", "args": ["-y", "fs-server"]}},
+                    }
+                ),
                 encoding="utf-8",
             )
             skill_dir = cfg_dir / "skills" / "fast-check"
@@ -1401,13 +1409,22 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
                 json.dumps([{"id": "r1", "skill_name": "fast-check", "schedule": "0 * * * *", "enabled": True}]),
                 encoding="utf-8",
             )
+            (cfg_dir / "routine_history.jsonl").write_text(
+                json.dumps({"timestamp": "2026-12-10T00:00:00Z", "routine_id": "r1", "skill_name": "fast-check", "status": "ok"}) + "\n",
+                encoding="utf-8",
+            )
 
             for args, key in [
                 (["doctor", "--json"], "memory"),
                 (["context", "--json"], "kv_cache"),
-                (["recall", "fast", "--json"], "results"),
+                (["recall", "fast", "--json"], "hits"),
                 (["skill", "list", "--json"], "skills"),
+                (["skill", "show", "fast-check", "--json"], "content"),
+                (["skill", "match", "fast", "--json"], "matches"),
                 (["routine", "list", "--json"], "routines"),
+                (["routine", "history", "--json"], "history"),
+                (["memory", "--json"], "used_chars"),
+                (["mcp", "--json"], "servers"),
             ]:
                 res = subprocess.run([str(fast_bin), *args], capture_output=True, text=True, env=env, timeout=15)
                 self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
