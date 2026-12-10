@@ -365,6 +365,10 @@ class SkillsMemoryDrawer(QFrame):
         self.skill_replay_btn.setObjectName("skillReplayBtn")
         self.skill_replay_btn.clicked.connect(lambda _checked=False: self.replay_selected_skill())
         skill_action_row.addWidget(self.skill_replay_btn)
+        self.skill_audit_btn = QPushButton("Audit Policy")
+        self.skill_audit_btn.setObjectName("skillAuditBtn")
+        self.skill_audit_btn.clicked.connect(lambda _checked=False: self.audit_selected_skill())
+        skill_action_row.addWidget(self.skill_audit_btn)
         self.skill_save_btn = QPushButton("Save Skill")
         self.skill_save_btn.setObjectName("skillSaveBtn")
         self.skill_save_btn.clicked.connect(lambda _checked=False: self.save_selected_skill())
@@ -927,6 +931,8 @@ class SkillsMemoryDrawer(QFrame):
                 self.skill_trajectory_label.setText("")
             if hasattr(self, "skill_replay_btn"):
                 self.skill_replay_btn.setEnabled(False)
+            if hasattr(self, "skill_audit_btn"):
+                self.skill_audit_btn.setEnabled(False)
             if hasattr(self, "skill_save_btn"):
                 self.skill_save_btn.setEnabled(False)
             if hasattr(self, "skill_schedule_btn"):
@@ -941,6 +947,8 @@ class SkillsMemoryDrawer(QFrame):
                 self.skill_trajectory_label.setText("No cached trajectory")
             if hasattr(self, "skill_replay_btn"):
                 self.skill_replay_btn.setEnabled(False)
+            if hasattr(self, "skill_audit_btn"):
+                self.skill_audit_btn.setEnabled(False)
             if hasattr(self, "skill_save_btn"):
                 self.skill_save_btn.setEnabled(False)
             if hasattr(self, "skill_schedule_btn"):
@@ -967,6 +975,8 @@ class SkillsMemoryDrawer(QFrame):
                 self.skill_trajectory_label.setText("No cached trajectory")
         if hasattr(self, "skill_replay_btn"):
             self.skill_replay_btn.setEnabled(bool(traj_steps) and not getattr(self, "_skill_replay_workers", []))
+        if hasattr(self, "skill_audit_btn"):
+            self.skill_audit_btn.setEnabled(bool(traj_steps))
         if hasattr(self, "skill_save_btn"):
             self.skill_save_btn.setEnabled(writable)
         if hasattr(self, "skill_schedule_btn"):
@@ -1042,6 +1052,36 @@ class SkillsMemoryDrawer(QFrame):
         self._skill_replay_workers.append(worker)
         worker.start()
         return worker
+
+    def audit_selected_skill(self) -> Optional[dict]:
+        """Run a synchronous dry-run ExecutionPolicyEngine audit on the selected skill's trajectory."""
+        slug = self._selected_skill_name()
+        if not slug:
+            if hasattr(self, "skill_status_label"):
+                self.skill_status_label.setText("No skill selected.")
+            return None
+        try:
+            res = replay_cached_trajectory(slug, config_dir=self.config_dir, dry_run=True)
+        except ValueError as exc:
+            if hasattr(self, "skill_status_label"):
+                self.skill_status_label.setProperty("status", "err")
+                self.skill_status_label.style().unpolish(self.skill_status_label)
+                self.skill_status_label.style().polish(self.skill_status_label)
+                self.skill_status_label.setText(f"✗ {exc}")
+            return None
+        status_val = str(res.get("status") or "error")
+        step_count = len(res.get("steps") or [])
+        if hasattr(self, "skill_status_label"):
+            prop = "ok" if status_val == "ok" else "err"
+            self.skill_status_label.setProperty("status", prop)
+            self.skill_status_label.style().unpolish(self.skill_status_label)
+            self.skill_status_label.style().polish(self.skill_status_label)
+            if status_val == "ok":
+                self.skill_status_label.setText(f"✓ Policy OK ({step_count} step(s) allowed)")
+            else:
+                blocked = "; ".join(res.get("blocked_steps") or []) or str(res.get("output") or "blocked")
+                self.skill_status_label.setText(f"✗ Policy Blocked: {blocked}")
+        return res
 
     def _selected_pty_session_id(self) -> str:
         item = self.pty_session_list.currentItem()

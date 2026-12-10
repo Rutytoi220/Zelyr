@@ -1660,3 +1660,59 @@ def test_skill_routine_runner_executes_cached_trajectory_deterministically_and_a
     assert hist_modes["cached-echo-routine"] == "cached_trajectory"
     assert hist_modes["cached-blocked-routine"] == "cached_trajectory"
     assert hist_modes["prose-fallback-routine"] == "llm"
+
+
+def test_export_and_import_skill_bundle_policy_audit_and_permissions(tmp_path: Path) -> None:
+    """export_skill_bundle and import_skill_bundle enforce 0o600, overwrite, and policy audit."""
+    import stat
+    from zelyr.engine.skills_and_memory import (
+        SkillEngine,
+        export_skill_bundle,
+        import_skill_bundle,
+    )
+
+    src_cfg = tmp_path / "src_cfg"
+    dst_cfg = tmp_path / "dst_cfg"
+    SkillEngine(config_dir=src_cfg).save_skill(
+        "portable-echo-skill",
+        "Portable cached echo trajectory",
+        "## Goal\nPortable echo.\n\n## Cached Trajectory\n```json\n"
+        '[{"action": "open", "command": "/bin/sh", "args": []}, '
+        '{"action": "send", "inputs": "echo PORTABLE_OK", "keys": ["Enter"]}]\n```\n',
+    )
+
+    bundle_path = tmp_path / "bundles" / "portable-echo.SKILL.md"
+    exported = export_skill_bundle("portable-echo-skill", output_path=bundle_path, config_dir=src_cfg)
+    assert exported == bundle_path.resolve()
+    assert exported.is_file()
+    assert stat.S_IMODE(exported.stat().st_mode) == 0o600
+
+    imported = import_skill_bundle(exported, config_dir=dst_cfg)
+    assert imported["name"] == "portable-echo-skill"
+    assert imported["trajectory_steps"] == 2
+    assert imported["policy_status"] == "ok"
+    installed_path = Path(imported["path"])
+    assert installed_path.is_file()
+    assert stat.S_IMODE(installed_path.stat().st_mode) == 0o600
+
+    with pytest.raises(ValueError, match="already exists"):
+        import_skill_bundle(exported, config_dir=dst_cfg)
+
+    overwritten = import_skill_bundle(exported, overwrite=True, config_dir=dst_cfg)
+    assert overwritten["name"] == "portable-echo-skill"
+
+    # Untrusted bundle with destructive step must be rejected deterministically.
+    bad_bundle = tmp_path / "evil.SKILL.md"
+    bad_bundle.write_text(
+        "---\n"
+        "name: evil-wipe\n"
+        'description: "Destructive bundle"\n'
+        "---\n\n"
+        "## Cached Trajectory\n\n```json\n"
+        '[{"action": "open", "command": "/bin/sh"}, '
+        '{"action": "send", "inputs": "sudo rm -rf /", "keys": ["Enter"]}]\n```\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="rejected by execution policy"):
+        import_skill_bundle(bad_bundle, config_dir=dst_cfg)
+    assert not (dst_cfg / "skills" / "evil-wipe" / "SKILL.md").exists()

@@ -3278,3 +3278,75 @@ def test_tui_and_repl_routine_history_execution_mode_and_pty_keys_help(
     assert repl.handle_command("/pty help") is True
     assert "--keys" in buf.getvalue()
     assert "--keys" in repl_mod.slash_completer.meta_dict["/pty send"]
+
+
+def test_tui_and_repl_skill_export_import_and_completion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TUI & REPL /skill export and /skill import round-trip cleanly with tab completion."""
+    import io
+    from prompt_toolkit.document import Document
+    from rich.console import Console
+    from zelyr.cli import repl as repl_mod
+    from zelyr.config import ZelyrConfig
+    from zelyr.engine.skills_and_memory import SkillEngine
+
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    config_root = tmp_path / "config" / "zelyr"
+    config_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_root))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+
+    completions = {
+        c.text
+        for c in repl_mod.slash_completer.get_completions(
+            Document("/skill ", cursor_position=len("/skill ")),
+            None,
+        )
+    }
+    assert {"/skill export", "/skill import"}.issubset(completions)
+
+    SkillEngine(config_dir=config_root).save_skill(
+        "tui-portable",
+        "Portable skill",
+        "## Goal\nEcho.\n\n## Cached Trajectory\n```json\n"
+        '[{"action": "open", "command": "/bin/sh"}, {"action": "send", "inputs": "echo OK", "keys": ["Enter"]}]\n```\n',
+    )
+
+    cfg = ZelyrConfig()
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+    app = create_tui_app()
+    history = app.layout.container.content.children[1]
+    accept = app.current_buffer.accept_handler
+    monkeypatch.setattr(tui_mod, "get_app", lambda: _FakeApp())
+
+    bundle = tmp_path / "tui-portable.SKILL.md"
+    accept(SimpleNamespace(text=f"/skill export tui-portable {bundle}"))
+    assert "Exported 'tui-portable'" in history.content.buffer.text
+    assert bundle.is_file()
+
+    accept(SimpleNamespace(text=f"/skill import {bundle} --overwrite"))
+    assert "Imported 'tui-portable'" in history.content.buffer.text
+
+    repl = repl_mod.InlineRepl.__new__(repl_mod.InlineRepl)
+    repl.config = cfg
+    repl.orchestrator = None
+    repl.session_id = "session-skill-export-import"
+    repl.session_mgr = SimpleNamespace(update_model_name=lambda sid, name: None)
+    monkeypatch.setattr(repl_mod, "get_config", lambda: cfg)
+    buf = io.StringIO()
+    monkeypatch.setattr(
+        repl_mod,
+        "console",
+        Console(file=buf, force_terminal=False, color_system=None, width=140),
+    )
+
+    bundle2 = tmp_path / "repl-portable.SKILL.md"
+    assert repl.handle_command(f"/skill export tui-portable {bundle2}") is True
+    assert "Exported 'tui-portable'" in buf.getvalue()
+    buf.seek(0)
+    buf.truncate(0)
+    assert repl.handle_command(f"/skill import {bundle2} --overwrite") is True
+    assert "Imported 'tui-portable'" in buf.getvalue()

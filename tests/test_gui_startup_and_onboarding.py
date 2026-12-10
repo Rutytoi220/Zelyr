@@ -2377,3 +2377,57 @@ def test_skills_memory_drawer_history_execution_mode_and_pty_keys_input(
         mgr.close_all()
         drawer.deleteLater()
         qapp.processEvents()
+
+
+def test_skills_memory_drawer_audit_policy_button_verdicts(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    """Skills tab Audit Policy button runs dry-run policy evaluation without spawning processes."""
+    from PySide6.QtWidgets import QLabel, QPushButton
+    from zelyr.engine.skills_and_memory import SkillEngine, create_skill_template
+    from zelyr.gui.widgets.skills_memory_drawer import SkillsMemoryDrawer
+
+    config_root = tmp_path / "config" / "zelyr"
+    engine = SkillEngine(config_dir=config_root)
+    create_skill_template("plain-no-audit", description="Plain", config_dir=config_root)
+    engine.save_skill(
+        "safe-audit-traj",
+        "Safe echo",
+        "## Goal\nSafe.\n\n## Cached Trajectory\n```json\n"
+        '[{"action": "open", "command": "/bin/sh"}, {"action": "send", "inputs": "echo OK", "keys": ["Enter"]}]\n```\n',
+    )
+    engine.save_skill(
+        "blocked-audit-traj",
+        "Unsafe rm",
+        "## Goal\nBlocked.\n\n## Cached Trajectory\n```json\n"
+        '[{"action": "open", "command": "/bin/sh"}, {"action": "send", "inputs": "sudo rm -rf /", "keys": ["Enter"]}]\n```\n',
+    )
+
+    drawer = SkillsMemoryDrawer(config_dir=config_root)
+    try:
+        audit_btn = drawer.findChild(QPushButton, "skillAuditBtn")
+        status_label = drawer.findChild(QLabel, "skillStatusLabel")
+        assert audit_btn is not None
+        assert status_label is not None
+
+        drawer.refresh_skills(select_name="plain-no-audit")
+        qapp.processEvents()
+        assert audit_btn.isEnabled() is False
+
+        drawer.refresh_skills(select_name="safe-audit-traj")
+        qapp.processEvents()
+        assert audit_btn.isEnabled() is True
+        audit_btn.click()
+        qapp.processEvents()
+        assert "✓ Policy OK (2 step(s) allowed)" in status_label.text()
+
+        drawer.refresh_skills(select_name="blocked-audit-traj")
+        qapp.processEvents()
+        assert audit_btn.isEnabled() is True
+        audit_btn.click()
+        qapp.processEvents()
+        assert "✗ Policy Blocked:" in status_label.text()
+    finally:
+        drawer.deleteLater()
+        qapp.processEvents()

@@ -3918,10 +3918,12 @@ def cmd_recall(args: argparse.Namespace) -> None:
 
 
 def cmd_skill(args: argparse.Namespace) -> None:
-    """Manage SKILL.md playbooks (list, show, match, replay, new, remove) with lazy imports."""
+    """Manage SKILL.md playbooks (list, show, match, replay, export, import, new, remove) with lazy imports."""
     from zelyr.engine.skills_and_memory import (
         SkillEngine,
         create_skill_template,
+        export_skill_bundle,
+        import_skill_bundle,
         match_local_skills,
         remove_skill,
         replay_cached_trajectory,
@@ -4096,6 +4098,43 @@ def cmd_skill(args: argparse.Namespace) -> None:
             _print(f"[bold red]Replay {status_val}:[/bold red] {res.get('output', '')}")
         if status_val != "ok":
             sys.exit(1)
+        return
+
+    if sub == "export":
+        try:
+            saved = export_skill_bundle(args.name, output_path=getattr(args, "output_path", None))
+        except (ValueError, OSError) as exc:
+            _routine_error(args, str(exc))
+            return
+        if want_json:
+            print(
+                json.dumps(
+                    {"ok": True, "name": args.name, "path": str(saved)},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return
+        _print(f"[green]✓[/green] Exported skill [bold]{args.name}[/bold] -> {saved}")
+        return
+
+    if sub == "import":
+        try:
+            res = import_skill_bundle(
+                args.path,
+                overwrite=bool(getattr(args, "overwrite", False)),
+                allow_blocked=bool(getattr(args, "allow_blocked", False)),
+            )
+        except (ValueError, OSError) as exc:
+            _routine_error(args, str(exc))
+            return
+        if want_json:
+            print(json.dumps({"ok": True, **res}, ensure_ascii=False, indent=2))
+            return
+        _print(
+            f"[green]✓[/green] Imported skill [bold]{res['name']}[/bold] "
+            f"(steps={res['trajectory_steps']}, policy={res['policy_status']}) -> {res['path']}"
+        )
         return
 
     _build_parser().parse_args(["skill", "--help"])
@@ -5202,7 +5241,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pty_close.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
 
     # ── SKILL.md playbook management ─────────────────────────────────────────
-    p_skill = sub.add_parser("skill", help="Manage SKILL.md playbooks (list, show, match, replay, new, remove)")
+    p_skill = sub.add_parser("skill", help="Manage SKILL.md playbooks (list, show, match, replay, export, import, new, remove)")
     skill_sub = p_skill.add_subparsers(dest="skill_cmd")
 
     p_sk_list = skill_sub.add_parser("list", aliases=["ls"], help="List installed SKILL.md playbooks")
@@ -5221,6 +5260,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sk_replay.add_argument("name", help="Skill name or slug")
     p_sk_replay.add_argument("--dry-run", action="store_true", default=False, help="Validate policy without spawning")
     p_sk_replay.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+
+    p_sk_export = skill_sub.add_parser("export", help="Export an installed SKILL.md playbook (0o600)")
+    p_sk_export.add_argument("name", help="Skill name or slug")
+    p_sk_export.add_argument("output_path", nargs="?", default=None, help="Optional output file path")
+    p_sk_export.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+
+    p_sk_import = skill_sub.add_parser("import", help="Policy-audit and import a SKILL.md bundle")
+    p_sk_import.add_argument("path", help="Path to SKILL.md bundle file")
+    p_sk_import.add_argument("--overwrite", action="store_true", default=False, help="Overwrite existing skill")
+    p_sk_import.add_argument("--allow-blocked", action="store_true", default=False, help="Allow importing policy-blocked steps")
+    p_sk_import.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
 
     p_sk_new = skill_sub.add_parser("new", aliases=["create"], help="Scaffold a new SKILL.md playbook template")
     p_sk_new.add_argument("name", help="Skill name (normalized to safe kebab-case)")

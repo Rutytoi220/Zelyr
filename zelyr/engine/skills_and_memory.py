@@ -1079,6 +1079,27 @@ class SkillEngine:
         """Safely remove a user ``SKILL.md`` directory inside ``<config_dir>/skills``."""
         return remove_skill(name, config_dir=self.config_dir)
 
+    def export_skill_bundle(self, name: str, output_path: Optional[str | Path] = None) -> Path:
+        """Export a discovered ``SKILL.md`` playbook to ``output_path`` (``0o600``)."""
+        return export_skill_bundle(name, output_path=output_path, config_dir=self.config_dir)
+
+    def import_skill_bundle(
+        self,
+        source_path: str | Path,
+        *,
+        overwrite: bool = False,
+        allow_blocked: bool = False,
+        policy_engine: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """Policy-audit and import a ``SKILL.md`` bundle into ``<config_dir>/skills``."""
+        return import_skill_bundle(
+            source_path,
+            overwrite=overwrite,
+            allow_blocked=allow_blocked,
+            config_dir=self.config_dir,
+            policy_engine=policy_engine,
+        )
+
     def format_index(self, *, max_chars: int = SKILL_INDEX_CHAR_BUDGET) -> str:
         """Render the compact progressive-disclosure skill index."""
         lines: List[str] = []
@@ -1407,6 +1428,142 @@ def remove_skill(
         shutil.rmtree(resolved)
         return True
     return False
+
+
+def _audit_trajectory_steps(
+    steps: Sequence[Mapping[str, Any]],
+    *,
+    skill_name: str,
+    policy_engine: Optional[Any] = None,
+) -> Tuple[List[str], List[Any]]:
+    """Evaluate every Cached Trajectory step against ExecutionPolicyEngine without spawning."""
+    from zelyr.config import get_config
+    from zelyr.engine.execution_policy import build_execution_policy_engine
+
+    cfg = get_config()
+    eff_pol_engine = (
+        policy_engine
+        if policy_engine is not None
+        else build_execution_policy_engine(zelyr_config=cfg)
+    )
+    eff_mode = str(getattr(getattr(eff_pol_engine, "config", None), "policy_mode", "") or "").lower()
+
+    def _audit_confirm(dec: Any) -> bool:
+        if eff_mode in ("strict", "conservative"):
+            return False
+        rules = set(getattr(dec, "rule_ids", ()) or ())
+        if "risk:pty_high_risk_input" in rules:
+            return False
+        risk_val = str(getattr(getattr(dec, "risk_level", None), "value", "") or "").lower()
+        if risk_val in ("irreversible", "unknown"):
+            return False
+        return True
+
+    confirm_cb = None if eff_mode in ("strict", "conservative") else _audit_confirm
+    sim_session_id = f"replay_{skill_name}"
+    blocked_steps: List[str] = []
+    decisions: List[Any] = []
+    for idx, step in enumerate(steps, start=1):
+        tool_id, pol_args = _map_trajectory_step_to_policy(step, sim_session_id=sim_session_id)
+        if tool_id == "execute_command" and not str(pol_args.get("command") or "").strip():
+            blocked_steps.append(f"Step {idx}: empty command rejected by policy.")
+            decisions.append(None)
+            continue
+        decision = eff_pol_engine.evaluate(
+            tool_id,
+            pol_args,
+            confirm_callback=confirm_cb,
+            source_surface="skill.replay",
+        )
+        decisions.append(decision)
+        if not bool(decision.allowed):
+            blocked_steps.append(f"Step {idx} ({tool_id}): {decision.reason}")
+    return blocked_steps, decisions
+
+
+def export_skill_bundle(
+    skill_name: str,
+    output_path: Optional[str | Path] = None,
+    config_dir: Optional[Any] = None,
+) -> Path:
+    """Export an installed ``SKILL.md`` playbook atomically with ``0o600`` permissions."""
+    engine = SkillEngine(config_dir=config_dir)
+    skill = engine.get_skill(skill_name)
+    if skill is None:
+        raise ValueError(f"Unknown skill '{skill_name}'.")
+    slug = _normalize_skill_slug_strict(skill.name)
+    raw_md = skill.path.read_text(encoding="utf-8") if skill.path.is_file() else skill.prompt_block()
+    if output_path is not None and str(output_path).strip():
+        dest = Path(str(output_path).strip()).expanduser()
+        if not dest.is_absolute():
+            dest = Path.cwd() / dest
+    else:
+        dest = Path.cwd() / f"{slug}.SKILL.md"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    content = raw_md if raw_md.endswith("\n") else raw_md + "\n"
+    _atomic_write_private_text(dest, content, prefix=".skill-export")
+    return dest.resolve()
+
+
+def import_skill_bundle(
+    source_path: str | Path,
+    *,
+    overwrite: bool = False,
+    allow_blocked: bool = False,
+    config_dir: Optional[Any] = None,
+    policy_engine: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Validate, policy-audit, and install a ``SKILL.md`` bundle into ``<config_dir>/skills``."""
+    src = Path(str(source_path)).expanduser()
+    if not src.is_file():
+        raise ValueError(f"Skill bundle not found: {src}")
+    raw_md = src.read_text(encoding="utf-8")
+    parsed = _parse_frontmatter(raw_md)
+    if parsed is None:
+        raise ValueError("Invalid SKILL.md bundle: missing YAML frontmatter.")
+    fm_data, _ = parsed
+    slug = _normalize_skill_slug_strict(fm_data.get("name"))
+
+    engine = SkillEngine(config_dir=config_dir)
+    skills_root = engine.user_dir
+    dest_dir = skills_root / slug
+    dest_file = dest_dir / "SKILL.md"
+    if dest_file.exists() and not overwrite:
+        raise ValueError(f"Skill '{slug}' already exists. Pass overwrite=True to replace it.")
+
+    traj_steps = parse_cached_trajectory(raw_md)
+    if traj_steps:
+        blocked_steps, _ = _audit_trajectory_steps(
+            traj_steps,
+            skill_name=slug,
+            policy_engine=policy_engine,
+        )
+        if blocked_steps and not allow_blocked:
+            raise ValueError(
+                f"Import rejected by execution policy for '{slug}': {'; '.join(blocked_steps)}"
+            )
+        policy_status = "blocked" if blocked_steps else "ok"
+    else:
+        policy_status = "none"
+
+    skills_root.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(skills_root, 0o700)
+    except OSError:
+        pass
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(dest_dir, 0o700)
+    except OSError:
+        pass
+    content = raw_md if raw_md.endswith("\n") else raw_md + "\n"
+    _atomic_write_private_text(dest_file, content, prefix=".skill")
+    return {
+        "name": slug,
+        "path": str(dest_file),
+        "trajectory_steps": len(traj_steps),
+        "policy_status": policy_status,
+    }
 
 
 def _kebab_case(value: Any, *, max_len: int = 48) -> str:
@@ -3314,6 +3471,8 @@ __all__ = [
     "SkillStore",
     "create_skill_template",
     "remove_skill",
+    "export_skill_bundle",
+    "import_skill_bundle",
     "parse_cached_trajectory",
     "match_local_skills",
     "build_skills_and_memory_prompt",

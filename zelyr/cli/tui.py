@@ -609,7 +609,7 @@ COMMAND_REGISTRY: dict[str, str] = {
     "/mouse": "Toggle terminal mouse capture for native drag selection",
     "/vim": "Toggle Vim keybindings (on/off)",
     "/skills": "List installed PC skill playbooks",
-    "/skill": "Manage SKILL.md playbooks (list, show, match, replay, new, remove)",
+    "/skill": "Manage SKILL.md playbooks (list, show, match, replay, export, import, new, remove)",
     "/memory": "Show MEMORY.md profile budget and usage",
     "/recall": "Search MEMORY.md, SKILL.md playbooks, and past sessions",
     "/learn": "Distill the current session into a reusable SKILL.md playbook",
@@ -2038,6 +2038,8 @@ def create_tui_app() -> Application[None]:
                 from zelyr.engine.skills_and_memory import (
                     SkillEngine,
                     create_skill_template,
+                    export_skill_bundle,
+                    import_skill_bundle,
                     match_local_skills,
                     remove_skill,
                     replay_cached_trajectory,
@@ -2108,6 +2110,34 @@ def create_tui_app() -> Application[None]:
                                     )
                                 else:
                                     chat_history.text += f"\n[Skill] ✗ Replay {status_val}: {res.get('output', '')}\n"
+                elif sub == "export":
+                    if len(parts) < 3:
+                        chat_history.text += "\n[Skill] Usage: /skill export <name> [output_path]\n"
+                    else:
+                        out_arg = parts[3] if len(parts) >= 4 else None
+                        try:
+                            saved = export_skill_bundle(parts[2], output_path=out_arg)
+                            chat_history.text += f"\n[Skill] ✓ Exported '{parts[2]}' -> {saved}\n"
+                        except (ValueError, OSError) as exc:
+                            chat_history.text += f"\n[Skill] {exc}\n"
+                elif sub == "import":
+                    if len(parts) < 3:
+                        chat_history.text += "\n[Skill] Usage: /skill import <path> [--overwrite]\n"
+                    else:
+                        imp_tokens = parts[2:]
+                        overwrite_flag = any(tok == "--overwrite" for tok in imp_tokens)
+                        path_tokens = [tok for tok in imp_tokens if tok != "--overwrite"]
+                        if not path_tokens:
+                            chat_history.text += "\n[Skill] Usage: /skill import <path> [--overwrite]\n"
+                        else:
+                            try:
+                                res = import_skill_bundle(path_tokens[0], overwrite=overwrite_flag)
+                                chat_history.text += (
+                                    f"\n[Skill] ✓ Imported '{res['name']}' "
+                                    f"(steps={res['trajectory_steps']}, policy={res['policy_status']}) -> {res['path']}\n"
+                                )
+                            except (ValueError, OSError) as exc:
+                                chat_history.text += f"\n[Skill] {exc}\n"
                 elif sub in ("new", "create"):
                     if len(parts) < 3:
                         chat_history.text += "\n[Skill] Usage: /skill new <name> [description]\n"
@@ -2126,7 +2156,7 @@ def create_tui_app() -> Application[None]:
                     else:
                         chat_history.text += f"\n[Skill] No user skill matching '{parts[2]}'.\n"
                 else:
-                    chat_history.text += "\n[Skill] Usage: /skill [list|show <name>|match <query>|replay <name> [--dry-run]|new <name> [description]|remove <name>]\n"
+                    chat_history.text += "\n[Skill] Usage: /skill [list|show <name>|match <query>|replay <name> [--dry-run]|export <name> [path]|import <path> [--overwrite]|new <name> [description]|remove <name>]\n"
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 get_app().invalidate()
                 return False

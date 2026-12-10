@@ -85,7 +85,7 @@ COMMANDS = {
     "/provider": "Set cloud provider and optional base URL",
     "/key": "Store an API key for a cloud provider",
     "/skills": "List installed PC skill playbooks or show one (/skills <name>)",
-    "/skill": "Manage SKILL.md playbooks (/skill [list|show <name>|match <query>|replay <name> [--dry-run]|new <name> [desc]|remove <name>])",
+    "/skill": "Manage SKILL.md playbooks (/skill [list|show <name>|match <query>|replay <name> [--dry-run]|export <name> [path]|import <path> [--overwrite]|new <name> [desc]|remove <name>])",
     "/learn": "Distill the current session into a reusable SKILL.md playbook (/learn [name])",
     "/mcp": "Manage stdio MCP servers and curated presets (/mcp list|add <name> <command> [args...]|add <preset>|remove <name>|probe [name])",
     "/session": "Display session stats or switch/create conversation sessions",
@@ -155,6 +155,8 @@ slash_completer = WordCompleter(
         "/skill show",
         "/skill match",
         "/skill replay",
+        "/skill export",
+        "/skill import",
         "/skill new",
         "/skill remove",
         "/learn",
@@ -216,6 +218,8 @@ slash_completer = WordCompleter(
         "/skill show": "Display full SKILL.md contents (/skill show <name>)",
         "/skill match": "Rank installed SKILL.md playbooks against a task query (/skill match <query>)",
         "/skill replay": "Deterministically replay a SKILL.md Cached Trajectory (/skill replay <name> [--dry-run])",
+        "/skill export": "Export an installed SKILL.md playbook (/skill export <name> [output_path])",
+        "/skill import": "Policy-audit and import a SKILL.md bundle (/skill import <path> [--overwrite])",
         "/skill new": "Scaffold a new SKILL.md template (/skill new <name> [description])",
         "/skill remove": "Delete a user SKILL.md playbook (/skill remove <name>)",
         "/routine list": "Display active/paused SKILL.md routines and last run status",
@@ -844,6 +848,8 @@ class InlineRepl:
             from zelyr.engine.skills_and_memory import (
                 SkillEngine,
                 create_skill_template,
+                export_skill_bundle,
+                import_skill_bundle,
                 match_local_skills,
                 remove_skill,
                 replay_cached_trajectory,
@@ -935,6 +941,36 @@ class InlineRepl:
                         f"[error]Replay {status_val}: {_rich_escape(str(res.get('output') or ''))}[/error]\n"
                     )
                 return True
+            if sub == "export":
+                if len(parts) < 3:
+                    console.print("[label]Usage:[/label] /skill export <name> [output_path]\n")
+                    return True
+                out_arg = parts[3] if len(parts) >= 4 else None
+                try:
+                    saved = export_skill_bundle(parts[2], output_path=out_arg)
+                    console.print(f"[success]✓ Exported '{_rich_escape(parts[2])}'[/success] -> [dim]{saved}[/dim]\n")
+                except (ValueError, OSError) as exc:
+                    console.print(f"[error]{_rich_escape(str(exc))}[/error]\n")
+                return True
+            if sub == "import":
+                if len(parts) < 3:
+                    console.print("[label]Usage:[/label] /skill import <path> [--overwrite]\n")
+                    return True
+                imp_tokens = parts[2:]
+                overwrite_flag = any(tok == "--overwrite" for tok in imp_tokens)
+                path_tokens = [tok for tok in imp_tokens if tok != "--overwrite"]
+                if not path_tokens:
+                    console.print("[label]Usage:[/label] /skill import <path> [--overwrite]\n")
+                    return True
+                try:
+                    res = import_skill_bundle(path_tokens[0], overwrite=overwrite_flag)
+                    console.print(
+                        f"[success]✓ Imported '{_rich_escape(res['name'])}'[/success] "
+                        f"[dim](steps={res['trajectory_steps']}, policy={res['policy_status']}) -> {res['path']}[/dim]\n"
+                    )
+                except (ValueError, OSError) as exc:
+                    console.print(f"[error]{_rich_escape(str(exc))}[/error]\n")
+                return True
             if sub in ("new", "create"):
                 if len(parts) < 3:
                     console.print("[label]Usage:[/label] /skill new <name> [description]\n")
@@ -955,7 +991,7 @@ class InlineRepl:
                 else:
                     console.print(f"[warning]No user skill matching '{parts[2]}'.[/warning]\n")
                 return True
-            console.print("[dim]Usage: /skill [list|show <name>|match <query>|replay <name> [--dry-run]|new <name> [description]|remove <name>][/dim]\n")
+            console.print("[dim]Usage: /skill [list|show <name>|match <query>|replay <name> [--dry-run]|export <name> [path]|import <path> [--overwrite]|new <name> [description]|remove <name>][/dim]\n")
             return True
 
         elif cmd == "/learn":
