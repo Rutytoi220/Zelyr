@@ -1848,6 +1848,7 @@ class InlineRepl:
             from zelyr.engine.skills_and_memory import (
                 SkillRoutineRunner,
                 SkillRoutineStore,
+                clear_routine_history,
                 parse_routine_history_args,
                 read_routine_history,
             )
@@ -1893,7 +1894,7 @@ class InlineRepl:
                     console.print()
                     console.print(table)
                     console.print(
-                        "[dim]Usage: /routine add <skill_name> <schedule> · /routine run <id_or_skill> · /routine remove <id_or_skill>[/dim]\n"
+                        "[dim]Usage: /routine add <skill_name> <schedule> · /routine run <id_or_skill> · /routine history [id_or_skill|clear] [limit] · /routine remove <id_or_skill>[/dim]\n"
                     )
                 elif legacy_routines:
                     import datetime
@@ -2007,6 +2008,10 @@ class InlineRepl:
             elif sub == "history":
                 import datetime
 
+                if len(parts) >= 3 and parts[2].lower() == "clear":
+                    cleared = clear_routine_history()
+                    console.print(f"[success]✓ Cleared {cleared} routine history entry(ies).[/success]\n")
+                    return True
                 routine_filter, limit_n = parse_routine_history_args(parts[2:])
                 entries = read_routine_history(routine_filter=routine_filter, limit=limit_n)
                 if not entries:

@@ -10,6 +10,7 @@ from PySide6.QtCore import QEasingCurve, QPropertyAnimation, Qt, QThread, QTimer
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -29,9 +30,12 @@ from zelyr.engine.skills_and_memory import (
     SkillRoutineRunner,
     SkillRoutineStore,
     UserMemory,
+    clear_routine_history,
     compact_memory_file,
+    export_skill_bundle,
     format_memory_budget,
     get_memory_budget_stats,
+    import_skill_bundle,
     parse_cached_trajectory,
     replay_cached_trajectory,
     search_local_knowledge,
@@ -369,6 +373,14 @@ class SkillsMemoryDrawer(QFrame):
         self.skill_audit_btn.setObjectName("skillAuditBtn")
         self.skill_audit_btn.clicked.connect(lambda _checked=False: self.audit_selected_skill())
         skill_action_row.addWidget(self.skill_audit_btn)
+        self.skill_export_btn = QPushButton("Export Skill")
+        self.skill_export_btn.setObjectName("skillExportBtn")
+        self.skill_export_btn.clicked.connect(lambda _checked=False: self.export_selected_skill())
+        skill_action_row.addWidget(self.skill_export_btn)
+        self.skill_import_btn = QPushButton("Import Skill...")
+        self.skill_import_btn.setObjectName("skillImportBtn")
+        self.skill_import_btn.clicked.connect(lambda _checked=False: self.import_skill_from_path())
+        skill_action_row.addWidget(self.skill_import_btn)
         self.skill_save_btn = QPushButton("Save Skill")
         self.skill_save_btn.setObjectName("skillSaveBtn")
         self.skill_save_btn.clicked.connect(lambda _checked=False: self.save_selected_skill())
@@ -447,6 +459,12 @@ class SkillsMemoryDrawer(QFrame):
             lambda _checked=False: self.refresh_routines()
         )
         history_header_row.addWidget(self.routine_history_refresh_btn)
+        self.routine_history_clear_btn = QPushButton("Clear History")
+        self.routine_history_clear_btn.setObjectName("routineHistoryClearBtn")
+        self.routine_history_clear_btn.clicked.connect(
+            lambda _checked=False: self.clear_routine_history_logs()
+        )
+        history_header_row.addWidget(self.routine_history_clear_btn)
         routines_layout.addLayout(history_header_row)
 
         self.routine_history_list = QListWidget()
@@ -1083,6 +1101,84 @@ class SkillsMemoryDrawer(QFrame):
                 self.skill_status_label.setText(f"✗ Policy Blocked: {blocked}")
         return res
 
+    def export_selected_skill(self, output_path: Optional[str | Path] = None) -> Optional[Path]:
+        """Export the selected SKILL.md playbook (0o600), prompting via QFileDialog if output_path is None."""
+        slug = self._selected_skill_name()
+        if not slug:
+            if hasattr(self, "skill_status_label"):
+                self.skill_status_label.setText("No skill selected.")
+            return None
+        target_path: Optional[str | Path] = output_path
+        if target_path is None:
+            selected_file, _ = QFileDialog.getSaveFileName(
+                self,
+                "Export SKILL.md Bundle",
+                f"{slug}.SKILL.md",
+                "Markdown Files (*.md);;All Files (*)",
+            )
+            if not selected_file:
+                return None
+            target_path = selected_file
+        try:
+            saved = export_skill_bundle(slug, output_path=target_path, config_dir=self.config_dir)
+        except (ValueError, OSError) as exc:
+            if hasattr(self, "skill_status_label"):
+                self.skill_status_label.setProperty("status", "err")
+                self.skill_status_label.style().unpolish(self.skill_status_label)
+                self.skill_status_label.style().polish(self.skill_status_label)
+                self.skill_status_label.setText(f"✗ {exc}")
+            return None
+        if hasattr(self, "skill_status_label"):
+            self.skill_status_label.setProperty("status", "ok")
+            self.skill_status_label.style().unpolish(self.skill_status_label)
+            self.skill_status_label.style().polish(self.skill_status_label)
+            self.skill_status_label.setText(f"✓ Exported skill '{slug}' to {saved}")
+        return saved
+
+    def import_skill_from_path(
+        self,
+        source_path: Optional[str | Path] = None,
+        *,
+        overwrite: bool = False,
+    ) -> Optional[dict]:
+        """Policy-audit and import a SKILL.md bundle, prompting via QFileDialog if source_path is None."""
+        target_path: Optional[str | Path] = source_path
+        if target_path is None:
+            selected_file, _ = QFileDialog.getOpenFileName(
+                self,
+                "Import SKILL.md Bundle",
+                "",
+                "Markdown Files (*.md);;All Files (*)",
+            )
+            if not selected_file:
+                return None
+            target_path = selected_file
+        try:
+            res = import_skill_bundle(
+                target_path,
+                overwrite=overwrite,
+                allow_blocked=False,
+                config_dir=self.config_dir,
+            )
+        except (ValueError, OSError) as exc:
+            if hasattr(self, "skill_status_label"):
+                self.skill_status_label.setProperty("status", "err")
+                self.skill_status_label.style().unpolish(self.skill_status_label)
+                self.skill_status_label.style().polish(self.skill_status_label)
+                self.skill_status_label.setText(f"✗ {exc}")
+            return None
+        imported_name = str(res["name"])
+        self.refresh_skills(select_name=imported_name)
+        self.context_changed.emit()
+        if hasattr(self, "skill_status_label"):
+            self.skill_status_label.setProperty("status", "ok")
+            self.skill_status_label.style().unpolish(self.skill_status_label)
+            self.skill_status_label.style().polish(self.skill_status_label)
+            self.skill_status_label.setText(
+                f"✓ Imported skill '{imported_name}' ({res['trajectory_steps']} step(s), policy={res['policy_status']})"
+            )
+        return res
+
     def _selected_pty_session_id(self) -> str:
         item = self.pty_session_list.currentItem()
         if item is None:
@@ -1489,6 +1585,15 @@ class SkillsMemoryDrawer(QFrame):
             item = QListWidgetItem(label)
             item.setData(Qt.ItemDataRole.UserRole, dict(entry))
             self.routine_history_list.addItem(item)
+
+    def clear_routine_history_logs(self) -> int:
+        """Clear `<config_dir>/routine_history.jsonl` and refresh the Routines history list."""
+        cleared = clear_routine_history(config_dir=self.config_dir)
+        self.refresh_routine_history()
+        self.routines_changed.emit()
+        if hasattr(self, "routine_status_label"):
+            self.routine_status_label.setText(f"Cleared {cleared} routine history entry(ies).")
+        return cleared
 
     def _on_routine_selection_changed(self, _row: int) -> None:
         self._sync_routine_controls()

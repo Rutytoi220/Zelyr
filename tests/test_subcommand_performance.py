@@ -1320,3 +1320,29 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
             res_evil = _run_cli("skill", "import", str(evil_bundle), "--json")
             self.assertEqual(res_evil.returncode, 1)
             self.assertFalse(json.loads(res_evil.stdout)["ok"])
+
+    def test_routine_history_clear_cli_json(self):
+        """zelyr routine history --clear --json clears persisted entries cleanly."""
+        import json
+        import tempfile
+        from pathlib import Path
+        from zelyr.engine.skills_and_memory import append_routine_history, read_routine_history
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            cfg_dir = Path(env["ZELYR_CONFIG_DIR"])
+            append_routine_history({"routine_id": "r1", "skill_name": "s1", "status": "success"}, config_dir=cfg_dir)
+            append_routine_history({"routine_id": "r2", "skill_name": "s2", "status": "success"}, config_dir=cfg_dir)
+
+            res = subprocess.run(
+                [sys.executable, "-m", "zelyr.cli.main", "routine", "history", "--clear", "--json"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=60,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            payload = json.loads(res.stdout)
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["cleared"], 2)
+            self.assertEqual(read_routine_history(config_dir=cfg_dir), [])

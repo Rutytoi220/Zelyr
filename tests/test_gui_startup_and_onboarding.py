@@ -2431,3 +2431,81 @@ def test_skills_memory_drawer_audit_policy_button_verdicts(
     finally:
         drawer.deleteLater()
         qapp.processEvents()
+
+
+def test_skills_memory_drawer_export_import_and_clear_history(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    """Drawer exports/imports SKILL.md bundles (policy-gated) and clears routine history."""
+    import stat
+    from PySide6.QtWidgets import QLabel, QListWidget, QPushButton
+    from zelyr.engine.skills_and_memory import (
+        SkillEngine,
+        append_routine_history,
+        read_routine_history,
+    )
+    from zelyr.gui.widgets.skills_memory_drawer import SkillsMemoryDrawer
+
+    config_root = tmp_path / "config" / "zelyr"
+    SkillEngine(config_dir=config_root).save_skill(
+        "drawer-export-skill",
+        "Portable drawer skill",
+        "## Goal\nEcho.\n\n## Cached Trajectory\n```json\n"
+        '[{"action": "open", "command": "/bin/sh"}, {"action": "send", "inputs": "echo OK", "keys": ["Enter"]}]\n```\n',
+    )
+    append_routine_history({"routine_id": "r1", "skill_name": "s1", "status": "success"}, config_dir=config_root)
+
+    drawer = SkillsMemoryDrawer(config_dir=config_root)
+    try:
+        export_btn = drawer.findChild(QPushButton, "skillExportBtn")
+        import_btn = drawer.findChild(QPushButton, "skillImportBtn")
+        clear_hist_btn = drawer.findChild(QPushButton, "routineHistoryClearBtn")
+        status_label = drawer.findChild(QLabel, "skillStatusLabel")
+        hist_list = drawer.findChild(QListWidget, "routineHistoryList")
+        assert export_btn is not None
+        assert import_btn is not None
+        assert clear_hist_btn is not None
+        assert status_label is not None
+        assert hist_list is not None
+
+        drawer.refresh_skills(select_name="drawer-export-skill")
+        qapp.processEvents()
+
+        exported_file = tmp_path / "exported-skill.SKILL.md"
+        saved = drawer.export_selected_skill(output_path=exported_file)
+        assert saved == exported_file.resolve()
+        assert stat.S_IMODE(exported_file.stat().st_mode) == 0o600
+        assert "Exported skill 'drawer-export-skill'" in status_label.text()
+
+        # Import valid renamed bundle -> appears in skillList and routineSkillCombo.
+        renamed_bundle = tmp_path / "imported-new.SKILL.md"
+        renamed_bundle.write_text(
+            exported_file.read_text(encoding="utf-8").replace("name: drawer-export-skill", "name: imported-new-skill", 1),
+            encoding="utf-8",
+        )
+        imp_res = drawer.import_skill_from_path(source_path=renamed_bundle)
+        assert imp_res is not None
+        assert imp_res["name"] == "imported-new-skill"
+        assert "Imported skill 'imported-new-skill'" in status_label.text()
+
+        # Policy-blocked bundle is rejected cleanly in skillStatusLabel.
+        evil_bundle = tmp_path / "evil-drawer.SKILL.md"
+        evil_bundle.write_text(
+            '---\nname: evil-drawer\ndescription: "Blocked"\n---\n\n'
+            '## Cached Trajectory\n```json\n[{"action": "open", "command": "/bin/sh"}, '
+            '{"action": "send", "inputs": "sudo rm -rf /", "keys": ["Enter"]}]\n```\n',
+            encoding="utf-8",
+        )
+        assert drawer.import_skill_from_path(source_path=evil_bundle) is None
+        assert "rejected by execution policy" in status_label.text()
+
+        # Clear History button resets routineHistoryList and routine_history.jsonl.
+        clear_hist_btn.click()
+        qapp.processEvents()
+        assert read_routine_history(config_dir=config_root) == []
+        assert hist_list.count() == 1
+        assert hist_list.item(0).text() == "No routine runs recorded yet."
+    finally:
+        drawer.deleteLater()
+        qapp.processEvents()

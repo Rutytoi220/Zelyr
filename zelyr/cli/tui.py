@@ -2216,6 +2216,7 @@ def create_tui_app() -> Application[None]:
                 from zelyr.engine.skills_and_memory import (
                     SkillRoutineRunner,
                     SkillRoutineStore,
+                    clear_routine_history,
                     parse_routine_history_args,
                     read_routine_history,
                 )
@@ -2320,32 +2321,36 @@ def create_tui_app() -> Application[None]:
                         asyncio.run(_exec_tui_routine())
                         return False
                 elif sub == "history":
-                    routine_filter, limit_n = parse_routine_history_args(parts[2:])
-                    entries = read_routine_history(routine_filter=routine_filter, limit=limit_n)
-                    if not entries:
-                        chat_history.text += "\n[Routines] No routine execution history recorded.\n"
+                    if len(parts) >= 3 and parts[2].lower() == "clear":
+                        cleared = clear_routine_history()
+                        chat_history.text += f"\n[Routines] ✓ Cleared {cleared} routine history entry(ies).\n"
                     else:
-                        lines = ["\n[Routine History]"]
-                        for entry in entries:
-                            ts_val = entry.get("timestamp")
-                            ts_str = (
-                                datetime.fromtimestamp(float(ts_val)).strftime("%Y-%m-%d %H:%M:%S")
-                                if isinstance(ts_val, (int, float))
-                                else "-"
-                            )
-                            st_lbl = str(entry.get("status") or "unknown")
-                            mode_tag = "[cached]" if str(entry.get("execution_mode") or "").lower() == "cached_trajectory" else "[llm]"
-                            if entry.get("dry_run"):
-                                st_lbl += " (dry-run)"
-                            lines.append(
-                                f"  {ts_str}  {entry.get('skill_name')} ({entry.get('routine_id')})  "
-                                f"[{st_lbl}] {mode_tag} — {entry.get('summary', '')}"
-                            )
-                        chat_history.text += "\n".join(lines) + "\n"
+                        routine_filter, limit_n = parse_routine_history_args(parts[2:])
+                        entries = read_routine_history(routine_filter=routine_filter, limit=limit_n)
+                        if not entries:
+                            chat_history.text += "\n[Routines] No routine execution history recorded.\n"
+                        else:
+                            lines = ["\n[Routine History]"]
+                            for entry in entries:
+                                ts_val = entry.get("timestamp")
+                                ts_str = (
+                                    datetime.fromtimestamp(float(ts_val)).strftime("%Y-%m-%d %H:%M:%S")
+                                    if isinstance(ts_val, (int, float))
+                                    else "-"
+                                )
+                                st_lbl = str(entry.get("status") or "unknown")
+                                mode_tag = "[cached]" if str(entry.get("execution_mode") or "").lower() == "cached_trajectory" else "[llm]"
+                                if entry.get("dry_run"):
+                                    st_lbl += " (dry-run)"
+                                lines.append(
+                                    f"  {ts_str}  {entry.get('skill_name')} ({entry.get('routine_id')})  "
+                                    f"[{st_lbl}] {mode_tag} — {entry.get('summary', '')}"
+                                )
+                            chat_history.text += "\n".join(lines) + "\n"
                 else:
                     chat_history.text += (
                         "\n[Routines] Usage: /routine [list|add <skill> <schedule>|run <id_or_skill> [--dry-run]|"
-                        "pause <id_or_skill>|resume <id_or_skill>|history [id_or_skill] [limit]|remove <id_or_skill>]\n"
+                        "pause <id_or_skill>|resume <id_or_skill>|history [id_or_skill|clear] [limit]|remove <id_or_skill>]\n"
                     )
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 get_app().invalidate()

@@ -2479,6 +2479,27 @@ def read_routine_history(
     return records[:cap]
 
 
+def clear_routine_history(config_dir: Optional[Any] = None) -> int:
+    """Clear `<config_dir>/routine_history.jsonl` atomically (`0o600`) and return cleared count."""
+    root = _resolve_config_dir(config_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(root, 0o700)
+    except OSError:
+        pass
+    history_path = root / ROUTINE_HISTORY_FILENAME
+    cleared = 0
+    if history_path.is_file():
+        try:
+            cleared = sum(
+                1 for line in history_path.read_text(encoding="utf-8").splitlines() if line.strip()
+            )
+        except OSError:
+            cleared = 0
+    _atomic_write_private_text(history_path, "", prefix=".routine_history")
+    return cleared
+
+
 def parse_routine_history_args(
     tokens: Sequence[str],
     *,
@@ -3489,6 +3510,7 @@ __all__ = [
     "ROUTINE_HISTORY_FILENAME",
     "append_routine_history",
     "read_routine_history",
+    "clear_routine_history",
     "parse_routine_history_args",
     "notify_routine_outcome",
     "SkillRoutine",

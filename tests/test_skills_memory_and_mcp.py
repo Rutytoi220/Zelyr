@@ -1716,3 +1716,27 @@ def test_export_and_import_skill_bundle_policy_audit_and_permissions(tmp_path: P
     with pytest.raises(ValueError, match="rejected by execution policy"):
         import_skill_bundle(bad_bundle, config_dir=dst_cfg)
     assert not (dst_cfg / "skills" / "evil-wipe" / "SKILL.md").exists()
+
+
+def test_clear_routine_history_resets_file_with_0600_permissions(tmp_path: Path) -> None:
+    """clear_routine_history() returns cleared count and resets routine_history.jsonl at 0o600."""
+    import stat
+    from zelyr.engine.skills_and_memory import (
+        ROUTINE_HISTORY_FILENAME,
+        append_routine_history,
+        clear_routine_history,
+        read_routine_history,
+    )
+
+    cfg_dir = tmp_path / "config" / "zelyr"
+    append_routine_history({"routine_id": "r1", "skill_name": "s1", "status": "success"}, config_dir=cfg_dir)
+    append_routine_history({"routine_id": "r2", "skill_name": "s2", "status": "blocked"}, config_dir=cfg_dir)
+    assert len(read_routine_history(config_dir=cfg_dir)) == 2
+
+    cleared = clear_routine_history(config_dir=cfg_dir)
+    assert cleared == 2
+    assert read_routine_history(config_dir=cfg_dir) == []
+    hist_file = cfg_dir / ROUTINE_HISTORY_FILENAME
+    assert hist_file.is_file()
+    assert stat.S_IMODE(hist_file.stat().st_mode) == 0o600
+    assert clear_routine_history(config_dir=cfg_dir) == 0

@@ -4539,13 +4539,21 @@ def cmd_routine_remove(args: argparse.Namespace) -> None:
 
 
 def cmd_routine_history(args: argparse.Namespace) -> None:
-    """Show persistent SKILL.md execution history (or legacy DB history when present)."""
+    """Show or clear persistent SKILL.md execution history (or legacy DB history when present)."""
     from datetime import datetime
-    from zelyr.engine.skills_and_memory import read_routine_history
+    from zelyr.engine.skills_and_memory import clear_routine_history, read_routine_history
+
+    want_json = bool(getattr(args, "json", False))
+    if bool(getattr(args, "clear", False)):
+        cleared = clear_routine_history()
+        if want_json:
+            print(json.dumps({"ok": True, "cleared": cleared}, ensure_ascii=False, indent=2))
+            return
+        _print(f"[green]✓[/green] Cleared {cleared} routine history entry(ies).")
+        return
 
     limit = max(1, int(getattr(args, "limit", 20) or 20))
     target = getattr(args, "name_or_id", None)
-    want_json = bool(getattr(args, "json", False))
 
     skill_entries = read_routine_history(routine_filter=target, limit=limit)
     legacy_runs: List[Dict[str, Any]] = []
@@ -5371,6 +5379,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=20,
         help="Maximum number of history records to show (default: 20)",
     )
+    p_rt_hist.add_argument("--clear", action="store_true", default=False, help="Clear routine execution history")
     p_rt_hist.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
 
     # ── Execution Policy inspection, preview & history ───────────────────────
