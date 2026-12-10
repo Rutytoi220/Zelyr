@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 from typing import Any, Optional
 
@@ -685,7 +686,7 @@ class SkillsMemoryDrawer(QFrame):
         self._reset_recall_tab()
 
         self.anim = QPropertyAnimation(self, b"maximumWidth")
-        self.anim.setDuration(240)
+        self.anim.setDuration(0 if os.environ.get("ZELYR_GUI_LOW_VRAM") == "1" else 240)
         self.anim.setEasingCurve(QEasingCurve.Type.InOutQuart)
 
     def _refresh_memory_budget(self) -> None:

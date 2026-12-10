@@ -87,9 +87,12 @@ def _redact_secret_text(value: Any) -> str:
     text = str(value or "")
     if not text:
         return ""
+    from zelyr.engine.native_accel import redact_secret_text
+
+    redacted = redact_secret_text(text)
     redacted = _SECRET_FLAG_VALUE_RE.sub(
         lambda m: f"{m.group(1)}=[REDACTED]" if "=" in m.group(0) else f"{m.group(1)} [REDACTED]",
-        text,
+        redacted,
     )
     redacted = _SECRET_ASSIGNMENT_RE.sub(lambda m: f"{m.group(1)}=[REDACTED]", redacted)
     return redacted

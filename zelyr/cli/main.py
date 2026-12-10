@@ -188,8 +188,13 @@ def cmd_repl(args: argparse.Namespace) -> None:
     cmd_chat(args)
 
 
-def cmd_ui(_args: argparse.Namespace) -> None:
+def cmd_ui(args: argparse.Namespace) -> None:
     """Launch the Zelyr PySide6 desktop UI."""
+    if bool(getattr(args, "low_vram", False)) or os.environ.get("ZELYR_GUI_LOW_VRAM") == "1":
+        os.environ["ZELYR_GUI_LOW_VRAM"] = "1"
+        os.environ.setdefault("QT_OPENGL", "software")
+        os.environ.setdefault("QT_QUICK_BACKEND", "software")
+        os.environ.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
     from zelyr.utils.optional_deps import require_extra, OptionalDependencyError
 
     try:
@@ -4717,7 +4722,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_chat.add_argument("--tui", action="store_true", default=False, help="Launch full-screen TUI interface")
     p_chat.add_argument("--plain", action="store_true", default=False, help="Force the non-fullscreen inline REPL")
 
-    sub.add_parser("ui",     aliases=["gui"], help="Launch the PySide6 desktop UI")
+    p_ui = sub.add_parser("ui", aliases=["gui"], help="Launch the PySide6 desktop UI")
+    p_ui.add_argument(
+        "--low-vram",
+        action="store_true",
+        default=False,
+        help="Force software rendering (0 MB GPU VRAM) and disable drawer animations",
+    )
     sub.add_parser("server", help="Print Zelyr Distributed Server panel (stub)")
 
     p_run = sub.add_parser("run", help="Execute a one-shot prompt headlessly via NativeOrchestrator")

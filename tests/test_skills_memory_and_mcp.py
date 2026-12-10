@@ -1740,3 +1740,27 @@ def test_clear_routine_history_resets_file_with_0600_permissions(tmp_path: Path)
     assert hist_file.is_file()
     assert stat.S_IMODE(hist_file.stat().st_mode) == 0o600
     assert clear_routine_history(config_dir=cfg_dir) == 0
+
+
+def test_native_accel_pure_python_fallback_parity(monkeypatch):
+    from zelyr.engine import native_accel
+
+    monkeypatch.setattr(native_accel, "HAS_RUST_ACCEL", False)
+    monkeypatch.setattr(native_accel, "_native", None)
+
+    redacted = native_accel.redact_secret_text("curl --token supersecret API_KEY=abc123")
+    assert "supersecret" not in redacted
+    assert "abc123" not in redacted
+    assert "[REDACTED]" in redacted
+
+    stripped = native_accel.strip_ansi_sequences("\x1b[31mhello\x1b[0m \x1b]0;title\x07world")
+    assert stripped == "hello world"
+
+    assert native_accel.score_skill_match("deploy docker", "deploy-docker", "Build and deploy", "Run tests") > 0
+    assert native_accel.score_skill_match("deploy", "unrelated", "Other", "Nothing") == 0
+
+    h1 = native_accel.kv_prefix_hash("system-prompt-v1")
+    h2 = native_accel.kv_prefix_hash("system-prompt-v1")
+    assert len(h1) == 12
+    assert h1 == h2
+    assert native_accel.kv_prefix_hash("") == ""

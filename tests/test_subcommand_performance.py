@@ -1346,3 +1346,30 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
             self.assertTrue(payload["ok"])
             self.assertEqual(payload["cleared"], 2)
             self.assertEqual(read_routine_history(config_dir=cfg_dir), [])
+
+    def test_ui_low_vram_sets_software_rendering_env(self):
+        import argparse
+        from unittest.mock import patch
+        from zelyr.cli.main import cmd_ui
+
+        captured = {}
+
+        def _fake_gui_main():
+            captured["ZELYR_GUI_LOW_VRAM"] = os.environ.get("ZELYR_GUI_LOW_VRAM")
+            captured["QT_OPENGL"] = os.environ.get("QT_OPENGL")
+            captured["QT_QUICK_BACKEND"] = os.environ.get("QT_QUICK_BACKEND")
+            captured["LIBGL_ALWAYS_SOFTWARE"] = os.environ.get("LIBGL_ALWAYS_SOFTWARE")
+            return 0
+
+        with patch.dict(os.environ, {}, clear=False):
+            for key in ("ZELYR_GUI_LOW_VRAM", "QT_OPENGL", "QT_QUICK_BACKEND", "LIBGL_ALWAYS_SOFTWARE"):
+                os.environ.pop(key, None)
+            with patch("zelyr.gui.app.main", side_effect=_fake_gui_main):
+                with self.assertRaises(SystemExit) as ctx:
+                    cmd_ui(argparse.Namespace(low_vram=True))
+                self.assertEqual(ctx.exception.code, 0)
+
+        self.assertEqual(captured["ZELYR_GUI_LOW_VRAM"], "1")
+        self.assertEqual(captured["QT_OPENGL"], "software")
+        self.assertEqual(captured["QT_QUICK_BACKEND"], "software")
+        self.assertEqual(captured["LIBGL_ALWAYS_SOFTWARE"], "1")

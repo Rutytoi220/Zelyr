@@ -699,7 +699,9 @@ def build_context_snapshot(
                 except Exception:
                     prefix = ""
 
-    prefix_hash = hashlib.sha256(prefix.encode("utf-8")).hexdigest()[:12] if prefix else ""
+    from zelyr.engine.native_accel import kv_prefix_hash
+
+    prefix_hash = kv_prefix_hash(prefix) if prefix else ""
 
     system_prompt_tokens = _estimate_tokens(prefix)
     memory_tokens = _estimate_tokens(memory_text)
@@ -1152,7 +1154,9 @@ class SkillEngine:
             goal_terms = _tokenize_skill_terms(goal_text)
             steps_terms = _tokenize_skill_terms(steps_text)
 
-            score = 0
+            from zelyr.engine.native_accel import score_skill_match
+
+            score = score_skill_match(clean_query, skill.name, skill.description, skill.body)
             if name_low in q_low or q_low in name_low:
                 score += 20
             score += 12 * len(q_terms & name_terms)

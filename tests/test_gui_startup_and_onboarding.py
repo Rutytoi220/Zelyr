@@ -2509,3 +2509,15 @@ def test_skills_memory_drawer_export_import_and_clear_history(
     finally:
         drawer.deleteLater()
         qapp.processEvents()
+
+
+def test_skills_memory_drawer_low_vram_disables_slide_animation(qapp, tmp_path, monkeypatch):
+    from zelyr.gui.widgets.skills_memory_drawer import SkillsMemoryDrawer
+
+    monkeypatch.setenv("ZELYR_GUI_LOW_VRAM", "1")
+    drawer = SkillsMemoryDrawer(config_dir=tmp_path / "cfg")
+    try:
+        assert drawer.anim.duration() == 0
+    finally:
+        drawer.deleteLater()
+        qapp.processEvents()
