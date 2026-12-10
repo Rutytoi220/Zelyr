@@ -2127,13 +2127,18 @@ def _collect_parser_completions(parser: argparse.ArgumentParser) -> tuple[List[s
 
 
 def cmd_completion(args: argparse.Namespace) -> None:
-    """Emit shell completion scripts for bash, zsh, or fish by introspecting CLI parsers."""
+    """Emit or install shell completion scripts for bash, zsh, or fish."""
+    import tempfile
+
     shell = str(getattr(args, "shell", "bash") or "bash").strip().lower()
+    install = bool(getattr(args, "install", False))
+    comp_dir_arg = getattr(args, "completion_dir", None)
     parser = _build_parser()
     top_cmds, sub_map, flags_map = _collect_parser_completions(parser)
     top_str = " ".join(top_cmds)
     root_flags = " ".join(flags_map.get("", []))
 
+    script = ""
     if shell == "bash":
         cases: List[str] = []
         for cmd in top_cmds:
@@ -2163,10 +2168,7 @@ def cmd_completion(args: argparse.Namespace) -> None:
             "}\n"
             "complete -F _zelyr_completions zelyr zelyr-fast\n"
         )
-        print(script, end="")
-        return
-
-    if shell == "zsh":
+    elif shell == "zsh":
         sub_lines: List[str] = []
         for cmd in top_cmds:
             subs = sub_map.get(cmd, [])
@@ -2189,10 +2191,7 @@ def cmd_completion(args: argparse.Namespace) -> None:
             "}\n"
             "compdef _zelyr zelyr zelyr-fast\n"
         )
-        print(script, end="")
-        return
-
-    if shell == "fish":
+    elif shell == "fish":
         lines = [
             "# fish completions for zelyr / zelyr-fast",
             "for bin in zelyr zelyr-fast",
@@ -2207,11 +2206,49 @@ def cmd_completion(args: argparse.Namespace) -> None:
                 if len(opt) > 2 and opt.startswith("--"):
                     lines.append(f"    complete -c $bin -f -n '__fish_seen_subcommand_from {cmd}' -l '{long_opt}'")
         lines.append("end")
-        print("\n".join(lines))
+        script = "\n".join(lines) + "\n"
+    else:
+        _print(f"Unsupported shell '{shell}'. Choose bash, zsh, or fish.")
+        sys.exit(1)
+
+    if not install:
+        print(script, end="")
         return
 
-    _print(f"Unsupported shell '{shell}'. Choose bash, zsh, or fish.")
-    sys.exit(1)
+    default_paths = {
+        "bash": (Path("~/.local/share/bash-completion/completions"), "zelyr"),
+        "zsh": (Path("~/.local/share/zsh/site-functions"), "_zelyr"),
+        "fish": (Path("~/.config/fish/completions"), "zelyr.fish"),
+    }
+    default_dir, fname = default_paths[shell]
+    target_dir = Path(comp_dir_arg).expanduser() if comp_dir_arg else default_dir.expanduser()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        target_dir.chmod(0o755)
+    except OSError:
+        pass
+    target_file = target_dir / fname
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{fname}.", dir=str(target_dir))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(script)
+        os.chmod(tmp_name, 0o644)
+        os.replace(tmp_name, target_file)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+    hints = {
+        "bash": f"source {target_file}",
+        "zsh": f"fpath=({target_dir} $fpath) && autoload -Uz compinit && compinit",
+        "fish": f"source {target_file}",
+    }
+    _print(f"[green]✓[/green] Installed {shell} completions -> {target_file}")
+    _print(f"[dim]Activate: {hints[shell]}[/dim]")
 
 
 def cmd_context(args: argparse.Namespace) -> None:
@@ -5440,6 +5477,17 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=["bash", "zsh", "fish"],
         help="Target shell",
     )
+    p_completion.add_argument(
+        "--install",
+        action="store_true",
+        default=False,
+        help="Install completion script into user completion directory (0o644)",
+    )
+    p_completion.add_argument(
+        "--completion-dir",
+        default=None,
+        help="Override target completion directory when --install is set",
+    )
 
     p_context = sub.add_parser(
         "context",
@@ -6055,7 +6103,7 @@ def _is_fast_path_invocation(raw_args: List[str]) -> bool:
         return sub in ("list", "ls", "show", "match")
     if cmd == "routine":
         sub = rest[0] if rest and not rest[0].startswith("-") else "list"
-        if sub in ("list", "ls", "run-due"):
+        if sub in ("list", "ls", "run-due", "pause", "resume", "remove", "rm"):
             return True
         if sub == "history":
             return "--clear" not in rest

@@ -1098,6 +1098,143 @@ fn apply_preset_use(config_dir: &Path, target_name: &str) -> Result<Value, Strin
     }))
 }
 
+fn write_json_atomic_0600(config_dir: &Path, path: &Path, value: &Value) -> Result<(), String> {
+    if !config_dir.exists() {
+        fs::create_dir_all(config_dir)
+            .map_err(|e| format!("Failed creating {}: {e}", config_dir.display()))?;
+        let _ = fs::set_permissions(config_dir, fs::Permissions::from_mode(0o700));
+    }
+    let serialized = serde_json::to_string_pretty(value)
+        .map_err(|e| format!("Failed serializing JSON: {e}"))?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("data.json");
+    let tmp_path = config_dir.join(format!(".{}.{}.{}.tmp", fname, process::id(), nanos));
+    fs::write(&tmp_path, format!("{serialized}\n"))
+        .map_err(|e| format!("Failed writing {}: {e}", tmp_path.display()))?;
+    if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed setting 0o600 on temp file: {e}"));
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed replacing {}: {e}", path.display()));
+    }
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    Ok(())
+}
+
+fn read_routines_container(config_dir: &Path) -> (Option<serde_json::Map<String, Value>>, Vec<Value>) {
+    let path = config_dir.join("routines.json");
+    let raw = read_json_file(&path);
+    if let Some(arr) = raw.as_array() {
+        return (None, arr.clone());
+    }
+    if let Some(mut obj) = raw.as_object().cloned() {
+        let arr = obj
+            .get("routines")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        obj.entry("version".to_string()).or_insert_with(|| json!(1));
+        return (Some(obj), arr);
+    }
+    let mut default_obj = serde_json::Map::new();
+    default_obj.insert("version".to_string(), json!(1));
+    (Some(default_obj), Vec::new())
+}
+
+fn save_routines_container(
+    config_dir: &Path,
+    wrapper: Option<serde_json::Map<String, Value>>,
+    routines: Vec<Value>,
+) -> Result<(), String> {
+    let path = config_dir.join("routines.json");
+    let out_val = match wrapper {
+        Some(mut obj) => {
+            obj.insert("routines".to_string(), Value::Array(routines));
+            Value::Object(obj)
+        }
+        None => Value::Array(routines),
+    };
+    write_json_atomic_0600(config_dir, &path, &out_val)
+}
+
+fn matches_routine_target(entry: &Value, target: &str) -> bool {
+    let id = entry.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let skill = entry.get("skill_name").and_then(|v| v.as_str()).unwrap_or("");
+    id == target || skill == target
+}
+
+fn set_routine_enabled(config_dir: &Path, target: &str, enabled: bool) -> Result<Value, String> {
+    let clean = target.trim();
+    if clean.is_empty() {
+        return Err("Routine target cannot be empty.".to_string());
+    }
+    let (wrapper, mut routines) = read_routines_container(config_dir);
+    let now = current_epoch_secs();
+    let mut updated_entry: Option<Value> = None;
+
+    for r in routines.iter_mut() {
+        if matches_routine_target(r, clean) {
+            if let Some(obj) = r.as_object_mut() {
+                obj.insert("enabled".to_string(), Value::Bool(enabled));
+                obj.insert("updated_at".to_string(), json!(now));
+                if !enabled {
+                    obj.insert("next_run_at".to_string(), Value::Null);
+                } else if obj.get("next_run_at").is_none() || obj.get("next_run_at") == Some(&Value::Null) {
+                    let stype = obj.get("schedule_type").and_then(|v| v.as_str()).unwrap_or("");
+                    let sexpr = obj.get("schedule_expr").and_then(|v| v.as_str()).unwrap_or("");
+                    if stype == "interval" {
+                        if let Ok(secs) = sexpr.parse::<f64>() {
+                            obj.insert("next_run_at".to_string(), json!(now + secs));
+                        }
+                    }
+                }
+            }
+            updated_entry = Some(r.clone());
+            break;
+        }
+    }
+
+    let Some(updated) = updated_entry else {
+        return Err(format!("Routine '{target}' not found."));
+    };
+    save_routines_container(config_dir, wrapper, routines)?;
+    let id_val = updated.get("id").cloned().unwrap_or(json!(""));
+    let skill_val = updated.get("skill_name").cloned().unwrap_or(json!(""));
+    Ok(json!({
+        "ok": true,
+        "id": id_val,
+        "skill_name": skill_val,
+        "enabled": enabled,
+        "routine": updated,
+    }))
+}
+
+fn remove_routine_entry(config_dir: &Path, target: &str) -> Result<Value, String> {
+    let clean = target.trim();
+    if clean.is_empty() {
+        return Err("Routine target cannot be empty.".to_string());
+    }
+    let (wrapper, routines) = read_routines_container(config_dir);
+    let orig_len = routines.len();
+    let remaining: Vec<Value> = routines
+        .into_iter()
+        .filter(|r| !matches_routine_target(r, clean))
+        .collect();
+    if remaining.len() == orig_len {
+        return Err(format!("Routine '{target}' not found."));
+    }
+    save_routines_container(config_dir, wrapper, remaining)?;
+    Ok(json!({
+        "ok": true,
+        "removed": clean,
+    }))
+}
+
 fn print_help() {
     println!(
         "zelyr-fast {VERSION} — Instant Rust CLI fast-path for Zelyr\n\n\
@@ -1108,7 +1245,7 @@ fn print_help() {
            preset [list|show|use] [--json]  Inspect or switch model & context presets\n  \
            recall <query> [--limit N] [--json]  Search MEMORY.md and SKILL.md\n  \
            skill list|show|match [--json]   Inspect local SKILL.md playbooks\n  \
-           routine list|history|run-due [--json]  Inspect or fast-check due routines\n  \
+           routine list|history|pause|resume|remove|run-due [--json]  Manage or fast-check routines\n  \
            memory [show] [--json]           Inspect MEMORY.md and budget\n  \
            mcp [list] [--json]              List configured MCP servers\n\n\
          All other commands transparently delegate to `zelyr`."
@@ -1407,29 +1544,6 @@ fn main() {
                         }
                     }
                 }
-                "run-due" => {
-                    let due_count = count_due_routines(&config_dir, current_epoch_secs());
-                    if due_count == 0 {
-                        let dry_run = has_flag(rest, "--dry-run");
-                        if want_json {
-                            println!(
-                                "{}",
-                                serde_json::to_string_pretty(&json!({
-                                    "ok": true,
-                                    "dry_run": dry_run,
-                                    "due_count": 0,
-                                    "executed": [],
-                                    "fast_path": true,
-                                }))
-                                .unwrap()
-                            );
-                        } else {
-                            println!("No due routines.");
-                        }
-                    } else {
-                        exec_python_fallback(&raw_args);
-                    }
-                }
                 _ => exec_python_fallback(&raw_args),
             }
         }
@@ -1509,6 +1623,69 @@ fn main() {
                         }
                     } else {
                         exec_python_fallback(&raw_args);
+                    }
+                }
+                "pause" | "resume" => {
+                    let enabled = sub == "resume";
+                    let pos = positional_args(&rest[1..]);
+                    let Some(target) = pos.first() else {
+                        eprintln!("Usage: zelyr-fast routine {sub} <id_or_skill> [--json]");
+                        process::exit(2);
+                    };
+                    match set_routine_enabled(&config_dir, target, enabled) {
+                        Ok(payload) => {
+                            if want_json {
+                                println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+                            } else {
+                                let state_lbl = if enabled { "active" } else { "paused" };
+                                println!(
+                                    "Routine {} ({}) is now {}.",
+                                    payload["skill_name"].as_str().unwrap_or(""),
+                                    payload["id"].as_str().unwrap_or(""),
+                                    state_lbl,
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            if want_json {
+                                println!(
+                                    "{}",
+                                    serde_json::to_string_pretty(&json!({ "ok": false, "error": err }))
+                                        .unwrap()
+                                );
+                            } else {
+                                eprintln!("Error: {err}");
+                            }
+                            process::exit(1);
+                        }
+                    }
+                }
+                "remove" | "rm" => {
+                    let pos = positional_args(&rest[1..]);
+                    let Some(target) = pos.first() else {
+                        eprintln!("Usage: zelyr-fast routine remove <id_or_skill> [--json]");
+                        process::exit(2);
+                    };
+                    match remove_routine_entry(&config_dir, target) {
+                        Ok(payload) => {
+                            if want_json {
+                                println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+                            } else {
+                                println!("Routine {} removed successfully.", target);
+                            }
+                        }
+                        Err(err) => {
+                            if want_json {
+                                println!(
+                                    "{}",
+                                    serde_json::to_string_pretty(&json!({ "ok": false, "error": err }))
+                                        .unwrap()
+                                );
+                            } else {
+                                eprintln!("Error: {err}");
+                            }
+                            process::exit(1);
+                        }
                     }
                 }
                 _ => exec_python_fallback(&raw_args),
@@ -1810,6 +1987,52 @@ mod tests {
         assert_eq!(stored["active_preset"], "deep-local");
 
         assert!(apply_preset_use(&dir, "no-such-preset").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_routine_pause_resume_remove_atomic_0600_and_missing() {
+        let dir = make_temp_dir("routine_toggle_rm");
+        let routines_path = dir.join("routines.json");
+        fs::write(
+            &routines_path,
+            serde_json::to_string(&json!({
+                "version": 1,
+                "routines": [
+                    {
+                        "id": "rtn_1111",
+                        "skill_name": "demo-job",
+                        "schedule": "every 1h",
+                        "schedule_type": "interval",
+                        "schedule_expr": "3600",
+                        "enabled": true,
+                        "next_run_at": 1_900_000_000.0
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let paused = set_routine_enabled(&dir, "rtn_1111", false).unwrap();
+        assert_eq!(paused["ok"], true);
+        assert_eq!(paused["enabled"], false);
+        assert_eq!(paused["routine"]["enabled"], false);
+        assert_eq!(fs::metadata(&routines_path).unwrap().permissions().mode() & 0o777, 0o600);
+
+        let resumed = set_routine_enabled(&dir, "demo-job", true).unwrap();
+        assert_eq!(resumed["enabled"], true);
+        assert_eq!(resumed["routine"]["enabled"], true);
+        assert!(resumed["routine"]["next_run_at"].as_f64().is_some());
+
+        let removed = remove_routine_entry(&dir, "rtn_1111").unwrap();
+        assert_eq!(removed["ok"], true);
+        assert_eq!(removed["removed"], "rtn_1111");
+        assert!(load_routines(&dir).is_empty());
+
+        assert!(set_routine_enabled(&dir, "missing", false).is_err());
+        assert!(remove_routine_entry(&dir, "missing").is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

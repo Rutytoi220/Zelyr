@@ -1962,3 +1962,130 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
             )
             self.assertEqual(res_help.returncode, 0, res_help.stderr)
             self.assertIn("completion", res_help.stdout)
+
+    def test_routine_toggle_remove_fast_path_0600_and_completion_install(self):
+        import json
+        import stat
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from zelyr.cli.main import _is_fast_path_invocation
+
+        self.assertTrue(_is_fast_path_invocation(["routine", "pause", "rtn_1", "--json"]))
+        self.assertTrue(_is_fast_path_invocation(["routine", "resume", "rtn_1", "--json"]))
+        self.assertTrue(_is_fast_path_invocation(["routine", "remove", "rtn_1", "--json"]))
+        self.assertTrue(_is_fast_path_invocation(["routine", "rm", "rtn_1", "--json"]))
+        self.assertFalse(_is_fast_path_invocation(["completion", "bash", "--install"]))
+
+        fast_bin = Path(__file__).resolve().parents[1] / "rust" / "zelyr-fast" / "target" / "release" / "zelyr-fast"
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            cfg_dir = Path(env["ZELYR_CONFIG_DIR"])
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            routines_file = cfg_dir / "routines.json"
+            routines_file.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "routines": [
+                            {
+                                "id": "rtn_fast1",
+                                "skill_name": "demo-fast",
+                                "schedule": "every 1h",
+                                "schedule_type": "interval",
+                                "schedule_expr": "3600",
+                                "enabled": True,
+                                "next_run_at": 1_900_000_000.0,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            env_py = dict(env, ZELYR_NO_RUST_FAST="1")
+            if fast_bin.is_file():
+                env_fast = dict(env)
+                env_fast.pop("ZELYR_NO_RUST_FAST", None)
+
+                res_pause = subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", "routine", "pause", "rtn_fast1", "--json"],
+                    capture_output=True,
+                    text=True,
+                    env=env_fast,
+                    timeout=30,
+                )
+                self.assertEqual(res_pause.returncode, 0, res_pause.stderr + res_pause.stdout)
+                p_data = json.loads(res_pause.stdout)
+                self.assertTrue(p_data["ok"])
+                self.assertFalse(p_data["enabled"])
+                self.assertFalse(p_data["routine"]["enabled"])
+                self.assertEqual(stat.S_IMODE(routines_file.stat().st_mode), 0o600)
+
+                res_resume = subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", "routine", "resume", "rtn_fast1", "--json"],
+                    capture_output=True,
+                    text=True,
+                    env=env_fast,
+                    timeout=30,
+                )
+                self.assertEqual(res_resume.returncode, 0, res_resume.stderr + res_resume.stdout)
+                r_data = json.loads(res_resume.stdout)
+                self.assertTrue(r_data["ok"])
+                self.assertTrue(r_data["enabled"])
+                self.assertTrue(r_data["routine"]["enabled"])
+
+                res_miss = subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", "routine", "pause", "does-not-exist", "--json"],
+                    capture_output=True,
+                    text=True,
+                    env=env_fast,
+                    timeout=30,
+                )
+                self.assertEqual(res_miss.returncode, 1)
+                self.assertFalse(json.loads(res_miss.stdout)["ok"])
+
+                res_rm = subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", "routine", "remove", "rtn_fast1", "--json"],
+                    capture_output=True,
+                    text=True,
+                    env=env_fast,
+                    timeout=30,
+                )
+                self.assertEqual(res_rm.returncode, 0, res_rm.stderr + res_rm.stdout)
+                rm_data = json.loads(res_rm.stdout)
+                self.assertTrue(rm_data["ok"])
+                self.assertEqual(rm_data["removed"], "rtn_fast1")
+
+            comp_dir = Path(tmp) / "completions"
+            for shell, expected_name in (("bash", "zelyr"), ("zsh", "_zelyr"), ("fish", "zelyr.fish")):
+                res_inst = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "zelyr.cli.main",
+                        "completion",
+                        shell,
+                        "--install",
+                        "--completion-dir",
+                        str(comp_dir),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=env_py,
+                    timeout=30,
+                )
+                self.assertEqual(res_inst.returncode, 0, res_inst.stderr)
+                installed_file = comp_dir / expected_name
+                self.assertTrue(installed_file.is_file())
+                self.assertEqual(stat.S_IMODE(installed_file.stat().st_mode), 0o644)
+                self.assertIn("routine", installed_file.read_text(encoding="utf-8"))
+
+            res_help = subprocess.run(
+                [sys.executable, "-m", "zelyr.cli.main", "--help"],
+                capture_output=True,
+                text=True,
+                env=env_py,
+                timeout=30,
+            )
+            self.assertEqual(res_help.returncode, 0, res_help.stderr)
