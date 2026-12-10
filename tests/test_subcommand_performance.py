@@ -1737,3 +1737,142 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
             self.assertEqual(hp_path.read_text(encoding="utf-8").count("zelyr ui --low-vram"), 1)
             wb_data2 = json.loads(wb_path.read_text(encoding="utf-8"))
             self.assertEqual(wb_data2["modules-right"].count("custom/zelyr"), 1)
+
+    def test_preset_fast_path_parity_and_systemd_unit_generator(self):
+        import json
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from zelyr.cli.main import _is_fast_path_invocation
+
+        self.assertTrue(_is_fast_path_invocation(["preset"]))
+        self.assertTrue(_is_fast_path_invocation(["preset", "list", "--json"]))
+        self.assertTrue(_is_fast_path_invocation(["preset", "show", "--json"]))
+        self.assertFalse(_is_fast_path_invocation(["preset", "use", "deep-local"]))
+        self.assertFalse(_is_fast_path_invocation(["systemd", "--write"]))
+
+        fast_bin = Path(__file__).resolve().parents[1] / "rust" / "zelyr-fast" / "target" / "release" / "zelyr-fast"
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            cfg_dir = Path(env["ZELYR_CONFIG_DIR"])
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            (cfg_dir / "config.json").write_text(
+                json.dumps({"active_preset": "deep-local", "provider": "ollama", "ollama_model": "qwen3.5:9b", "ollama_num_ctx": 32768}),
+                encoding="utf-8",
+            )
+
+            env_py = dict(env, ZELYR_NO_RUST_FAST="1")
+            py_list = json.loads(
+                subprocess.check_output(
+                    [sys.executable, "-m", "zelyr.cli.main", "preset", "list", "--json"],
+                    env=env_py,
+                    text=True,
+                    timeout=30,
+                )
+            )
+            py_show = json.loads(
+                subprocess.check_output(
+                    [sys.executable, "-m", "zelyr.cli.main", "preset", "show", "--json"],
+                    env=env_py,
+                    text=True,
+                    timeout=30,
+                )
+            )
+            if fast_bin.is_file():
+                env_fast = dict(env)
+                env_fast.pop("ZELYR_NO_RUST_FAST", None)
+                fast_list = json.loads(
+                    subprocess.check_output(
+                        [sys.executable, "-m", "zelyr.cli.main", "preset", "list", "--json"],
+                        env=env_fast,
+                        text=True,
+                        timeout=30,
+                    )
+                )
+                fast_show = json.loads(
+                    subprocess.check_output(
+                        [sys.executable, "-m", "zelyr.cli.main", "preset", "show", "--json"],
+                        env=env_fast,
+                        text=True,
+                        timeout=30,
+                    )
+                )
+                self.assertEqual(fast_list, py_list)
+                self.assertEqual(fast_show, py_show)
+
+            # Preview mode (`zelyr systemd --json`) must not write files.
+            unit_dir = Path(tmp) / "systemd_user"
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            (bin_dir / "zelyr-fast").write_text("#!/bin/sh\n", encoding="utf-8")
+
+            preview = json.loads(
+                subprocess.check_output(
+                    [
+                        sys.executable,
+                        "-m",
+                        "zelyr.cli.main",
+                        "systemd",
+                        "--unit-dir",
+                        str(unit_dir),
+                        "--bin-dir",
+                        str(bin_dir),
+                        "--interval",
+                        "30",
+                        "--json",
+                    ],
+                    env=env_py,
+                    text=True,
+                    timeout=30,
+                )
+            )
+            self.assertTrue(preview["ok"])
+            self.assertFalse(preview["written"])
+            self.assertIn("Type=oneshot", preview["service_unit"])
+            self.assertIn("routine run-due", preview["service_unit"])
+            self.assertIn("OnUnitActiveSec=30s", preview["timer_unit"])
+            self.assertFalse(unit_dir.exists())
+
+            # Write mode + second overwrite creating .bak backups.
+            for _ in range(2):
+                written = json.loads(
+                    subprocess.check_output(
+                        [
+                            sys.executable,
+                            "-m",
+                            "zelyr.cli.main",
+                            "systemd",
+                            "--write",
+                            "--unit-dir",
+                            str(unit_dir),
+                            "--bin-dir",
+                            str(bin_dir),
+                            "--interval",
+                            "30",
+                            "--json",
+                        ],
+                        env=env_py,
+                        text=True,
+                        timeout=30,
+                    )
+                )
+                self.assertTrue(written["ok"])
+                self.assertTrue(written["written"])
+
+            svc = unit_dir / "zelyr-routines.service"
+            tmr = unit_dir / "zelyr-routines.timer"
+            self.assertTrue(svc.is_file())
+            self.assertTrue(tmr.is_file())
+            self.assertTrue((unit_dir / "zelyr-routines.service.bak").is_file())
+            self.assertTrue((unit_dir / "zelyr-routines.timer.bak").is_file())
+            self.assertIn("OnUnitActiveSec=30s", tmr.read_text(encoding="utf-8"))
+
+            res_help = subprocess.run(
+                [sys.executable, "-m", "zelyr.cli.main", "--help"],
+                capture_output=True,
+                text=True,
+                env=env_py,
+                timeout=30,
+            )
+            self.assertEqual(res_help.returncode, 0, res_help.stderr)
+            self.assertIn("systemd", res_help.stdout)

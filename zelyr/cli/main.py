@@ -1993,6 +1993,103 @@ def cmd_waybar(args: argparse.Namespace) -> None:
     )
 
 
+def cmd_systemd(args: argparse.Namespace) -> None:
+    """Generate (and optionally write) zero-idle-RAM systemd --user service & timer units."""
+    want_json = bool(getattr(args, "json", False))
+    write_units = bool(getattr(args, "write", False))
+    unit_dir_arg = getattr(args, "unit_dir", None)
+    bin_dir_arg = getattr(args, "bin_dir", None)
+    interval = int(getattr(args, "interval", 60) or 60)
+    if interval < 1:
+        msg = "--interval must be a positive integer number of seconds."
+        if want_json:
+            print(json.dumps({"ok": False, "error": msg}, indent=2))
+        else:
+            _print(f"[#f7768e]Error:[/#f7768e] {msg}")
+        sys.exit(1)
+
+    unit_dir = (
+        Path(unit_dir_arg).expanduser()
+        if unit_dir_arg
+        else Path("~/.config/systemd/user").expanduser()
+    )
+    bin_dir = (
+        Path(bin_dir_arg).expanduser()
+        if bin_dir_arg
+        else Path(sys.executable).resolve().parent
+    )
+
+    if (bin_dir / "zelyr-fast").is_file():
+        runner_bin = bin_dir / "zelyr-fast"
+    elif (bin_dir / "zelyr").is_file():
+        runner_bin = bin_dir / "zelyr"
+    elif _find_zelyr_fast_bin():
+        runner_bin = bin_dir / "zelyr-fast"
+    else:
+        runner_bin = bin_dir / "zelyr"
+
+    cfg_env = str(os.environ.get("ZELYR_CONFIG_DIR") or "").strip()
+    env_line = f'Environment="ZELYR_CONFIG_DIR={cfg_env}"\n' if cfg_env else ""
+    service_unit = (
+        "[Unit]\n"
+        "Description=Zelyr Scheduled SKILL.md Routines\n"
+        "After=network.target\n\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        f"{env_line}"
+        f"ExecStart={runner_bin} routine run-due\n"
+    )
+    timer_unit = (
+        "[Unit]\n"
+        "Description=Run Zelyr SKILL.md routines periodically (zero-idle-RAM)\n\n"
+        "[Timer]\n"
+        "OnBootSec=30s\n"
+        f"OnUnitActiveSec={interval}s\n"
+        "Persistent=true\n"
+        "Unit=zelyr-routines.service\n\n"
+        "[Install]\n"
+        "WantedBy=timers.target\n"
+    )
+    service_path = unit_dir / "zelyr-routines.service"
+    timer_path = unit_dir / "zelyr-routines.timer"
+    activation_cmd = (
+        "systemctl --user daemon-reload && "
+        "systemctl --user enable --now zelyr-routines.timer"
+    )
+
+    service_backup: Optional[str] = None
+    timer_backup: Optional[str] = None
+    if write_units:
+        service_backup = _atomic_write_text_with_backup(service_path, service_unit)
+        timer_backup = _atomic_write_text_with_backup(timer_path, timer_unit)
+
+    payload = {
+        "ok": True,
+        "written": write_units,
+        "interval_seconds": interval,
+        "service_path": str(service_path),
+        "timer_path": str(timer_path),
+        "service_backup": service_backup,
+        "timer_backup": timer_backup,
+        "service_unit": service_unit,
+        "timer_unit": timer_unit,
+        "commands": activation_cmd,
+    }
+    if want_json:
+        print(json.dumps(payload, indent=2))
+        return
+
+    if write_units:
+        _print(f"[#9ece6a]Wrote systemd units:[/#9ece6a] {service_path}, {timer_path}")
+    _panel(
+        "Zelyr Zero-Idle-RAM Systemd User Timer",
+        f"# {service_path}\n{service_unit}\n"
+        f"# {timer_path}\n{timer_unit}\n"
+        f"Activate:\n  {activation_cmd}",
+        style="bold cyan",
+    )
+
+
 def cmd_context(args: argparse.Namespace) -> None:
     """Inspect the active context window, knowledge layers, and KV-cache prefix."""
     import json
@@ -5182,6 +5279,34 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_waybar.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
 
+    p_systemd = sub.add_parser(
+        "systemd",
+        help="Generate zero-idle-RAM systemd --user timer & service units for routines",
+    )
+    p_systemd.add_argument(
+        "--write",
+        action="store_true",
+        default=False,
+        help="Write zelyr-routines.service and .timer to --unit-dir (creating .bak backups)",
+    )
+    p_systemd.add_argument(
+        "--unit-dir",
+        default=None,
+        help="Target systemd user unit directory (default: ~/.config/systemd/user)",
+    )
+    p_systemd.add_argument(
+        "--interval",
+        type=int,
+        default=60,
+        help="Timer interval in seconds (default: 60)",
+    )
+    p_systemd.add_argument(
+        "--bin-dir",
+        default=None,
+        help="Directory containing zelyr-fast/zelyr executable (default: alongside sys.executable)",
+    )
+    p_systemd.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+
     p_context = sub.add_parser(
         "context",
         help="Inspect the active context window, knowledge layers, and KV-cache prefix",
@@ -5786,6 +5911,9 @@ def _is_fast_path_invocation(raw_args: List[str]) -> bool:
         return "--waybar" in rest or "--json" in rest
     if cmd == "doctor":
         return "--fix" not in rest
+    if cmd == "preset":
+        sub = rest[0] if rest and not rest[0].startswith("-") else "list"
+        return sub in ("list", "ls", "show")
     if cmd in ("context", "recall"):
         return True
     if cmd == "skill":
@@ -5840,6 +5968,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         "send":     cmd_send,
         "status":   cmd_status,
         "waybar":   cmd_waybar,
+        "systemd":  cmd_systemd,
         "context":  cmd_context,
         "preset":   cmd_preset,
         "recall":   cmd_recall,

@@ -914,6 +914,134 @@ fn build_status_payloads(config_dir: &Path) -> (Value, Value) {
     (waybar, structured)
 }
 
+fn build_preset_map(config: &Value) -> Vec<(String, Value)> {
+    let mut map: HashMap<String, Value> = HashMap::new();
+    map.insert(
+        "fast-local".to_string(),
+        json!({
+            "provider": "ollama",
+            "model": "qwen3.5:4b",
+            "num_ctx": 32768,
+            "ollama_base_url": "http://127.0.0.1:11434",
+        }),
+    );
+    map.insert(
+        "deep-local".to_string(),
+        json!({
+            "provider": "ollama",
+            "model": "qwen3.5:9b",
+            "num_ctx": 32768,
+            "ollama_base_url": "http://127.0.0.1:11434",
+        }),
+    );
+    if let Some(custom) = config.get("model_presets").and_then(|v| v.as_object()) {
+        for (name, raw) in custom {
+            if let Some(obj) = raw.as_object() {
+                let model = obj
+                    .get("model")
+                    .or_else(|| obj.get("ollama_model"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if !model.is_empty() {
+                    let provider = obj
+                        .get("provider")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("ollama");
+                    let num_ctx = obj
+                        .get("ollama_num_ctx")
+                        .or_else(|| obj.get("num_ctx"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(32768);
+                    let base_url = obj
+                        .get("ollama_base_url")
+                        .or_else(|| obj.get("base_url"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("http://127.0.0.1:11434");
+                    map.insert(
+                        name.clone(),
+                        json!({
+                            "provider": provider,
+                            "model": model,
+                            "num_ctx": num_ctx,
+                            "ollama_base_url": base_url,
+                        }),
+                    );
+                }
+            }
+        }
+    }
+    let mut items: Vec<(String, Value)> = map.into_iter().collect();
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    items
+}
+
+fn build_preset_list_payload(config_dir: &Path) -> Value {
+    let config = read_json_file(&config_dir.join("config.json"));
+    let active = config
+        .get("active_preset")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let presets: Vec<Value> = build_preset_map(&config)
+        .into_iter()
+        .map(|(pname, entry)| {
+            json!({
+                "name": pname,
+                "active": pname == active,
+                "provider": entry["provider"],
+                "model": entry["model"],
+                "num_ctx": entry["num_ctx"],
+                "ollama_base_url": entry["ollama_base_url"],
+            })
+        })
+        .collect();
+    json!({
+        "active_preset": active,
+        "count": presets.len(),
+        "presets": presets,
+    })
+}
+
+fn build_preset_show_payload(config_dir: &Path) -> Value {
+    let config = read_json_file(&config_dir.join("config.json"));
+    let active = config
+        .get("active_preset")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let presets = build_preset_map(&config);
+    let active_entry = presets.iter().find(|(n, _)| n == active).map(|(_, v)| v);
+    let provider = config
+        .get("provider")
+        .and_then(|v| v.as_str())
+        .or_else(|| active_entry.and_then(|e| e["provider"].as_str()))
+        .unwrap_or("ollama");
+    let model = config
+        .get("ollama_model")
+        .or_else(|| config.get("model"))
+        .and_then(|v| v.as_str())
+        .or_else(|| active_entry.and_then(|e| e["model"].as_str()))
+        .unwrap_or("qwen3:8b");
+    let num_ctx = config
+        .get("ollama_num_ctx")
+        .or_else(|| config.get("num_ctx"))
+        .and_then(|v| v.as_u64())
+        .or_else(|| active_entry.and_then(|e| e["num_ctx"].as_u64()))
+        .unwrap_or(32768);
+    let base_url = config
+        .get("ollama_base_url")
+        .and_then(|v| v.as_str())
+        .or_else(|| active_entry.and_then(|e| e["ollama_base_url"].as_str()))
+        .unwrap_or("http://127.0.0.1:11434");
+
+    json!({
+        "active_preset": active,
+        "provider": provider,
+        "model": model,
+        "num_ctx": num_ctx,
+        "ollama_base_url": base_url,
+    })
+}
+
 fn print_help() {
     println!(
         "zelyr-fast {VERSION} — Instant Rust CLI fast-path for Zelyr\n\n\
@@ -921,6 +1049,7 @@ fn print_help() {
            status [--waybar] [--json]       Show Waybar / status summary\n  \
            doctor [--json]                  Show subsystem telemetry\n  \
            context [--json]                 Show context window & KV-cache snapshot\n  \
+           preset [list|show] [--json]      Inspect model & context presets\n  \
            recall <query> [--limit N] [--json]  Search MEMORY.md and SKILL.md\n  \
            skill list|show|match [--json]   Inspect local SKILL.md playbooks\n  \
            routine list|history|run-due [--json]  Inspect or fast-check due routines\n  \
@@ -1058,6 +1187,41 @@ fn main() {
                     payload["context"]["total_estimated_tokens"],
                     payload["num_ctx"],
                 );
+            }
+        }
+        "preset" => {
+            let sub = rest.first().map(|s| s.as_str()).unwrap_or("list");
+            if sub == "list" || sub == "ls" || sub.starts_with("--") {
+                let payload = build_preset_list_payload(&config_dir);
+                if want_json {
+                    println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+                } else {
+                    for p in payload["presets"].as_array().into_iter().flatten() {
+                        let mark = if p["active"].as_bool().unwrap_or(false) { "*" } else { " " };
+                        println!(
+                            "{mark} {} ({} / {}, ctx={})",
+                            p["name"].as_str().unwrap_or(""),
+                            p["provider"].as_str().unwrap_or(""),
+                            p["model"].as_str().unwrap_or(""),
+                            p["num_ctx"],
+                        );
+                    }
+                }
+            } else if sub == "show" {
+                let payload = build_preset_show_payload(&config_dir);
+                if want_json {
+                    println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+                } else {
+                    println!(
+                        "Active preset: {} | {} / {} (ctx={})",
+                        payload["active_preset"].as_str().unwrap_or("(custom)"),
+                        payload["provider"].as_str().unwrap_or(""),
+                        payload["model"].as_str().unwrap_or(""),
+                        payload["num_ctx"],
+                    );
+                }
+            } else {
+                exec_python_fallback(&raw_args);
             }
         }
         "recall" => {
@@ -1498,6 +1662,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(count_due_routines(&dir, now), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_preset_list_and_show_json_on_temp_dir() {
+        let dir = make_temp_dir("presets");
+        let list_default = build_preset_list_payload(&dir);
+        assert_eq!(list_default["count"], 2);
+        assert_eq!(list_default["active_preset"], "");
+
+        fs::write(
+            dir.join("config.json"),
+            r#"{"active_preset":"deep-local","provider":"ollama","ollama_model":"qwen3.5:9b","ollama_num_ctx":32768}"#,
+        )
+        .unwrap();
+        let list_active = build_preset_list_payload(&dir);
+        assert_eq!(list_active["active_preset"], "deep-local");
+        let deep = list_active["presets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "deep-local")
+            .unwrap();
+        assert_eq!(deep["active"], true);
+
+        let show = build_preset_show_payload(&dir);
+        assert_eq!(show["active_preset"], "deep-local");
+        assert_eq!(show["model"], "qwen3.5:9b");
+        assert_eq!(show["num_ctx"], 32768);
 
         let _ = fs::remove_dir_all(&dir);
     }
