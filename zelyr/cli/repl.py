@@ -2780,18 +2780,65 @@ class InlineRepl:
                     for rec in records:
                         console.print(f"  {rec.get('id')}  {rec.get('path')}")
                     console.print()
-            else:
-                checkpoint_id = None
-                if len(parts) > 1 and sub not in ("restore", "last"):
-                    checkpoint_id = parts[1]
-                result = undo_last_checkpoint(checkpoint_id)
-                if result.get("ok"):
+                return True
+
+            explicit = parts[1] if len(parts) > 1 else ""
+            explicit_is_checkpoint = explicit.startswith("cp_")
+
+            # Explicit non-checkpoint paths keep the legacy workspace rollback.
+            # Bare /undo falls back to the newest checkpoint only when there is
+            # no surviving legacy workspace-file edit to roll back.
+            from zelyr.tools.workspace_file import get_last_modified_file
+
+            legacy_target = get_last_modified_file()
+            legacy_usable = bool(legacy_target and Path(str(legacy_target)).is_file())
+            use_legacy = bool(
+                explicit and not explicit_is_checkpoint and sub not in ("restore", "last")
+            ) or (not explicit and legacy_usable)
+
+            if use_legacy:
+                from zelyr.tools.workspace_file import ManageWorkspaceFileTool
+
+                target_path_str = " ".join(parts[1:]).strip() if explicit else ""
+                if not target_path_str:
+                    target_path_str = str(legacy_target)
+
+                import concurrent.futures
+
+                def _run_coro(coro):
+                    try:
+                        loop = asyncio.get_running_loop()
+                    except RuntimeError:
+                        loop = None
+                    if loop and loop.is_running():
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                            return executor.submit(asyncio.run, coro).result()
+                    return asyncio.run(coro)
+
+                res = _run_coro(
+                    ManageWorkspaceFileTool().execute(
+                        {"action": "rollback", "path": target_path_str}
+                    )
+                )
+                if res.success:
+                    out = res.output if isinstance(res.output, dict) else {}
                     console.print(
-                        f"[success]✓[/success] Restored {result.get('path')} "
-                        f"from checkpoint {result.get('checkpoint')}\n"
+                        f"[success]✓ Rollback Successful[/success] "
+                        f"Restored: {out.get('restored_path', target_path_str)}\n"
                     )
                 else:
-                    console.print(f"[error]Undo:[/error] {result.get('error')}\n")
+                    console.print(f"[error]✗ Rollback Failed: {res.error}[/error]\n")
+                return True
+
+            checkpoint_id = explicit if explicit_is_checkpoint else None
+            result = undo_last_checkpoint(checkpoint_id)
+            if result.get("ok"):
+                console.print(
+                    f"[success]✓[/success] Restored {result.get('path')} "
+                    f"from checkpoint {result.get('checkpoint')}\n"
+                )
+            else:
+                console.print(f"[error]Undo:[/error] {result.get('error')}\n")
             return True
 
         elif cmd == "/doctor":
