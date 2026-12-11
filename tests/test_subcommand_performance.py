@@ -3214,3 +3214,120 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
         self.assertEqual(res_usage.returncode, 0, res_usage.stderr)
         for word in ("gateway", "discord", "stoat", "whatsapp"):
             self.assertIn(word, res_usage.stdout)
+
+    def test_bridge_supervisor_gateway_pair_cli_json_and_help_hygiene(self):
+        """zelyr bridge status/systemd and gateway pair stay 0o600 and lazy."""
+        import json
+        import stat
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            cfg_dir = Path(env["ZELYR_CONFIG_DIR"])
+
+            def _run(*cli_args: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", *cli_args],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=60,
+                )
+
+            gw_setup = _run("gateway", "setup", "--json")
+            self.assertEqual(gw_setup.returncode, 0, gw_setup.stderr + gw_setup.stdout)
+            gateway_token = json.loads(gw_setup.stdout)["token"]
+            _run("telegram", "setup", "--token", "tg-token", "--chat-id", "42", "--json")
+            _run(
+                "discord", "setup", "--token", "dc-token", "--channel-id", "chan-dc",
+                "--user-id", "u1", "--json",
+            )
+            _run(
+                "stoat", "setup", "--token", "st-token", "--channel-id", "chan-st",
+                "--user-id", "user1", "--api-url", "http://127.0.0.1:9997/api", "--json",
+            )
+            _run(
+                "whatsapp", "setup", "--mode", "bridge", "--phone-number", "15550001111",
+                "--api-url", "http://127.0.0.1:9996", "--json",
+            )
+
+            res_status = _run("bridge", "status", "--json")
+            self.assertEqual(res_status.returncode, 0, res_status.stderr + res_status.stdout)
+            status = json.loads(res_status.stdout)
+            self.assertTrue(status["ok"])
+            self.assertEqual(status["configured_count"], 5)
+            for channel in ("gateway", "telegram", "discord", "stoat", "whatsapp"):
+                self.assertTrue(status["channels"][channel]["configured"], channel)
+            self.assertEqual(status["channels"]["telegram"]["allowed_chat_id"], "42")
+
+            unit_dir = Path(tmp) / "units"
+            res_unit = _run(
+                "bridge", "systemd", "--write", "--unit-dir", str(unit_dir), "--json"
+            )
+            self.assertEqual(res_unit.returncode, 0, res_unit.stderr + res_unit.stdout)
+            unit_payload = json.loads(res_unit.stdout)
+            self.assertTrue(unit_payload["written"])
+            unit_path = unit_dir / "zelyr-bridge.service"
+            self.assertEqual(Path(unit_payload["path"]), unit_path)
+            self.assertTrue(unit_path.is_file())
+            unit_text = unit_path.read_text(encoding="utf-8")
+            self.assertIn("Restart=on-failure", unit_text)
+            self.assertIn("bridge serve", unit_text)
+            self.assertIsNone(unit_payload["backup"])
+
+            res_unit_again = _run(
+                "bridge", "systemd", "--write", "--unit-dir", str(unit_dir), "--json"
+            )
+            self.assertEqual(res_unit_again.returncode, 0, res_unit_again.stderr)
+            self.assertTrue(Path(json.loads(res_unit_again.stdout)["backup"]).is_file())
+
+            res_pair = _run(
+                "gateway", "pair", "--host", "127.0.0.1", "--port", "41234", "--json"
+            )
+            self.assertEqual(res_pair.returncode, 0, res_pair.stderr + res_pair.stdout)
+            pair = json.loads(res_pair.stdout)
+            self.assertTrue(pair["ok"])
+            self.assertEqual(pair["base_url"], "http://127.0.0.1:41234")
+            self.assertEqual(pair["bearer_token"], gateway_token)
+            self.assertEqual(pair["endpoints"]["health"], "http://127.0.0.1:41234/v1/health")
+            self.assertIn("Authorization: Bearer", pair["curl_status"])
+            self.assertEqual(stat.S_IMODE((cfg_dir / "gateway.json").stat().st_mode), 0o600)
+
+        help_code = (
+            "import sys\n"
+            "from zelyr.cli.main import main\n"
+            "sys.argv = ['zelyr', '--help']\n"
+            "try:\n"
+            "    main()\n"
+            "except SystemExit:\n"
+            "    pass\n"
+            "assert 'zelyr.engine.gateway' not in sys.modules\n"
+            "assert 'zelyr.engine.remote_router' not in sys.modules\n"
+            "assert 'zelyr.engine.chat_bridges' not in sys.modules\n"
+            "assert 'litellm' not in sys.modules\n"
+        )
+        res_help = subprocess.run(
+            [sys.executable, "-c", help_code],
+            capture_output=True,
+            text=True,
+            env=os.environ.copy(),
+        )
+        self.assertEqual(res_help.returncode, 0, res_help.stderr)
+        res_usage = subprocess.run(
+            [sys.executable, "-m", "zelyr.cli.main", "--help"],
+            capture_output=True,
+            text=True,
+            env=os.environ.copy(),
+        )
+        self.assertEqual(res_usage.returncode, 0, res_usage.stderr)
+        self.assertIn("bridge", res_usage.stdout)
+        res_gateway_help = subprocess.run(
+            [sys.executable, "-m", "zelyr.cli.main", "gateway", "--help"],
+            capture_output=True,
+            text=True,
+            env=os.environ.copy(),
+        )
+        self.assertEqual(res_gateway_help.returncode, 0, res_gateway_help.stderr)
+        self.assertIn("pair", res_gateway_help.stdout)

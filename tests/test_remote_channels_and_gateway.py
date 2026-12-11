@@ -251,3 +251,109 @@ def test_discord_and_stoat_bridges_allowlists_and_chunking(tmp_path, monkeypatch
 
     chunks = chunk_text("y" * 5000)
     assert len(chunks) == 3 and all(len(part) <= 2000 for part in chunks)
+
+
+def test_workflow_notify_node_broadcasts_to_configured_channels(tmp_path, monkeypatch):
+    """A notify node interpolates step output and delivers via injected transports."""
+    config_dir = tmp_path / "config"
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_dir))
+    from zelyr.engine.chat_bridges import DiscordConfigStore, StoatConfigStore
+    from zelyr.engine.gateway import WhatsAppConfigStore
+    from zelyr.engine.telegram_bridge import TelegramConfigStore
+
+    TelegramConfigStore(config_dir).setup("tg-token", "42")
+    DiscordConfigStore(config_dir).setup(bot_token="dc-token", channel_id="chan-dc")
+    StoatConfigStore(config_dir).setup(bot_token="st-token", channel_id="chan-st", api_url="http://127.0.0.1:9997/api")
+    WhatsAppConfigStore(config_dir).setup(
+        mode="bridge", api_url="http://127.0.0.1:9996", allowed_phone_numbers=["15550001111"]
+    )
+
+    sent = {"telegram": [], "discord": [], "stoat": [], "whatsapp": []}
+
+    def tg_transport(url, data=None, timeout=30.0):
+        sent["telegram"].append(dict(data or {}))
+        return {"ok": True}
+
+    def dc_transport(method, url, data=None, headers=None):
+        sent["discord"].append(dict(data or {}))
+        return {"id": "x"}
+
+    def st_transport(method, url, data=None, headers=None):
+        sent["stoat"].append(dict(data or {}))
+        return {"ok": True}
+
+    def wa_transport(url, data=None):
+        sent["whatsapp"].append(dict(data or {}))
+        return {"ok": True}
+
+    wf.WorkflowStore(config_dir).save(
+        "notify-demo",
+        {
+            "name": "notify-demo",
+            "start": "echo",
+            "nodes": [
+                {"id": "echo", "type": "tool", "tool": "echo", "args": {"text": "disk full"}, "next": "alert"},
+                {
+                    "id": "alert",
+                    "type": "notify",
+                    "channel": "all",
+                    "message": "Workflow alert: {{steps.echo.output}}",
+                },
+            ],
+        },
+    )
+
+    import asyncio
+
+    result = asyncio.run(
+        wf.run_workflow(
+            "notify-demo",
+            config_dir=config_dir,
+            notification_transports={
+                "telegram": tg_transport,
+                "discord": dc_transport,
+                "stoat": st_transport,
+                "whatsapp": wa_transport,
+            },
+        )
+    )
+    assert result["ok"] is True
+    notify_step = result["steps"][-1]
+    assert notify_step["type"] == "notify"
+    summary = json.loads(notify_step["output"])
+    assert summary["ok"] is True
+    assert {item["channel"] for item in summary["sent"]} == {"telegram", "discord", "stoat", "whatsapp"}
+    for channel, messages in sent.items():
+        assert messages, channel
+        assert any("disk full" in str(msg.get("text") or msg.get("content")) for msg in messages)
+
+
+def test_heartbeat_alert_forwards_to_remote_transport_only(tmp_path, monkeypatch):
+    """HEARTBEAT_ALERT forwards a concise alert; HEARTBEAT_OK stays remote-silent."""
+    monkeypatch.setenv("ZELYR_DISABLE_NOTIFY", "1")
+    from zelyr.engine import skills_and_memory as sms
+    from zelyr.engine.telegram_bridge import TelegramConfigStore
+
+    config_dir = tmp_path / "config"
+    TelegramConfigStore(config_dir).setup("tg-token", "42")
+    heartbeat = config_dir / "HEARTBEAT.md"
+    config_dir.mkdir(exist_ok=True)
+    heartbeat.write_text("- [ ] disk-usage-above-0%\n", encoding="utf-8")
+
+    calls = []
+
+    def tg_transport(url, data=None, timeout=30.0):
+        calls.append(dict(data or {}))
+        return {"ok": True}
+
+    alert = sms.run_heartbeat_check(config_dir, remote_transport={"telegram": tg_transport})
+    assert alert["status"] == "HEARTBEAT_ALERT"
+    assert alert["remote"]["ok"] is True
+    assert alert["remote"]["sent"][0]["channel"] == "telegram"
+    assert calls and "HEARTBEAT_ALERT" in calls[-1].get("text", "")
+
+    heartbeat.write_text("- [ ] disk-usage-above-100%\n", encoding="utf-8")
+    healthy = sms.run_heartbeat_check(config_dir, remote_transport={"telegram": tg_transport})
+    assert healthy["status"] == "HEARTBEAT_OK"
+    assert "remote" not in healthy
+    assert len(calls) == 1

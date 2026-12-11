@@ -385,8 +385,181 @@ def create_gateway_server(
     return server
 
 
+def detect_tailscale_ipv4() -> Optional[str]:
+    """Return this host's Tailscale IPv4 address, or None when unavailable."""
+    import ipaddress
+    import subprocess
+
+    try:
+        proc = subprocess.run(
+            ["tailscale", "ip", "-4"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    for line in (proc.stdout or "").splitlines():
+        candidate = line.strip()
+        try:
+            parsed = ipaddress.ip_address(candidate)
+        except ValueError:
+            continue
+        if parsed.version == 4:
+            return str(parsed)
+    return None
+
+
+def build_pair_bundle(
+    config_dir: Optional[Any] = None,
+    *,
+    host: str = "AUTO",
+    port: int = 41146,
+) -> Dict[str, Any]:
+    """Initialize gateway credentials and return a mobile client pairing bundle."""
+    store = GatewayConfigStore(config_dir)
+    existing = store.load()
+    resolved_host = str(host or "AUTO")
+    if resolved_host.upper() == "AUTO":
+        resolved_host = detect_tailscale_ipv4() or "127.0.0.1"
+    config = store.setup(host=resolved_host, port=int(port or 41146))
+    token = config["bearer_token"]
+    base_url = f"http://{config['host']}:{config['port']}"
+    return {
+        "ok": True,
+        "path": str(store.path),
+        "host": config["host"],
+        "port": config["port"],
+        "base_url": base_url,
+        "bearer_token": token,
+        "endpoints": {
+            "health": f"{base_url}/v1/health",
+            "status": f"{base_url}/v1/status",
+            "chat": f"{base_url}/v1/chat",
+            "flows": f"{base_url}/v1/flows",
+        },
+        "curl_health": f"curl -sS {base_url}/v1/health",
+        "curl_status": (
+            f"curl -sS -H 'Authorization: Bearer {token}' {base_url}/v1/status"
+        ),
+        "token_source": "existing" if existing.get("bearer_token") else "generated",
+    }
+
+
+def bridge_status(config_dir: Optional[Any] = None) -> Dict[str, Any]:
+    """Report readiness/allowlists for every remote channel in one payload."""
+    from zelyr.engine.chat_bridges import DiscordConfigStore, StoatConfigStore
+    from zelyr.engine.telegram_bridge import TelegramConfigStore
+
+    gateway = GatewayConfigStore(config_dir).load()
+    telegram = TelegramConfigStore(config_dir).load()
+    discord = DiscordConfigStore(config_dir).load()
+    stoat = StoatConfigStore(config_dir).load()
+    whatsapp = WhatsAppConfigStore(config_dir).load()
+    channels = {
+        "gateway": {
+            "configured": bool(gateway.get("bearer_token")),
+            "host": gateway.get("host") or "127.0.0.1",
+            "port": int(gateway.get("port") or 41146),
+        },
+        "telegram": {
+            "configured": bool(telegram.get("bot_token") and telegram.get("allowed_chat_id")),
+            "allowed_chat_id": str(telegram.get("allowed_chat_id") or ""),
+        },
+        "discord": {
+            "configured": bool(discord.get("bot_token")),
+            "channels": list(discord.get("allowed_channel_ids") or []),
+            "users": list(discord.get("allowed_user_ids") or []),
+        },
+        "stoat": {
+            "configured": bool(stoat.get("bot_token")),
+            "channels": list(stoat.get("allowed_channel_ids") or []),
+            "users": list(stoat.get("allowed_user_ids") or []),
+        },
+        "whatsapp": {
+            "configured": bool(whatsapp.get("allowed_phone_numbers")),
+            "mode": whatsapp.get("mode") or "bridge",
+            "phones": list(whatsapp.get("allowed_phone_numbers") or []),
+        },
+    }
+    return {"ok": True, "configured_count": sum(1 for c in channels.values() if c["configured"]), "channels": channels}
+
+
+def render_bridge_service_unit(
+    *,
+    host: str = "127.0.0.1",
+    port: int = 41146,
+    interval: float = 3.0,
+    python_executable: Optional[str] = None,
+) -> str:
+    """Render the single `zelyr-bridge.service` systemd user unit."""
+    exe = python_executable or os.environ.get("ZELYR_BRIDGE_PYTHON") or "python3"
+    return (
+        "[Unit]\n"
+        "Description=Zelyr Remote Bridge Supervisor (gateway + chat channels)\n"
+        "After=network-online.target\n"
+        "Wants=network-online.target\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"ExecStart={exe} -m zelyr.cli.main bridge serve "
+        f"--host {host} --port {int(port)} --interval {float(interval)}\n"
+        "Restart=on-failure\n"
+        "RestartSec=3\n"
+        "Environment=ZELYR_DISABLE_NOTIFY=1\n\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+
+
+def write_bridge_unit(
+    unit_dir: Any,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 41146,
+    interval: float = 3.0,
+) -> Dict[str, Any]:
+    """Write `zelyr-bridge.service` into a systemd user unit directory with .bak."""
+    import shutil
+
+    directory = Path(str(unit_dir)).expanduser()
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / "zelyr-bridge.service"
+    backup = None
+    if target.is_file():
+        backup = target.with_name(target.name + ".bak")
+        try:
+            shutil.copy2(target, backup)
+            os.chmod(backup, 0o644)
+        except OSError:
+            backup = None
+    content = render_bridge_service_unit(host=host, port=port, interval=interval)
+    tmp = target.with_name(f".{target.name}.{secrets.token_hex(4)}.tmp")
+    tmp.write_text(content, encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o644)
+    except OSError:
+        pass
+    tmp.replace(target)
+    try:
+        os.chmod(target, 0o644)
+    except OSError:
+        pass
+    return {
+        "path": str(target),
+        "backup": str(backup) if backup else None,
+        "unit": content,
+    }
+
+
 __all__ = [
     "GatewayConfigStore",
     "WhatsAppConfigStore",
     "create_gateway_server",
+    "detect_tailscale_ipv4",
+    "build_pair_bundle",
+    "bridge_status",
+    "render_bridge_service_unit",
+    "write_bridge_unit",
 ]

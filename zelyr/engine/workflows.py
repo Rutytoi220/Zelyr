@@ -300,6 +300,7 @@ async def run_workflow(
     workspace_root: Optional[Any] = None,
     policy_engine: Optional[Any] = None,
     llm_runner: Optional[Callable[[str], Any]] = None,
+    notification_transports: Optional[Dict[str, Callable[..., Any]]] = None,
     trigger: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Execute a workflow definition (dict or stored name) and persist run state."""
@@ -427,6 +428,30 @@ async def run_workflow(
                 result["output"] = str(replay.get("output", ""))
                 if replay.get("status") not in ("ok",):
                     result["error"] = result["output"] or "trajectory replay failed"
+            elif node_type == "notify":
+                message_template = str(node.get("message") or "").strip()
+                if not message_template:
+                    raise ValueError(f"Notify node '{node_id}' requires a 'message'.")
+                message = str(
+                    interpolate(message_template, steps, {"workflow.name": name})
+                )
+                channel = str(node.get("channel") or "all").strip().lower()
+                channels = None if channel in ("all", "*", "") else [channel]
+                from zelyr.engine.remote_router import send_remote_notification
+
+                summary = send_remote_notification(
+                    message,
+                    channels=channels,
+                    config_dir=config_dir,
+                    transports=dict(notification_transports or {}),
+                )
+                result["output"] = json.dumps(summary, default=str)
+                if summary.get("errors"):
+                    result["status"] = "failed"
+                    result["error"] = "; ".join(
+                        f"{err.get('channel')}: {err.get('error')}"
+                        for err in summary.get("errors") or []
+                    )
             elif node_type == "llm":
                 prompt_template = str(node.get("prompt") or "")
                 if not prompt_template:

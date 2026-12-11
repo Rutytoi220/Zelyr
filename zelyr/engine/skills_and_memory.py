@@ -3606,6 +3606,7 @@ def run_heartbeat_check(
     *,
     now: Optional[float] = None,
     dry_run: bool = False,
+    remote_transport: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Evaluate HEARTBEAT.md silently; alert only on actionable anomalies."""
     import time as _time
@@ -3665,6 +3666,28 @@ def run_heartbeat_check(
         payload["notified"] = bool(notify_routine_outcome(entry))
     except Exception:
         payload["notified"] = False
+
+    # Forward actionable alerts to configured remote channels. Never let a
+    # channel/transport failure crash heartbeat execution.
+    if anomalies and not dry_run:
+        disable_flag = str(
+            os.environ.get("ZELYR_DISABLE_NOTIFY") or get_env("DISABLE_NOTIFY") or ""
+        ).strip()
+        transports = dict(remote_transport) if isinstance(remote_transport, Mapping) else {}
+        if disable_flag != "1" or bool(transports):
+            try:
+                from zelyr.engine.remote_router import send_remote_notification
+
+                alert_message = "Zelyr HEARTBEAT_ALERT:\n" + "\n".join(
+                    f"⚠ {r.get('check')}: {r.get('detail')}" for r in anomalies
+                )
+                payload["remote"] = send_remote_notification(
+                    alert_message,
+                    config_dir=root,
+                    transports=transports,
+                )
+            except Exception as exc:
+                payload["remote"] = {"ok": False, "error": str(exc)}
     return payload
 
 

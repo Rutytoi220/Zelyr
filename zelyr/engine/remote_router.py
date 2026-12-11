@@ -7,7 +7,7 @@ through :func:`dispatch_remote_message` so command semantics stay consistent.
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Callable, Dict, Mapping, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional
 
 REMOTE_HELP = (
     "Available commands: /status, /heartbeat, /flow list, /flow run <name>, "
@@ -192,4 +192,142 @@ def dispatch_remote_message(
         return f"Zelyr execution error: {exc}"
 
 
-__all__ = ["dispatch_remote_message", "REMOTE_HELP"]
+def _telegram_send(message: str, config_dir: Optional[Any], transport: Optional[Callable[..., Any]]) -> List[str]:
+    from zelyr.engine.telegram_bridge import TelegramBridge
+
+    bridge = TelegramBridge(config_dir, transport=transport) if transport else TelegramBridge(config_dir)
+    return bridge.send_message(message)
+
+
+def _discord_send(message: str, config_dir: Optional[Any], transport: Optional[Callable[..., Any]]) -> List[str]:
+    from zelyr.engine.chat_bridges import DiscordBridge, DiscordConfigStore, chunk_text
+
+    config = DiscordConfigStore(config_dir).load()
+    token = str(config.get("bot_token") or "")
+    channels = [str(c) for c in (config.get("allowed_channel_ids") or [])]
+    primary = str(config.get("channel_id") or "")
+    if primary and primary not in channels:
+        channels.insert(0, primary)
+    if not token or not channels:
+        raise RuntimeError("Discord is not configured.")
+    bridge = DiscordBridge(config_dir, transport=transport) if transport else DiscordBridge(config_dir)
+    sent = []
+    for chunk in chunk_text(message, 2000):
+        for channel_id in channels:
+            bridge.transport(
+                "POST",
+                f"{bridge.base_url}/channels/{channel_id}/messages",
+                {"content": chunk},
+                {"Authorization": f"Bot {token}"},
+            )
+            sent.append(channel_id)
+    return sent
+
+
+def _stoat_send(message: str, config_dir: Optional[Any], transport: Optional[Callable[..., Any]]) -> List[str]:
+    from zelyr.engine.chat_bridges import StoatBridge, StoatConfigStore, chunk_text
+
+    config = StoatConfigStore(config_dir).load()
+    token = str(config.get("bot_token") or "")
+    api_url = str(config.get("api_url") or StoatBridge.default_api).rstrip("/")
+    channels = [str(c) for c in (config.get("allowed_channel_ids") or [])]
+    primary = str(config.get("channel_id") or "")
+    if primary and primary not in channels:
+        channels.insert(0, primary)
+    if not token or not channels:
+        raise RuntimeError("Stoat is not configured.")
+    bridge = StoatBridge(config_dir, transport=transport) if transport else StoatBridge(config_dir)
+    sent = []
+    for chunk in chunk_text(message, 2000):
+        for channel_id in channels:
+            bridge.transport(
+                "POST",
+                f"{api_url}/channels/{channel_id}/messages",
+                {"content": chunk},
+                {"x-bot-token": token},
+            )
+            sent.append(channel_id)
+    return sent
+
+
+def _whatsapp_send(message: str, config_dir: Optional[Any], transport: Optional[Callable[..., Any]]) -> List[str]:
+    from zelyr.engine.gateway import WhatsAppConfigStore
+    from zelyr.engine.chat_bridges import chunk_text
+
+    config = WhatsAppConfigStore(config_dir).load()
+    phones = [str(p) for p in (config.get("allowed_phone_numbers") or [])]
+    if not phones:
+        raise RuntimeError("WhatsApp has no allowed phone numbers.")
+    api_url = str(config.get("api_url") or "https://graph.facebook.com/v20.0").rstrip("/")
+    mode = str(config.get("mode") or "bridge")
+    sender = transport or (lambda url, data=None: __import__("zelyr.engine.gateway", fromlist=["_default_transport"])._default_transport(url, data))
+    sent = []
+    for chunk in chunk_text(message, 4000):
+        for phone in phones:
+            if mode == "cloud":
+                url = f"{api_url}/{config.get('phone_number_id') or ''}/messages"
+                payload = {"messaging_product": "whatsapp", "to": phone, "text": {"body": chunk}}
+            else:
+                url = f"{api_url}/message/sendText"
+                payload = {"number": phone, "text": chunk, "to": phone}
+            sender(url, payload)
+            sent.append(phone)
+    return sent
+
+
+def send_remote_notification(
+    message: str,
+    *,
+    channels: Optional[List[str]] = None,
+    config_dir: Optional[Any] = None,
+    transports: Optional[Dict[str, Callable[..., Any]]] = None,
+) -> Dict[str, Any]:
+    """Deliver a notification to configured remote channels (offline-injectable)."""
+    from zelyr.engine.chat_bridges import DiscordConfigStore, StoatConfigStore
+    from zelyr.engine.gateway import WhatsAppConfigStore
+    from zelyr.engine.telegram_bridge import TelegramConfigStore
+
+    text = str(message or "").strip()
+    result: Dict[str, Any] = {"ok": True, "sent": [], "skipped": [], "errors": []}
+    if not text:
+        return result
+
+    requested: List[str]
+    if not channels or any(str(c).lower() == "all" for c in channels):
+        requested = ["telegram", "discord", "stoat", "whatsapp"]
+    else:
+        requested = [str(c).strip().lower() for c in channels if str(c).strip()]
+
+    configured = {
+        "telegram": bool(
+            TelegramConfigStore(config_dir).load().get("bot_token")
+            and TelegramConfigStore(config_dir).load().get("allowed_chat_id")
+        ),
+        "discord": bool(DiscordConfigStore(config_dir).load().get("bot_token")),
+        "stoat": bool(StoatConfigStore(config_dir).load().get("bot_token")),
+        "whatsapp": bool(WhatsAppConfigStore(config_dir).load().get("allowed_phone_numbers")),
+    }
+    senders = {
+        "telegram": _telegram_send,
+        "discord": _discord_send,
+        "stoat": _stoat_send,
+        "whatsapp": _whatsapp_send,
+    }
+    transports = transports or {}
+    for channel in requested:
+        if channel not in senders:
+            result["skipped"].append(channel)
+            continue
+        if not configured.get(channel):
+            result["skipped"].append(channel)
+            continue
+        try:
+            delivered = senders[channel](text, config_dir, transports.get(channel))
+            result["sent"].append({"channel": channel, "targets": delivered})
+        except Exception as exc:
+            result["errors"].append({"channel": channel, "error": str(exc)})
+            result["ok"] = False
+    return result
+
+
+__all__ = ["dispatch_remote_message", "send_remote_notification", "REMOTE_HELP"]

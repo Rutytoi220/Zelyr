@@ -5186,6 +5186,132 @@ def _mask_secret(value: Any) -> str:
     return f"…{text[-4:]}" if text else ""
 
 
+def cmd_bridge(args: argparse.Namespace) -> None:
+    """Unified supervisor for the gateway + Telegram/Discord/Stoat bridges."""
+    from zelyr.engine.gateway import (
+        bridge_status,
+        create_gateway_server,
+        render_bridge_service_unit,
+        write_bridge_unit,
+    )
+
+    want_json = bool(getattr(args, "json", False))
+    action = getattr(args, "bridge_supervisor_cmd", None) or "status"
+
+    if action == "systemd":
+        host = str(getattr(args, "host", None) or "127.0.0.1")
+        port = int(getattr(args, "port", None) or 41146)
+        interval = float(getattr(args, "interval", 3.0) or 3.0)
+        if bool(getattr(args, "write", False)):
+            unit_dir = Path(getattr(args, "unit_dir", None) or "~/.config/systemd/user").expanduser()
+            try:
+                written = write_bridge_unit(unit_dir, host=host, port=port, interval=interval)
+            except OSError as exc:
+                _routine_error(args, f"Could not write bridge unit: {exc}")
+                return
+            payload = {"ok": True, "written": True, **written}
+        else:
+            payload = {
+                "ok": True,
+                "written": False,
+                "unit": render_bridge_service_unit(host=host, port=port, interval=interval),
+            }
+        if want_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        elif payload.get("written"):
+            _print(f"[green]✓[/green] Wrote bridge unit -> {payload['path']}")
+            if payload.get("backup"):
+                _print(f"  backup: {payload['backup']}")
+            _print("  enable with: systemctl --user daemon-reload && systemctl --user enable --now zelyr-bridge")
+        else:
+            print(payload["unit"])
+        return
+
+    if action == "serve":
+        import signal
+        import threading
+        import time
+
+        from zelyr.engine.chat_bridges import DiscordBridge, DiscordConfigStore, StoatBridge, StoatConfigStore
+        from zelyr.engine.telegram_bridge import TelegramBridge, TelegramConfigStore
+
+        host = str(getattr(args, "host", None) or "127.0.0.1")
+        port = int(getattr(args, "port", None) or 41146)
+        interval = float(getattr(args, "interval", 3.0) or 3.0)
+        try:
+            server = create_gateway_server(host, port)
+        except OSError as exc:
+            _routine_error(args, f"Could not bind gateway {host}:{port}: {exc}")
+            return
+
+        stop = threading.Event()
+
+        def _loop(fn: Any) -> None:
+            while not stop.is_set():
+                try:
+                    fn()
+                except Exception:
+                    pass
+                stop.wait(max(0.5, interval))
+
+        threads = []
+        if TelegramConfigStore().load().get("bot_token"):
+            threads.append(threading.Thread(target=_loop, args=(TelegramBridge().poll_once,), daemon=True))
+        if DiscordConfigStore().load().get("bot_token"):
+            threads.append(threading.Thread(target=_loop, args=(DiscordBridge().poll_once,), daemon=True))
+        if StoatConfigStore().load().get("bot_token"):
+            threads.append(threading.Thread(target=_loop, args=(StoatBridge().poll_once,), daemon=True))
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+        for thread in threads:
+            thread.start()
+
+        def _handle_signal(_signum: int, _frame: Any) -> None:
+            stop.set()
+
+        try:
+            signal.signal(signal.SIGINT, _handle_signal)
+            signal.signal(signal.SIGTERM, _handle_signal)
+        except (ValueError, OSError):
+            pass
+
+        _print(f"[bold]Zelyr bridge supervisor[/bold] gateway=http://{host}:{port} channels={len(threads)}")
+        try:
+            while not stop.is_set():
+                time.sleep(0.2)
+        except KeyboardInterrupt:
+            stop.set()
+        finally:
+            stop.set()
+            server.shutdown()
+            server.server_close()
+            server_thread.join(timeout=5)
+            for thread in threads:
+                thread.join(timeout=2)
+        payload = {"ok": True, "stopped": True, "channels": len(threads), "host": host, "port": port}
+        if want_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+
+    payload = bridge_status()
+    if want_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    _print(f"[bold]Zelyr bridge status[/bold] ({payload['configured_count']} configured)")
+    for name, info in payload["channels"].items():
+        state = "[green]ready[/green]" if info.get("configured") else "[dim]not configured[/dim]"
+        extra = ""
+        if name == "telegram" and info.get("allowed_chat_id"):
+            extra = f" chat={info['allowed_chat_id']}"
+        elif name in ("discord", "stoat"):
+            extra = f" channels={len(info.get('channels') or [])} users={len(info.get('users') or [])}"
+        elif name == "whatsapp":
+            extra = f" mode={info.get('mode')} phones={len(info.get('phones') or [])}"
+        elif name == "gateway":
+            extra = f" {info.get('host')}:{info.get('port')}"
+        _print(f"  {name:<9} {state}{extra}")
+
+
 def cmd_gateway(args: argparse.Namespace) -> None:
     """Run the bearer-authenticated mobile/Tailscale HTTP gateway."""
     from zelyr.engine.gateway import GatewayConfigStore, create_gateway_server
@@ -5213,6 +5339,24 @@ def cmd_gateway(args: argparse.Namespace) -> None:
             _print(f"[green]✓[/green] Gateway configured -> {store.path} (0o600)")
             _print(f"  bearer token: {config['bearer_token']}")
             _print(f"  bind: http://{config['host']}:{config['port']}/v1/health")
+        return
+
+    if action == "pair":
+        from zelyr.engine.gateway import build_pair_bundle
+
+        bundle = build_pair_bundle(
+            host=str(getattr(args, "host", "AUTO") or "AUTO"),
+            port=int(getattr(args, "port", 41146) or 41146),
+        )
+        if want_json:
+            print(json.dumps(bundle, ensure_ascii=False, indent=2))
+            return
+        _print(f"[bold]Zelyr mobile pairing bundle[/bold] -> {bundle['path']} (0o600)")
+        _print(f"  base_url:     {bundle['base_url']}")
+        _print(f"  bearer_token: {bundle['bearer_token']}")
+        _print(f"  health:       {bundle['endpoints']['health']}")
+        _print(f"  chat:         POST {bundle['endpoints']['chat']}")
+        _print(f"  test:         {bundle['curl_status']}")
         return
 
     if action == "serve":
@@ -6150,6 +6294,28 @@ def _build_parser() -> argparse.ArgumentParser:
     p_gw_serve = gateway_sub.add_parser("serve", help="Serve the gateway API")
     p_gw_serve.add_argument("--host", default=None, help="Override bind host")
     p_gw_serve.add_argument("--port", type=int, default=None, help="Override bind port")
+    p_gw_pair = gateway_sub.add_parser("pair", help="Initialize credentials and print the mobile pairing bundle")
+    p_gw_pair.add_argument("--host", default="AUTO", help="AUTO (Tailscale IPv4) or explicit bind host")
+    p_gw_pair.add_argument("--port", type=int, default=41146, help="Bind port (default 41146)")
+    p_gw_pair.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+
+    p_bridge = sub.add_parser("bridge", help="Supervise gateway + Telegram/Discord/Stoat bridges together")
+    p_bridge.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+    bridge_supervisor_sub = p_bridge.add_subparsers(dest="bridge_supervisor_cmd")
+    p_bs_status = bridge_supervisor_sub.add_parser("status", help="Show readiness for all remote channels")
+    p_bs_status.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+    p_bs_serve = bridge_supervisor_sub.add_parser("serve", help="Serve gateway and poll configured chat bridges")
+    p_bs_serve.add_argument("--host", default="127.0.0.1", help="Gateway bind host (default 127.0.0.1)")
+    p_bs_serve.add_argument("--port", type=int, default=41146, help="Gateway bind port (default 41146)")
+    p_bs_serve.add_argument("--interval", type=float, default=3.0, help="Polling interval seconds (default 3)")
+    p_bs_serve.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+    p_bs_systemd = bridge_supervisor_sub.add_parser("systemd", help="Preview or write zelyr-bridge.service")
+    p_bs_systemd.add_argument("--host", default="127.0.0.1", help="Gateway bind host")
+    p_bs_systemd.add_argument("--port", type=int, default=41146, help="Gateway bind port")
+    p_bs_systemd.add_argument("--interval", type=float, default=3.0, help="Polling interval seconds")
+    p_bs_systemd.add_argument("--write", action="store_true", default=False, help="Write the unit (with .bak backup)")
+    p_bs_systemd.add_argument("--unit-dir", dest="unit_dir", default=None, help="Target systemd user unit directory")
+    p_bs_systemd.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
 
     for bridge_name in ("discord", "stoat"):
         p_bridge = sub.add_parser(bridge_name, help=f"Run the outbound {bridge_name.title()} REST bridge")
@@ -7035,6 +7201,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         "undo":       cmd_undo,
         "telegram":   cmd_telegram,
         "gateway":    cmd_gateway,
+        "bridge":     cmd_bridge,
         "discord":    cmd_discord,
         "stoat":      cmd_stoat,
         "whatsapp":   cmd_whatsapp,
