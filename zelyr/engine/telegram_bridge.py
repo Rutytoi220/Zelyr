@@ -163,21 +163,16 @@ class TelegramBridge:
 
     # ── Commands ───────────────────────────────────────────────────────────
     def handle_message(self, text: str) -> str:
-        command = str(text or "").strip()
-        if not command:
-            return "Zelyr remote ready. Try /status, /heartbeat, /flow list, or /usage."
-        lowered = command.lower()
-        if lowered in ("/status", "/status@zelyr"):
-            return self._status_text()
-        if lowered in ("/heartbeat", "/heartbeat@zelyr"):
-            return self._heartbeat_text()
-        if lowered.startswith("/flow"):
-            return self._flow_text(command)
-        if lowered in ("/usage", "/usage@zelyr"):
-            return self._usage_text()
-        if lowered.startswith("/"):
-            return "Unknown command. Available: /status, /heartbeat, /flow list, /flow run <name>, /usage."
-        return self._orchestrator_text(command)
+        """Delegate routing to the shared remote command router."""
+        from zelyr.engine.remote_router import dispatch_remote_message
+
+        return dispatch_remote_message(
+            text,
+            source="telegram",
+            config_dir=self.config_dir,
+            orchestrator_runner=self._orchestrator_text,
+            usage=self.usage,
+        )
 
     def _status_text(self) -> str:
         from zelyr.config import get_config

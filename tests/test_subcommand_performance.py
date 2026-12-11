@@ -3108,3 +3108,109 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
         self.assertEqual(res_usage.returncode, 0, res_usage.stderr)
         self.assertIn("undo", res_usage.stdout)
         self.assertIn("telegram", res_usage.stdout)
+
+    def test_gateway_and_chat_bridge_cli_setup_status_json_and_help_hygiene(self):
+        """Remote channel CLIs persist 0o600 configs and keep --help lazy."""
+        import json
+        import stat
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            cfg_dir = Path(env["ZELYR_CONFIG_DIR"])
+
+            def _run(*cli_args: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", *cli_args],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=60,
+                )
+
+            res_gw = _run("gateway", "setup", "--json")
+            self.assertEqual(res_gw.returncode, 0, res_gw.stderr + res_gw.stdout)
+            gw = json.loads(res_gw.stdout)
+            gw_path = cfg_dir / "gateway.json"
+            self.assertEqual(Path(gw["path"]), gw_path)
+            self.assertTrue(gw["token"])
+            self.assertEqual(stat.S_IMODE(gw_path.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(cfg_dir.stat().st_mode), 0o700)
+            res_gw_status = _run("gateway", "status", "--json")
+            self.assertEqual(res_gw_status.returncode, 0, res_gw_status.stderr)
+            gw_status = json.loads(res_gw_status.stdout)
+            self.assertTrue(gw_status["configured"])
+            self.assertEqual(gw_status["token_suffix"], "…" + gw["token"][-4:])
+            self.assertNotIn("bearer_token", gw_status)
+
+            res_dc = _run(
+                "discord", "setup", "--token", "dc-token", "--channel-id", "123",
+                "--user-id", "u1", "--json",
+            )
+            self.assertEqual(res_dc.returncode, 0, res_dc.stderr + res_dc.stdout)
+            dc_path = cfg_dir / "discord.json"
+            self.assertEqual(stat.S_IMODE(dc_path.stat().st_mode), 0o600)
+            res_dc_status = _run("discord", "status", "--json")
+            self.assertEqual(res_dc_status.returncode, 0, res_dc_status.stderr)
+            dc_status = json.loads(res_dc_status.stdout)
+            self.assertTrue(dc_status["configured"])
+            self.assertEqual(dc_status["channel_id"], "123")
+            self.assertEqual(dc_status["allowed_user_ids"], ["u1"])
+
+            res_st = _run(
+                "stoat", "setup", "--token", "st-token", "--channel-id", "chan1",
+                "--user-id", "user1", "--api-url", "http://127.0.0.1:9998/api", "--json",
+            )
+            self.assertEqual(res_st.returncode, 0, res_st.stderr + res_st.stdout)
+            st_path = cfg_dir / "stoat.json"
+            self.assertEqual(stat.S_IMODE(st_path.stat().st_mode), 0o600)
+            st_config = json.loads(st_path.read_text(encoding="utf-8"))
+            self.assertEqual(st_config["api_url"], "http://127.0.0.1:9998/api")
+            res_st_status = _run("stoat", "status", "--json")
+            self.assertEqual(res_st_status.returncode, 0, res_st_status.stderr)
+            self.assertTrue(json.loads(res_st_status.stdout)["configured"])
+
+            res_wa = _run(
+                "whatsapp", "setup", "--mode", "cloud", "--phone-number", "15550001111",
+                "--verify-token", "verify", "--phone-number-id", "pn1", "--json",
+            )
+            self.assertEqual(res_wa.returncode, 0, res_wa.stderr + res_wa.stdout)
+            wa_path = cfg_dir / "whatsapp.json"
+            self.assertEqual(stat.S_IMODE(wa_path.stat().st_mode), 0o600)
+            res_wa_status = _run("whatsapp", "status", "--json")
+            self.assertEqual(res_wa_status.returncode, 0, res_wa_status.stderr)
+            wa_status = json.loads(res_wa_status.stdout)
+            self.assertEqual(wa_status["mode"], "cloud")
+            self.assertEqual(wa_status["allowed_phone_numbers"], ["15550001111"])
+
+        help_code = (
+            "import sys\n"
+            "from zelyr.cli.main import main\n"
+            "sys.argv = ['zelyr', '--help']\n"
+            "try:\n"
+            "    main()\n"
+            "except SystemExit:\n"
+            "    pass\n"
+            "assert 'zelyr.engine.gateway' not in sys.modules\n"
+            "assert 'zelyr.engine.chat_bridges' not in sys.modules\n"
+            "assert 'zelyr.engine.remote_router' not in sys.modules\n"
+            "assert 'litellm' not in sys.modules\n"
+        )
+        res_help = subprocess.run(
+            [sys.executable, "-c", help_code],
+            capture_output=True,
+            text=True,
+            env=os.environ.copy(),
+        )
+        self.assertEqual(res_help.returncode, 0, res_help.stderr)
+        res_usage = subprocess.run(
+            [sys.executable, "-m", "zelyr.cli.main", "--help"],
+            capture_output=True,
+            text=True,
+            env=os.environ.copy(),
+        )
+        self.assertEqual(res_usage.returncode, 0, res_usage.stderr)
+        for word in ("gateway", "discord", "stoat", "whatsapp"):
+            self.assertIn(word, res_usage.stdout)

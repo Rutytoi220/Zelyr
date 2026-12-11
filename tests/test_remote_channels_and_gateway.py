@@ -1,0 +1,253 @@
+"""Regression tests for the shared router, HTTP gateway, WhatsApp, Discord, and Stoat."""
+
+from __future__ import annotations
+
+import json
+import stat
+import threading
+import http.client
+from urllib.parse import urlencode, urlparse
+
+import pytest
+
+from zelyr.engine import workflows as wf
+from zelyr.engine.chat_bridges import DiscordBridge, DiscordConfigStore, StoatBridge, StoatConfigStore, chunk_text
+from zelyr.engine.gateway import GatewayConfigStore, WhatsAppConfigStore, create_gateway_server
+from zelyr.engine.remote_router import dispatch_remote_message
+
+
+def _http(method: str, url: str, body=None, token: str | None = None):
+    # Use http.client directly: the test suite blocks urllib.request network IO.
+    parsed = urlparse(url)
+    connection = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+    data = None
+    headers = {}
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+    try:
+        connection.request(method, path, body=data, headers=headers)
+        response = connection.getresponse()
+        raw = response.read().decode("utf-8")
+        return response.status, raw
+    finally:
+        connection.close()
+
+
+def _start(server):
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    return f"http://127.0.0.1:{port}", server, thread
+
+
+def test_remote_router_dispatch_commands(tmp_path, monkeypatch):
+    """The shared router handles commands and bounded free-text delegation."""
+    config_dir = tmp_path / "config"
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_dir))
+    wf.WorkflowStore(config_dir).save(
+        "router-demo",
+        {"name": "router-demo", "nodes": [{"id": "e", "type": "tool", "tool": "echo", "args": {"text": "routed"}}]},
+    )
+    assert dispatch_remote_message("/status", config_dir=config_dir).startswith("Zelyr status")
+    assert dispatch_remote_message("/flow list", config_dir=config_dir).startswith("Workflows:")
+    assert "routed" in dispatch_remote_message("/flow run router-demo", config_dir=config_dir)
+    assert "Token Usage" in dispatch_remote_message("/usage")
+    assert "Unknown command" in dispatch_remote_message("/nope")
+    assert dispatch_remote_message("hello", orchestrator_runner=lambda prompt: f"echo:{prompt}") == "echo:hello"
+
+
+def test_gateway_bearer_auth_status_flows_chat_and_whatsapp(tmp_path, monkeypatch):
+    """Gateway endpoints enforce bearer auth and WhatsApp allowlisting."""
+    config_dir = tmp_path / "config"
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_dir))
+    monkeypatch.setenv("ZELYR_DISABLE_NOTIFY", "1")
+
+    store = GatewayConfigStore(config_dir)
+    gateway = store.setup(host="127.0.0.1", port=41146)
+    token = gateway["bearer_token"]
+    assert stat.S_IMODE(store.path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(config_dir.stat().st_mode) == 0o700
+
+    wa_store = WhatsAppConfigStore(config_dir)
+    wa_store.setup(
+        mode="bridge",
+        verify_token="verify-123",
+        api_url="http://127.0.0.1:9999",
+        allowed_phone_numbers=["15550001111"],
+    )
+    assert stat.S_IMODE(wa_store.path.stat().st_mode) == 0o600
+
+    wf.WorkflowStore(config_dir).save(
+        "gw-demo",
+        {"name": "gw-demo", "nodes": [{"id": "e", "type": "tool", "tool": "echo", "args": {"text": "gw-ok"}}]},
+    )
+
+    replies = []
+
+    def wa_transport(url, data=None):
+        replies.append((url, dict(data or {})))
+        return {"ok": True}
+
+    server = create_gateway_server(
+        "127.0.0.1",
+        0,
+        config_dir=config_dir,
+        transport=wa_transport,
+        orchestrator_runner=lambda prompt: f"gw:{prompt}",
+    )
+    base, server, thread = _start(server)
+    try:
+        status, raw = _http("GET", f"{base}/v1/health")
+        assert status == 200 and json.loads(raw)["service"] == "zelyr-gateway"
+
+        status, _ = _http("GET", f"{base}/v1/status")
+        assert status == 401
+        status, raw = _http("GET", f"{base}/v1/status", token="wrong")
+        assert status == 401
+        status, raw = _http("GET", f"{base}/v1/status", token=token)
+        assert status == 200
+        payload = json.loads(raw)
+        assert payload["ok"] and "memory" in payload["status"]
+
+        status, raw = _http("GET", f"{base}/v1/flows", token=token)
+        assert status == 200
+        assert {item["name"] for item in json.loads(raw)["flows"]} >= {"gw-demo"}
+
+        status, raw = _http("POST", f"{base}/v1/flows/gw-demo/run", token=token)
+        assert status == 200
+        assert json.loads(raw)["status"] == "completed"
+
+        status, raw = _http("POST", f"{base}/v1/chat", {"message": "/status", "session_id": "abc"}, token=token)
+        assert status == 200
+        chat = json.loads(raw)
+        assert chat["ok"] and "Zelyr status" in chat["reply"] and chat["session_id"] == "abc"
+
+        status, raw = _http("POST", f"{base}/v1/chat", {"message": "hello"}, token=token)
+        assert status == 200
+        assert json.loads(raw)["reply"] == "gw:hello"
+
+        query = urlencode({"hub.mode": "subscribe", "hub.verify_token": "verify-123", "hub.challenge": "challenge-xyz"})
+        status, raw = _http("GET", f"{base}/v1/channels/whatsapp?{query}")
+        assert status == 200 and raw == "challenge-xyz"
+        bad_query = urlencode({"hub.mode": "subscribe", "hub.verify_token": "wrong", "hub.challenge": "x"})
+        status, _ = _http("GET", f"{base}/v1/channels/whatsapp?{bad_query}")
+        assert status == 403
+
+        evolution = {
+            "data": [
+                {"key": {"remoteJid": "999@s.whatsapp.net", "id": "x"}, "message": {"conversation": "/status"}},
+                {"key": {"remoteJid": "15550001111@s.whatsapp.net", "id": "y"}, "message": {"conversation": "/status"}},
+            ]
+        }
+        status, raw = _http("POST", f"{base}/v1/channels/whatsapp", evolution)
+        assert status == 200
+        result = json.loads(raw)
+        assert result["processed"] == 1 and result["ignored"] == 1
+        assert replies and replies[-1][1].get("to") == "15550001111"
+
+        cloud = {
+            "entry": [
+                {
+                    "changes": [
+                        {
+                            "value": {
+                                "messages": [
+                                    {"from": "15550001111", "id": "m1", "text": {"body": "/heartbeat"}}
+                                ]
+                            }
+                        }
+                    ]
+                }
+            ]
+        }
+        status, raw = _http("POST", f"{base}/v1/channels/whatsapp", cloud)
+        assert status == 200
+        assert json.loads(raw)["processed"] == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_discord_and_stoat_bridges_allowlists_and_chunking(tmp_path, monkeypatch):
+    """Bridges skip bot/unauthorized senders, route replies, and chunk long output."""
+    config_dir = tmp_path / "config"
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_dir))
+    monkeypatch.setenv("ZELYR_DISABLE_NOTIFY", "1")
+
+    discord_store = DiscordConfigStore(config_dir)
+    discord_store.setup(
+        bot_token="discord-token",
+        channel_id="123",
+        allowed_user_ids=["u1"],
+        bot_user_id="bot1",
+    )
+    assert stat.S_IMODE(discord_store.path.stat().st_mode) == 0o600
+    discord_calls = []
+
+    def discord_transport(method, url, data=None, headers=None):
+        discord_calls.append((method, url, dict(data or {}), dict(headers or {})))
+        if method == "GET" and "/messages" in url and "after=" in url:
+            return [
+                {"id": "1", "author": {"id": "bot1", "bot": True}, "content": "self loop"},
+                {"id": "2", "author": {"id": "u2", "bot": False}, "content": "unauthorized"},
+                {"id": "3", "author": {"id": "u1", "bot": False}, "content": "hello discord"},
+            ]
+        return {"id": "99"}
+
+    bridge = DiscordBridge(
+        config_dir,
+        transport=discord_transport,
+        orchestrator_runner=lambda prompt: "D" * 4500,
+    )
+    result = bridge.poll_once()
+    assert result["ok"] is True
+    assert result["processed"] == 1
+    assert result["skipped"] == 2
+    posts = [call for call in discord_calls if call[0] == "POST"]
+    assert len(posts) == 3
+    assert all(len(call[2]["content"]) <= 2000 for call in posts)
+    assert discord_store.load()["last_message_ids"]["123"] == "3"
+
+    stoat_store = StoatConfigStore(config_dir)
+    stoat_store.setup(
+        bot_token="stoat-token",
+        api_url="http://127.0.0.1:9998/api",
+        channel_id="chan1",
+        allowed_user_ids=["user-ok"],
+        bot_user_id="stoat-bot",
+    )
+    assert stat.S_IMODE(stoat_store.path.stat().st_mode) == 0o600
+    stoat_calls = []
+
+    def stoat_transport(method, url, data=None, headers=None):
+        stoat_calls.append((method, url, dict(data or {}), dict(headers or {})))
+        if method == "GET":
+            return {
+                "messages": [
+                    {"_id": "a1", "author_id": "stoat-bot", "content": "self loop"},
+                    {"_id": "a2", "author_id": "stranger", "content": "unauthorized"},
+                    {"_id": "a3", "author_id": "user-ok", "content": "hello stoat"},
+                ]
+            }
+        return {"ok": True}
+
+    stoat_bridge = StoatBridge(
+        config_dir,
+        transport=stoat_transport,
+        orchestrator_runner=lambda prompt: "stoat reply",
+    )
+    result = stoat_bridge.poll_once()
+    assert result["ok"] is True
+    assert result["processed"] == 1
+    assert result["skipped"] == 2
+    assert any(call[0] == "POST" and call[2].get("content") == "stoat reply" for call in stoat_calls)
+    assert all(call[3].get("x-bot-token") == "stoat-token" for call in stoat_calls)
+    assert stoat_store.load()["last_message_ids"]["chan1"] == "a3"
+
+    chunks = chunk_text("y" * 5000)
+    assert len(chunks) == 3 and all(len(part) <= 2000 for part in chunks)

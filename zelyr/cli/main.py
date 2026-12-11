@@ -5181,6 +5181,247 @@ def cmd_undo(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def _mask_secret(value: Any) -> str:
+    text = str(value or "")
+    return f"…{text[-4:]}" if text else ""
+
+
+def cmd_gateway(args: argparse.Namespace) -> None:
+    """Run the bearer-authenticated mobile/Tailscale HTTP gateway."""
+    from zelyr.engine.gateway import GatewayConfigStore, create_gateway_server
+
+    want_json = bool(getattr(args, "json", False))
+    action = getattr(args, "gateway_cmd", None) or "status"
+    store = GatewayConfigStore()
+
+    if action == "setup":
+        config = store.setup(
+            host=str(getattr(args, "host", "127.0.0.1") or "127.0.0.1"),
+            port=int(getattr(args, "port", 41146) or 41146),
+            rotate=bool(getattr(args, "rotate", False)),
+        )
+        payload = {
+            "ok": True,
+            "path": str(store.path),
+            "host": config["host"],
+            "port": config["port"],
+            "token": config["bearer_token"],
+        }
+        if want_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            _print(f"[green]✓[/green] Gateway configured -> {store.path} (0o600)")
+            _print(f"  bearer token: {config['bearer_token']}")
+            _print(f"  bind: http://{config['host']}:{config['port']}/v1/health")
+        return
+
+    if action == "serve":
+        host = str(getattr(args, "host", None) or store.load().get("host") or "127.0.0.1")
+        port = int(getattr(args, "port", None) or store.load().get("port") or 41146)
+        try:
+            server = create_gateway_server(host, port)
+        except OSError as exc:
+            _routine_error(args, f"Could not bind {host}:{port}: {exc}")
+            return
+        _print(f"[bold]Zelyr gateway[/bold] on http://{host}:{port} (Ctrl+C to stop)")
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
+        return
+
+    config = store.load()
+    payload = {
+        "ok": True,
+        "configured": bool(config.get("bearer_token")),
+        "path": str(store.path),
+        "host": config.get("host") or "127.0.0.1",
+        "port": int(config.get("port") or 41146),
+        "token_suffix": _mask_secret(config.get("bearer_token")),
+    }
+    if want_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    _print(
+        f"[bold]Gateway:[/bold] http://{payload['host']}:{payload['port']} "
+        f"(token={payload['token_suffix'] or 'unset'})"
+    )
+
+
+def _cmd_chat_bridge(args: argparse.Namespace, kind: str) -> None:
+    want_json = bool(getattr(args, "json", False))
+    action = getattr(args, "bridge_cmd", None) or "status"
+    if kind == "discord":
+        from zelyr.engine.chat_bridges import DiscordBridge, DiscordConfigStore
+
+        store = DiscordConfigStore()
+        bridge_cls = DiscordBridge
+    else:
+        from zelyr.engine.chat_bridges import StoatBridge, StoatConfigStore
+
+        store = StoatConfigStore()
+        bridge_cls = StoatBridge
+
+    def _run_bridge(**kwargs: Any) -> Any:
+        return bridge_cls(**kwargs)
+
+    if action == "setup":
+        updates: Dict[str, Any] = {}
+        if getattr(args, "token", None):
+            updates["bot_token"] = args.token
+        if getattr(args, "channel_id", None):
+            updates["channel_id"] = args.channel_id
+            updates["allowed_channel_ids"] = [args.channel_id]
+        if getattr(args, "user_id", None):
+            updates["allowed_user_ids"] = [args.user_id]
+        if getattr(args, "bot_user_id", None):
+            updates["bot_user_id"] = args.bot_user_id
+        if kind == "stoat" and getattr(args, "api_url", None):
+            updates["api_url"] = args.api_url
+        try:
+            config = store.setup(**updates)
+        except OSError as exc:
+            _routine_error(args, f"Could not save {store.path}: {exc}")
+            return
+        payload = {
+            "ok": True,
+            "path": str(store.path),
+            "configured": bool(config.get("bot_token")),
+            "channel_id": config.get("channel_id") or "",
+            "allowed_channel_ids": config.get("allowed_channel_ids") or [],
+            "allowed_user_ids": config.get("allowed_user_ids") or [],
+        }
+        if want_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            _print(f"[green]✓[/green] {kind.title()} configured -> {store.path} (0o600)")
+        return
+
+    if action == "poll-once":
+        try:
+            result = _run_bridge().poll_once()
+        except Exception as exc:
+            _routine_error(args, f"{kind.title()} poll failed: {exc}")
+            return
+        if want_json:
+            print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+            return
+        if not result.get("ok"):
+            _print(f"[yellow]{kind.title()}:[/yellow] {result.get('error')}")
+            sys.exit(1)
+        _print(
+            f"[bold]{kind.title()} poll:[/bold] processed={result.get('processed', 0)} "
+            f"skipped={result.get('skipped', 0)}"
+        )
+        return
+
+    if action == "serve":
+        interval = float(getattr(args, "interval", 3.0) or 3.0)
+        _print(f"[bold]{kind.title()} bridge[/bold] polling every {interval:.1f}s (Ctrl+C to stop)")
+        try:
+            summary = _run_bridge().serve(interval=interval)
+        except KeyboardInterrupt:
+            summary = {"ok": True, "polls": 0, "processed": 0, "skipped": 0, "stopped": True}
+        if want_json:
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+        else:
+            _print(
+                f"[bold]{kind.title()} bridge stopped:[/bold] polls={summary.get('polls', 0)} "
+                f"processed={summary.get('processed', 0)} skipped={summary.get('skipped', 0)}"
+            )
+        if not summary.get("ok"):
+            sys.exit(1)
+        return
+
+    config = store.load()
+    token = str(config.get("bot_token") or "")
+    payload = {
+        "ok": True,
+        "configured": bool(token),
+        "path": str(store.path),
+        "channel_id": str(config.get("channel_id") or ""),
+        "allowed_channel_ids": config.get("allowed_channel_ids") or [],
+        "allowed_user_ids": config.get("allowed_user_ids") or [],
+        "token_suffix": _mask_secret(token),
+    }
+    if want_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    if not payload["configured"]:
+        _print(f"[dim]{kind.title()} is not configured. Run `zelyr {kind} setup`.[/dim]")
+        return
+    _print(
+        f"[bold]{kind.title()}:[/bold] channel={payload['channel_id'] or '-'} "
+        f"token={payload['token_suffix']} users={len(payload['allowed_user_ids'])}"
+    )
+
+
+def cmd_discord(args: argparse.Namespace) -> None:
+    """Configure or poll the Discord REST bridge."""
+    _cmd_chat_bridge(args, "discord")
+
+
+def cmd_stoat(args: argparse.Namespace) -> None:
+    """Configure or poll the Stoat REST bridge."""
+    _cmd_chat_bridge(args, "stoat")
+
+
+def cmd_whatsapp(args: argparse.Namespace) -> None:
+    """Configure the WhatsApp bridge/cloud webhook channel."""
+    from zelyr.engine.gateway import WhatsAppConfigStore
+
+    want_json = bool(getattr(args, "json", False))
+    action = getattr(args, "whatsapp_cmd", None) or "status"
+    store = WhatsAppConfigStore()
+
+    if action == "setup":
+        updates: Dict[str, Any] = {}
+        for attr, key in (
+            ("mode", "mode"),
+            ("api_url", "api_url"),
+            ("token", "api_token"),
+            ("verify_token", "verify_token"),
+            ("phone_number_id", "phone_number_id"),
+        ):
+            value = getattr(args, attr, None)
+            if value:
+                updates[key] = value
+        phone = getattr(args, "phone_number", None)
+        if phone:
+            updates["allowed_phone_numbers"] = [phone]
+        try:
+            config = store.setup(**updates)
+        except OSError as exc:
+            _routine_error(args, f"Could not save {store.path}: {exc}")
+            return
+        payload = {"ok": True, "path": str(store.path), "mode": config.get("mode"), "phones": config.get("allowed_phone_numbers") or []}
+        if want_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            _print(f"[green]✓[/green] WhatsApp configured -> {store.path} (0o600)")
+        return
+
+    config = store.load()
+    payload = {
+        "ok": True,
+        "configured": bool(config),
+        "path": str(store.path),
+        "mode": config.get("mode") or "bridge",
+        "api_url": config.get("api_url") or "",
+        "allowed_phone_numbers": config.get("allowed_phone_numbers") or [],
+        "token_suffix": _mask_secret(config.get("api_token")),
+    }
+    if want_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    _print(
+        f"[bold]WhatsApp:[/bold] mode={payload['mode']} "
+        f"phones={', '.join(payload['allowed_phone_numbers']) or '(none)'}"
+    )
+
+
 def cmd_telegram(args: argparse.Namespace) -> None:
     """Configure or run the outbound-only Telegram remote bridge."""
     from zelyr.engine.telegram_bridge import TelegramBridge, TelegramConfigStore
@@ -5895,6 +6136,54 @@ def _build_parser() -> argparse.ArgumentParser:
     p_hb_run = hb_sub.add_parser("run", help="Evaluate HEARTBEAT.md silently; alert only on anomalies")
     p_hb_run.add_argument("--dry-run", action="store_true", default=False, help="Evaluate without logging or notifying")
     p_hb_run.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+
+    p_gateway = sub.add_parser("gateway", help="Run the bearer-authenticated mobile/Tailscale HTTP gateway")
+    p_gateway.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+    gateway_sub = p_gateway.add_subparsers(dest="gateway_cmd")
+    p_gw_status = gateway_sub.add_parser("status", help="Show gateway config and bearer token suffix")
+    p_gw_status.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+    p_gw_setup = gateway_sub.add_parser("setup", help="Configure the gateway (generates a bearer token)")
+    p_gw_setup.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1)")
+    p_gw_setup.add_argument("--port", type=int, default=41146, help="Bind port (default 41146)")
+    p_gw_setup.add_argument("--rotate", action="store_true", default=False, help="Rotate the bearer token")
+    p_gw_setup.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+    p_gw_serve = gateway_sub.add_parser("serve", help="Serve the gateway API")
+    p_gw_serve.add_argument("--host", default=None, help="Override bind host")
+    p_gw_serve.add_argument("--port", type=int, default=None, help="Override bind port")
+
+    for bridge_name in ("discord", "stoat"):
+        p_bridge = sub.add_parser(bridge_name, help=f"Run the outbound {bridge_name.title()} REST bridge")
+        p_bridge.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+        bridge_sub = p_bridge.add_subparsers(dest="bridge_cmd")
+        p_br_status = bridge_sub.add_parser("status", help="Show bridge config (masked token)")
+        p_br_status.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+        p_br_setup = bridge_sub.add_parser("setup", help="Configure bridge token/channel/user allowlist at 0o600")
+        p_br_setup.add_argument("--token", default="", help="Bot token")
+        p_br_setup.add_argument("--channel-id", dest="channel_id", default="", help="Primary channel ID")
+        p_br_setup.add_argument("--user-id", dest="user_id", default="", help="Allowed user ID")
+        p_br_setup.add_argument("--bot-user-id", dest="bot_user_id", default="", help="Own bot user ID (self-loop filter)")
+        if bridge_name == "stoat":
+            p_br_setup.add_argument("--api-url", dest="api_url", default="", help="Stoat API base URL")
+        p_br_setup.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+        p_br_poll = bridge_sub.add_parser("poll-once", help="Process one batch of messages")
+        p_br_poll.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+        p_br_serve = bridge_sub.add_parser("serve", help="Poll continuously")
+        p_br_serve.add_argument("--interval", type=float, default=3.0, help="Polling interval seconds (default 3)")
+        p_br_serve.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+
+    p_wa = sub.add_parser("whatsapp", help="Configure the WhatsApp bridge/cloud webhook channel")
+    p_wa.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+    wa_sub = p_wa.add_subparsers(dest="whatsapp_cmd")
+    p_wa_status = wa_sub.add_parser("status", help="Show WhatsApp channel config")
+    p_wa_status.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+    p_wa_setup = wa_sub.add_parser("setup", help="Configure WhatsApp bridge/cloud credentials at 0o600")
+    p_wa_setup.add_argument("--mode", choices=["bridge", "cloud"], default=None, help="Evolution bridge or Meta cloud mode")
+    p_wa_setup.add_argument("--phone-number", dest="phone_number", default="", help="Allowlisted phone number")
+    p_wa_setup.add_argument("--api-url", dest="api_url", default="", help="Evolution API base URL")
+    p_wa_setup.add_argument("--token", default="", help="API token")
+    p_wa_setup.add_argument("--verify-token", dest="verify_token", default="", help="Meta hub.verify_token")
+    p_wa_setup.add_argument("--phone-number-id", dest="phone_number_id", default="", help="Meta phone_number_id")
+    p_wa_setup.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
 
     p_undo = sub.add_parser("undo", help="List or restore non-destructive pre-edit file checkpoints")
     p_undo.add_argument("--list", action="store_true", default=False, help="List recent file checkpoints")
@@ -6745,6 +7034,10 @@ def main(argv: Optional[List[str]] = None) -> None:
         "flow":       cmd_flow,
         "undo":       cmd_undo,
         "telegram":   cmd_telegram,
+        "gateway":    cmd_gateway,
+        "discord":    cmd_discord,
+        "stoat":      cmd_stoat,
+        "whatsapp":   cmd_whatsapp,
         "systemd":    cmd_systemd,
         "completion": cmd_completion,
         "context":    cmd_context,
