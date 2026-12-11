@@ -1860,3 +1860,41 @@ def test_audit_command_safety_rust_fallback_and_policy_denial(monkeypatch):
         dec = engine.evaluate("shell", {"command": cmd}, record_to_ledger=False)
         assert dec.outcome == PolicyDecisionOutcome.DENY
         assert dec.reason_code == "destructive_command_prefilter"
+
+
+def test_collect_subsystem_telemetry_fast_cli_staleness(tmp_path, monkeypatch):
+    """rust_accel.fast_cli_stale tracks main.rs mtime versus the compiled binary."""
+    import sys
+
+    from zelyr.engine import skills_and_memory as sms
+
+    repo_root = tmp_path
+    source = repo_root / "rust" / "zelyr-fast" / "src" / "main.rs"
+    binary = repo_root / "rust" / "zelyr-fast" / "target" / "release" / "zelyr-fast"
+    source.parent.mkdir(parents=True)
+    binary.parent.mkdir(parents=True)
+    source.write_text("fn main() {}\n", encoding="utf-8")
+    binary.write_text("binary\n", encoding="utf-8")
+
+    fake_pkg_file = repo_root / "zelyr" / "engine" / "skills_and_memory.py"
+    monkeypatch.setattr(sms, "__file__", str(fake_pkg_file), raising=False)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "bin" / "python"))
+
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+
+    os.utime(binary, (1_700_000_000, 1_700_000_000))
+    os.utime(source, (1_699_999_900, 1_699_999_900))
+    fresh = sms.collect_subsystem_telemetry(config_dir=cfg)
+    assert fresh["rust_accel"]["fast_cli"] is True
+    assert fresh["rust_accel"]["fast_cli_stale"] is False
+
+    os.utime(source, (1_700_000_100, 1_700_000_100))
+    stale = sms.collect_subsystem_telemetry(config_dir=cfg)
+    assert stale["rust_accel"]["fast_cli_stale"] is True
+
+    # Without a compiled binary the stale flag stays False.
+    binary.unlink()
+    missing = sms.collect_subsystem_telemetry(config_dir=cfg)
+    assert missing["rust_accel"]["fast_cli"] is False
+    assert missing["rust_accel"]["fast_cli_stale"] is False

@@ -2359,3 +2359,162 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
                 [sys.executable, "-c", help_code], capture_output=True, text=True, env=env_py
             )
             self.assertEqual(res_help.returncode, 0, res_help.stderr)
+
+    def test_mcp_add_remove_fast_path_0600_parity(self):
+        """zelyr mcp add/remove run through zelyr-fast with Python parity and 0o600 files."""
+        import json
+        import stat
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from zelyr.cli.main import _is_fast_path_invocation
+
+        self.assertTrue(
+            _is_fast_path_invocation(["mcp", "add", "local-echo", "/bin/echo", "hi", "--json"])
+        )
+        self.assertFalse(_is_fast_path_invocation(["mcp", "add", "filesystem", "--json"]))
+        self.assertFalse(_is_fast_path_invocation(["mcp", "add", "x", "cmd", "--env", "A=B"]))
+        self.assertFalse(_is_fast_path_invocation(["mcp", "probe"]))
+        self.assertTrue(_is_fast_path_invocation(["mcp", "remove", "local-echo", "--json"]))
+        self.assertTrue(_is_fast_path_invocation(["mcp", "rm", "local-echo"]))
+        self.assertTrue(_is_fast_path_invocation(["mcp", "list", "--json"]))
+
+        fast_bin = Path(__file__).resolve().parents[1] / "rust" / "zelyr-fast" / "target" / "release" / "zelyr-fast"
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            env.pop("ZELYR_NO_RUST_FAST", None)
+            env_py = dict(env, ZELYR_NO_RUST_FAST="1")
+            cfg_dir = Path(env["ZELYR_CONFIG_DIR"])
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            cfg_file = cfg_dir / "config.json"
+            baseline = {"provider": "ollama", "preserve_me": 42}
+
+            def _reset() -> None:
+                cfg_file.write_text(json.dumps(baseline), encoding="utf-8")
+
+            def _run(*cli_args: str, use_python: bool = False) -> subprocess.CompletedProcess:
+                run_env = env_py if use_python else env
+                return subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", *cli_args],
+                    capture_output=True,
+                    text=True,
+                    env=run_env,
+                    timeout=30,
+                )
+
+            if fast_bin.is_file():
+                _reset()
+                res_add = _run("mcp", "add", "local-echo", "/bin/echo", "hi", "--json")
+                self.assertEqual(res_add.returncode, 0, res_add.stderr + res_add.stdout)
+                fast_add = json.loads(res_add.stdout)
+                self.assertTrue(fast_add["ok"])
+                self.assertEqual(fast_add["name"], "local-echo")
+                self.assertEqual(fast_add["command"], "/bin/echo")
+                self.assertEqual(fast_add["args"], ["hi"])
+                self.assertEqual(fast_add["env"], {})
+                self.assertEqual(fast_add["config_path"], str(cfg_file))
+                self.assertEqual(stat.S_IMODE(cfg_file.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(cfg_dir.stat().st_mode), 0o700)
+                stored = json.loads(cfg_file.read_text(encoding="utf-8"))
+                self.assertEqual(stored["preserve_me"], 42)
+                self.assertEqual(stored["mcp_servers"]["local-echo"], {"command": "/bin/echo", "args": ["hi"]})
+
+                # JSON + persisted-config parity with the Python path from identical state.
+                _reset()
+                res_py_add = _run("mcp", "add", "local-echo", "/bin/echo", "hi", "--json", use_python=True)
+                self.assertEqual(res_py_add.returncode, 0, res_py_add.stderr + res_py_add.stdout)
+                self.assertEqual(json.loads(res_py_add.stdout), fast_add)
+                self.assertEqual(json.loads(cfg_file.read_text(encoding="utf-8")), stored)
+
+                # Removal drops the entry, preserves unrelated keys, and is atomic.
+                res_rm = _run("mcp", "remove", "local-echo", "--json")
+                self.assertEqual(res_rm.returncode, 0, res_rm.stderr + res_rm.stdout)
+                self.assertEqual(json.loads(res_rm.stdout), {"ok": True, "removed": "local-echo"})
+                self.assertEqual(
+                    json.loads(cfg_file.read_text(encoding="utf-8")),
+                    {**baseline, "mcp_servers": {}},
+                )
+                self.assertEqual(stat.S_IMODE(cfg_file.stat().st_mode), 0o600)
+
+                # Missing servers fail closed with Python-matching JSON and exit 1.
+                res_missing = _run("mcp", "remove", "local-echo", "--json")
+                self.assertEqual(res_missing.returncode, 1)
+                missing_payload = json.loads(res_missing.stdout)
+                self.assertFalse(missing_payload["ok"])
+                self.assertEqual(missing_payload["error"], "MCP server 'local-echo' not found.")
+                res_missing_py = _run("mcp", "remove", "local-echo", "--json", use_python=True)
+                self.assertEqual(res_missing_py.returncode, 1)
+                self.assertEqual(json.loads(res_missing_py.stdout), missing_payload)
+
+                # Invalid names are rejected identically by both paths.
+                res_bad = _run("mcp", "add", "../bad", "cmd", "--json")
+                self.assertEqual(res_bad.returncode, 1)
+                bad_payload = json.loads(res_bad.stdout)
+                self.assertFalse(bad_payload["ok"])
+                self.assertIn("Invalid MCP server name", bad_payload["error"])
+                res_bad_py = _run("mcp", "add", "../bad", "cmd", "--json", use_python=True)
+                self.assertEqual(res_bad_py.returncode, 1)
+                self.assertEqual(json.loads(res_bad_py.stdout), bad_payload)
+
+                # Text confirmations match Python's wording.
+                _reset()
+                res_text = _run("mcp", "add", "local-echo", "/bin/echo")
+                self.assertEqual(res_text.returncode, 0, res_text.stderr)
+                self.assertIn(f"Saved MCP server local-echo -> {cfg_file}", res_text.stdout)
+                res_text_rm = _run("mcp", "rm", "local-echo")
+                self.assertEqual(res_text_rm.returncode, 0, res_text_rm.stderr)
+                self.assertIn("Removed MCP server local-echo.", res_text_rm.stdout)
+
+            # Single-argument presets stay in Python (argparse reports the missing command).
+            res_preset = _run("mcp", "add", "filesystem", "--json")
+            self.assertEqual(res_preset.returncode, 2)
+            self.assertIn("usage: zelyr mcp add", res_preset.stderr.lower())
+
+    def test_doctor_json_reports_fast_cli_staleness(self):
+        """zelyr doctor --json flags a stale zelyr-fast binary and clears once rebuilt."""
+        import json
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        repo_root = Path(__file__).resolve().parents[1]
+        fast_bin = repo_root / "rust" / "zelyr-fast" / "target" / "release" / "zelyr-fast"
+        source = repo_root / "rust" / "zelyr-fast" / "src" / "main.rs"
+        if not fast_bin.is_file() or not source.is_file():
+            self.skipTest("zelyr-fast release binary or source not available")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            env.pop("ZELYR_NO_RUST_FAST", None)
+
+            def _doctor() -> dict:
+                res = subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", "doctor", "--json"],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=60,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+                return json.loads(res.stdout)
+
+            payload = _doctor()
+            current = payload["rust_accel"]
+            self.assertIsInstance(current["fast_cli_stale"], bool)
+            self.assertEqual(
+                current["fast_cli_stale"], source.stat().st_mtime > fast_bin.stat().st_mtime
+            )
+            self.assertIn("fast_cli_stale", payload["subsystems"]["rust_accel"])
+
+            original_mtime = source.stat().st_mtime
+            try:
+                bumped = max(original_mtime, fast_bin.stat().st_mtime) + 120
+                os.utime(source, (bumped, bumped))
+                stale_payload = _doctor()
+                self.assertIs(stale_payload["rust_accel"]["fast_cli_stale"], True)
+                self.assertIs(stale_payload["subsystems"]["rust_accel"]["fast_cli_stale"], True)
+            finally:
+                os.utime(source, (original_mtime, original_mtime))
+
+            restored = _doctor()
+            self.assertIs(restored["rust_accel"]["fast_cli_stale"], False)

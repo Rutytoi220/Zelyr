@@ -2474,6 +2474,14 @@ def cmd_doctor(args: argparse.Namespace) -> None:
         style="bold cyan",
     )
 
+    if bool((subsystems.get("rust_accel") or {}).get("fast_cli_stale")):
+        _console.print()
+        _console.print(
+            "[yellow bold]Warning:[/yellow bold] zelyr-fast source is newer than the compiled binary.\n"
+            "  Rebuild with: cargo build --release --manifest-path rust/zelyr-fast/Cargo.toml "
+            "&& zelyr waybar --install-bin"
+        )
+
     if want_fix:
         _console.print()
         if fixes_applied:
@@ -6113,7 +6121,21 @@ def _is_fast_path_invocation(raw_args: List[str]) -> bool:
         return sub in ("show", "clear", "add")
     if cmd == "mcp":
         sub = rest[0] if rest and not rest[0].startswith("-") else "list"
-        return sub in ("list", "ls")
+        if sub in ("list", "ls"):
+            return True
+        if sub == "add":
+            # Preset expansion (1 positional) and --env handling stay in Python.
+            if any(tok == "--env" or tok.startswith("--env=") for tok in rest):
+                return False
+            positionals = []
+            for tok in rest[1:]:
+                if tok == "--json":
+                    continue
+                if tok.startswith("-"):
+                    return False
+                positionals.append(tok)
+            return len(positionals) >= 2
+        return sub in ("remove", "rm")
     return False
 
 

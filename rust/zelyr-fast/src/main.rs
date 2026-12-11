@@ -537,6 +537,7 @@ fn build_doctor_payload(config_dir: &Path) -> Value {
     let rust_accel = json!({
         "py_extension": detect_py_extension(),
         "fast_cli": true,
+        "fast_cli_stale": detect_fast_cli_stale(env::current_exe().ok().as_deref()),
     });
 
     let subsystems = json!({
@@ -1102,8 +1103,9 @@ fn write_json_atomic_0600(config_dir: &Path, path: &Path, value: &Value) -> Resu
     if !config_dir.exists() {
         fs::create_dir_all(config_dir)
             .map_err(|e| format!("Failed creating {}: {e}", config_dir.display()))?;
-        let _ = fs::set_permissions(config_dir, fs::Permissions::from_mode(0o700));
     }
+    // Mirror Python's `_write_raw_config_json`, which tightens the parent dir on every write.
+    let _ = fs::set_permissions(config_dir, fs::Permissions::from_mode(0o700));
     let serialized = serde_json::to_string_pretty(value)
         .map_err(|e| format!("Failed serializing JSON: {e}"))?;
     let nanos = std::time::SystemTime::now()
@@ -1604,6 +1606,137 @@ fn clear_memory_file(config_dir: &Path) -> Result<Value, String> {
     }))
 }
 
+/// Validate an MCP server name exactly like Python's ``_validate_mcp_server_name``.
+fn validate_mcp_server_name(raw: &str) -> Result<String, String> {
+    let cleaned = raw.trim();
+    let valid = !cleaned.is_empty()
+        && cleaned.chars().count() <= 64
+        && cleaned
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_alphanumeric())
+            .unwrap_or(false)
+        && cleaned
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if !valid {
+        return Err(
+            "Invalid MCP server name. Use 1-64 characters matching \
+             ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$."
+                .to_string(),
+        );
+    }
+    Ok(cleaned.to_string())
+}
+
+/// Upsert a stdio MCP server entry into `<config_dir>/config.json` (`0o600`).
+fn upsert_mcp_server_fast(
+    config_dir: &Path,
+    raw_name: &str,
+    raw_command: &str,
+    args: &[String],
+) -> Result<(Value, PathBuf), String> {
+    let server_name = validate_mcp_server_name(raw_name)?;
+    let command = raw_command.trim();
+    if command.is_empty() {
+        return Err("MCP server command must be non-empty.".to_string());
+    }
+    let cfg_path = config_dir.join("config.json");
+    let mut data = read_json_file(&cfg_path);
+    if !data.is_object() {
+        data = json!({});
+    }
+    let map_key = if data.get("mcp_servers").map(|v| v.is_object()).unwrap_or(false) {
+        "mcp_servers"
+    } else if data.get("mcpServers").map(|v| v.is_object()).unwrap_or(false) {
+        "mcpServers"
+    } else {
+        "mcp_servers"
+    };
+    let mut servers = data
+        .get(map_key)
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let mut entry = serde_json::Map::new();
+    entry.insert("command".to_string(), json!(command));
+    entry.insert(
+        "args".to_string(),
+        Value::Array(args.iter().map(|a| json!(a)).collect()),
+    );
+    servers.insert(server_name.clone(), Value::Object(entry));
+    data[map_key] = Value::Object(servers);
+    write_json_atomic_0600(config_dir, &cfg_path, &data)?;
+    Ok((
+        json!({
+            "ok": true,
+            "name": server_name,
+            "command": command,
+            "args": args,
+            "env": {},
+            "config_path": cfg_path.to_string_lossy(),
+        }),
+        cfg_path,
+    ))
+}
+
+/// Remove an MCP server entry from `<config_dir>/config.json` (`0o600`).
+fn remove_mcp_server_fast(config_dir: &Path, raw_name: &str) -> Result<bool, String> {
+    let target = validate_mcp_server_name(raw_name)?;
+    let cfg_path = config_dir.join("config.json");
+    if !cfg_path.is_file() {
+        return Ok(false);
+    }
+    let mut data = read_json_file(&cfg_path);
+    if !data.is_object() {
+        return Ok(false);
+    }
+    let mut removed = false;
+    for key in ["mcp_servers", "mcpServers"] {
+        if let Some(section) = data.get(key).and_then(|v| v.as_object()).cloned() {
+            if section.contains_key(&target) {
+                let mut updated = section;
+                updated.remove(&target);
+                data[key] = Value::Object(updated);
+                removed = true;
+            }
+        }
+    }
+    if !removed {
+        return Ok(false);
+    }
+    write_json_atomic_0600(config_dir, &cfg_path, &data)?;
+    Ok(true)
+}
+
+/// Compare `rust/zelyr-fast/src/main.rs` mtime against the compiled binary mtime.
+fn detect_fast_cli_stale(binary: Option<&Path>) -> bool {
+    let Some(bin) = binary else {
+        return false;
+    };
+    let Ok(bin_mtime) = fs::metadata(bin).and_then(|m| m.modified()) else {
+        return false;
+    };
+    let mut cursor = bin.parent();
+    for _ in 0..6 {
+        let Some(dir) = cursor else {
+            break;
+        };
+        let source = dir
+            .join("rust")
+            .join("zelyr-fast")
+            .join("src")
+            .join("main.rs");
+        if source.is_file() {
+            if let Ok(src_mtime) = fs::metadata(&source).and_then(|m| m.modified()) {
+                return src_mtime > bin_mtime;
+            }
+        }
+        cursor = dir.parent();
+    }
+    false
+}
+
 fn read_routines_container(config_dir: &Path) -> (Option<serde_json::Map<String, Value>>, Vec<Value>) {
     let path = config_dir.join("routines.json");
     let raw = read_json_file(&path);
@@ -1725,7 +1858,7 @@ fn print_help() {
            skill list|show|match|new|remove|rm [--json]  Inspect, scaffold, or remove SKILL.md playbooks\n  \
            routine list|history|pause|resume|remove|run-due [--json]  Manage or fast-check routines\n  \
            memory [show|add <text>|clear] [--json]  Inspect, append to, or clear MEMORY.md\n  \
-           mcp [list] [--json]              List configured MCP servers\n\n\
+           mcp [list|add <name> <command> [args...]|remove|rm] [--json]  Manage MCP servers\n\n\
          All other commands transparently delegate to `zelyr`."
     );
 }
@@ -2332,6 +2465,79 @@ fn main() {
                         }
                     }
                 }
+            } else if sub == "add" {
+                // One positional (curated preset) and --env handling stay single-sourced in Python.
+                let has_env_flag = has_flag(rest, "--env")
+                    || rest.iter().any(|a| a.starts_with("--env="));
+                let pos = positional_args(&rest[1..]);
+                if has_env_flag || pos.len() < 2 {
+                    exec_python_fallback(&raw_args);
+                }
+                let name = pos[0].clone();
+                let command = pos[1].clone();
+                let extra_args = pos[2..].to_vec();
+                match upsert_mcp_server_fast(&config_dir, &name, &command, &extra_args) {
+                    Ok((payload, cfg_path)) => {
+                        if want_json {
+                            println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+                        } else {
+                            println!("✓ Saved MCP server {name} -> {}", cfg_path.display());
+                        }
+                    }
+                    Err(err) => {
+                        if want_json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&json!({ "ok": false, "error": err }))
+                                    .unwrap()
+                            );
+                        } else {
+                            println!("Error: {err}");
+                        }
+                        process::exit(1);
+                    }
+                }
+            } else if sub == "remove" || sub == "rm" {
+                let pos = positional_args(&rest[1..]);
+                let Some(target) = pos.first() else {
+                    eprintln!("Usage: zelyr-fast mcp remove <name> [--json]");
+                    process::exit(2);
+                };
+                match remove_mcp_server_fast(&config_dir, target) {
+                    Ok(true) => {
+                        let payload = json!({ "ok": true, "removed": target });
+                        if want_json {
+                            println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+                        } else {
+                            println!("✓ Removed MCP server {target}.");
+                        }
+                    }
+                    Ok(false) => {
+                        let err = format!("MCP server '{target}' not found.");
+                        if want_json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&json!({ "ok": false, "error": err }))
+                                    .unwrap()
+                            );
+                        } else {
+                            println!("Error: {err}");
+                        }
+                        process::exit(1);
+                    }
+                    Err(err) => {
+                        if want_json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&json!({ "ok": false, "error": err }))
+                                    .unwrap()
+                            );
+                        } else {
+                            println!("Error: {err}");
+                        }
+                        process::exit(1);
+                    }
+                }
             } else {
                 exec_python_fallback(&raw_args);
             }
@@ -2802,5 +3008,91 @@ mod tests {
         assert!(!dir.join("skills").join("bad").exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_mcp_add_remove_atomic_0600_and_unknown() {
+        let dir = make_temp_dir("mcp_add_remove");
+        let cfg_path = dir.join("config.json");
+        fs::write(&cfg_path, r#"{"provider":"ollama","preserve_me":42}"#).unwrap();
+
+        let (payload, returned_path) =
+            upsert_mcp_server_fast(&dir, "local-echo", "/bin/echo", &["hi".to_string()]).unwrap();
+        assert_eq!(payload["ok"], true);
+        assert_eq!(payload["name"], "local-echo");
+        assert_eq!(payload["command"], "/bin/echo");
+        assert_eq!(payload["args"], json!(["hi"]));
+        assert_eq!(payload["env"], json!({}));
+        assert_eq!(returned_path, cfg_path);
+        assert_eq!(fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+
+        let stored = read_json_file(&cfg_path);
+        assert_eq!(stored["preserve_me"], 42);
+        assert_eq!(stored["mcp_servers"]["local-echo"]["command"], "/bin/echo");
+        assert_eq!(stored["mcp_servers"]["local-echo"]["args"], json!(["hi"]));
+
+        // Existing camelCase sections are preserved instead of duplicated.
+        fs::write(&cfg_path, r#"{"mcpServers":{"keep":{"command":"keep"}}}"#).unwrap();
+        upsert_mcp_server_fast(&dir, "extra", "srv", &[]).unwrap();
+        let stored = read_json_file(&cfg_path);
+        assert!(stored.get("mcp_servers").is_none());
+        assert_eq!(stored["mcpServers"]["keep"]["command"], "keep");
+        assert_eq!(stored["mcpServers"]["extra"]["command"], "srv");
+
+        // Removal is atomic and reports whether anything was deleted.
+        assert!(remove_mcp_server_fast(&dir, "extra").unwrap());
+        let stored = read_json_file(&cfg_path);
+        assert!(stored["mcpServers"].get("extra").is_none());
+        assert_eq!(stored["mcpServers"]["keep"]["command"], "keep");
+        assert_eq!(fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(!remove_mcp_server_fast(&dir, "extra").unwrap());
+        assert!(!remove_mcp_server_fast(&dir, "ghost").unwrap());
+
+        // Invalid names / empty commands are rejected before touching the file.
+        assert!(upsert_mcp_server_fast(&dir, "../bad", "cmd", &[]).is_err());
+        assert!(upsert_mcp_server_fast(&dir, "bad name", "cmd", &[]).is_err());
+        assert!(upsert_mcp_server_fast(&dir, "ok-name", "   ", &[]).is_err());
+        assert!(remove_mcp_server_fast(&dir, "../bad").is_err());
+
+        let missing_dir = make_temp_dir("mcp_missing_cfg");
+        assert!(!remove_mcp_server_fast(&missing_dir, "ghost").unwrap());
+        let _ = fs::remove_dir_all(&missing_dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_fast_cli_staleness_detection() {
+        let root = make_temp_dir("fast_cli_stale");
+        let src = root.join("rust").join("zelyr-fast").join("src").join("main.rs");
+        let bin = root
+            .join("rust")
+            .join("zelyr-fast")
+            .join("target")
+            .join("release")
+            .join("zelyr-fast");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        fs::write(&src, "fn main() {}\n").unwrap();
+        fs::write(&bin, "binary\n").unwrap();
+
+        let set_mtime = |path: &Path, secs: u64| {
+            let handle = fs::File::options().write(true).open(path).unwrap();
+            handle
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+                .unwrap();
+        };
+
+        set_mtime(&bin, 1_700_000_000);
+        set_mtime(&src, 1_700_000_100);
+        assert!(detect_fast_cli_stale(Some(&bin)));
+
+        set_mtime(&src, 1_699_999_900);
+        assert!(!detect_fast_cli_stale(Some(&bin)));
+
+        assert!(!detect_fast_cli_stale(None));
+        assert!(!detect_fast_cli_stale(Some(&root.join("no-such-binary"))));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
