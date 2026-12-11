@@ -308,8 +308,8 @@ fn load_memory_stats(config_dir: &Path) -> (PathBuf, String, usize, usize, usize
     let content = fs::read_to_string(&mem_path).unwrap_or_default();
     let used_chars = content.chars().count();
     let remaining_chars = MEMORY_BUDGET_CHARS.saturating_sub(used_chars);
-    let pct_used = ((used_chars as f64 / MEMORY_BUDGET_CHARS as f64) * 1000.0).round() / 10.0;
-    let near_limit = pct_used >= 80.0;
+    let pct_used = memory_pct_used(used_chars, MEMORY_BUDGET_CHARS);
+    let near_limit = pct_used >= 85.0;
     (
         mem_path,
         content,
@@ -1162,7 +1162,7 @@ fn normalize_skill_slug(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(format!(
-            "Invalid skill name '{raw}': skill name cannot be empty."
+            "Invalid skill name '{raw}': path separators and traversal segments are not allowed."
         ));
     }
     if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") || trimmed.contains('\0') {
@@ -1258,6 +1258,327 @@ fn format_thousands(value: usize) -> String {
         out.push(ch);
     }
     out
+}
+
+/// Mirror of Python's ``DEFAULT_MEMORY_TEMPLATE`` used by ``UserMemory.ensure_template``.
+const DEFAULT_MEMORY_TEMPLATE: &str = "# Zelyr Memory\n\n\
+## User\n\
+- Name:\n\
+- Preferences:\n\
+- Communication style:\n\n\
+## Machine\n\
+- Distro / desktop:\n\
+- Primary editor / terminal:\n\
+- GPU / VRAM:\n\
+- Common projects:\n\n\
+## Workflow Rules\n\
+- Prefer safe, inspect-first actions.\n\
+- Creating folders and moving files for an explicit organization request is allowed.\n\
+- Ask before destructive operations such as deleting or overwriting files.\n\n\
+## Homelab\n\
+- Hosts:\n\
+- Services:\n\
+- Ports:\n";
+
+/// Collapse runs of whitespace exactly like Python's ``" ".join(text.split())``.
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Mirror of Python's ``_clean_bullet``: collapse whitespace and trim.
+fn clean_bullet(text: &str) -> String {
+    collapse_whitespace(text.trim())
+}
+
+/// Strip leading bullet markers/whitespace (``"-*+ "``) like Python's `lstrip`.
+fn strip_bullet_prefix(text: &str) -> &str {
+    text.trim_start_matches(['-', '*', '+', ' ']).trim()
+}
+
+/// Mirror of Python's ``_bullet_key`` dedupe key for a MEMORY.md line.
+fn bullet_key(line: &str) -> Option<String> {
+    let stripped = line.trim();
+    if stripped.is_empty() || stripped.starts_with('#') {
+        return None;
+    }
+    let body = strip_bullet_prefix(stripped);
+    let key = collapse_whitespace(&body.to_lowercase());
+    if key.is_empty() {
+        None
+    } else {
+        Some(key)
+    }
+}
+
+/// Python-compatible 1-decimal percentage rounding for memory budget telemetry.
+fn memory_pct_used(used_chars: usize, max_chars: usize) -> f64 {
+    if max_chars == 0 {
+        return 0.0;
+    }
+    let raw = (used_chars as f64 / max_chars as f64) * 100.0;
+    // Python's `round(pct, 1)` is correctly-rounded decimal formatting.
+    format!("{raw:.1}").parse::<f64>().unwrap_or(0.0)
+}
+
+/// Mirror of Python's ``get_memory_budget_stats`` payload fields.
+fn memory_stats_payload(config_dir: &Path) -> Value {
+    let (path, _, used_chars, max_chars, remaining_chars, pct_used, near_limit) =
+        load_memory_stats(config_dir);
+    json!({
+        "used_chars": used_chars,
+        "max_chars": max_chars,
+        "remaining_chars": remaining_chars,
+        "pct_used": pct_used,
+        "near_limit": near_limit,
+        "path": path.to_string_lossy(),
+    })
+}
+
+/// Append a deduplicated bullet to ``MEMORY.md`` inside the 2,000-char budget.
+///
+/// Mirrors Python's ``append_memory_fact`` (bullet formatting, dedupe keys,
+/// whitespace collapsing, budget warning) and seeds the default template when
+/// ``MEMORY.md`` is absent, exactly like ``UserMemory.ensure_template``.
+fn append_memory_entry(config_dir: &Path, fact: &str) -> Result<Value, String> {
+    let mem_path = config_dir.join("MEMORY.md");
+    let current = match fs::read_to_string(&mem_path) {
+        Ok(raw) => raw,
+        Err(_) => {
+            write_text_atomic_0600(config_dir, &mem_path, DEFAULT_MEMORY_TEMPLATE)?;
+            DEFAULT_MEMORY_TEMPLATE.to_string()
+        }
+    };
+    let stats = memory_stats_payload(config_dir);
+
+    let cleaned = strip_bullet_prefix(&clean_bullet(fact)).to_string();
+    if cleaned.is_empty() {
+        return Ok(json!({
+            "used_chars": stats["used_chars"],
+            "max_chars": stats["max_chars"],
+            "remaining_chars": stats["remaining_chars"],
+            "pct_used": stats["pct_used"],
+            "near_limit": stats["near_limit"],
+            "path": stats["path"],
+            "added": false,
+            "duplicate": false,
+            "fact": "",
+            "warning": "Empty fact; nothing appended.",
+        }));
+    }
+
+    let new_line = format!("- {cleaned}");
+    if let Some(new_key) = bullet_key(&new_line) {
+        let existing = current
+            .lines()
+            .filter_map(bullet_key)
+            .collect::<HashSet<String>>();
+        if existing.contains(&new_key) {
+            return Ok(json!({
+                "used_chars": stats["used_chars"],
+                "max_chars": stats["max_chars"],
+                "remaining_chars": stats["remaining_chars"],
+                "pct_used": stats["pct_used"],
+                "near_limit": stats["near_limit"],
+                "path": stats["path"],
+                "added": false,
+                "duplicate": true,
+                "fact": cleaned,
+                "warning": "Fact already present; skipped duplicate.",
+            }));
+        }
+    }
+
+    let body = current.trim_end();
+    let candidate = if body.is_empty() {
+        format!("{new_line}\n")
+    } else {
+        format!("{body}\n{new_line}\n")
+    };
+    if candidate.chars().count() > MEMORY_BUDGET_CHARS {
+        return Ok(json!({
+            "used_chars": stats["used_chars"],
+            "max_chars": stats["max_chars"],
+            "remaining_chars": stats["remaining_chars"],
+            "pct_used": stats["pct_used"],
+            "near_limit": stats["near_limit"],
+            "path": stats["path"],
+            "added": false,
+            "duplicate": false,
+            "fact": cleaned,
+            "warning": format!(
+                "Adding this fact would exceed {} chars (run /memory compact first).",
+                format_thousands(MEMORY_BUDGET_CHARS)
+            ),
+        }));
+    }
+
+    write_text_atomic_0600(config_dir, &mem_path, &candidate)?;
+    let updated = memory_stats_payload(config_dir);
+    Ok(json!({
+        "used_chars": updated["used_chars"],
+        "max_chars": updated["max_chars"],
+        "remaining_chars": updated["remaining_chars"],
+        "pct_used": updated["pct_used"],
+        "near_limit": updated["near_limit"],
+        "path": updated["path"],
+        "added": true,
+        "duplicate": false,
+        "fact": cleaned,
+        "warning": "",
+    }))
+}
+
+/// Mirror of Python's ``str.title()`` for hyphen-separated skill slugs.
+fn slug_title(slug: &str) -> String {
+    let spaced = slug.replace('-', " ");
+    let mut out = String::with_capacity(spaced.len());
+    let mut prev_cased = false;
+    for ch in spaced.chars() {
+        if ch.is_alphabetic() {
+            if prev_cased {
+                out.extend(ch.to_lowercase());
+            } else {
+                out.extend(ch.to_uppercase());
+            }
+            prev_cased = true;
+        } else {
+            out.push(ch);
+            prev_cased = false;
+        }
+    }
+    out
+}
+
+fn builtin_skill_exists(slug: &str) -> bool {
+    match find_builtin_skills_dir() {
+        Some(dir) => dir.join(slug).join("SKILL.md").is_file(),
+        None => false,
+    }
+}
+
+/// Scaffold ``<config_dir>/skills/<slug>/SKILL.md`` with Python template parity.
+fn create_user_skill(config_dir: &Path, raw_name: &str, description: &str) -> Result<Value, String> {
+    let slug = normalize_skill_slug(raw_name)?;
+    let skills_root = config_dir.join("skills");
+    fs::create_dir_all(&skills_root)
+        .map_err(|e| format!("Failed creating {}: {e}", skills_root.display()))?;
+    let _ = fs::set_permissions(&skills_root, fs::Permissions::from_mode(0o700));
+
+    let skill_dir = skills_root.join(&slug);
+    let target = skill_dir.join("SKILL.md");
+    if target.exists() || builtin_skill_exists(&slug) {
+        return Err(format!("Skill '{slug}' already exists."));
+    }
+
+    fs::create_dir_all(&skill_dir)
+        .map_err(|e| format!("Failed creating {}: {e}", skill_dir.display()))?;
+    let _ = fs::set_permissions(&skill_dir, fs::Permissions::from_mode(0o700));
+
+    let trimmed_desc = description.trim();
+    let mut clean_desc = if trimmed_desc.is_empty() {
+        String::new()
+    } else {
+        clean_bullet(trimmed_desc)
+    };
+    if clean_desc.is_empty() {
+        clean_desc = format!(
+            "Reusable workflow playbook for {}.",
+            slug.replace('-', " ")
+        );
+    }
+    let desc_json = serde_json::to_string(&clean_desc).unwrap_or_else(|_| "\"\"".to_string());
+    let triggers_json = serde_json::to_string(&slug).unwrap_or_else(|_| "\"\"".to_string());
+    let content = [
+        "---".to_string(),
+        format!("name: {slug}"),
+        format!("description: {desc_json}"),
+        format!("triggers: {triggers_json}"),
+        "---".to_string(),
+        String::new(),
+        format!("# {}", slug_title(&slug)),
+        String::new(),
+        "## Goal".to_string(),
+        clean_desc.clone(),
+        String::new(),
+        "## Steps".to_string(),
+        "1. Inspect the current workspace or system state before acting.".to_string(),
+        "2. Execute the workflow safely using minimal, verifiable actions.".to_string(),
+        String::new(),
+        "## Verification".to_string(),
+        "1. Confirm the resulting state or command output satisfies the goal.".to_string(),
+        String::new(),
+    ]
+    .join("\n");
+
+    write_text_atomic_0600(&skill_dir, &target, &content)?;
+    Ok(json!({
+        "ok": true,
+        "name": slug,
+        "path": target.to_string_lossy(),
+    }))
+}
+
+/// Extract the value for a long/short string option, supporting ``--x value`` and ``--x=value``.
+fn parse_string_flag(args: &[String], long: &str, short: &str) -> Option<String> {
+    let long_eq = format!("{long}=");
+    let short_eq = format!("{short}=");
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if arg == long || arg == short {
+            return Some(args.get(idx + 1).cloned().unwrap_or_default());
+        }
+        if let Some(val) = arg.strip_prefix(&long_eq) {
+            return Some(val.to_string());
+        }
+        if let Some(val) = arg.strip_prefix(&short_eq) {
+            return Some(val.to_string());
+        }
+        idx += 1;
+    }
+    None
+}
+
+/// Positionals for ``skill new`` while skipping ``--description``/``-d`` values.
+fn skill_new_positional(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut skip_next = false;
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg == "--description" || arg == "-d" {
+            skip_next = true;
+            continue;
+        }
+        if arg.starts_with("--description=") || arg.starts_with("-d=") {
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    out
+}
+
+/// Mirror of Python's ``format_memory_budget`` line.
+fn format_memory_budget(value: &Value) -> String {
+    let used = value["used_chars"].as_u64().unwrap_or(0);
+    let max = value["max_chars"]
+        .as_u64()
+        .unwrap_or(MEMORY_BUDGET_CHARS as u64);
+    let pct = value["pct_used"].as_f64().unwrap_or(0.0);
+    let mut line = format!(
+        "Memory: {} / {} chars ({pct:.0}%)",
+        format_thousands(used as usize),
+        format_thousands(max as usize)
+    );
+    if value["near_limit"].as_bool().unwrap_or(false) {
+        line.push_str(" ⚠ near limit");
+    }
+    line
 }
 
 /// Atomically clear ``MEMORY.md`` to ``""`` with ``0o600`` permissions.
@@ -1401,9 +1722,9 @@ fn print_help() {
            context [--json]                 Show context window & KV-cache snapshot\n  \
            preset [list|show|use] [--json]  Inspect or switch model & context presets\n  \
            recall <query> [--limit N] [--json]  Search MEMORY.md and SKILL.md\n  \
-           skill list|show|match|remove|rm [--json]  Inspect or remove local SKILL.md playbooks\n  \
+           skill list|show|match|new|remove|rm [--json]  Inspect, scaffold, or remove SKILL.md playbooks\n  \
            routine list|history|pause|resume|remove|run-due [--json]  Manage or fast-check routines\n  \
-           memory [show|clear] [--json]     Inspect or clear MEMORY.md and budget\n  \
+           memory [show|add <text>|clear] [--json]  Inspect, append to, or clear MEMORY.md\n  \
            mcp [list] [--json]              List configured MCP servers\n\n\
          All other commands transparently delegate to `zelyr`."
     );
@@ -1679,6 +2000,42 @@ fn main() {
                         process::exit(1);
                     }
                 }
+                "new" | "create" => {
+                    let pos = skill_new_positional(&rest[1..]);
+                    let Some(target) = pos.first() else {
+                        eprintln!(
+                            "Usage: zelyr-fast skill new <name> [--description TEXT] [--json]"
+                        );
+                        process::exit(2);
+                    };
+                    let description =
+                        parse_string_flag(&rest[1..], "--description", "-d").unwrap_or_default();
+                    match create_user_skill(&config_dir, target, &description) {
+                        Ok(payload) => {
+                            if want_json {
+                                println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+                            } else {
+                                println!(
+                                    "✓ Created SKILL.md template {} -> {}",
+                                    payload["name"].as_str().unwrap_or(""),
+                                    payload["path"].as_str().unwrap_or(""),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            if want_json {
+                                println!(
+                                    "{}",
+                                    serde_json::to_string_pretty(&json!({ "ok": false, "error": err }))
+                                        .unwrap()
+                                );
+                            } else {
+                                eprintln!("Error: {err}");
+                            }
+                            process::exit(1);
+                        }
+                    }
+                }
                 "remove" | "rm" => {
                     let pos = positional_args(&rest[1..]);
                     let Some(target) = pos.first() else {
@@ -1891,16 +2248,55 @@ fn main() {
                         if want_json {
                             println!("{}", serde_json::to_string_pretty(&payload).unwrap());
                         } else {
+                            println!("✓ Cleared MEMORY.md ({})", format_memory_budget(&payload));
+                        }
+                    }
+                    Err(err) => {
+                        if want_json {
                             println!(
-                                "✓ Cleared MEMORY.md (Memory: {} / {} chars ({}%))",
-                                format_thousands(
-                                    payload["used_chars"].as_u64().unwrap_or(0) as usize
-                                ),
-                                format_thousands(
-                                    payload["max_chars"].as_u64().unwrap_or(0) as usize
-                                ),
-                                payload["pct_used"].as_f64().unwrap_or(0.0).round() as i64,
+                                "{}",
+                                serde_json::to_string_pretty(&json!({ "ok": false, "error": err }))
+                                    .unwrap()
                             );
+                        } else {
+                            eprintln!("Error: {err}");
+                        }
+                        process::exit(1);
+                    }
+                }
+            } else if sub == "add" {
+                let text = positional_args(&rest[1..]).join(" ");
+                match append_memory_entry(&config_dir, &text) {
+                    Ok(mut payload) => {
+                        let added = payload["added"].as_bool().unwrap_or(false);
+                        let duplicate = payload["duplicate"].as_bool().unwrap_or(false);
+                        let ok = added || duplicate;
+                        let budget_chars = payload["max_chars"]
+                            .as_u64()
+                            .unwrap_or(MEMORY_BUDGET_CHARS as u64);
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.insert("ok".to_string(), json!(ok));
+                            obj.insert("budget_chars".to_string(), json!(budget_chars));
+                        }
+                        if want_json {
+                            println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+                            if !ok {
+                                process::exit(1);
+                            }
+                        } else if added {
+                            println!("✓ Added to MEMORY.md ({})", format_memory_budget(&payload));
+                        } else if duplicate {
+                            println!(
+                                "Note: {} ({})",
+                                payload["warning"].as_str().unwrap_or(""),
+                                format_memory_budget(&payload)
+                            );
+                        } else {
+                            println!(
+                                "Error: {}",
+                                payload["warning"].as_str().unwrap_or("Could not append memory entry.")
+                            );
+                            process::exit(1);
                         }
                     }
                     Err(err) => {
@@ -2316,5 +2712,95 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&second);
+    }
+
+    #[test]
+    fn test_memory_add_atomic_0600_dedup_and_budget() {
+        let dir = make_temp_dir("memory_add");
+        let mem_path = dir.join("MEMORY.md");
+
+        let added = append_memory_entry(&dir, "Prefer Waybar JSONC").unwrap();
+        assert_eq!(added["added"], true);
+        assert_eq!(added["duplicate"], false);
+        assert_eq!(added["fact"], "Prefer Waybar JSONC");
+        assert_eq!(added["used_chars"], 445);
+        assert_eq!(added["max_chars"], 2000);
+        assert_eq!(added["pct_used"], 22.2);
+        assert_eq!(fs::metadata(&mem_path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        let stored = fs::read_to_string(&mem_path).unwrap();
+        assert!(stored.starts_with("# Zelyr Memory\n"));
+        assert!(stored.ends_with("- Prefer Waybar JSONC\n"));
+
+        // Whitespace/case-insensitive dedupe matches Python's `_bullet_key`.
+        let before = stored.clone();
+        let dup = append_memory_entry(&dir, "  prefer   waybar jsonc  ").unwrap();
+        assert_eq!(dup["added"], false);
+        assert_eq!(dup["duplicate"], true);
+        assert_eq!(dup["warning"], "Fact already present; skipped duplicate.");
+        assert_eq!(fs::read_to_string(&mem_path).unwrap(), before);
+
+        // Empty input is rejected without touching the file.
+        let empty = append_memory_entry(&dir, "   ").unwrap();
+        assert_eq!(empty["added"], false);
+        assert_eq!(empty["duplicate"], false);
+        assert_eq!(empty["warning"], "Empty fact; nothing appended.");
+        assert_eq!(fs::read_to_string(&mem_path).unwrap(), before);
+
+        // Budget overflow leaves MEMORY.md untouched.
+        let long_fact = "x".repeat(1600);
+        let overflow = append_memory_entry(&dir, &long_fact).unwrap();
+        assert_eq!(overflow["added"], false);
+        assert_eq!(
+            overflow["warning"],
+            "Adding this fact would exceed 2,000 chars (run /memory compact first)."
+        );
+        assert_eq!(fs::read_to_string(&mem_path).unwrap(), before);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_skill_new_atomic_0600_duplicate_and_invalid_slug() {
+        let dir = make_temp_dir("skill_new");
+        let created = create_user_skill(&dir, "backup-check", "Verify backups").unwrap();
+        assert_eq!(created["ok"], true);
+        assert_eq!(created["name"], "backup-check");
+        let target = dir.join("skills").join("backup-check").join("SKILL.md");
+        assert_eq!(created["path"].as_str().unwrap(), target.to_string_lossy());
+        assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(dir.join("skills").join("backup-check")).unwrap().permissions().mode()
+                & 0o777,
+            0o700
+        );
+        let content = fs::read_to_string(&target).unwrap();
+        assert!(content.starts_with("---\nname: backup-check\ndescription: \"Verify backups\"\ntriggers: \"backup-check\"\n---\n"));
+        assert!(content.contains("# Backup Check\n"));
+        assert!(content.contains("## Goal\nVerify backups\n"));
+        assert!(content.contains("## Steps\n"));
+        assert!(content.contains("## Verification\n"));
+        assert!(content.ends_with('\n'));
+
+        // Existing user skills are rejected.
+        let dup = create_user_skill(&dir, "backup-check", "").unwrap_err();
+        assert_eq!(dup, "Skill 'backup-check' already exists.");
+
+        // Default description/title parity for normalized slugs.
+        let defaulted = create_user_skill(&dir, "My Cool Skill", "").unwrap();
+        assert_eq!(defaulted["name"], "my-cool-skill");
+        let default_content =
+            fs::read_to_string(dir.join("skills").join("my-cool-skill").join("SKILL.md")).unwrap();
+        assert!(default_content.contains("description: \"Reusable workflow playbook for my cool skill.\""));
+        assert!(default_content.contains("# My Cool Skill\n"));
+
+        // Path traversal and malformed slugs never touch the filesystem.
+        assert!(create_user_skill(&dir, "../escape", "x").is_err());
+        assert!(create_user_skill(&dir, "bad/name", "x").is_err());
+        assert!(create_user_skill(&dir, "..", "x").is_err());
+        assert!(!dir.join("escape").exists());
+        assert!(!dir.join("skills").join("bad").exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

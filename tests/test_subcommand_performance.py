@@ -1451,7 +1451,7 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
         self.assertFalse(_is_fast_path_invocation(["doctor", "--fix", "--json"]))
         self.assertFalse(_is_fast_path_invocation(["routine", "history", "--clear"]))
         self.assertFalse(_is_fast_path_invocation(["routine", "add", "s", "0 * * * *"]))
-        self.assertFalse(_is_fast_path_invocation(["skill", "new", "x"]))
+        self.assertFalse(_is_fast_path_invocation(["skill", "replay", "x"]))
 
         # When ZELYR_NO_RUST_FAST=1, main() must never os.execv even for fast-path commands.
         with patch.dict(os.environ, {"ZELYR_NO_RUST_FAST": "1"}, clear=False):
@@ -2104,9 +2104,9 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
         self.assertTrue(_is_fast_path_invocation(["skill", "remove", "demo-skill"]))
         self.assertTrue(_is_fast_path_invocation(["memory", "clear", "--json"]))
         self.assertTrue(_is_fast_path_invocation(["memory", "clear"]))
-        self.assertFalse(_is_fast_path_invocation(["memory", "add", "some fact"]))
+        self.assertTrue(_is_fast_path_invocation(["memory", "add", "some fact"]))
         self.assertFalse(_is_fast_path_invocation(["memory", "compact", "--json"]))
-        self.assertFalse(_is_fast_path_invocation(["skill", "new", "demo-skill"]))
+        self.assertTrue(_is_fast_path_invocation(["skill", "new", "demo-skill"]))
 
         fast_bin = Path(__file__).resolve().parents[1] / "rust" / "zelyr-fast" / "target" / "release" / "zelyr-fast"
         with tempfile.TemporaryDirectory() as tmp:
@@ -2196,6 +2196,152 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
                 res_fast_clear_text = _run("memory", "clear")
                 self.assertEqual(res_fast_clear_text.returncode, 0, res_fast_clear_text.stderr)
                 self.assertIn("Cleared MEMORY.md", res_fast_clear_text.stdout)
+
+            # `zelyr --help` must still avoid eager skill/memory module imports.
+            help_code = (
+                "import sys\n"
+                "from zelyr.cli.main import main\n"
+                "sys.argv = ['zelyr', '--help']\n"
+                "try:\n"
+                "    main()\n"
+                "except SystemExit:\n"
+                "    pass\n"
+                "assert 'zelyr.engine.skills_and_memory' not in sys.modules\n"
+                "assert 'zelyr.core.routine' not in sys.modules\n"
+            )
+            res_help = subprocess.run(
+                [sys.executable, "-c", help_code], capture_output=True, text=True, env=env_py
+            )
+            self.assertEqual(res_help.returncode, 0, res_help.stderr)
+
+    def test_memory_add_and_skill_new_fast_path_0600_parity(self):
+        """zelyr memory add / skill new run through zelyr-fast with Python parity."""
+        import json
+        import shutil
+        import stat
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from zelyr.cli.main import _is_fast_path_invocation
+
+        self.assertTrue(_is_fast_path_invocation(["memory", "add", "Prefer Waybar JSONC", "--json"]))
+        self.assertTrue(_is_fast_path_invocation(["memory", "add", "Prefer Waybar JSONC"]))
+        self.assertFalse(_is_fast_path_invocation(["memory", "compact", "--json"]))
+        self.assertTrue(_is_fast_path_invocation(["skill", "new", "backup-check", "--json"]))
+        self.assertTrue(_is_fast_path_invocation(["skill", "create", "backup-check"]))
+        self.assertFalse(_is_fast_path_invocation(["skill", "replay", "backup-check"]))
+
+        fast_bin = Path(__file__).resolve().parents[1] / "rust" / "zelyr-fast" / "target" / "release" / "zelyr-fast"
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            env.pop("ZELYR_NO_RUST_FAST", None)
+            env_py = dict(env, ZELYR_NO_RUST_FAST="1")
+            cfg_dir = Path(env["ZELYR_CONFIG_DIR"])
+            memory_path = cfg_dir / "MEMORY.md"
+            skill_path = cfg_dir / "skills" / "backup-check" / "SKILL.md"
+
+            def _run(*cli_args: str, use_python: bool = False) -> subprocess.CompletedProcess:
+                run_env = env_py if use_python else env
+                return subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", *cli_args],
+                    capture_output=True,
+                    text=True,
+                    env=run_env,
+                    timeout=30,
+                )
+
+            if fast_bin.is_file():
+                # memory add: template seeding, bullet formatting, 0o600/0o700 modes.
+                res_add = _run("memory", "add", "Prefer Waybar JSONC", "--json")
+                self.assertEqual(res_add.returncode, 0, res_add.stderr + res_add.stdout)
+                fast_add = json.loads(res_add.stdout)
+                self.assertTrue(fast_add["ok"])
+                self.assertTrue(fast_add["added"])
+                self.assertFalse(fast_add["duplicate"])
+                self.assertEqual(fast_add["fact"], "Prefer Waybar JSONC")
+                self.assertEqual(fast_add["used_chars"], 445)
+                self.assertEqual(fast_add["budget_chars"], 2000)
+                self.assertEqual(fast_add["max_chars"], 2000)
+                self.assertEqual(fast_add["pct_used"], 22.2)
+                self.assertTrue(memory_path.read_text(encoding="utf-8").endswith("- Prefer Waybar JSONC\n"))
+                self.assertEqual(stat.S_IMODE(memory_path.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(cfg_dir.stat().st_mode), 0o700)
+
+                # Whitespace/case-insensitive duplicate is a no-op success.
+                res_dup = _run("memory", "add", "  prefer   waybar jsonc  ", "--json")
+                self.assertEqual(res_dup.returncode, 0, res_dup.stderr + res_dup.stdout)
+                fast_dup = json.loads(res_dup.stdout)
+                self.assertTrue(fast_dup["ok"])
+                self.assertTrue(fast_dup["duplicate"])
+                self.assertEqual(fast_dup["used_chars"], 445)
+
+                # Empty input and budget overflow both fail closed with exit 1.
+                res_empty = _run("memory", "add", "", "--json")
+                self.assertEqual(res_empty.returncode, 1)
+                empty_payload = json.loads(res_empty.stdout)
+                self.assertFalse(empty_payload["ok"])
+                self.assertIn("Empty fact", empty_payload["warning"])
+
+                res_overflow = _run("memory", "add", "x" * 1600, "--json")
+                self.assertEqual(res_overflow.returncode, 1)
+                overflow_payload = json.loads(res_overflow.stdout)
+                self.assertFalse(overflow_payload["ok"])
+                self.assertIn("exceed 2,000 chars", overflow_payload["warning"])
+                self.assertEqual(overflow_payload["used_chars"], 445)
+
+                # JSON + file parity with the Python path from an identical fresh state.
+                fast_memory_text = memory_path.read_text(encoding="utf-8")
+                shutil.rmtree(cfg_dir, ignore_errors=True)
+                res_py_add = _run("memory", "add", "Prefer Waybar JSONC", "--json", use_python=True)
+                self.assertEqual(res_py_add.returncode, 0, res_py_add.stderr + res_py_add.stdout)
+                self.assertEqual(json.loads(res_py_add.stdout), fast_add)
+                self.assertEqual(memory_path.read_text(encoding="utf-8"), fast_memory_text)
+
+                # skill new: atomic 0o600 SKILL.md scaffolding and 0o700 dirs.
+                res_new = _run("skill", "new", "backup-check", "--description", "Verify backups", "--json")
+                self.assertEqual(res_new.returncode, 0, res_new.stderr + res_new.stdout)
+                fast_new = json.loads(res_new.stdout)
+                self.assertTrue(fast_new["ok"])
+                self.assertEqual(fast_new["name"], "backup-check")
+                self.assertEqual(fast_new["path"], str(skill_path))
+                fast_skill_text = skill_path.read_text(encoding="utf-8")
+                self.assertIn('name: backup-check\ndescription: "Verify backups"', fast_skill_text)
+                self.assertIn("# Backup Check", fast_skill_text)
+                for section in ("## Goal", "## Steps", "## Verification"):
+                    self.assertIn(section, fast_skill_text)
+                self.assertEqual(stat.S_IMODE(skill_path.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(skill_path.parent.stat().st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE(cfg_dir.joinpath("skills").stat().st_mode), 0o700)
+
+                # Duplicate and traversal names are rejected with exit 1.
+                res_skill_dup = _run("skill", "new", "backup-check", "--json")
+                self.assertEqual(res_skill_dup.returncode, 1)
+                self.assertEqual(
+                    json.loads(res_skill_dup.stdout),
+                    {"ok": False, "error": "Skill 'backup-check' already exists."},
+                )
+                res_skill_bad = _run("skill", "new", "../escape", "--json")
+                self.assertEqual(res_skill_bad.returncode, 1)
+                self.assertFalse(json.loads(res_skill_bad.stdout)["ok"])
+                self.assertFalse((cfg_dir / "escape").exists())
+                self.assertFalse((cfg_dir.parent / "escape").exists())
+
+                # JSON + file parity with Python from an identical fresh state.
+                shutil.rmtree(cfg_dir, ignore_errors=True)
+                res_py_new = _run(
+                    "skill", "new", "backup-check", "--description", "Verify backups", "--json", use_python=True
+                )
+                self.assertEqual(res_py_new.returncode, 0, res_py_new.stderr + res_py_new.stdout)
+                self.assertEqual(json.loads(res_py_new.stdout), fast_new)
+                self.assertEqual(skill_path.read_text(encoding="utf-8"), fast_skill_text)
+
+                # Text confirmations match Python's wording.
+                res_text = _run("memory", "add", "Text parity note")
+                self.assertEqual(res_text.returncode, 0, res_text.stderr)
+                self.assertIn("Added to MEMORY.md (Memory:", res_text.stdout)
+                res_skill_text = _run("skill", "new", "text-check")
+                self.assertEqual(res_skill_text.returncode, 0, res_skill_text.stderr)
+                self.assertIn("Created SKILL.md template text-check ->", res_skill_text.stdout)
 
             # `zelyr --help` must still avoid eager skill/memory module imports.
             help_code = (

@@ -6100,7 +6100,7 @@ def _is_fast_path_invocation(raw_args: List[str]) -> bool:
         return True
     if cmd == "skill":
         sub = rest[0] if rest and not rest[0].startswith("-") else "list"
-        return sub in ("list", "ls", "show", "match", "remove", "rm")
+        return sub in ("list", "ls", "show", "match", "new", "create", "remove", "rm")
     if cmd == "routine":
         sub = rest[0] if rest and not rest[0].startswith("-") else "list"
         if sub in ("list", "ls", "run-due", "pause", "resume", "remove", "rm"):
@@ -6110,7 +6110,7 @@ def _is_fast_path_invocation(raw_args: List[str]) -> bool:
         return False
     if cmd == "memory":
         sub = rest[0] if rest and not rest[0].startswith("-") else "show"
-        return sub in ("show", "clear")
+        return sub in ("show", "clear", "add")
     if cmd == "mcp":
         sub = rest[0] if rest and not rest[0].startswith("-") else "list"
         return sub in ("list", "ls")
