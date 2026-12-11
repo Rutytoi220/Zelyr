@@ -611,6 +611,8 @@ COMMAND_REGISTRY: dict[str, str] = {
     "/skills": "List installed PC skill playbooks",
     "/skill": "Manage SKILL.md playbooks (list, show, match, replay, export, import, new, remove)",
     "/memory": "Show MEMORY.md profile budget and usage",
+    "/soul": "Inspect or initialize SOUL.md persona and operating boundaries (/soul [show|init|edit-path])",
+    "/heartbeat": "Inspect, initialize, or run HEARTBEAT.md proactive checks (/heartbeat [status|init|run])",
     "/recall": "Search MEMORY.md, SKILL.md playbooks, and past sessions",
     "/learn": "Distill the current session into a reusable SKILL.md playbook",
     "/routine": "Schedule, run, and inspect SKILL.md playbooks & history",
@@ -658,6 +660,8 @@ SLASH_PALETTE: tuple[tuple[str, str], ...] = tuple(
         "/skills",
         "/skill",
         "/memory",
+        "/soul",
+        "/heartbeat",
         "/recall",
         "/learn",
         "/routine",
@@ -2679,6 +2683,75 @@ def create_tui_app() -> Application[None]:
                 chat_history.text += f"\n[CWD] {Path.cwd()}\n"
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 return False
+            if cmd == "/soul":
+                from zelyr.config import get_config_dir
+                from zelyr.engine.skills_and_memory import (
+                    SOUL_FILENAME,
+                    init_soul_file,
+                    load_agent_soul,
+                )
+
+                sub = parts[1].lower() if len(parts) > 1 else "show"
+                soul_file = Path(get_config_dir()).expanduser() / SOUL_FILENAME
+                try:
+                    if sub == "init":
+                        init_soul_file()
+                        chat_history.text += f"\n[Soul] ✓ Initialized {soul_file} (0o600)\n"
+                    elif sub in ("edit-path", "path"):
+                        chat_history.text += f"\n[Soul] {soul_file}\n"
+                    else:
+                        content = load_agent_soul()
+                        chat_history.text += (
+                            f"\n[Soul] {soul_file}\n  ---\n"
+                            + ("".join(f"  {line}\n" for line in content.splitlines()) or "  (empty)\n")
+                            + ("  Run /soul init to create a starter SOUL.md.\n" if not content else "")
+                        )
+                except Exception as exc:
+                    chat_history.text += f"\n[Soul] Failed ({exc}).\n"
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                get_app().invalidate()
+                return False
+            if cmd == "/heartbeat":
+                from zelyr.config import get_config_dir
+                from zelyr.engine.skills_and_memory import (
+                    HEARTBEAT_FILENAME,
+                    init_heartbeat_file,
+                    parse_heartbeat_checks,
+                    run_heartbeat_check,
+                )
+
+                sub = parts[1].lower() if len(parts) > 1 else "status"
+                hb_file = Path(get_config_dir()).expanduser() / HEARTBEAT_FILENAME
+                try:
+                    if sub == "init":
+                        init_heartbeat_file()
+                        chat_history.text += f"\n[Heartbeat] ✓ Initialized {hb_file} (0o600)\n"
+                    elif sub == "run":
+                        result = run_heartbeat_check()
+                        if not result.get("available"):
+                            chat_history.text += "\n[Heartbeat] No HEARTBEAT.md configured; run /heartbeat init.\n"
+                        elif result.get("ok"):
+                            chat_history.text += "\n[Heartbeat] HEARTBEAT_OK (silent)\n"
+                        else:
+                            chat_history.text += (
+                                f"\n[Heartbeat] ALERT: {result.get('alerts', 0)} anomaly(ies)\n"
+                                + "".join(
+                                    f"  ⚠ {c.get('check')}: {c.get('detail')}\n"
+                                    for c in result.get("checks", [])
+                                    if not c.get("ok")
+                                )
+                            )
+                    else:
+                        checks = parse_heartbeat_checks(hb_file.read_text(encoding="utf-8")) if hb_file.is_file() else []
+                        chat_history.text += (
+                            f"\n[Heartbeat] {hb_file} · {len(checks)} check(s)\n"
+                            + "".join(f"  - {c}\n" for c in checks)
+                        )
+                except Exception as exc:
+                    chat_history.text += f"\n[Heartbeat] Failed ({exc}).\n"
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                get_app().invalidate()
+                return False
             if cmd == "/memory":
                 from zelyr.engine.skills_and_memory import (
                     UserMemory,
@@ -2688,7 +2761,6 @@ def create_tui_app() -> Application[None]:
                     get_memory_budget_stats,
                     remove_memory_entries,
                 )
-
                 sub = parts[1].lower() if len(parts) > 1 else "show"
                 if sub in ("show", "list"):
                     try:

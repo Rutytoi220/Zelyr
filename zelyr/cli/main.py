@@ -3955,6 +3955,141 @@ def cmd_memory(args: argparse.Namespace) -> None:
     _print("[yellow]Usage: zelyr memory [show|add <entry>|compact|clear] [--json][/yellow]")
 
 
+def cmd_soul(args: argparse.Namespace) -> None:
+    """Inspect or initialize the SOUL.md persona/boundary profile."""
+    from zelyr.config import get_config_dir
+    from zelyr.engine.skills_and_memory import (
+        SOUL_FILENAME,
+        init_soul_file,
+        load_agent_soul,
+    )
+
+    want_json = bool(getattr(args, "json", False))
+    action = getattr(args, "soul_cmd", None) or "show"
+    cfg_dir = Path(get_config_dir()).expanduser()
+    path = cfg_dir / SOUL_FILENAME
+
+    if action == "init":
+        try:
+            path = init_soul_file(cfg_dir)
+        except Exception as exc:
+            _routine_error(args, f"Could not initialize SOUL.md: {exc}")
+            return
+        payload = {"ok": True, "path": str(path), "initialized": True}
+        if want_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            _print(f"[green]✓[/green] Initialized SOUL.md at [bold]{path}[/bold] (0o600)")
+        return
+
+    if action in ("edit-path", "path"):
+        payload = {"ok": True, "path": str(path), "exists": path.is_file()}
+        if want_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            _print(str(path))
+        return
+
+    content = load_agent_soul(cfg_dir)
+    payload = {
+        "ok": True,
+        "path": str(path),
+        "exists": path.is_file(),
+        "content": content,
+    }
+    if want_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    if content:
+        print(content)
+    else:
+        _print(
+            "[dim]No SOUL.md configured. Run [bold]zelyr soul init[/bold] to create one.[/dim]"
+        )
+
+
+def cmd_heartbeat(args: argparse.Namespace) -> None:
+    """Inspect, initialize, or evaluate HEARTBEAT.md proactive checks."""
+    from zelyr.config import get_config_dir
+    from zelyr.engine.skills_and_memory import (
+        HEARTBEAT_FILENAME,
+        init_heartbeat_file,
+        parse_heartbeat_checks,
+        run_heartbeat_check,
+    )
+
+    want_json = bool(getattr(args, "json", False))
+    action = getattr(args, "heartbeat_cmd", None) or "status"
+    dry_run = bool(getattr(args, "dry_run", False))
+    cfg_dir = Path(get_config_dir()).expanduser()
+    path = cfg_dir / HEARTBEAT_FILENAME
+
+    if action == "init":
+        try:
+            path = init_heartbeat_file(cfg_dir)
+        except Exception as exc:
+            _routine_error(args, f"Could not initialize HEARTBEAT.md: {exc}")
+            return
+        payload = {"ok": True, "path": str(path), "initialized": True}
+        if want_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            _print(f"[green]✓[/green] Initialized HEARTBEAT.md at [bold]{path}[/bold] (0o600)")
+        return
+
+    if action == "run":
+        try:
+            payload = run_heartbeat_check(cfg_dir, dry_run=dry_run)
+        except Exception as exc:
+            _routine_error(args, f"Heartbeat evaluation failed: {exc}")
+            return
+        payload["dry_run"] = dry_run
+        if want_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return
+        if not payload.get("available"):
+            _print("[dim]No HEARTBEAT.md configured. Run `zelyr heartbeat init`.[/dim]")
+            return
+        if payload.get("ok"):
+            print("HEARTBEAT_OK")
+            return
+        for check in payload.get("checks", []):
+            if not check.get("ok"):
+                _print(f"[yellow]⚠[/yellow] {check.get('check')}: {check.get('detail')}")
+        _print(
+            f"[bold]Heartbeat alert:[/bold] {payload.get('alerts', 0)} anomaly(ies) "
+            f"logged to {payload.get('history_path') or 'routine_history.jsonl'}."
+        )
+        return
+
+    # status (default)
+    exists = path.is_file()
+    content = ""
+    checks: List[str] = []
+    if exists:
+        try:
+            content = path.read_text(encoding="utf-8")
+            checks = parse_heartbeat_checks(content)
+        except Exception:
+            content = ""
+    payload = {
+        "ok": True,
+        "path": str(path),
+        "exists": exists,
+        "checks": checks,
+        "count": len(checks),
+    }
+    if want_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    if not exists:
+        _print("[dim]No HEARTBEAT.md configured. Run `zelyr heartbeat init`.[/dim]")
+        return
+    _print(f"[bold]HEARTBEAT.md:[/bold] {path} ({len(checks)} check(s))")
+    for check in checks:
+        _print(f"  - {check}")
+
+
 def cmd_mcp(args: argparse.Namespace) -> None:
     """Manage/probe configured MCP servers (`list`, `add`, `remove`, `probe`) or start gateway (`serve`)."""
     mcp_cmd = getattr(args, "mcp_cmd", None) or "list"
@@ -5026,6 +5161,18 @@ def cmd_routine_run_due(args: argparse.Namespace) -> None:
         "failed": len(failures),
         "results": results,
     }
+
+    heartbeat_payload: Optional[Dict[str, Any]] = None
+    try:
+        from zelyr.engine.skills_and_memory import run_heartbeat_check
+
+        hb = run_heartbeat_check(dry_run=dry_run)
+        if hb.get("available"):
+            heartbeat_payload = hb
+    except Exception:
+        heartbeat_payload = None
+    payload["heartbeat"] = heartbeat_payload
+
     if want_json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
@@ -5043,6 +5190,14 @@ def cmd_routine_run_due(args: argparse.Namespace) -> None:
             _print(
                 f"[bold]Due summary:[/bold] {payload['executed']} executed, "
                 f"{payload['skipped']} skipped, {payload['failed']} failed."
+            )
+        if heartbeat_payload and not heartbeat_payload.get("ok"):
+            for check in heartbeat_payload.get("checks", []):
+                if not check.get("ok"):
+                    _print(f"[yellow]⚠[/yellow] {check.get('check')}: {check.get('detail')}")
+            _print(
+                f"[bold]Heartbeat alert:[/bold] {heartbeat_payload.get('alerts', 0)} anomaly(ies) "
+                "logged to routine_history.jsonl."
             )
     if failures:
         sys.exit(1)
@@ -5417,6 +5572,27 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_mem_clear = mem_sub.add_parser("clear", help="Clear MEMORY.md cleanly at 0o600 permissions")
     p_mem_clear.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+
+    p_soul = sub.add_parser("soul", help="Inspect or initialize the SOUL.md persona and operating boundaries")
+    p_soul.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+    soul_sub = p_soul.add_subparsers(dest="soul_cmd")
+    p_soul_show = soul_sub.add_parser("show", help="Show the active SOUL.md persona/boundaries")
+    p_soul_show.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+    p_soul_init = soul_sub.add_parser("init", help="Create a starter SOUL.md at 0o600")
+    p_soul_init.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+    p_soul_path = soul_sub.add_parser("edit-path", aliases=["path"], help="Print the SOUL.md path for editing")
+    p_soul_path.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+
+    p_heartbeat = sub.add_parser("heartbeat", help="Inspect, initialize, or run HEARTBEAT.md proactive checks")
+    p_heartbeat.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+    hb_sub = p_heartbeat.add_subparsers(dest="heartbeat_cmd")
+    p_hb_status = hb_sub.add_parser("status", help="Show HEARTBEAT.md status and parsed checks")
+    p_hb_status.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+    p_hb_init = hb_sub.add_parser("init", help="Create a starter HEARTBEAT.md checklist at 0o600")
+    p_hb_init.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+    p_hb_run = hb_sub.add_parser("run", help="Evaluate HEARTBEAT.md silently; alert only on anomalies")
+    p_hb_run.add_argument("--dry-run", action="store_true", default=False, help="Evaluate without logging or notifying")
+    p_hb_run.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
 
     p_status = sub.add_parser("status", help="Show system + daemon status")
     p_status.add_argument(
@@ -6147,7 +6323,19 @@ def _is_fast_path_invocation(raw_args: List[str]) -> bool:
         return sub in ("list", "ls", "show", "match", "new", "create", "remove", "rm")
     if cmd == "routine":
         sub = rest[0] if rest and not rest[0].startswith("-") else "list"
-        if sub in ("list", "ls", "run-due", "pause", "resume", "remove", "rm", "add"):
+        if sub in ("list", "ls", "pause", "resume", "remove", "rm", "add"):
+            return True
+        if sub == "run-due":
+            # Python must drive run-due when a HEARTBEAT.md checklist needs evaluation.
+            cfg_override = os.environ.get("ZELYR_CONFIG_DIR") or ""
+            heartbeat_file = Path(
+                cfg_override or "~/.config/zelyr"
+            ).expanduser() / "HEARTBEAT.md"
+            try:
+                if heartbeat_file.is_file() and heartbeat_file.stat().st_size > 0:
+                    return False
+            except OSError:
+                pass
             return True
         if sub == "history":
             return "--clear" not in rest
@@ -6208,6 +6396,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         "send":     cmd_send,
         "status":   cmd_status,
         "waybar":     cmd_waybar,
+        "soul":       cmd_soul,
+        "heartbeat":  cmd_heartbeat,
         "systemd":    cmd_systemd,
         "completion": cmd_completion,
         "context":    cmd_context,

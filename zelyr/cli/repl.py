@@ -105,6 +105,8 @@ COMMANDS = {
     "/routine": "Schedule and run SKILL.md playbooks (/routine [list|add|run|pause|resume|history|remove])",
     "/pty": "Inspect and control active PTY terminal sessions (/pty [list|open [--name <alias>] <cmd...>|send <id> <text>|read <id>|resize <id> <cols> <rows>|log <id> [limit]|save <id> [path]|learn <id> [skill]|close <id|all>])",
     "/memory": "Manage MEMORY.md and semantic memories (/memory show|add|remove|compact|list)",
+    "/soul": "Inspect or initialize SOUL.md persona and boundaries (/soul show|init|edit-path)",
+    "/heartbeat": "Inspect, initialize, or run HEARTBEAT.md checks (/heartbeat status|init|run)",
     "/recall": "Search MEMORY.md, SKILL.md, and past sessions (/recall <query>)",
     "/rules": "Display active global and local project instructions",
     "/env": "Inspect the structured runtime environment and capability manifest",
@@ -126,6 +128,13 @@ slash_completer = WordCompleter(
         "/memory show",
         "/memory remove",
         "/memory compact",
+        "/soul",
+        "/soul show",
+        "/soul init",
+        "/heartbeat",
+        "/heartbeat status",
+        "/heartbeat init",
+        "/heartbeat run",
         "/thought toggle",
         "/session new",
         "/conversations",
@@ -2052,6 +2061,69 @@ class InlineRepl:
                 console.print(
                     "[label]Usage:[/label] /routine [list|add <skill_name> <schedule>|run <id_or_skill> [--dry-run]|pause <id_or_skill>|resume <id_or_skill>|history [id_or_skill] [limit]|remove <id_or_skill>]\n"
                 )
+            return True
+
+        elif cmd == "/soul":
+            from zelyr.config import get_config_dir
+            from zelyr.engine.skills_and_memory import (
+                SOUL_FILENAME,
+                init_soul_file,
+                load_agent_soul,
+            )
+
+            subcmd = parts[1].lower().strip() if len(parts) > 1 else "show"
+            soul_file = Path(get_config_dir()).expanduser() / SOUL_FILENAME
+            try:
+                if subcmd == "init":
+                    init_soul_file()
+                    console.print(f"[success]✓[/success] Initialized SOUL.md at {soul_file} (0o600)\n")
+                elif subcmd in ("edit-path", "path"):
+                    console.print(f"{soul_file}\n")
+                else:
+                    content = load_agent_soul()
+                    if content:
+                        console.print(content + "\n")
+                    else:
+                        console.print("[dim]No SOUL.md configured. Run /soul init to create one.[/dim]\n")
+            except Exception as exc:
+                console.print(f"[error]Soul command failed: {exc}[/error]\n")
+            return True
+
+        elif cmd == "/heartbeat":
+            from zelyr.config import get_config_dir
+            from zelyr.engine.skills_and_memory import (
+                HEARTBEAT_FILENAME,
+                init_heartbeat_file,
+                parse_heartbeat_checks,
+                run_heartbeat_check,
+            )
+
+            subcmd = parts[1].lower().strip() if len(parts) > 1 else "status"
+            hb_file = Path(get_config_dir()).expanduser() / HEARTBEAT_FILENAME
+            try:
+                if subcmd == "init":
+                    init_heartbeat_file()
+                    console.print(f"[success]✓[/success] Initialized HEARTBEAT.md at {hb_file} (0o600)\n")
+                elif subcmd == "run":
+                    result = run_heartbeat_check()
+                    if not result.get("available"):
+                        console.print("[dim]No HEARTBEAT.md configured; run /heartbeat init.[/dim]\n")
+                    elif result.get("ok"):
+                        console.print("HEARTBEAT_OK\n")
+                    else:
+                        console.print(f"[warning]Heartbeat alert: {result.get('alerts', 0)} anomaly(ies)[/warning]")
+                        for check in result.get("checks", []):
+                            if not check.get("ok"):
+                                console.print(f"  ⚠ {check.get('check')}: {check.get('detail')}")
+                        console.print()
+                else:
+                    checks = parse_heartbeat_checks(hb_file.read_text(encoding="utf-8")) if hb_file.is_file() else []
+                    console.print(f"[label]HEARTBEAT.md:[/label] {hb_file} ({len(checks)} check(s))")
+                    for check in checks:
+                        console.print(f"  - {check}")
+                    console.print()
+            except Exception as exc:
+                console.print(f"[error]Heartbeat command failed: {exc}[/error]\n")
             return True
 
         elif cmd == "/memory":

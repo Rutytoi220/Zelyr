@@ -659,3 +659,92 @@ class TestSubprocessLifecycle:
                         pass
 
             assert len(surviving) == 0, f"Expected 0 surviving processes, found: {surviving}"
+
+
+class TestSpawnSubagentGuardrails:
+    """spawn_subagent isolation, recursion ceiling, and policy inheritance."""
+
+    @pytest.mark.asyncio
+    async def test_isolated_child_returns_concise_summary(self):
+        from zelyr.tools import spawn_subagent as mod
+
+        class FakeChild:
+            def __init__(self):
+                self.payloads = []
+
+            async def generate_stream(self, payload):
+                self.payloads.append(payload)
+                yield {"choices": [{"delta": {"content": "3 failed units; "}}]}
+                yield {"choices": [{"delta": {"content": "restart foo.service."}}]}
+                yield {"type": "tool_result", "content": ""}
+
+        child = FakeChild()
+        tool = mod.SpawnSubagentTool(orchestrator_factory=lambda: child)
+        result = await tool.execute({"task": "analyze journalctl", "context": "/var/log"})
+
+        assert result.success is True
+        assert result.output == "3 failed units; restart foo.service."
+        assert result.metadata["subagent_depth"] == 1
+        assert result.metadata["max_steps"] == mod.SUBAGENT_MAX_STEPS == 6
+        assert result.metadata["isolated"] is True
+        sent = child.payloads[0]
+        assert sent["messages"][0]["content"].startswith("[SUB-AGENT MODE]")
+        assert "Do not spawn sub-agents." in sent["messages"][0]["content"]
+        assert sent["messages"][1]["content"].startswith("analyze journalctl")
+        assert "/var/log" in sent["messages"][1]["content"]
+        assert sent["caller_ring"] == 1
+
+    @pytest.mark.asyncio
+    async def test_child_orchestrator_budget_and_policy_inheritance(self, monkeypatch):
+        from zelyr.tools import spawn_subagent as mod
+
+        captured = {}
+
+        class FakeOrchestrator:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+                self.calls = 0
+
+            async def generate_stream(self, payload):
+                self.calls += 1
+                yield {"content": "summary from real-constructor path"}
+
+        monkeypatch.setattr("zelyr.agents.native_orchestrator.NativeOrchestrator", FakeOrchestrator)
+        tool = mod.SpawnSubagentTool(caller_ring=1)
+        result = await tool.execute({"task": "audit files"})
+        assert result.success is True
+        assert result.output == "summary from real-constructor path"
+        assert captured["max_steps"] == 6
+        assert captured["max_depth"] == 1
+        assert captured["caller_ring"] == 1
+
+    @pytest.mark.asyncio
+    async def test_recursion_and_privilege_guards(self):
+        from zelyr.tools import spawn_subagent as mod
+
+        created = {"count": 0}
+
+        def _factory():
+            created["count"] += 1
+            raise AssertionError("factory must not be called when a guard trips")
+
+        tool = mod.SpawnSubagentTool(orchestrator_factory=_factory)
+
+        blank = await tool.execute({"task": "   "})
+        assert blank.success is False
+        assert "non-empty 'task'" in (blank.error or "")
+
+        token = mod._subagent_depth.set(1)
+        try:
+            nested = await tool.execute({"task": "spawn another"})
+        finally:
+            mod._subagent_depth.reset(token)
+        assert nested.success is False
+        assert nested.error_type == "recursion_limit"
+        assert "subagent_depth=1" in (nested.error or "")
+
+        escalated = await tool.execute({"task": "do work", "caller_ring": 0})
+        assert escalated.success is False
+        assert escalated.error_type == "policy_denied"
+        assert "PrivilegeEscalationBlocked" in (escalated.error or "")
+        assert created["count"] == 0

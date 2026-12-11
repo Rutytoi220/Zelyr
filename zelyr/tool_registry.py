@@ -1281,6 +1281,12 @@ BUILTIN_TOOLS: Dict[str, BuiltinToolDef] = {
         module_path="zelyr.tools.pty_terminal",
         class_name="InteractWithTerminalTool",
     ),
+    "spawn_subagent": BuiltinToolDef(
+        tool_id="spawn_subagent",
+        description="Delegate a focused subtask to an isolated child orchestrator; only a concise synthesized summary returns to the parent context.",
+        module_path="zelyr.tools.spawn_subagent",
+        class_name="SpawnSubagentTool",
+    ),
 }
 
 SWARM_TOOLS: Dict[str, BuiltinToolDef] = {

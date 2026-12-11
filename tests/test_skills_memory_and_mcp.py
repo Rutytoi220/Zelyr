@@ -1939,3 +1939,124 @@ def test_collect_subsystem_telemetry_py_ext_staleness(tmp_path, monkeypatch):
     monkeypatch.delitem(sys.modules, "zelyr_native", raising=False)
     missing = sms.collect_subsystem_telemetry(config_dir=cfg)
     assert missing["rust_accel"]["py_ext_stale"] is False
+
+
+def test_soul_md_instruction_injection_and_init(tmp_path, monkeypatch):
+    """SOUL.md + repo ZELYR.md inject deterministically into the system prefix."""
+    import stat
+
+    from zelyr.core.instructions import InstructionManager
+    from zelyr.engine.skills_and_memory import (
+        SOUL_FILENAME,
+        build_agent_soul_block,
+        init_soul_file,
+        load_agent_soul,
+    )
+
+    cfg = tmp_path / "config"
+    cfg.mkdir()
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(cfg))
+    monkeypatch.delenv("AXIOM_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+
+    soul_file = init_soul_file(cfg)
+    assert soul_file == cfg / SOUL_FILENAME
+    assert soul_file.is_file()
+    assert stat.S_IMODE(soul_file.stat().st_mode) == 0o600
+    assert "Operating Boundaries" in soul_file.read_text(encoding="utf-8")
+
+    soul_file.write_text(
+        "# Zelyr SOUL\n\n## Persona\n- Answer with terse, verified facts.\n"
+        "## Operating Boundaries\n- Never delete files without approval.\n",
+        encoding="utf-8",
+    )
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "ZELYR.md").write_text("# Project Identity\nUse ripgrep for code search.\n", encoding="utf-8")
+    monkeypatch.chdir(project)
+
+    manager = InstructionManager(global_path=cfg / "instructions.md", cwd=project)
+    compiled_one = manager.get_compiled_instructions()
+    compiled_two = manager.get_compiled_instructions()
+    assert compiled_one == compiled_two, "system prefix must be deterministic across turns"
+    assert "[AGENT SOUL & OPERATING BOUNDARIES]" in compiled_one
+    assert "Answer with terse, verified facts." in compiled_one
+    assert "Never delete files without approval." in compiled_one
+    assert "[PROJECT WORKSPACE RULES]" in compiled_one
+    assert "Use ripgrep for code search." in compiled_one
+
+    # ZELYR.md is also available to consumers that merge identity sources.
+    merged = load_agent_soul(cfg, cwd=project)
+    assert "Answer with terse, verified facts." in merged
+    assert "Use ripgrep for code search." in merged
+    soul_block = build_agent_soul_block(cfg, cwd=project, include_project=True)
+    assert "[AGENT SOUL & OPERATING BOUNDARIES]" in soul_block
+    assert "Use ripgrep for code search." in soul_block
+
+    # Editing SOUL.md changes the compiled prefix exactly once.
+    soul_file.write_text("# Zelyr SOUL\n- New identity line.\n", encoding="utf-8")
+    assert "New identity line." in manager.get_compiled_instructions()
+    assert "Answer with terse, verified facts." not in manager.get_compiled_instructions()
+
+
+def test_heartbeat_silent_pass_and_alert_notification(tmp_path, monkeypatch):
+    """HEARTBEAT.md stays silent when healthy and alerts once on actionable anomalies."""
+    import stat
+    from unittest.mock import patch
+
+    from zelyr.engine import skills_and_memory as sms
+
+    cfg = tmp_path / "config"
+    cfg.mkdir()
+    heartbeat = sms.init_heartbeat_file(cfg)
+    assert heartbeat == cfg / sms.HEARTBEAT_FILENAME
+    assert stat.S_IMODE(heartbeat.stat().st_mode) == 0o600
+    checks = sms.parse_heartbeat_checks(heartbeat.read_text(encoding="utf-8"))
+    assert {"systemd-failed-units", "disk-usage-above-90%", "routine-failures-24h"}.issubset(set(checks))
+
+    history = cfg / sms.ROUTINE_HISTORY_FILENAME
+
+    # Healthy run: HEARTBEAT_OK, no history entry, no notification.
+    heartbeat.write_text("- [ ] disk-usage-above-100%\n", encoding="utf-8")
+    with patch.object(sms, "notify_routine_outcome", return_value=True) as notify:
+        ok = sms.run_heartbeat_check(cfg)
+    assert ok["available"] is True
+    assert ok["ok"] is True
+    assert ok["status"] == "HEARTBEAT_OK"
+    assert ok["alerts"] == 0
+    notify.assert_not_called()
+    assert not history.exists()
+
+    # Actionable anomaly: alert, history entry, and desktop notification.
+    heartbeat.write_text("- [ ] disk-usage-above-0%\n", encoding="utf-8")
+    with patch.object(sms, "notify_routine_outcome", return_value=True) as notify:
+        alert = sms.run_heartbeat_check(cfg, now=1_700_000_000.0)
+    assert alert["ok"] is False
+    assert alert["status"] == "HEARTBEAT_ALERT"
+    assert alert["alerts"] == 1
+    assert alert["notified"] is True
+    notify.assert_called_once()
+    entry = notify.call_args.args[0]
+    assert entry["routine_id"] == "heartbeat"
+    assert entry["status"] == "error"
+    assert "disk usage" in entry["summary"]
+    lines = [line for line in history.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(lines) == 1
+    stored = json.loads(lines[0])
+    assert stored["skill_name"] == "HEARTBEAT.md"
+    assert stored["status"] == "error"
+
+    # Dry-run evaluates the anomaly but has no side effects.
+    with patch.object(sms, "notify_routine_outcome") as notify:
+        dry = sms.run_heartbeat_check(cfg, dry_run=True)
+    assert dry["ok"] is False
+    assert dry["alerts"] == 1
+    notify.assert_not_called()
+    assert len([line for line in history.read_text(encoding="utf-8").splitlines() if line.strip()]) == 1
+
+    # Missing HEARTBEAT.md is treated as healthy and silent.
+    heartbeat.unlink()
+    missing = sms.run_heartbeat_check(cfg)
+    assert missing["available"] is False
+    assert missing["ok"] is True
+    assert missing["status"] == "HEARTBEAT_OK"

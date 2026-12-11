@@ -465,9 +465,19 @@ class NativeOrchestrator:
 
             memory_sig = _file_signature(config_file("MEMORY.md"))
             instructions_sig = _file_signature(config_file("instructions.md"))
+            soul_sig = _file_signature(config_file("SOUL.md"))
+            try:
+                from zelyr.core.instructions import InstructionManager
+
+                project_path = InstructionManager().get_project_instructions_path()
+                project_sig = _file_signature(project_path) if project_path else (0, 0)
+            except Exception:
+                project_sig = (0, 0)
         except Exception:
             memory_sig = (0, 0)
             instructions_sig = (0, 0)
+            soul_sig = (0, 0)
+            project_sig = (0, 0)
 
         try:
             effective_ctx = config.get_effective_num_ctx()
@@ -489,6 +499,8 @@ class NativeOrchestrator:
             allowed_key,
             memory_sig,
             instructions_sig,
+            soul_sig,
+            project_sig,
         )
 
     @staticmethod

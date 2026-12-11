@@ -2727,3 +2727,132 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
         )
         self.assertEqual(res_usage.returncode, 0, res_usage.stderr)
         self.assertIn("--rebuild", res_usage.stdout)
+
+    def test_soul_heartbeat_cli_json_and_run_due_autocheck(self):
+        """zelyr soul/heartbeat persist 0o600 files; run-due auto-runs HEARTBEAT.md."""
+        import json
+        import stat
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from zelyr.cli.main import _is_fast_path_invocation
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            cfg_dir = Path(env["ZELYR_CONFIG_DIR"])
+
+            def _run(*cli_args: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", *cli_args],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=60,
+                )
+
+            res_soul_init = _run("soul", "init", "--json")
+            self.assertEqual(res_soul_init.returncode, 0, res_soul_init.stderr + res_soul_init.stdout)
+            soul_payload = json.loads(res_soul_init.stdout)
+            self.assertTrue(soul_payload["ok"])
+            soul_file = cfg_dir / "SOUL.md"
+            self.assertEqual(soul_payload["path"], str(soul_file))
+            self.assertTrue(soul_file.is_file())
+            self.assertEqual(stat.S_IMODE(soul_file.stat().st_mode), 0o600)
+            self.assertIn("Operating Boundaries", soul_file.read_text(encoding="utf-8"))
+
+            res_soul_show = _run("soul", "show", "--json")
+            self.assertEqual(res_soul_show.returncode, 0, res_soul_show.stderr)
+            soul_show = json.loads(res_soul_show.stdout)
+            self.assertTrue(soul_show["exists"])
+            self.assertIn("Communication Style", soul_show["content"])
+
+            res_soul_path = _run("soul", "edit-path", "--json")
+            self.assertEqual(res_soul_path.returncode, 0, res_soul_path.stderr)
+            self.assertEqual(json.loads(res_soul_path.stdout)["path"], str(soul_file))
+
+            res_hb_init = _run("heartbeat", "init", "--json")
+            self.assertEqual(res_hb_init.returncode, 0, res_hb_init.stderr + res_hb_init.stdout)
+            heartbeat_file = cfg_dir / "HEARTBEAT.md"
+            self.assertEqual(json.loads(res_hb_init.stdout)["path"], str(heartbeat_file))
+            self.assertEqual(stat.S_IMODE(heartbeat_file.stat().st_mode), 0o600)
+            res_hb_status = _run("heartbeat", "status", "--json")
+            self.assertEqual(res_hb_status.returncode, 0, res_hb_status.stderr)
+            status_payload = json.loads(res_hb_status.stdout)
+            self.assertEqual(status_payload["count"], 3)
+            self.assertIn("disk-usage-above-90%", status_payload["checks"])
+
+            history_file = cfg_dir / "routine_history.jsonl"
+
+            # Healthy checklist stays silent: HEARTBEAT_OK, no history entry.
+            heartbeat_file.write_text("- [ ] disk-usage-above-100%\n", encoding="utf-8")
+            res_ok = _run("heartbeat", "run", "--json")
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr + res_ok.stdout)
+            ok_payload = json.loads(res_ok.stdout)
+            self.assertEqual(ok_payload["status"], "HEARTBEAT_OK")
+            self.assertTrue(ok_payload["ok"])
+            self.assertEqual(ok_payload["alerts"], 0)
+            self.assertFalse(history_file.exists())
+
+            # Actionable anomaly: alert, history entry, exit 0 (no daemon failure).
+            heartbeat_file.write_text("- [ ] disk-usage-above-0%\n", encoding="utf-8")
+            res_alert = _run("heartbeat", "run", "--json")
+            self.assertEqual(res_alert.returncode, 0, res_alert.stderr + res_alert.stdout)
+            alert_payload = json.loads(res_alert.stdout)
+            self.assertEqual(alert_payload["status"], "HEARTBEAT_ALERT")
+            self.assertEqual(alert_payload["alerts"], 1)
+            self.assertTrue(history_file.is_file())
+            self.assertEqual(
+                len([ln for ln in history_file.read_text(encoding="utf-8").splitlines() if ln.strip()]), 1
+            )
+
+            # Dry-run does not log another anomaly.
+            res_dry = _run("heartbeat", "run", "--dry-run", "--json")
+            self.assertEqual(res_dry.returncode, 0, res_dry.stderr)
+            self.assertEqual(json.loads(res_dry.stdout)["alerts"], 1)
+            self.assertEqual(
+                len([ln for ln in history_file.read_text(encoding="utf-8").splitlines() if ln.strip()]), 1
+            )
+
+            # run-due must use Python when a HEARTBEAT.md checklist exists, and auto-evaluate it.
+            with patch.dict(os.environ, {"ZELYR_CONFIG_DIR": str(cfg_dir)}, clear=False):
+                self.assertFalse(_is_fast_path_invocation(["routine", "run-due", "--json"]))
+            res_due = _run("routine", "run-due", "--json")
+            self.assertEqual(res_due.returncode, 0, res_due.stderr + res_due.stdout)
+            due_payload = json.loads(res_due.stdout)
+            self.assertIsNotNone(due_payload["heartbeat"])
+            self.assertEqual(due_payload["heartbeat"]["status"], "HEARTBEAT_ALERT")
+
+            heartbeat_file.unlink()
+            with patch.dict(os.environ, {"ZELYR_CONFIG_DIR": str(cfg_dir)}, clear=False):
+                self.assertTrue(_is_fast_path_invocation(["routine", "run-due", "--json"]))
+
+        # `zelyr --help` stays lazy after adding soul/heartbeat commands.
+        help_code = (
+            "import sys\n"
+            "from zelyr.cli.main import main\n"
+            "sys.argv = ['zelyr', '--help']\n"
+            "try:\n"
+            "    main()\n"
+            "except SystemExit:\n"
+            "    pass\n"
+            "assert 'zelyr.engine.skills_and_memory' not in sys.modules\n"
+            "assert 'litellm' not in sys.modules\n"
+            "assert 'PySide6' not in sys.modules\n"
+        )
+        res_help = subprocess.run(
+            [sys.executable, "-c", help_code],
+            capture_output=True,
+            text=True,
+            env=os.environ.copy(),
+        )
+        self.assertEqual(res_help.returncode, 0, res_help.stderr)
+        res_usage = subprocess.run(
+            [sys.executable, "-m", "zelyr.cli.main", "--help"],
+            capture_output=True,
+            text=True,
+            env=os.environ.copy(),
+        )
+        self.assertEqual(res_usage.returncode, 0, res_usage.stderr)
+        self.assertIn("soul", res_usage.stdout)
+        self.assertIn("heartbeat", res_usage.stdout)

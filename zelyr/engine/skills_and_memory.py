@@ -29,9 +29,54 @@ logger = logging.getLogger(__name__)
 MEMORY_FILENAME = "MEMORY.md"
 ROUTINES_FILENAME = "routines.json"
 ROUTINE_HISTORY_FILENAME = "routine_history.jsonl"
+SOUL_FILENAME = "SOUL.md"
+HEARTBEAT_FILENAME = "HEARTBEAT.md"
 MEMORY_CHAR_LIMIT = 2_000
 SKILL_INDEX_TOKEN_BUDGET = 300
 SKILL_INDEX_CHAR_BUDGET = SKILL_INDEX_TOKEN_BUDGET * 4
+
+DEFAULT_SOUL_TEMPLATE = """# Zelyr SOUL
+
+## Persona
+- Name: Zelyr
+- Role: Local-first workstation orchestrator and proactive operations partner.
+- Identity: Precise, pragmatic, and safety-conscious; acts like a trusted senior engineer.
+
+## Communication Style
+- Lead with the concrete result, then the essential evidence.
+- Be concise by default; expand only when the user asks for depth.
+- Never fabricate command output, file contents, or tool results.
+- State uncertainty explicitly and prefer verification over speculation.
+
+## Operating Boundaries (non-negotiable)
+- Inspect before mutating; never delete or overwrite user data without explicit approval.
+- Keep the capability ring: no privilege escalation beyond the caller's ring.
+- Respect path containment, SSRF protections, and shell authorization prompts.
+- Fail closed on ambiguity; ask a short clarifying question instead of guessing.
+- Never exfiltrate secrets; redact tokens, keys, and credentials in output.
+
+## Workstation Preferences
+- Prefer lightweight, local-first tooling that fits an 8GB VRAM budget.
+- Prefer atomic writes, explicit backups, and reversible operations.
+- Prefer systemd user timers and shell-native workflows over always-on daemons.
+"""
+
+DEFAULT_HEARTBEAT_TEMPLATE = """# Zelyr Heartbeat
+
+# Silent proactive monitoring checklist. Healthy runs print HEARTBEAT_OK and send
+# no desktop notifications. Each actionable anomaly is logged to
+# routine_history.jsonl and raises one notify-send alert.
+#
+# Supported checks:
+#   systemd-failed-units          -> flagged when `systemctl --failed` lists units
+#   disk-usage-above-90%          -> flagged when disk usage exceeds the threshold
+#   routine-failures-24h          -> flagged when routines failed in the last window
+
+- [ ] systemd-failed-units
+- [ ] disk-usage-above-90%
+- [ ] routine-failures-24h
+"""
+
 
 BUILTIN_SKILL_ORDER: Tuple[str, ...] = (
     "pc-system-health",
@@ -3398,6 +3443,231 @@ class SkillRoutineRunner:
         return results
 
 
+def soul_path(config_dir: Optional[Any] = None) -> Path:
+    """Return `<config_dir>/SOUL.md`."""
+    return _resolve_config_dir(config_dir) / SOUL_FILENAME
+
+
+def load_agent_soul(
+    config_dir: Optional[Any] = None,
+    cwd: Optional[Any] = None,
+    *,
+    include_project: bool = True,
+) -> str:
+    """Load SOUL.md persona/boundaries plus optional repo-local ZELYR.md identity."""
+    parts: List[str] = []
+    soul = soul_path(config_dir)
+    if soul.is_file():
+        try:
+            raw = soul.read_text(encoding="utf-8").strip()
+        except Exception:
+            raw = ""
+        if raw:
+            parts.append(raw)
+    if include_project:
+        project = Path(cwd or Path.cwd()).expanduser() / "ZELYR.md"
+        if project.is_file():
+            try:
+                raw = project.read_text(encoding="utf-8").strip()
+            except Exception:
+                raw = ""
+            if raw:
+                parts.append(raw)
+    return "\n\n".join(parts)
+
+
+def build_agent_soul_block(
+    config_dir: Optional[Any] = None,
+    cwd: Optional[Any] = None,
+    *,
+    include_project: bool = False,
+) -> str:
+    """Render the deterministic SOUL.md prompt section for the system prefix."""
+    content = load_agent_soul(config_dir, cwd, include_project=include_project)
+    if not content:
+        content = "(No SOUL.md configured; default Zelyr identity and safety boundaries apply.)"
+    return f"[AGENT SOUL & OPERATING BOUNDARIES]\n{content}"
+
+
+def init_soul_file(config_dir: Optional[Any] = None, *, overwrite: bool = False) -> Path:
+    """Create a starter `<config_dir>/SOUL.md` (`0o600`) when absent."""
+    path = soul_path(config_dir)
+    if path.exists() and not overwrite:
+        return path
+    _atomic_write_private_text(path, DEFAULT_SOUL_TEMPLATE, prefix=".soul")
+    return path
+
+
+def heartbeat_path(config_dir: Optional[Any] = None) -> Path:
+    """Return `<config_dir>/HEARTBEAT.md`."""
+    return _resolve_config_dir(config_dir) / HEARTBEAT_FILENAME
+
+
+def init_heartbeat_file(config_dir: Optional[Any] = None, *, overwrite: bool = False) -> Path:
+    """Create a starter `<config_dir>/HEARTBEAT.md` checklist (`0o600`)."""
+    path = heartbeat_path(config_dir)
+    if path.exists() and not overwrite:
+        return path
+    _atomic_write_private_text(path, DEFAULT_HEARTBEAT_TEMPLATE, prefix=".heartbeat")
+    return path
+
+
+_HEARTBEAT_ITEM_RE = re.compile(r"^\s*[-*]\s*(?:\[[ xX]\]\s*)?(.+?)\s*$")
+
+
+def parse_heartbeat_checks(text: str) -> List[str]:
+    """Extract executable checklist items from HEARTBEAT.md (headings/notes ignored)."""
+    checks: List[str] = []
+    for line in str(text or "").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        match = _HEARTBEAT_ITEM_RE.match(line)
+        if not match:
+            continue
+        item = match.group(1).strip()
+        if item:
+            checks.append(item)
+    return checks
+
+
+def _evaluate_heartbeat_check(
+    item: str,
+    config_dir: Path,
+    now: float,
+) -> Dict[str, Any]:
+    """Evaluate one HEARTBEAT.md checklist item without side effects."""
+    import shutil as _shutil
+    import subprocess as _subprocess
+
+    low = item.lower()
+    if "systemd" in low or "failed service" in low or "failed unit" in low:
+        if not _shutil.which("systemctl"):
+            return {"check": item, "ok": True, "detail": "systemctl unavailable; skipped"}
+        try:
+            proc = _subprocess.run(
+                ["systemctl", "--failed", "--no-legend", "--plain"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except Exception as exc:
+            return {"check": item, "ok": True, "detail": f"systemctl check skipped: {exc}"}
+        failed = [line for line in (proc.stdout or "").splitlines() if line.strip()]
+        return {
+            "check": item,
+            "ok": not failed,
+            "detail": f"{len(failed)} failed unit(s)" if failed else "no failed units",
+        }
+
+    if "disk" in low:
+        threshold_match = re.search(r"(\d{1,3})\s*%", low)
+        threshold = float(threshold_match.group(1)) if threshold_match else 90.0
+        try:
+            usage = _shutil.disk_usage(str(config_dir))
+            pct = (usage.used / usage.total * 100.0) if usage.total else 0.0
+        except Exception as exc:
+            return {"check": item, "ok": True, "detail": f"disk check skipped: {exc}"}
+        return {
+            "check": item,
+            "ok": pct < threshold,
+            "detail": f"disk usage {pct:.1f}% (threshold {threshold:.0f}%)",
+        }
+
+    if "routine" in low:
+        window_match = re.search(r"(\d{1,4})\s*h", low)
+        window_hours = int(window_match.group(1)) if window_match else 24
+        cutoff = now - window_hours * 3600
+        try:
+            history = read_routine_history(config_dir=config_dir, limit=200)
+        except Exception:
+            history = []
+        failures = [
+            entry
+            for entry in history
+            if str(entry.get("status") or "").strip().lower() in {"blocked", "error", "failed"}
+            and float(entry.get("timestamp") or 0) >= cutoff
+        ]
+        return {
+            "check": item,
+            "ok": not failures,
+            "detail": (
+                f"{len(failures)} routine failure(s) in last {window_hours}h"
+                if failures
+                else f"no routine failures in last {window_hours}h"
+            ),
+        }
+
+    return {"check": item, "ok": True, "detail": "unsupported check; ignored"}
+
+
+def run_heartbeat_check(
+    config_dir: Optional[Any] = None,
+    *,
+    now: Optional[float] = None,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """Evaluate HEARTBEAT.md silently; alert only on actionable anomalies."""
+    import time as _time
+
+    root = _resolve_config_dir(config_dir)
+    path = root / HEARTBEAT_FILENAME
+    payload: Dict[str, Any] = {
+        "available": False,
+        "ok": True,
+        "status": "HEARTBEAT_OK",
+        "path": str(path),
+        "checks": [],
+        "alerts": 0,
+    }
+    if not path.is_file():
+        return payload
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except Exception as exc:
+        payload.update({"ok": False, "status": "HEARTBEAT_ERROR", "error": str(exc)})
+        return payload
+    items = parse_heartbeat_checks(raw)
+    if not items:
+        return payload
+
+    ts = _time.time() if now is None else float(now)
+    results = [_evaluate_heartbeat_check(item, root, ts) for item in items]
+    anomalies = [r for r in results if not r.get("ok")]
+    payload.update(
+        {
+            "available": True,
+            "ok": not anomalies,
+            "status": "HEARTBEAT_OK" if not anomalies else "HEARTBEAT_ALERT",
+            "checks": results,
+            "alerts": len(anomalies),
+        }
+    )
+    if not anomalies or dry_run:
+        return payload
+
+    summary = "; ".join(f"{r['check']}: {r['detail']}" for r in anomalies)
+    entry: Dict[str, Any] = {
+        "timestamp": ts,
+        "routine_id": "heartbeat",
+        "skill_name": "HEARTBEAT.md",
+        "schedule": "heartbeat",
+        "status": "error",
+        "dry_run": False,
+        "blocked_steps": [],
+        "summary": summary,
+    }
+    try:
+        payload["history_path"] = str(append_routine_history(entry, config_dir=root))
+    except Exception as exc:
+        logger.warning("Could not log heartbeat anomaly: %s", exc)
+    try:
+        payload["notified"] = bool(notify_routine_outcome(entry))
+    except Exception:
+        payload["notified"] = False
+    return payload
+
+
 def collect_subsystem_telemetry(
     config_dir: Optional[Any] = None,
     pty_manager: Optional[Any] = None,
@@ -3532,9 +3802,21 @@ def collect_subsystem_telemetry(
 __all__ = [
     "MEMORY_FILENAME",
     "MEMORY_CHAR_LIMIT",
+    "SOUL_FILENAME",
+    "HEARTBEAT_FILENAME",
+    "DEFAULT_SOUL_TEMPLATE",
+    "DEFAULT_HEARTBEAT_TEMPLATE",
     "SKILL_INDEX_TOKEN_BUDGET",
     "BUILTIN_SKILL_ORDER",
     "DEFAULT_MEMORY_TEMPLATE",
+    "soul_path",
+    "load_agent_soul",
+    "build_agent_soul_block",
+    "init_soul_file",
+    "heartbeat_path",
+    "init_heartbeat_file",
+    "parse_heartbeat_checks",
+    "run_heartbeat_check",
     "append_memory_fact",
     "remove_memory_entries",
     "compact_memory_file",

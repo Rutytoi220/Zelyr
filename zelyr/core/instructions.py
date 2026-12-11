@@ -100,9 +100,22 @@ class InstructionManager:
         core = (base_directives or SYSTEM_CORE_DIRECTIVES).strip()
         global_rules = self.get_global_instructions()
         project_rules = self.get_project_instructions()
+        soul_block = self._get_soul_block()
 
-        parts = [manifest, MANIFEST_AUTHORITY_DIRECTIVES, core]
+        parts = [manifest, MANIFEST_AUTHORITY_DIRECTIVES, core, soul_block]
         parts.append(f"[USER CUSTOM INSTRUCTIONS]\n{global_rules if global_rules else '(No global instructions configured)'}")
         parts.append(f"[PROJECT WORKSPACE RULES]\n{project_rules if project_rules else '(No project workspace rules found)'}")
 
         return "\n\n".join(parts)
+
+    def _get_soul_block(self) -> str:
+        """Render the session-stable SOUL.md identity block (config-dir scoped)."""
+        try:
+            from zelyr.engine.skills_and_memory import build_agent_soul_block
+
+            return build_agent_soul_block(include_project=False)
+        except Exception:
+            return (
+                "[AGENT SOUL & OPERATING BOUNDARIES]\n"
+                "(No SOUL.md configured; default Zelyr identity and safety boundaries apply.)"
+            )
