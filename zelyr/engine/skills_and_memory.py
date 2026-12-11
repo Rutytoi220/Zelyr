@@ -3891,6 +3891,87 @@ def render_usage_text(report: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+_DISTILL_PATTERNS = (
+    (re.compile(r"\bmy name is\s+([A-Z][a-z0-9_'-]{1,30})", re.IGNORECASE), "Name: {0}"),
+    (re.compile(r"\bi (?:prefer|like|love)\s+([^.\n]{3,120})", re.IGNORECASE), "Prefer {0}"),
+    (re.compile(r"\bi (?:hate|dislike|avoid|never use)\s+([^.\n]{3,120})", re.IGNORECASE), "Avoid {0}"),
+    (re.compile(r"\bi (?:use|run)\s+([^.\n]{2,80})", re.IGNORECASE), "Uses {0}"),
+    (re.compile(r"\b(?:i am on|i'm on|os is|distro is)\s+([^.\n]{2,80})", re.IGNORECASE), "Environment: {0}"),
+)
+_DISTILL_PATH_RE = re.compile(
+    r"\b(?:is at|located at|in|under|from|workspace|project)\s+(~?/[A-Za-z0-9_.\-/]{2,120})",
+    re.IGNORECASE,
+)
+
+
+def _distill_candidates(messages: Iterable[Mapping[str, Any]]) -> List[str]:
+    candidates: List[str] = []
+    for message in messages:
+        if not isinstance(message, Mapping):
+            continue
+        if str(message.get("role") or "") != "user":
+            continue
+        text = str(message.get("content") or "").strip()
+        if not text:
+            continue
+        for pattern, template in _DISTILL_PATTERNS:
+            for match in pattern.finditer(text):
+                value = " ".join(match.group(1).split()).strip(" .,;:")
+                if len(value) < 2:
+                    continue
+                candidate = template.format(value)
+                if candidate not in candidates:
+                    candidates.append(candidate)
+        for match in _DISTILL_PATH_RE.finditer(text):
+            path = match.group(1).rstrip(".,;)")
+            if len(path) < 3 or path.startswith("/v1/"):
+                continue
+            candidate = f"Path: {path}"
+            if candidate not in candidates:
+                candidates.append(candidate)
+        if len(candidates) >= 12:
+            break
+    return candidates[:12]
+
+
+def distill_memory_from_messages(
+    messages: List[Mapping[str, Any]],
+    config_dir: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Extract durable preferences/paths/environment facts into MEMORY.md."""
+    candidates = _distill_candidates(messages or [])
+    added: List[str] = []
+    duplicates: List[str] = []
+    skipped: List[str] = []
+    warnings: List[str] = []
+    for fact in candidates:
+        try:
+            result = append_memory_fact(fact, config_dir=config_dir)
+        except Exception as exc:
+            skipped.append(fact)
+            warnings.append(str(exc))
+            continue
+        if result.get("added"):
+            added.append(str(result.get("fact") or fact))
+        elif result.get("duplicate"):
+            duplicates.append(str(result.get("fact") or fact))
+        else:
+            skipped.append(fact)
+            warning = str(result.get("warning") or "")
+            if warning:
+                warnings.append(warning)
+    return {
+        "ok": True,
+        "candidates": len(candidates),
+        "added": added,
+        "duplicates": duplicates,
+        "skipped": skipped,
+        "warnings": warnings,
+        "added_count": len(added),
+        "duplicate_count": len(duplicates),
+    }
+
+
 def collect_subsystem_telemetry(
     config_dir: Optional[Any] = None,
     pty_manager: Optional[Any] = None,
@@ -4045,6 +4126,7 @@ __all__ = [
     "is_local_model_endpoint",
     "resolve_model_pricing",
     "build_usage_report",
+    "distill_memory_from_messages",
     "render_usage_text",
     "append_memory_fact",
     "remove_memory_entries",

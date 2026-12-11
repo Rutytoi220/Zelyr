@@ -3861,6 +3861,43 @@ def cmd_memory(args: argparse.Namespace) -> None:
     mem_cmd = getattr(args, "mem_cmd", None) or "show"
     want_json = bool(getattr(args, "json", False))
 
+    if mem_cmd == "distill":
+        from zelyr.config import get_config_dir
+        from zelyr.engine.skills_and_memory import distill_memory_from_messages
+
+        session_id = str(getattr(args, "session_id", "") or "").strip()
+        messages: List[Dict[str, Any]] = []
+        if not session_id:
+            try:
+                from zelyr.memory.sessions import SessionManager
+
+                recent = SessionManager().list_sessions(limit=1)
+                if recent:
+                    session_id = str(recent[0].get("session_id") or "")
+            except Exception:
+                session_id = ""
+        if session_id:
+            try:
+                from zelyr.db.memory import get_session_messages
+
+                messages = get_session_messages(session_id)
+            except Exception:
+                messages = []
+        result = distill_memory_from_messages(messages, config_dir=get_config_dir())
+        payload = {"ok": True, "session_id": session_id, "messages": len(messages), **result}
+        if want_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return
+        _print(
+            f"[bold]Memory distill:[/bold] {result.get('added_count', 0)} added, "
+            f"{result.get('duplicate_count', 0)} duplicate(s), {len(result.get('skipped') or [])} skipped"
+        )
+        for fact in result.get("added") or []:
+            _print(f"  [green]+[/green] {fact}")
+        for warning in result.get("warnings") or []:
+            _print(f"  [yellow]![/yellow] {warning}")
+        return
+
     if mem_cmd == "compact" and getattr(args, "days", None) is not None:
         from zelyr.db.memory import MemoryStore
 
@@ -5716,6 +5753,69 @@ def cmd_telegram(args: argparse.Namespace) -> None:
     )
 
 
+def cmd_goal(args: argparse.Namespace) -> None:
+    """Create, list, advance, pause, or remove durable multi-step goals."""
+    from zelyr.engine import goals
+
+    want_json = bool(getattr(args, "json", False))
+    action = getattr(args, "goal_cmd", None) or "list"
+
+    if action == "add":
+        title = str(getattr(args, "title", "") or "").strip()
+        steps = list(getattr(args, "steps", None) or [])
+        try:
+            result = goals.create_goal(title, steps or None)
+        except ValueError as exc:
+            _routine_error(args, str(exc))
+            return
+        payload = {"ok": True, **result}
+        if want_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            goal = result["goal"]
+            _print(f"[green]✓[/green] Created goal [bold]{goal['id']}[/bold]: {goal['title']}")
+            for step in goal["steps"]:
+                _print(f"  {step['id']}  {step['title']}")
+        return
+
+    if action in ("list", "ls"):
+        items = goals.list_goals()
+        payload = {"ok": True, "count": len(items), "goals": items}
+        if want_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return
+        if not items:
+            _print("[dim]No goals configured. Run `zelyr goal add <title>`.[/dim]")
+            return
+        for goal in items:
+            done = sum(1 for st in goal.get("steps") or [] if st.get("status") == "done")
+            total = len(goal.get("steps") or [])
+            _print(f"{goal.get('id')}  [{goal.get('status')}]  {done}/{total}  {goal.get('title')}")
+        return
+
+    goal_id = str(getattr(args, "goal_id", "") or "").strip()
+    if not goal_id:
+        _routine_error(args, f"Usage: zelyr goal {action} <goal_id>")
+        return
+    if action == "step":
+        result = goals.advance_goal(goal_id)
+    elif action == "pause":
+        result = goals.pause_goal(goal_id)
+    elif action == "remove":
+        result = goals.remove_goal(goal_id)
+    else:
+        _routine_error(args, f"Unknown goal action '{action}'.")
+        return
+    if want_json:
+        print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+    elif result.get("ok"):
+        _print(f"[green]✓[/green] Goal {goal_id} -> {(result.get('goal') or {}).get('status', result.get('removed', 'ok'))}")
+    else:
+        _print(f"[yellow]Goal:[/yellow] {result.get('error')}")
+    if not result.get("ok"):
+        sys.exit(1)
+
+
 def cmd_flow(args: argparse.Namespace) -> None:
     """List, create, run, or inspect declarative event-driven workflows."""
     import asyncio
@@ -5882,6 +5982,16 @@ def cmd_routine_run_due(args: argparse.Namespace) -> None:
             workflow_triggers = []
     payload["workflow_triggers"] = workflow_triggers
 
+    goal_results: List[Dict[str, Any]] = []
+    if not dry_run:
+        try:
+            from zelyr.engine.goals import advance_due_goals
+
+            goal_results = asyncio.run(advance_due_goals())
+        except Exception:
+            goal_results = []
+    payload["goals"] = goal_results
+
     if want_json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
@@ -5914,6 +6024,13 @@ def cmd_routine_run_due(args: argparse.Namespace) -> None:
                 f"[cyan]⚙[/cyan] Workflow [bold]{fired.get('workflow')}[/bold] "
                 f"fired via {fired.get('trigger')} -> {run_info.get('status')}"
             )
+        for goal_result in goal_results:
+            goal = goal_result.get("goal") or {}
+            if goal:
+                _print(
+                    f"[cyan]◈[/cyan] Goal [bold]{goal.get('id')}[/bold] "
+                    f"{goal.get('title')} -> {goal.get('status')}"
+                )
     if failures:
         sys.exit(1)
 
@@ -6317,6 +6434,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_compact.add_argument("--days", type=float, default=None, help="Optional SQLite semantic store retention threshold in days")
     p_compact.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
 
+    p_mem_distill = mem_sub.add_parser("distill", help="Distill durable facts from a session into MEMORY.md")
+    p_mem_distill.add_argument("--session-id", dest="session_id", default=None, help="Session ID (defaults to latest)")
+    p_mem_distill.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+
     p_mem_clear = mem_sub.add_parser("clear", help="Clear MEMORY.md cleanly at 0o600 permissions")
     p_mem_clear.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
 
@@ -6443,6 +6564,20 @@ def _build_parser() -> argparse.ArgumentParser:
     p_tg_serve = telegram_sub.add_parser("serve", help="Long-poll Telegram outbound continuously")
     p_tg_serve.add_argument("--interval", type=float, default=3.0, help="Polling interval seconds (default 3)")
     p_tg_serve.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+
+    p_goal = sub.add_parser("goal", help="Create, advance, pause, or remove durable multi-step goals")
+    p_goal.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+    goal_sub = p_goal.add_subparsers(dest="goal_cmd")
+    p_goal_list = goal_sub.add_parser("list", help="List goals")
+    p_goal_list.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+    p_goal_add = goal_sub.add_parser("add", help="Create a goal with an optional step plan")
+    p_goal_add.add_argument("title", help="Goal title")
+    p_goal_add.add_argument("steps", nargs="*", help="Optional explicit step titles")
+    p_goal_add.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+    for goal_action in ("step", "pause", "remove"):
+        p_goal_action = goal_sub.add_parser(goal_action, help=f"{goal_action.title()} a goal")
+        p_goal_action.add_argument("goal_id", help="Goal ID (goal_...)")
+        p_goal_action.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
 
     p_flow = sub.add_parser("flow", help="Run declarative event-driven workflows (tool/branch/trajectory/llm)")
     p_flow.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
@@ -7206,6 +7341,9 @@ def _is_fast_path_invocation(raw_args: List[str]) -> bool:
                 workflows_dir = Path(cfg_override or "~/.config/zelyr").expanduser() / "workflows"
                 if workflows_dir.is_dir() and any(workflows_dir.glob("*.json")):
                     return False
+                goals_file = Path(cfg_override or "~/.config/zelyr").expanduser() / "goals.json"
+                if goals_file.is_file() and goals_file.stat().st_size > 0:
+                    return False
             except OSError:
                 pass
             return True
@@ -7271,6 +7409,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         "soul":       cmd_soul,
         "heartbeat":  cmd_heartbeat,
         "flow":       cmd_flow,
+        "goal":       cmd_goal,
         "undo":       cmd_undo,
         "approve":    cmd_approve,
         "telegram":   cmd_telegram,

@@ -1299,6 +1299,12 @@ BUILTIN_TOOLS: Dict[str, BuiltinToolDef] = {
         module_path="zelyr.tools.edit_file",
         class_name="EditFileTool",
     ),
+    "manage_goal": BuiltinToolDef(
+        tool_id="manage_goal",
+        description="Create, list, advance, pause, or remove durable multi-step goals with milestone progression.",
+        module_path="zelyr.tools.manage_goal",
+        class_name="ManageGoalTool",
+    ),
     "search_codebase": BuiltinToolDef(
         tool_id="search_codebase",
         description="Bounded line-numbered codebase search (rg with stdlib fallback) for small local context windows.",

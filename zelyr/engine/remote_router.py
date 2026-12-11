@@ -128,11 +128,16 @@ def _undo_text(command: str) -> str:
     return f"Restored {result.get('path')} from checkpoint {result.get('checkpoint')}"
 
 
-def _bounded_orchestrator_text(prompt: str, config_dir: Optional[Any]) -> str:
+def _bounded_orchestrator_text(prompt: str, config_dir: Optional[Any], source: str = "remote") -> str:
     from zelyr.agents.native_orchestrator import NativeOrchestrator
     from zelyr.config import get_config
 
-    orchestrator = NativeOrchestrator(max_steps=8, config=get_config())
+    orchestrator = NativeOrchestrator(
+        max_steps=8,
+        config=get_config(),
+        headless_approval=True,
+        approval_source=f"remote:{source}",
+    )
     payload = {
         "messages": [
             {
@@ -229,7 +234,7 @@ def dispatch_remote_message(
             if hasattr(reply, "__await__"):
                 reply = asyncio.run(reply)
             return str(reply or "").strip() or "(no response)"
-        return _bounded_orchestrator_text(command, config_dir)
+        return _bounded_orchestrator_text(command, config_dir, source)
     except Exception as exc:
         return f"Zelyr execution error: {exc}"
 

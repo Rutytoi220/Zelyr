@@ -107,6 +107,8 @@ COMMANDS = {
     "/memory": "Manage MEMORY.md and semantic memories (/memory show|add|remove|compact|list)",
     "/usage": "Show session token counts and local/cloud cost estimate (/usage [reset])",
     "/flow": "Run declarative event-driven workflows (/flow list|new <name>|run <name> [--dry-run]|history)",
+    "/goal": "Manage durable multi-step goals (/goal list|add <title>|step <id>)",
+    "/distill": "Distill durable user facts from this session into MEMORY.md",
     "/approvals": "List pending remote policy approval tickets",
     "/approve": "Approve and execute a pending tool call (/approve <apr_id>)",
     "/deny": "Deny a pending tool call (/deny <apr_id>)",
@@ -139,6 +141,8 @@ slash_completer = WordCompleter(
         "/flow list",
         "/flow run",
         "/flow history",
+        "/goal",
+        "/distill",
         "/approvals",
         "/approve",
         "/deny",
@@ -2134,6 +2138,62 @@ class InlineRepl:
                     console.print()
             except Exception as exc:
                 console.print(f"[error]Heartbeat command failed: {exc}[/error]\n")
+            return True
+
+        elif cmd == "/goal":
+            from zelyr.engine import goals
+
+            sub = parts[1].lower().strip() if len(parts) > 1 else "list"
+            if sub in ("list", "ls"):
+                items = goals.list_goals()
+                if not items:
+                    console.print("[dim]No goals configured. Use /goal add <title>.[/dim]\n")
+                else:
+                    for goal in items:
+                        console.print(
+                            f"  {goal.get('id')} [{goal.get('status')}] {goal.get('title')}"
+                        )
+                    console.print()
+            elif sub == "add":
+                title = " ".join(parts[2:]).strip()
+                if not title:
+                    console.print("[label]Usage:[/label] /goal add <title>\n")
+                else:
+                    created = goals.create_goal(title)
+                    console.print(f"[success]✓[/success] Created {created['goal']['id']}: {title}\n")
+            elif sub == "step":
+                goal_id = parts[2] if len(parts) > 2 else ""
+                if not goal_id:
+                    console.print("[label]Usage:[/label] /goal step <goal_id>\n")
+                else:
+                    result = goals.advance_goal(goal_id)
+                    if result.get("ok"):
+                        console.print(f"[success]✓[/success] {goal_id} -> {(result.get('goal') or {}).get('status')}\n")
+                    else:
+                        console.print(f"[error]Goal:[/error] {result.get('error')}\n")
+            else:
+                console.print("[label]Usage:[/label] /goal [list|add <title>|step <id>]\n")
+            return True
+
+        elif cmd == "/distill":
+            from zelyr.engine.skills_and_memory import distill_memory_from_messages
+
+            messages = []
+            try:
+                from zelyr.db.memory import get_session_messages
+
+                messages = get_session_messages(self.session_id)
+            except Exception:
+                messages = []
+            result = distill_memory_from_messages(messages)
+            console.print(
+                f"[label]Distill:[/label] {result.get('added_count', 0)} added, "
+                f"{result.get('duplicate_count', 0)} duplicate(s), "
+                f"{len(result.get('skipped') or [])} skipped"
+            )
+            for fact in result.get("added") or []:
+                console.print(f"  [success]+[/success] {fact}")
+            console.print()
             return True
 
         elif cmd in ("/approvals", "/approve", "/deny"):

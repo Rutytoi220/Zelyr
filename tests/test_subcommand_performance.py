@@ -3431,3 +3431,114 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
         self.assertEqual(res_usage.returncode, 0, res_usage.stderr)
         self.assertIn("approve", res_usage.stdout)
         self.assertIn("undo", res_usage.stdout)
+
+    def test_goal_and_memory_distill_cli_json_and_help_hygiene(self):
+        """zelyr goal and memory distill persist 0o600 state and stay lazy."""
+        import json
+        import stat
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            cfg_dir = Path(env["ZELYR_CONFIG_DIR"])
+
+            def _run(*cli_args: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", *cli_args],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=60,
+                )
+
+            res_add = _run("goal", "add", "Ship release", "inspect", "build", "verify", "--json")
+            self.assertEqual(res_add.returncode, 0, res_add.stderr + res_add.stdout)
+            created = json.loads(res_add.stdout)
+            goal = created["goal"]
+            self.assertTrue(goal["id"].startswith("goal_"))
+            self.assertEqual([s["title"] for s in goal["steps"]], ["inspect", "build", "verify"])
+            goals_path = cfg_dir / "goals.json"
+            self.assertEqual(stat.S_IMODE(goals_path.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(cfg_dir.stat().st_mode), 0o700)
+
+            res_list = _run("goal", "list", "--json")
+            self.assertEqual(res_list.returncode, 0, res_list.stderr)
+            listed = json.loads(res_list.stdout)
+            self.assertEqual(listed["count"], 1)
+            self.assertEqual(listed["goals"][0]["id"], goal["id"])
+
+            res_pause = _run("goal", "pause", goal["id"], "--json")
+            self.assertEqual(res_pause.returncode, 0, res_pause.stderr + res_pause.stdout)
+            self.assertEqual(json.loads(res_pause.stdout)["goal"]["status"], "paused")
+            res_remove = _run("goal", "remove", goal["id"], "--json")
+            self.assertEqual(res_remove.returncode, 0, res_remove.stderr + res_remove.stdout)
+            self.assertTrue(json.loads(res_remove.stdout)["ok"])
+
+            from zelyr.db.memory import add_message, create_session
+
+            with patch.dict(
+                os.environ,
+                {
+                    "ZELYR_CONFIG_DIR": str(cfg_dir),
+                    "ZELYR_MEMORY_DB": env["ZELYR_MEMORY_DB"],
+                },
+                clear=False,
+            ):
+                create_session("session-distill-cli", title="Distill test")
+                add_message(
+                    "session-distill-cli",
+                    "user",
+                    "My name is Ada. I prefer concise answers. My project is at /home/ada/proj.",
+                )
+            res_distill = _run("memory", "distill", "--session-id", "session-distill-cli", "--json")
+            self.assertEqual(res_distill.returncode, 0, res_distill.stderr + res_distill.stdout)
+            distilled = json.loads(res_distill.stdout)
+            self.assertTrue(distilled["ok"])
+            self.assertGreaterEqual(distilled["added_count"], 2)
+            memory_text = (cfg_dir / "MEMORY.md").read_text(encoding="utf-8")
+            self.assertIn("Name: Ada", memory_text)
+            self.assertIn("Prefer concise answers", memory_text)
+            self.assertEqual(stat.S_IMODE((cfg_dir / "MEMORY.md").stat().st_mode), 0o600)
+
+            res_distill_again = _run("memory", "distill", "--session-id", "session-distill-cli", "--json")
+            self.assertEqual(res_distill_again.returncode, 0, res_distill_again.stderr)
+            self.assertEqual(json.loads(res_distill_again.stdout)["duplicate_count"], distilled["added_count"])
+
+        help_code = (
+            "import sys\n"
+            "from zelyr.cli.main import main\n"
+            "sys.argv = ['zelyr', '--help']\n"
+            "try:\n"
+            "    main()\n"
+            "except SystemExit:\n"
+            "    pass\n"
+            "assert 'zelyr.engine.goals' not in sys.modules\n"
+            "assert 'zelyr.tools.manage_goal' not in sys.modules\n"
+            "assert 'litellm' not in sys.modules\n"
+        )
+        res_help = subprocess.run(
+            [sys.executable, "-c", help_code],
+            capture_output=True,
+            text=True,
+            env=os.environ.copy(),
+        )
+        self.assertEqual(res_help.returncode, 0, res_help.stderr)
+        res_usage = subprocess.run(
+            [sys.executable, "-m", "zelyr.cli.main", "--help"],
+            capture_output=True,
+            text=True,
+            env=os.environ.copy(),
+        )
+        self.assertEqual(res_usage.returncode, 0, res_usage.stderr)
+        self.assertIn("goal", res_usage.stdout)
+        res_memory_help = subprocess.run(
+            [sys.executable, "-m", "zelyr.cli.main", "memory", "--help"],
+            capture_output=True,
+            text=True,
+            env=os.environ.copy(),
+        )
+        self.assertEqual(res_memory_help.returncode, 0, res_memory_help.stderr)
+        self.assertIn("distill", res_memory_help.stdout)

@@ -424,3 +424,60 @@ def test_checkpoint_diff_preview_does_not_revert(tmp_path, monkeypatch):
     assert target.read_text(encoding="utf-8") == "value = 1\n"
     clean_diff = diff_checkpoint(config_dir=config_dir)
     assert clean_diff["changed"] is False
+
+
+def test_goal_store_advances_steps_completes_and_notifies(tmp_path, monkeypatch):
+    """Goals persist 0o600, advance bounded steps, complete, and notify remotely."""
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setenv("ZELYR_DISABLE_NOTIFY", "1")
+    config_dir = tmp_path / "config"
+    from zelyr.engine import goals
+    from zelyr.engine.telegram_bridge import TelegramConfigStore
+
+    TelegramConfigStore(config_dir).setup("tg-token", "42")
+    sent = []
+
+    def tg_transport(url, data=None, timeout=30.0):
+        sent.append(dict(data or {}))
+        return {"ok": True}
+
+    created = goals.create_goal("Ship release", ["inspect", "build", "verify"], config_dir=config_dir)
+    goal_id = created["goal"]["id"]
+    assert goal_id.startswith("goal_")
+    assert [s["title"] for s in created["goal"]["steps"]] == ["inspect", "build", "verify"]
+    goals_path = config_dir / "goals.json"
+    assert stat.S_IMODE(goals_path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(config_dir.stat().st_mode) == 0o700
+
+    outputs = iter(["step-one-ok", "step-two-ok", "step-three-ok"])
+    runner = lambda title, step: next(outputs)
+
+    first = goals.advance_goal(goal_id, step_runner=runner, config_dir=config_dir)
+    assert first["ok"] and first["step"]["status"] == "done"
+    assert first["goal"]["status"] == "active"
+    second = goals.advance_goal(goal_id, step_runner=runner, config_dir=config_dir)
+    assert second["goal"]["status"] == "active"
+    third = goals.advance_goal(
+        goal_id,
+        step_runner=runner,
+        config_dir=config_dir,
+        notify_transports={"telegram": tg_transport},
+    )
+    assert third["completed"] is True
+    assert third["goal"]["status"] == "completed"
+    assert all(step["status"] == "done" for step in third["goal"]["steps"])
+    assert sent and "Goal completed" in sent[-1].get("text", "")
+
+    paused = goals.create_goal("Paused goal", config_dir=config_dir)["goal"]
+    assert goals.pause_goal(paused["id"], config_dir=config_dir)["ok"] is True
+    assert goals.advance_goal(paused["id"], step_runner=runner, config_dir=config_dir)["ok"] is False
+    assert goals.remove_goal(paused["id"], config_dir=config_dir)["ok"] is True
+    assert goals.get_goal(paused["id"], config_dir=config_dir) is None
+
+    from zelyr.tools.manage_goal import ManageGoalTool
+
+    tool = ManageGoalTool()
+    result = tool.execute({"action": "create", "title": "Tool goal", "steps": ["a", "b"]})
+    assert result.success is True
+    listed = json.loads(tool.execute({"action": "list"}).output)
+    assert any(g["title"] == "Tool goal" for g in listed["goals"])

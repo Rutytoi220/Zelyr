@@ -613,6 +613,8 @@ COMMAND_REGISTRY: dict[str, str] = {
     "/memory": "Show MEMORY.md profile budget and usage",
     "/usage": "Show session token counts and local/cloud cost estimate (/usage [reset])",
     "/flow": "Run declarative event-driven workflows (/flow [list|new <name>|run <name> [--dry-run]|history])",
+    "/goal": "Manage durable multi-step goals (/goal [list|add <title>|step <id>])",
+    "/distill": "Distill durable user facts from this session into MEMORY.md",
     "/approvals": "List pending remote policy approval tickets",
     "/approve": "Approve and execute a pending tool call (/approve <apr_id>)",
     "/deny": "Deny a pending tool call (/deny <apr_id>)",
@@ -667,6 +669,8 @@ SLASH_PALETTE: tuple[tuple[str, str], ...] = tuple(
         "/memory",
         "/usage",
         "/flow",
+        "/goal",
+        "/distill",
         "/approvals",
         "/approve",
         "/deny",
@@ -3193,6 +3197,66 @@ def create_tui_app() -> Application[None]:
                         )
                 except Exception as exc:
                     chat_history.text += f"\n[Heartbeat] Failed ({exc}).\n"
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                get_app().invalidate()
+                return False
+            if cmd == "/goal":
+                from zelyr.engine import goals
+
+                sub = parts[1].lower() if len(parts) > 1 else "list"
+                if sub in ("list", "ls"):
+                    items = goals.list_goals()
+                    if not items:
+                        chat_history.text += "\n[Goal] No goals configured. Use /goal add <title>.\n"
+                    else:
+                        chat_history.text += "\n[Goal] Goals:\n" + "".join(
+                            f"  {g.get('id')} [{g.get('status')}] {g.get('title')}\n"
+                            for g in items
+                        )
+                elif sub == "add":
+                    title = " ".join(parts[2:]).strip()
+                    if not title:
+                        chat_history.text += "\n[Goal] Usage: /goal add <title>\n"
+                    else:
+                        created = goals.create_goal(title)
+                        chat_history.text += f"\n[Goal] ✓ Created {created['goal']['id']}: {title}\n"
+                elif sub == "step":
+                    goal_id = parts[2] if len(parts) > 2 else ""
+                    if not goal_id:
+                        chat_history.text += "\n[Goal] Usage: /goal step <goal_id>\n"
+                    else:
+                        result = goals.advance_goal(goal_id)
+                        if result.get("ok"):
+                            g = result.get("goal") or {}
+                            chat_history.text += (
+                                f"\n[Goal] {goal_id} -> {g.get('status')}"
+                                f" ({result.get('step', {}).get('status') if result.get('step') else 'no step'})\n"
+                            )
+                        else:
+                            chat_history.text += f"\n[Goal] {result.get('error')}\n"
+                else:
+                    chat_history.text += "\n[Goal] Usage: /goal [list|add <title>|step <id>]\n"
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                get_app().invalidate()
+                return False
+            if cmd == "/distill":
+                from zelyr.engine.skills_and_memory import distill_memory_from_messages
+
+                messages = []
+                if CURRENT_SESSION_ID:
+                    try:
+                        from zelyr.db.memory import get_session_messages
+
+                        messages = get_session_messages(CURRENT_SESSION_ID)
+                    except Exception:
+                        messages = []
+                result = distill_memory_from_messages(messages)
+                chat_history.text += (
+                    f"\n[Distill] {result.get('added_count', 0)} added, "
+                    f"{result.get('duplicate_count', 0)} duplicate(s), "
+                    f"{len(result.get('skipped') or [])} skipped\n"
+                    + "".join(f"  + {fact}\n" for fact in result.get("added") or [])
+                )
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 get_app().invalidate()
                 return False

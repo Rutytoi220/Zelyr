@@ -55,6 +55,8 @@ class NativeOrchestrator:
         max_recovery_attempts: Optional[int] = None,
         max_generation_chars_per_turn: Optional[int] = None,
         pty_session_manager: Optional[Any] = None,
+        headless_approval: bool = False,
+        approval_source: str = "remote",
     ):
         if not isinstance(max_concurrency, int) or isinstance(max_concurrency, bool) or max_concurrency < 1:
             raise ValueError(f"max_concurrency must be a positive integer >= 1, got {max_concurrency!r}.")
@@ -68,6 +70,8 @@ class NativeOrchestrator:
         self._authorize_extended_budget = bool(authorize_extended_budget)
         self._explicit_max_recovery_attempts = max_recovery_attempts
         self._explicit_max_generation_chars = max_generation_chars_per_turn
+        self.headless_approval = bool(headless_approval)
+        self.approval_source = str(approval_source or "remote")
         self.config = config
 
         init_budget = self.resolve_budget()
@@ -5304,6 +5308,29 @@ class NativeOrchestrator:
                                 else "policy_denied"
                             )
                             rejection_detail = pol_dec.reason
+                            if (
+                                pol_dec.outcome == PolicyDecisionOutcome.REQUIRE_CONFIRMATION
+                                and getattr(self, "headless_approval", False)
+                            ):
+                                try:
+                                    from zelyr.engine.approvals import create_approval_request
+
+                                    approval = create_approval_request(
+                                        func_name,
+                                        func_args if isinstance(func_args, dict) else {},
+                                        str(pol_dec.reason or "Policy confirmation required."),
+                                        source=getattr(self, "approval_source", "remote"),
+                                    )
+                                    approval_id = approval["approval"]["id"]
+                                    rejection_reason = "approval_pending"
+                                    rejection_detail = (
+                                        f"Paused for approval [{approval_id}]: {func_name} — "
+                                        f"reply /approve {approval_id} or /deny {approval_id}"
+                                    )
+                                except Exception as exc:
+                                    rejection_detail = (
+                                        f"{pol_dec.reason} (approval handoff failed: {exc})"
+                                    )
 
                 if rejection_reason is not None:
                     actual_step_count += 1

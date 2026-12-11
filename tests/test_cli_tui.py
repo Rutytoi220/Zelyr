@@ -388,6 +388,8 @@ def test_tui_command_palette_order_and_obsidian_style(monkeypatch: pytest.Monkey
         "/memory",
         "/usage",
         "/flow",
+        "/goal",
+        "/distill",
         "/approvals",
         "/approve",
         "/deny",
@@ -3963,3 +3965,59 @@ def test_tui_and_repl_approval_commands(tmp_path, monkeypatch):
     assert repl_ticket["id"] in buf.getvalue()
     assert repl.handle_command(f"/deny {repl_ticket['id']}") is True
     assert approvals.list_pending_approvals(config_dir) == []
+
+
+def test_tui_and_repl_distill_goal_commands(tmp_path, monkeypatch):
+    """TUI/REPL /goal and /distill persist goals and durable MEMORY facts."""
+    import io
+    from rich.console import Console
+    import zelyr.cli.repl as repl_mod
+    from zelyr.config import ZelyrConfig
+    from zelyr.engine.skills_and_memory import UserMemory
+
+    config_dir = tmp_path / "config"
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_dir))
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+    monkeypatch.setattr(tui_mod, "get_config", lambda: ZelyrConfig())
+
+    app = create_tui_app()
+    accept = app.current_buffer.accept_handler
+    monkeypatch.setattr(tui_mod, "get_app", lambda: _FakeApp())
+
+    accept(SimpleNamespace(text="/goal add Ship the docs"))
+    history = app.layout.container.content.children[1].content.buffer.text
+    assert "goal_" in history and "Ship the docs" in history
+
+    accept(SimpleNamespace(text="/goal list"))
+    history = app.layout.container.content.children[1].content.buffer.text
+    assert "Ship the docs" in history
+
+    from zelyr.db.memory import add_message
+
+    add_message(tui_mod.CURRENT_SESSION_ID, "user", "I prefer terse answers and my project is at /home/rutytoi/work.")
+    accept(SimpleNamespace(text="/distill"))
+    history = app.layout.container.content.children[1].content.buffer.text
+    assert "Distill" in history
+    memory = UserMemory(config_dir=config_dir).read()
+    assert "Prefer terse answers" in memory
+    assert "Path: /home/rutytoi/work" in memory
+    accept(SimpleNamespace(text="/distill"))
+    assert "duplicate" in app.layout.container.content.children[1].content.buffer.text
+
+    repl = repl_mod.InlineRepl.__new__(repl_mod.InlineRepl)
+    repl.config = ZelyrConfig()
+    repl.orchestrator = None
+    repl.session_id = "session-distill"
+    repl.session_usage = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "turns": 0}
+    buf = io.StringIO()
+    monkeypatch.setattr(
+        repl_mod,
+        "console",
+        Console(file=buf, theme=repl_mod.TOKYO_NIGHT_THEME, highlight=False, width=120),
+    )
+    assert repl.handle_command("/goal list") is True
+    assert "Ship the docs" in buf.getvalue()
+    add_message(repl.session_id, "user", "I use Arch Linux.")
+    assert repl.handle_command("/distill") is True
+    assert "Distill" in buf.getvalue()

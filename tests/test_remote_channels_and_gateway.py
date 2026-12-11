@@ -424,3 +424,100 @@ def test_approval_queue_notify_deny_allow_and_hard_denial(tmp_path, monkeypatch)
     again = approvals.resolve_approval(blocked_id, approved=True, config_dir=config_dir)
     assert again["ok"] is False
     assert "already" in (again.get("error") or "").lower()
+
+
+@pytest.mark.asyncio
+async def test_headless_orchestrator_creates_remote_approval_ticket(tmp_path, monkeypatch):
+    """A confirmation-required headless tool call is paused into the approval queue."""
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config"))
+    config_dir = tmp_path / "config"
+    monkeypatch.setenv("ZELYR_DISABLE_NOTIFY", "1")
+    from zelyr.agents.native_orchestrator import NativeOrchestrator
+    from zelyr.engine import approvals
+    from zelyr.engine.execution_policy import ExecutionPolicyConfig, ExecutionPolicyEngine
+
+    policy = ExecutionPolicyEngine(config=ExecutionPolicyConfig(policy_mode="conservative"))
+    executed = []
+
+    async def _exec(tool_name, args):
+        executed.append((tool_name, args))
+        return {"status": "success", "output": "should-not-run"}
+
+    turns = 0
+
+    async def _stream(_payload):
+        nonlocal turns
+        turns += 1
+        if turns == 1:
+            yield {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_headless_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "manage_workspace_file",
+                                        "arguments": json.dumps(
+                                            {
+                                                "action": "write",
+                                                "path": str(tmp_path / "pending.txt"),
+                                                "content": "needs approval",
+                                            }
+                                        ),
+                                    },
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        else:
+            yield {"choices": [{"delta": {"content": "Paused for approval."}}]}
+
+    orchestrator = NativeOrchestrator(
+        stream_provider=_stream,
+        tool_executor=_exec,
+        max_steps=2,
+        headless_approval=True,
+        approval_source="test-remote",
+    )
+    orchestrator.execution_policy_engine = policy
+    orchestrator.workspace_root = tmp_path
+    schema = {
+        "type": "function",
+        "function": {
+            "name": "manage_workspace_file",
+            "description": "write files",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string"},
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                },
+            },
+        },
+    }
+    payload = {
+        "messages": [{"role": "user", "content": "Write pending.txt"}],
+        "tools": [schema],
+    }
+    async for _chunk in orchestrator.generate_stream(payload):
+        pass
+
+    assert executed == [], "headless confirmation-required call must not execute"
+    tool_messages = [m for m in payload["messages"] if m.get("role") == "tool"]
+    assert tool_messages
+    tool_payload = json.loads(tool_messages[0]["content"])
+    assert "Paused for approval [apr_" in tool_payload["detail"]
+    assert "/approve apr_" in tool_payload["detail"]
+
+    pending = approvals.list_pending_approvals(config_dir)
+    assert len(pending) == 1
+    assert pending[0]["tool"] == "manage_workspace_file"
+    assert pending[0]["source"] == "test-remote"
+    assert stat.S_IMODE((config_dir / "pending_approvals.json").stat().st_mode) == 0o600
+    assert not (tmp_path / "pending.txt").exists()
