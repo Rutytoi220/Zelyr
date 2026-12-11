@@ -876,14 +876,30 @@ def _truncate_cells(text: str, width: int) -> str:
     return out
 
 
+_FORMATTED_TEXT_REPR_RE = re.compile(r"FormattedText\(")
+
+
+def _strip_formatted_text_repr(text: str) -> str:
+    """Defensively unwrap a previously-stringified ``FormattedText([...])`` repr."""
+    text = str(text or "")
+    if "FormattedText(" not in text:
+        return text
+    parts = re.findall(r"'((?:[^'\\]|\\.)*)'|\"((?:[^\"\\]|\\.)*)\"", text)
+    joined = "".join(first or second for first, second in parts)
+    return joined or _FORMATTED_TEXT_REPR_RE.sub("", text)
+
+
 def _plain_meta(meta: Any) -> str:
     """Extract plain text from str / FormattedText / fragment display_meta."""
     if meta is None:
         return ""
+    if isinstance(meta, str):
+        return _strip_formatted_text_repr(meta).strip()
     try:
-        return fragment_list_to_text(to_formatted_text(meta)).strip()
+        text = fragment_list_to_text(to_formatted_text(meta))
     except Exception:
-        return str(meta).strip()
+        text = str(meta)
+    return _strip_formatted_text_repr(text).strip()
 
 
 def _menu_item_pair(item: Any) -> Tuple[str, str]:
@@ -4326,7 +4342,7 @@ def create_tui_app() -> Application[None]:
             cs = input_field.buffer.complete_state
             if cs is None:
                 return []
-            return [(c.text, str(c.display_meta)) for c in cs.completions]
+            return [(c.text, _plain_meta(c.display_meta)) for c in cs.completions]
         except Exception:
             return []
 
@@ -4357,21 +4373,32 @@ def create_tui_app() -> Application[None]:
     )
 
     # The slash menu MUST stay last so it renders above any open overlay card.
+    def _slash_menu_height() -> int:
+        """Exact popup height: matched rows (capped) + overflow + 4 frame lines."""
+        total = len(_slash_menu_items())
+        if total <= 0:
+            return 1
+        rows = min(total, SLASH_MENU_MAX_ROWS)
+        overflow = 1 if total > rows else 0
+        return rows + overflow + 4
+
     slash_menu_float = Float(
-        xcursor=True,
-        ycursor=True,
+        # bottom=5 places the popup flush on top of the 4-row composer + footer.
+        bottom=5,
+        left=3,
         content=ConditionalContainer(
             content=Window(
                 content=FormattedTextControl(
                     lambda: render_slash_menu(
                         _slash_menu_items(),
                         _slash_menu_index(),
-                    )
+                    ),
+                    show_cursor=False,
                 ),
                 style="class:slash-menu",
                 dont_extend_height=True,
                 dont_extend_width=True,
-                height=SLASH_MENU_MAX_ROWS + 4,
+                height=_slash_menu_height,
                 width=SLASH_MENU_WIDTH,
                 wrap_lines=False,
             ),

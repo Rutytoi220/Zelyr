@@ -3787,3 +3787,59 @@ def test_tui_float_zorder_and_eager_escape_dismissal(
     buffer.complete_state = SimpleNamespace(completions=[object()], complete_index=0)
     eager_escape.handler(_EscapeEvent())
     assert buffer.complete_state is None
+
+
+def test_tui_live_slash_menu_plain_meta_and_dynamic_height(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Live slash menu renders plain descriptions and shrinks flush above the composer."""
+    from prompt_toolkit.completion import Completion
+    from prompt_toolkit.formatted_text import FormattedText
+    from zelyr.config import ZelyrConfig
+
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config" / "zelyr"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+    monkeypatch.setattr(tui_mod, "get_config", lambda: ZelyrConfig())
+
+    app = create_tui_app()
+    composer = app.layout.container.content.children[2]
+    composer_row = composer.children[1]
+    input_container = composer_row.children[2]
+    buffer = input_container.content.buffer
+    slash_float = app.layout.container.floats[-1]
+    slash_window = slash_float.content.content
+
+    def _render(prefix: str, items):
+        buffer.text = prefix
+        buffer.cursor_position = len(prefix)
+        buffer.complete_state = SimpleNamespace(
+            completions=[
+                Completion(cmd, display_meta=FormattedText([("", desc)]))
+                for cmd, desc in items
+                if cmd.startswith(prefix)
+            ],
+            complete_index=0,
+        )
+        return "".join(text for _style, text in slash_window.content.text())
+
+    full_text = _render("/", tui_mod.SLASH_PALETTE)
+    assert "FormattedText(" not in full_text
+    assert "Open the interactive settings menu" in full_text
+    assert "> /settings" in full_text
+    full_lines = [line for line in full_text.splitlines() if line]
+    assert len(full_lines) == tui_mod.SLASH_MENU_MAX_ROWS + 1 + 4  # rows + overflow + frame
+
+    usage_text = _render("/usa", tui_mod.SLASH_PALETTE)
+    assert "FormattedText(" not in usage_text
+    assert "Show session token counts" in usage_text
+    assert "> /usage" in usage_text
+    usage_lines = [line for line in usage_text.splitlines() if line]
+    assert len(usage_lines) == 1 + 4, usage_lines
+    assert slash_window.height() == 5
+
+    # The popup is bottom-anchored flush above the 4-row composer + footer.
+    assert slash_float.bottom == 5
+    assert not slash_float.xcursor
+    assert slash_window.content.show_cursor is False
