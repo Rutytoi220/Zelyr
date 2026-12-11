@@ -12,6 +12,13 @@ from typing import Any, AsyncGenerator, Awaitable, Callable, Dict, Iterable, Lis
 from zelyr.agents.actuator_arbiter import ActuatorArbiter
 from zelyr.core.plugins import get_tool_schemas, execute_tool, get_tier_timeout
 
+FAILURE_RECOVERY_DIRECTIVES = """\
+[FAILURE RECOVERY & TOOL ESCALATION]
+- Never repeat an identical failing tool call with the same arguments; the cycle guard will block it.
+- After a tool error, read the structured error, then either choose a different tool/approach, adjust the arguments, or delegate investigation via spawn_subagent.
+- Prefer edit_file for surgical source edits (it rejects ambiguous matches and can auto-rollback on failed verify_cmd) and run_workflow for multi-step automation.
+- Verify code changes with tests or linters before declaring success."""
+
 REFUSAL_PHRASES = [
     "cannot see your screen",
     "can't see your screen",
@@ -428,13 +435,14 @@ class NativeOrchestrator:
         registry = getattr(self, "tool_registry", None)
         eff_ring = caller_ring if caller_ring is not None else getattr(self, "caller_ring", None)
         eff_allowed = allowed_tools if allowed_tools is not None else getattr(self, "allowed_tools", None)
-        return manager.get_compiled_instructions(
+        compiled = manager.get_compiled_instructions(
             base_directives=base_directives,
             config=cfg,
             tool_registry=registry,
             caller_ring=eff_ring,
             allowed_tools=eff_allowed,
         )
+        return f"{compiled}\n\n{FAILURE_RECOVERY_DIRECTIVES}"
 
     def invalidate_system_prompt_cache(self) -> None:
         """Drop the session-stable prompt prefix after model/context changes."""
@@ -665,6 +673,14 @@ class NativeOrchestrator:
         **{alias: "manage_memory" for alias in MEMORY_TOOL_ALIASES},
         **{alias: "craft_tool" for alias in CRAFT_TOOL_ALIASES},
         **{alias: "manage_routine" for alias in ROUTINE_TOOL_ALIASES},
+        "edit": "edit_file",
+        "patch_file": "edit_file",
+        "apply_patch": "edit_file",
+        "replace_in_file": "edit_file",
+        "run_flow": "run_workflow",
+        "workflow": "run_workflow",
+        "spawn_agent": "spawn_subagent",
+        "subagent": "spawn_subagent",
     }
 
     _DESKTOP_READ_ONLY_ACTIONS = ActuatorArbiter.DESKTOP_READ_ONLY_ACTIONS

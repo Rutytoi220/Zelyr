@@ -1287,6 +1287,18 @@ BUILTIN_TOOLS: Dict[str, BuiltinToolDef] = {
         module_path="zelyr.tools.spawn_subagent",
         class_name="SpawnSubagentTool",
     ),
+    "run_workflow": BuiltinToolDef(
+        tool_id="run_workflow",
+        description="Run a declarative multi-step workflow (tool/branch/trajectory/llm) from <config_dir>/workflows with policy gating and run history.",
+        module_path="zelyr.tools.run_workflow",
+        class_name="RunWorkflowTool",
+    ),
+    "edit_file": BuiltinToolDef(
+        tool_id="edit_file",
+        description="Surgically replace exactly one unique text block in a file with ambiguity detection, .bak backup, and verify_cmd auto-rollback.",
+        module_path="zelyr.tools.edit_file",
+        class_name="EditFileTool",
+    ),
 }
 
 SWARM_TOOLS: Dict[str, BuiltinToolDef] = {

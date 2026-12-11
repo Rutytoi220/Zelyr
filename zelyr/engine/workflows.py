@@ -1,0 +1,711 @@
+"""Event-driven multi-step workflow engine for Zelyr.
+
+Declarative pipelines live in ``<config_dir>/workflows/<name>.json`` (0o600) and
+support four node types:
+
+* ``tool``       – deterministic tool call gated by ``ExecutionPolicyEngine``
+* ``trajectory`` – zero-LLM replay of a cached SKILL.md trajectory
+* ``llm``        – focused reasoning step over prior node outputs
+* ``branch``     – deterministic condition routing (contains/equals/regex/exit_code)
+
+Runs are appended to ``<config_dir>/workflow_runs.jsonl`` (0o600) for inspection.
+Triggers: ``schedule``, ``file_change`` (mtime+sha256 polling) and ``webhook``
+(loopback HTTP with a 0o600 token).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import re
+import secrets
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
+
+WORKFLOWS_DIRNAME = "workflows"
+WORKFLOW_RUNS_FILENAME = "workflow_runs.jsonl"
+WORKFLOW_STATE_FILENAME = "workflow_state.json"
+WEBHOOK_TOKEN_FILENAME = "webhook_token"
+
+_TEMPLATE_RE = re.compile(r"\{\{\s*([^}]+?)\s*\}\}")
+_MAX_NODE_STEPS = 40
+
+
+def _resolve_root(config_dir: Optional[Any] = None) -> Path:
+    if config_dir is not None:
+        return Path(config_dir).expanduser()
+    from zelyr.compat import config_dir as _cfg_dir
+
+    return Path(_cfg_dir()).expanduser()
+
+
+def _write_private_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        import os
+
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    try:
+        import os
+
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    tmp.replace(path)
+    try:
+        import os
+
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _append_private_jsonl(path: Path, record: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        import os
+
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(dict(record), ensure_ascii=False) + "\n")
+    try:
+        import os
+
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _read_json(path: Path, default: Any) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+class WorkflowStore:
+    """Read/write declarative workflow definitions and run history."""
+
+    def __init__(self, config_dir: Optional[Any] = None) -> None:
+        self.config_dir = _resolve_root(config_dir)
+        self.dir = self.config_dir / WORKFLOWS_DIRNAME
+        self.runs_path = self.config_dir / WORKFLOW_RUNS_FILENAME
+        self.state_path = self.config_dir / WORKFLOW_STATE_FILENAME
+
+    def names(self) -> List[str]:
+        if not self.dir.is_dir():
+            return []
+        return sorted(p.stem for p in self.dir.glob("*.json") if p.is_file())
+
+    def path_for(self, name: str) -> Path:
+        clean = str(name or "").strip()
+        if not clean or "/" in clean or "\\" in clean or ".." in clean or "\x00" in clean:
+            raise ValueError(f"Invalid workflow name {name!r}.")
+        return self.dir / f"{clean}.json"
+
+    def load(self, name: str) -> Dict[str, Any]:
+        path = self.path_for(name)
+        data = _read_json(path, None)
+        if not isinstance(data, dict):
+            raise ValueError(f"Workflow '{name}' not found or invalid.")
+        data.setdefault("name", path.stem)
+        return data
+
+    def save(self, name: str, data: Mapping[str, Any]) -> Path:
+        path = self.path_for(name)
+        payload = dict(data)
+        payload["name"] = path.stem
+        _write_private_json(path, payload)
+        return path
+
+    def create(self, name: str, data: Optional[Mapping[str, Any]] = None, *, overwrite: bool = False) -> Path:
+        path = self.path_for(name)
+        if path.exists() and not overwrite:
+            return path
+        if data is None:
+            data = {
+                "name": path.stem,
+                "description": "Describe what this workflow does.",
+                "trigger": {"type": "schedule", "schedule": "every 1h"},
+                "nodes": [
+                    {
+                        "id": "check",
+                        "type": "tool",
+                        "tool": "execute_command",
+                        "args": {"command": "echo workflow-ready"},
+                    }
+                ],
+                "start": "check",
+            }
+        return self.save(path.stem, data)
+
+    def history(self, limit: int = 20) -> List[Dict[str, Any]]:
+        if not self.runs_path.is_file():
+            return []
+        records: List[Dict[str, Any]] = []
+        try:
+            for line in self.runs_path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    parsed = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(parsed, dict):
+                    records.append(parsed)
+        except OSError:
+            return []
+        return records[-max(1, int(limit)) :]
+
+    def append_run(self, record: Mapping[str, Any]) -> None:
+        _append_private_jsonl(self.runs_path, record)
+
+    def read_state(self) -> Dict[str, Any]:
+        data = _read_json(self.state_path, {})
+        return data if isinstance(data, dict) else {}
+
+    def write_state(self, state: Mapping[str, Any]) -> None:
+        _write_private_json(self.state_path, dict(state))
+
+
+def interpolate(value: Any, steps: Mapping[str, Mapping[str, Any]], extra: Optional[Mapping[str, Any]] = None) -> Any:
+    """Recursively expand ``{{steps.<id>.<field>}}`` / ``{{<key>}}`` templates."""
+    context: Dict[str, str] = {}
+    for step_id, result in steps.items():
+        out = result.get("output", "")
+        context[f"steps.{step_id}.output"] = out if isinstance(out, str) else json.dumps(out)
+        context[f"steps.{step_id}.status"] = str(result.get("status", ""))
+        context[f"steps.{step_id}.exit_code"] = str(result.get("exit_code", ""))
+        context[f"steps.{step_id}.json"] = (
+            out if isinstance(out, str) else json.dumps(out)
+        )
+    for key, val in (extra or {}).items():
+        context[str(key)] = val if isinstance(val, str) else json.dumps(val)
+
+    def _expand(text: str) -> str:
+        def repl(match: re.Match[str]) -> str:
+            key = match.group(1).strip()
+            return str(context.get(key, ""))
+
+        return _TEMPLATE_RE.sub(repl, text)
+
+    if isinstance(value, str):
+        return _expand(value)
+    if isinstance(value, list):
+        return [interpolate(item, steps, extra) for item in value]
+    if isinstance(value, dict):
+        return {k: interpolate(v, steps, extra) for k, v in value.items()}
+    return value
+
+
+def _parse_args_result(raw: Any) -> Dict[str, Any]:
+    if isinstance(raw, Mapping):
+        return dict(raw)
+    text = str(raw or "")
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        parsed = None
+    if isinstance(parsed, dict):
+        inner = parsed.get("result")
+        if isinstance(inner, dict):
+            metadata = inner.get("metadata")
+            metadata = metadata if isinstance(metadata, dict) else {}
+            return {
+                "success": bool(parsed.get("success", True)),
+                "output": inner.get("output"),
+                "error": inner.get("error") or parsed.get("error"),
+                "exit_code": metadata.get("exit_code"),
+                "metadata": metadata,
+            }
+        return parsed
+    return {"output": text}
+
+
+async def _default_llm_runner(prompt: str) -> str:
+    from zelyr.agents.native_orchestrator import NativeOrchestrator
+
+    orchestrator = NativeOrchestrator(max_steps=2)
+    payload = {
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "You are a workflow step. Answer concisely using the supplied step outputs. "
+                    "Do not call tools."
+                ),
+            },
+            {"role": "user", "content": prompt},
+        ]
+    }
+    parts: List[str] = []
+    async for chunk in orchestrator.generate_stream(payload):
+        if isinstance(chunk, str):
+            parts.append(chunk)
+            continue
+        if not isinstance(chunk, dict):
+            continue
+        for choice in chunk.get("choices") or []:
+            delta = choice.get("delta") or {}
+            if isinstance(delta, dict) and isinstance(delta.get("content"), str):
+                parts.append(delta["content"])
+    return "".join(parts).strip()
+
+
+def _evaluate_branch(condition: Mapping[str, Any], steps: Mapping[str, Mapping[str, Any]]) -> bool:
+    resolved = interpolate(dict(condition), steps)
+    left = str(resolved.get("left", resolved.get("source", "")) or "")
+    op = str(resolved.get("op", "contains") or "contains").strip().lower()
+    value = str(resolved.get("value", "") or "")
+    if op in ("contains", "includes"):
+        return value in left
+    if op in ("not_contains", "excludes"):
+        return value not in left
+    if op == "equals":
+        return left.strip() == value.strip()
+    if op in ("not_equals",):
+        return left.strip() != value.strip()
+    if op == "regex":
+        try:
+            return re.search(value, left) is not None
+        except re.error:
+            return False
+    if op in ("exit_code == 0", "exit_code_is_zero", "success"):
+        try:
+            return int(float(left)) == 0
+        except (TypeError, ValueError):
+            return False
+    if op in ("exit_code != 0", "failure"):
+        try:
+            return int(float(left)) != 0
+        except (TypeError, ValueError):
+            return False
+    return False
+
+
+async def run_workflow(
+    workflow: Any,
+    *,
+    config_dir: Optional[Any] = None,
+    dry_run: bool = False,
+    workspace_root: Optional[Any] = None,
+    policy_engine: Optional[Any] = None,
+    llm_runner: Optional[Callable[[str], Any]] = None,
+    trigger: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Execute a workflow definition (dict or stored name) and persist run state."""
+    store = WorkflowStore(config_dir)
+    if isinstance(workflow, Mapping):
+        data = dict(workflow)
+        name = str(data.get("name") or "inline")
+    else:
+        name = str(workflow)
+        data = store.load(name)
+    name = str(data.get("name") or name)
+    nodes_list = data.get("nodes") or []
+    if not isinstance(nodes_list, list) or not nodes_list:
+        raise ValueError(f"Workflow '{name}' has no nodes.")
+    nodes: Dict[str, Dict[str, Any]] = {}
+    order: List[str] = []
+    for idx, node in enumerate(nodes_list):
+        if not isinstance(node, Mapping):
+            continue
+        node_id = str(node.get("id") or f"step{idx + 1}")
+        entry = dict(node)
+        entry["id"] = node_id
+        nodes[node_id] = entry
+        order.append(node_id)
+    if not nodes:
+        raise ValueError(f"Workflow '{name}' has no valid nodes.")
+
+    def _next_node(current_id: str) -> Optional[str]:
+        explicit = nodes[current_id].get("next")
+        if explicit:
+            return str(explicit)
+        try:
+            pos = order.index(current_id)
+        except ValueError:
+            return None
+        return order[pos + 1] if pos + 1 < len(order) else None
+
+    from zelyr.config import get_config
+    from zelyr.engine.execution_policy import (
+        build_execution_policy_engine,
+        evaluate_direct_tool_policy,
+    )
+
+    cfg = get_config()
+    pol_engine = policy_engine or build_execution_policy_engine(zelyr_config=cfg)
+    run_id = f"wfr_{secrets.token_hex(6)}"
+    started = time.time()
+    steps: Dict[str, Dict[str, Any]] = {}
+    results: List[Dict[str, Any]] = []
+    status = "completed"
+    error_text = ""
+    current: Optional[str] = str(data.get("start") or order[0])
+    visited = 0
+    last_output = ""
+    after_branch_jump = False
+
+    while current and visited < _MAX_NODE_STEPS:
+        visited += 1
+        node = nodes.get(current)
+        if node is None:
+            status = "failed"
+            error_text = f"Unknown node '{current}'."
+            break
+        node_id = current
+        node_type = str(node.get("type") or "tool").strip().lower()
+        step_started = time.time()
+        result: Dict[str, Any] = {
+            "id": node_id,
+            "type": node_type,
+            "status": "ok",
+            "output": "",
+            "error": "",
+            "started_at": step_started,
+        }
+        branch_next: Optional[str] = None
+        try:
+            if dry_run:
+                result["status"] = "dry_run"
+                result["output"] = f"validated {node_type} node '{node_id}'"
+            elif node_type == "tool":
+                tool_id = str(node.get("tool") or "").strip()
+                if not tool_id:
+                    raise ValueError(f"Tool node '{node_id}' is missing 'tool'.")
+                args = interpolate(node.get("args") or {}, steps, {"workflow.name": name})
+                if not isinstance(args, Mapping):
+                    raise ValueError(f"Tool node '{node_id}' args must be an object.")
+                decision = evaluate_direct_tool_policy(
+                    tool_id,
+                    dict(args),
+                    workspace_root=workspace_root,
+                    policy_engine=pol_engine,
+                    zelyr_config=cfg,
+                    source_surface="workflow.tool",
+                )
+                if not bool(getattr(decision, "allowed", False)):
+                    result.update(
+                        {
+                            "status": "blocked",
+                            "error": f"Blocked by execution policy: {getattr(decision, 'reason', 'denied')}",
+                        }
+                    )
+                else:
+                    from zelyr.core.plugins import execute_tool
+
+                    raw = await execute_tool(tool_id, **dict(args))
+                    parsed = _parse_args_result(raw)
+                    result["output"] = str(parsed.get("output", raw))
+                    result["exit_code"] = parsed.get("exit_code")
+                    if parsed.get("success") is False or parsed.get("status") in ("error", "blocked", "failed"):
+                        result["status"] = "failed"
+                        result["error"] = str(parsed.get("error") or parsed.get("output") or "tool failed")
+            elif node_type == "trajectory":
+                from zelyr.engine.skills_and_memory import replay_cached_trajectory
+
+                skill = str(node.get("skill") or "").strip()
+                if not skill:
+                    raise ValueError(f"Trajectory node '{node_id}' is missing 'skill'.")
+                replay = replay_cached_trajectory(
+                    skill,
+                    config_dir=config_dir,
+                    dry_run=False,
+                    policy_engine=pol_engine,
+                )
+                result["status"] = "ok" if replay.get("status") == "ok" else str(replay.get("status") or "failed")
+                result["output"] = str(replay.get("output", ""))
+                if replay.get("status") not in ("ok",):
+                    result["error"] = result["output"] or "trajectory replay failed"
+            elif node_type == "llm":
+                prompt_template = str(node.get("prompt") or "")
+                if not prompt_template:
+                    prompt_template = (
+                        "Summarize the prior workflow step outputs for workflow "
+                        f"'{name}'.\n" + json.dumps({k: v.get("output") for k, v in steps.items()})
+                    )
+                prompt = str(interpolate(prompt_template, steps, {"workflow.name": name}))
+                runner = llm_runner or _default_llm_runner
+                llm_out = runner(prompt)
+                if hasattr(llm_out, "__await__"):
+                    llm_out = await llm_out
+                result["output"] = str(llm_out).strip()
+            elif node_type == "branch":
+                condition = node.get("condition") or {}
+                if not isinstance(condition, Mapping):
+                    raise ValueError(f"Branch node '{node_id}' requires a condition object.")
+                truthy = _evaluate_branch(condition, steps)
+                resolved = interpolate(dict(condition), steps)
+                result["output"] = "true" if truthy else "false"
+                result["condition"] = truthy
+                branch_next = str(
+                    resolved.get("on_true" if truthy else "on_false")
+                    or node.get("on_true" if truthy else "on_false")
+                    or ""
+                ) or None
+            else:
+                raise ValueError(f"Unsupported node type '{node_type}'.")
+        except Exception as exc:  # node isolation: failures do not crash the run
+            result["status"] = "failed"
+            result["error"] = str(exc)
+        result["ended_at"] = time.time()
+        steps[node_id] = result
+        results.append(result)
+        last_output = str(result.get("output") or "")
+        if result["status"] in ("failed", "blocked"):
+            status = "blocked" if result["status"] == "blocked" else "failed"
+            error_text = str(result.get("error") or "")
+            break
+        if branch_next:
+            current = branch_next
+            after_branch_jump = True
+        else:
+            explicit_next = node.get("next")
+            if explicit_next:
+                current = str(explicit_next)
+                after_branch_jump = False
+            elif after_branch_jump:
+                # Branch targets are terminal unless they declare an explicit next.
+                current = None
+            else:
+                current = _next_node(node_id)
+
+    if dry_run and status == "completed":
+        status = "dry_run"
+    record = {
+        "run_id": run_id,
+        "workflow": name,
+        "status": status,
+        "dry_run": bool(dry_run),
+        "started_at": started,
+        "ended_at": time.time(),
+        "trigger": dict(trigger or {}),
+        "steps": results,
+        "output": last_output,
+        "error": error_text,
+    }
+    try:
+        store.append_run(record)
+    except OSError:
+        pass
+    return {
+        "ok": status in ("completed", "dry_run"),
+        "workflow": name,
+        "run_id": run_id,
+        "status": status,
+        "dry_run": bool(dry_run),
+        "steps": results,
+        "output": last_output,
+        "error": error_text,
+    }
+
+
+def _file_signature(path: Path) -> str:
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return ""
+    return hashlib.sha256(data).hexdigest()
+
+
+def _interval_seconds(expr: str) -> float:
+    text = str(expr or "").strip().lower()
+    match = re.match(r"^(?:every\s+)?(\d+(?:\.\d+)?)\s*(s|m|h|d)?$", text)
+    if not match:
+        return 0.0
+    mult = {"s": 1, "m": 60, "h": 3600, "d": 86400}.get(match.group(2) or "s", 1)
+    return float(match.group(1)) * mult
+
+
+async def check_event_triggers(
+    config_dir: Optional[Any] = None,
+    *,
+    now: Optional[float] = None,
+    force: bool = False,
+) -> List[Dict[str, Any]]:
+    """Evaluate schedule/file_change triggers and run matching workflows."""
+    store = WorkflowStore(config_dir)
+    state = store.read_state()
+    ts = time.time() if now is None else float(now)
+    fired: List[Dict[str, Any]] = []
+    for name in store.names():
+        try:
+            data = store.load(name)
+        except Exception:
+            continue
+        trigger = data.get("trigger") or {}
+        if not isinstance(trigger, Mapping):
+            continue
+        ttype = str(trigger.get("type") or "").strip().lower()
+        wf_state = state.get(name)
+        if not isinstance(wf_state, dict):
+            wf_state = {}
+        if ttype == "file_change":
+            paths = trigger.get("paths") or trigger.get("path") or []
+            if isinstance(paths, str):
+                paths = [paths]
+            seen: Dict[str, str] = dict(wf_state.get("files") or {})
+            changed = False
+            for raw_path in paths:
+                path = Path(str(raw_path)).expanduser()
+                digest = _file_signature(path)
+                previous = seen.get(str(path))
+                if previous is not None and digest != previous:
+                    changed = True
+                seen[str(path)] = digest
+            wf_state["files"] = seen
+            if changed or (force and paths):
+                result = await run_workflow(
+                    name, config_dir=config_dir, trigger={"type": "file_change"}
+                )
+                fired.append({"workflow": name, "trigger": "file_change", "run": result})
+        elif ttype == "schedule":
+            interval = _interval_seconds(str(trigger.get("schedule") or ""))
+            last = float(wf_state.get("last_schedule_run") or 0.0)
+            due = interval > 0 and (last <= 0 or ts - last >= interval)
+            if due:
+                wf_state["last_schedule_run"] = ts
+                result = await run_workflow(
+                    name, config_dir=config_dir, trigger={"type": "schedule"}
+                )
+                fired.append({"workflow": name, "trigger": "schedule", "run": result})
+        state[name] = wf_state
+    store.write_state(state)
+    return fired
+
+
+def workflow_webhook_token(config_dir: Optional[Any] = None) -> str:
+    """Return (creating if needed) the loopback webhook token at 0o600."""
+    root = _resolve_root(config_dir)
+    path = root / WEBHOOK_TOKEN_FILENAME
+    if path.is_file():
+        try:
+            token = path.read_text(encoding="utf-8").strip()
+        except OSError:
+            token = ""
+        if token:
+            return token
+    token = secrets.token_urlsafe(32)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(token + "\n", encoding="utf-8")
+    try:
+        import os
+
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return token
+
+
+async def handle_webhook(
+    name: str,
+    token: str,
+    *,
+    payload: Optional[Mapping[str, Any]] = None,
+    config_dir: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Validate a webhook token and run the matching workflow."""
+    expected = workflow_webhook_token(config_dir)
+    if not token or not secrets.compare_digest(str(token), expected):
+        return {"ok": False, "status": "unauthorized", "error": "Invalid webhook token."}
+    store = WorkflowStore(config_dir)
+    try:
+        data = store.load(name)
+    except ValueError as exc:
+        return {"ok": False, "status": "not_found", "error": str(exc)}
+    trigger = data.get("trigger") or {}
+    if str((trigger or {}).get("type") or "").lower() != "webhook":
+        return {
+            "ok": False,
+            "status": "not_found",
+            "error": f"Workflow '{name}' is not webhook-triggered.",
+        }
+    return await run_workflow(
+        data,
+        config_dir=config_dir,
+        trigger={"type": "webhook", "payload": dict(payload or {})},
+    )
+
+
+def create_webhook_server(
+    port: int = 41145,
+    *,
+    config_dir: Optional[Any] = None,
+) -> Any:
+    """Create a loopback-only token-authenticated webhook HTTP server."""
+    import asyncio
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, urlparse
+
+    class _Handler(BaseHTTPRequestHandler):
+        server_version = "ZelyrWebhook/1.0"
+
+        def log_message(self, _format: str, *_args: Any) -> None:  # quiet
+            return
+
+        def _reply(self, status: int, payload: Mapping[str, Any]) -> None:
+            body = json.dumps(dict(payload), default=str).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _is_loopback(self) -> bool:
+            return str(self.client_address[0]) in ("127.0.0.1", "::1", "localhost")
+
+        def do_POST(self) -> None:  # noqa: N802
+            if not self._is_loopback():
+                self._reply(403, {"ok": False, "error": "Loopback only."})
+                return
+            parsed = urlparse(self.path)
+            parts = [p for p in parsed.path.split("/") if p]
+            if len(parts) != 2 or parts[0] != "hook":
+                self._reply(404, {"ok": False, "error": "Use /hook/<workflow>."})
+                return
+            name = parts[1]
+            token = (
+                self.headers.get("X-Zelyr-Token")
+                or (parse_qs(parsed.query).get("token") or [""])[0]
+            )
+            length = 0
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = 0
+            payload: Dict[str, Any] = {}
+            if length > 0:
+                try:
+                    parsed_body = json.loads(self.rfile.read(length).decode("utf-8"))
+                    if isinstance(parsed_body, dict):
+                        payload = parsed_body
+                except Exception:
+                    payload = {}
+            result = asyncio.run(handle_webhook(name, token, payload=payload, config_dir=config_dir))
+            self._reply(200 if result.get("ok") else 401 if result.get("status") == "unauthorized" else 404, result)
+
+        def do_GET(self) -> None:  # noqa: N802
+            self._reply(405, {"ok": False, "error": "POST /hook/<workflow> with X-Zelyr-Token."})
+
+    return ThreadingHTTPServer(("127.0.0.1", int(port)), _Handler)
+
+
+__all__ = [
+    "WorkflowStore",
+    "run_workflow",
+    "check_event_triggers",
+    "handle_webhook",
+    "workflow_webhook_token",
+    "create_webhook_server",
+    "interpolate",
+]

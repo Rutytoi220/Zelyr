@@ -748,3 +748,26 @@ class TestSpawnSubagentGuardrails:
         assert escalated.error_type == "policy_denied"
         assert "PrivilegeEscalationBlocked" in (escalated.error or "")
         assert created["count"] == 0
+
+
+def test_failure_recovery_directives_and_tool_aliases(tmp_path, monkeypatch):
+    """The orchestrator advertises failure-recovery guidance and workflow/edit aliases."""
+    from zelyr.agents.native_orchestrator import (
+        FAILURE_RECOVERY_DIRECTIVES,
+        NativeOrchestrator,
+    )
+    from zelyr.config import ZelyrConfig
+
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config"))
+    orch = NativeOrchestrator(config=ZelyrConfig())
+    prompt = orch._build_system_prompt(base_directives="[TEST CORE DIRECTIVES]")
+    assert FAILURE_RECOVERY_DIRECTIVES in prompt
+    assert "Never repeat an identical failing tool call" in prompt
+    assert "spawn_subagent" in prompt
+    assert "edit_file" in prompt
+    assert "run_workflow" in prompt
+
+    assert NativeOrchestrator.normalize_tool_name("patch_file") == "edit_file"
+    assert NativeOrchestrator.normalize_tool_name("apply_patch") == "edit_file"
+    assert NativeOrchestrator.normalize_tool_name("run_flow") == "run_workflow"
+    assert NativeOrchestrator.normalize_tool_name("subagent") == "spawn_subagent"

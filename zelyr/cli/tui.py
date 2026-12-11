@@ -612,6 +612,7 @@ COMMAND_REGISTRY: dict[str, str] = {
     "/skill": "Manage SKILL.md playbooks (list, show, match, replay, export, import, new, remove)",
     "/memory": "Show MEMORY.md profile budget and usage",
     "/usage": "Show session token counts and local/cloud cost estimate (/usage [reset])",
+    "/flow": "Run declarative event-driven workflows (/flow [list|new <name>|run <name> [--dry-run]|history])",
     "/soul": "Inspect or initialize SOUL.md persona and operating boundaries (/soul [show|init|edit-path])",
     "/heartbeat": "Inspect, initialize, or run HEARTBEAT.md proactive checks (/heartbeat [status|init|run])",
     "/recall": "Search MEMORY.md, SKILL.md playbooks, and past sessions",
@@ -662,6 +663,7 @@ SLASH_PALETTE: tuple[tuple[str, str], ...] = tuple(
         "/skill",
         "/memory",
         "/usage",
+        "/flow",
         "/soul",
         "/heartbeat",
         "/recall",
@@ -3185,6 +3187,62 @@ def create_tui_app() -> Application[None]:
                         )
                 except Exception as exc:
                     chat_history.text += f"\n[Heartbeat] Failed ({exc}).\n"
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                get_app().invalidate()
+                return False
+            if cmd == "/flow":
+                from zelyr.engine.workflows import WorkflowStore, run_workflow
+
+                sub = parts[1].lower() if len(parts) > 1 else "list"
+                store = WorkflowStore()
+                if sub == "new":
+                    name = parts[2] if len(parts) > 2 else ""
+                    if not name:
+                        chat_history.text += "\n[Flow] Usage: /flow new <name>\n"
+                    else:
+                        try:
+                            path = store.create(name)
+                            chat_history.text += f"\n[Flow] ✓ Created {path} (0o600)\n"
+                        except Exception as exc:
+                            chat_history.text += f"\n[Flow] Create failed: {exc}\n"
+                elif sub == "run":
+                    name = parts[2] if len(parts) > 2 else ""
+                    dry_run = "--dry-run" in parts[3:]
+                    if not name:
+                        chat_history.text += "\n[Flow] Usage: /flow run <name> [--dry-run]\n"
+                    else:
+                        async def _run_flow_task(wf_name: str = name, wf_dry: bool = dry_run) -> None:
+                            try:
+                                result = await run_workflow(wf_name, dry_run=wf_dry)
+                                chat_history.text += (
+                                    f"\n[Flow] {wf_name} -> {result.get('status')} "
+                                    f"({len(result.get('steps') or [])} step(s))\n"
+                                )
+                                for step in result.get("steps") or []:
+                                    if step.get("error"):
+                                        chat_history.text += f"  ⚠ {step.get('id')}: {step.get('error')}\n"
+                            except Exception as exc:
+                                chat_history.text += f"\n[Flow] Run failed: {exc}\n"
+                            chat_history.buffer.cursor_position = len(chat_history.text)
+                            get_app().invalidate()
+
+                        asyncio.ensure_future(_run_flow_task())
+                elif sub == "history":
+                    records = store.history(limit=10)
+                    if not records:
+                        chat_history.text += "\n[Flow] No workflow runs recorded yet.\n"
+                    else:
+                        chat_history.text += "\n[Flow] Recent runs:\n" + "".join(
+                            f"  {rec.get('run_id')} {rec.get('workflow')} -> {rec.get('status')}\n"
+                            for rec in records
+                        )
+                else:
+                    names = store.names()
+                    chat_history.text += (
+                        "\n[Flow] "
+                        + (", ".join(names) if names else "No workflows configured. Run /flow new <name>.")
+                        + "\n"
+                    )
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 get_app().invalidate()
                 return False

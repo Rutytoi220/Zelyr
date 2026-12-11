@@ -5144,6 +5144,123 @@ def cmd_routine_run(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def cmd_flow(args: argparse.Namespace) -> None:
+    """List, create, run, or inspect declarative event-driven workflows."""
+    import asyncio
+
+    from zelyr.engine.workflows import WorkflowStore, run_workflow, workflow_webhook_token
+
+    want_json = bool(getattr(args, "json", False))
+    action = getattr(args, "flow_cmd", None) or "list"
+    store = WorkflowStore()
+
+    if action == "new":
+        name = str(getattr(args, "name", "") or "").strip()
+        if not name:
+            _routine_error(args, "Usage: zelyr flow new <name>")
+            return
+        try:
+            path = store.create(name)
+        except (ValueError, OSError) as exc:
+            _routine_error(args, str(exc))
+            return
+        payload = {"ok": True, "name": path.stem, "path": str(path), "created": True}
+        if want_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            _print(f"[green]✓[/green] Workflow [bold]{path.stem}[/bold] -> {path} (0o600)")
+        return
+
+    if action == "run":
+        name = str(getattr(args, "name", "") or "").strip()
+        if not name:
+            _routine_error(args, "Usage: zelyr flow run <name> [--dry-run] [--json]")
+            return
+        dry_run = bool(getattr(args, "dry_run", False))
+        try:
+            result = asyncio.run(run_workflow(name, dry_run=dry_run))
+        except Exception as exc:
+            _routine_error(args, f"Workflow failed to start: {exc}")
+            return
+        if want_json:
+            print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+        else:
+            _print(
+                f"[bold]{result.get('workflow')}[/bold] -> {result.get('status')} "
+                f"({len(result.get('steps') or [])} step(s), run={result.get('run_id')})"
+            )
+            for step in result.get("steps") or []:
+                status = step.get("status")
+                badge = "[green]✓[/green]" if status == "ok" else "[yellow]•[/yellow]"
+                _print(f"  {badge} {step.get('id')} ({step.get('type')}): {status}")
+                if step.get("error"):
+                    _print(f"      [dim]{step.get('error')}[/dim]")
+        if not result.get("ok"):
+            sys.exit(1)
+        return
+
+    if action == "history":
+        limit = int(getattr(args, "limit", 20) or 20)
+        records = store.history(limit=limit)
+        if want_json:
+            print(json.dumps({"ok": True, "count": len(records), "runs": records}, ensure_ascii=False, indent=2))
+            return
+        if not records:
+            _print("[dim]No workflow runs recorded yet.[/dim]")
+            return
+        for record in records:
+            _print(
+                f"{record.get('run_id', '?')}  {record.get('workflow')}  "
+                f"{record.get('status')}  steps={len(record.get('steps') or [])}"
+            )
+        return
+
+    if action in ("serve-webhooks", "serve_webhooks"):
+        from zelyr.engine.workflows import create_webhook_server
+
+        port = int(getattr(args, "port", 41145) or 41145)
+        token = workflow_webhook_token()
+        try:
+            server = create_webhook_server(port)
+        except OSError as exc:
+            _routine_error(args, f"Could not bind 127.0.0.1:{port}: {exc}")
+            return
+        if want_json:
+            print(json.dumps({"ok": True, "url": f"http://127.0.0.1:{port}/hook/<name>", "token": token}, indent=2))
+        else:
+            _print(f"[bold]Webhook listener[/bold] on http://127.0.0.1:{port}/hook/<name>")
+            _print(f"  token: {token}  (0o600 in <config_dir>/webhook_token)")
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
+        return
+
+    names = store.names()
+    items = []
+    for name in names:
+        try:
+            data = store.load(name)
+            items.append({
+                "name": name,
+                "description": str(data.get("description") or ""),
+                "trigger": str((data.get("trigger") or {}).get("type") or "manual"),
+                "nodes": len(data.get("nodes") or []),
+            })
+        except Exception:
+            items.append({"name": name, "description": "", "trigger": "invalid", "nodes": 0})
+    if want_json:
+        print(json.dumps({"ok": True, "count": len(items), "workflows": items}, ensure_ascii=False, indent=2))
+        return
+    if not items:
+        _print("[dim]No workflows configured. Run `zelyr flow new <name>`.[/dim]")
+        return
+    for item in items:
+        _print(f"{item['name']:<24} [{item['trigger']}] {item['nodes']} node(s)  {item['description']}")
+
+
 def cmd_routine_run_due(args: argparse.Namespace) -> None:
     """Execute all currently due SKILL.md routines immediately via SkillRoutineRunner."""
     from zelyr.engine.skills_and_memory import SkillRoutineRunner, SkillRoutineStore
@@ -5183,6 +5300,16 @@ def cmd_routine_run_due(args: argparse.Namespace) -> None:
         heartbeat_payload = None
     payload["heartbeat"] = heartbeat_payload
 
+    workflow_triggers: List[Dict[str, Any]] = []
+    if not dry_run:
+        try:
+            from zelyr.engine.workflows import check_event_triggers
+
+            workflow_triggers = asyncio.run(check_event_triggers())
+        except Exception:
+            workflow_triggers = []
+    payload["workflow_triggers"] = workflow_triggers
+
     if want_json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
@@ -5208,6 +5335,12 @@ def cmd_routine_run_due(args: argparse.Namespace) -> None:
             _print(
                 f"[bold]Heartbeat alert:[/bold] {heartbeat_payload.get('alerts', 0)} anomaly(ies) "
                 "logged to routine_history.jsonl."
+            )
+        for fired in workflow_triggers:
+            run_info = fired.get("run") or {}
+            _print(
+                f"[cyan]⚙[/cyan] Workflow [bold]{fired.get('workflow')}[/bold] "
+                f"fired via {fired.get('trigger')} -> {run_info.get('status')}"
             )
     if failures:
         sys.exit(1)
@@ -5635,6 +5768,25 @@ def _build_parser() -> argparse.ArgumentParser:
     p_hb_run = hb_sub.add_parser("run", help="Evaluate HEARTBEAT.md silently; alert only on anomalies")
     p_hb_run.add_argument("--dry-run", action="store_true", default=False, help="Evaluate without logging or notifying")
     p_hb_run.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+
+    p_flow = sub.add_parser("flow", help="Run declarative event-driven workflows (tool/branch/trajectory/llm)")
+    p_flow.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+    flow_sub = p_flow.add_subparsers(dest="flow_cmd")
+    p_flow_list = flow_sub.add_parser("list", help="List configured workflows")
+    p_flow_list.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+    p_flow_new = flow_sub.add_parser("new", help="Create a starter workflow at 0o600")
+    p_flow_new.add_argument("name", help="Workflow name")
+    p_flow_new.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+    p_flow_run = flow_sub.add_parser("run", help="Execute a workflow with policy gating")
+    p_flow_run.add_argument("name", help="Workflow name")
+    p_flow_run.add_argument("--dry-run", action="store_true", default=False, help="Validate nodes/policy without executing")
+    p_flow_run.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+    p_flow_hist = flow_sub.add_parser("history", help="Show recent workflow runs")
+    p_flow_hist.add_argument("--limit", type=int, default=20, help="Maximum runs to show")
+    p_flow_hist.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+    p_flow_serve = flow_sub.add_parser("serve-webhooks", help="Run loopback webhook listener (127.0.0.1)")
+    p_flow_serve.add_argument("--port", type=int, default=41145, help="Loopback port (default 41145)")
+    p_flow_serve.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
 
     p_status = sub.add_parser("status", help="Show system + daemon status")
     p_status.add_argument(
@@ -6376,6 +6528,9 @@ def _is_fast_path_invocation(raw_args: List[str]) -> bool:
             try:
                 if heartbeat_file.is_file() and heartbeat_file.stat().st_size > 0:
                     return False
+                workflows_dir = Path(cfg_override or "~/.config/zelyr").expanduser() / "workflows"
+                if workflows_dir.is_dir() and any(workflows_dir.glob("*.json")):
+                    return False
             except OSError:
                 pass
             return True
@@ -6440,6 +6595,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         "waybar":     cmd_waybar,
         "soul":       cmd_soul,
         "heartbeat":  cmd_heartbeat,
+        "flow":       cmd_flow,
         "systemd":    cmd_systemd,
         "completion": cmd_completion,
         "context":    cmd_context,

@@ -106,6 +106,7 @@ COMMANDS = {
     "/pty": "Inspect and control active PTY terminal sessions (/pty [list|open [--name <alias>] <cmd...>|send <id> <text>|read <id>|resize <id> <cols> <rows>|log <id> [limit]|save <id> [path]|learn <id> [skill]|close <id|all>])",
     "/memory": "Manage MEMORY.md and semantic memories (/memory show|add|remove|compact|list)",
     "/usage": "Show session token counts and local/cloud cost estimate (/usage [reset])",
+    "/flow": "Run declarative event-driven workflows (/flow list|new <name>|run <name> [--dry-run]|history)",
     "/soul": "Inspect or initialize SOUL.md persona and boundaries (/soul show|init|edit-path)",
     "/heartbeat": "Inspect, initialize, or run HEARTBEAT.md checks (/heartbeat status|init|run)",
     "/recall": "Search MEMORY.md, SKILL.md, and past sessions (/recall <query>)",
@@ -131,6 +132,10 @@ slash_completer = WordCompleter(
         "/memory compact",
         "/usage",
         "/usage reset",
+        "/flow",
+        "/flow list",
+        "/flow run",
+        "/flow history",
         "/soul",
         "/soul show",
         "/soul init",
@@ -2122,6 +2127,60 @@ class InlineRepl:
                     console.print()
             except Exception as exc:
                 console.print(f"[error]Heartbeat command failed: {exc}[/error]\n")
+            return True
+
+        elif cmd == "/flow":
+            import asyncio as _asyncio
+
+            from zelyr.engine.workflows import WorkflowStore, run_workflow
+
+            sub = parts[1].lower().strip() if len(parts) > 1 else "list"
+            store = WorkflowStore()
+            if sub == "new":
+                name = parts[2] if len(parts) > 2 else ""
+                if not name:
+                    console.print("[label]Usage:[/label] /flow new <name>\n")
+                else:
+                    try:
+                        path = store.create(name)
+                        console.print(f"[success]✓[/success] Created workflow {path} (0o600)\n")
+                    except Exception as exc:
+                        console.print(f"[error]Flow create failed: {exc}[/error]\n")
+            elif sub == "run":
+                name = parts[2] if len(parts) > 2 else ""
+                dry_run = "--dry-run" in parts[3:]
+                if not name:
+                    console.print("[label]Usage:[/label] /flow run <name> [--dry-run]\n")
+                else:
+                    try:
+                        result = _asyncio.run(run_workflow(name, dry_run=dry_run))
+                        console.print(
+                            f"[label]Flow:[/label] {name} -> {result.get('status')} "
+                            f"({len(result.get('steps') or [])} step(s))"
+                        )
+                        for step in result.get("steps") or []:
+                            if step.get("error"):
+                                console.print(f"  ⚠ {step.get('id')}: {step.get('error')}")
+                        console.print()
+                    except Exception as exc:
+                        console.print(f"[error]Flow run failed: {exc}[/error]\n")
+            elif sub == "history":
+                records = store.history(limit=10)
+                if not records:
+                    console.print("[dim]No workflow runs recorded yet.[/dim]\n")
+                else:
+                    for rec in records:
+                        console.print(
+                            f"  {rec.get('run_id')} {rec.get('workflow')} -> {rec.get('status')}"
+                        )
+                    console.print()
+            else:
+                names = store.names()
+                console.print(
+                    "[label]Workflows:[/label] "
+                    + (", ".join(names) if names else "(none) — run /flow new <name>")
+                    + "\n"
+                )
             return True
 
         elif cmd == "/usage":

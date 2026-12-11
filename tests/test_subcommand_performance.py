@@ -2902,3 +2902,108 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
         self.assertEqual(res_usage.returncode, 0, res_usage.stderr)
         self.assertIn("--continue", res_usage.stdout)
         self.assertIn("--resume", res_usage.stdout)
+
+    def test_flow_cli_new_run_history_json_and_help_hygiene(self):
+        """zelyr flow new/run/history persist 0o600 workflows and keep --help lazy."""
+        import json
+        import stat
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from zelyr.cli.main import _is_fast_path_invocation
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            cfg_dir = Path(env["ZELYR_CONFIG_DIR"])
+
+            def _run(*cli_args: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", *cli_args],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=60,
+                )
+
+            res_new = _run("flow", "new", "ci-demo", "--json")
+            self.assertEqual(res_new.returncode, 0, res_new.stderr + res_new.stdout)
+            new_payload = json.loads(res_new.stdout)
+            self.assertTrue(new_payload["ok"])
+            workflow_path = Path(new_payload["path"])
+            self.assertEqual(workflow_path, cfg_dir / "workflows" / "ci-demo.json")
+            self.assertTrue(workflow_path.is_file())
+            self.assertEqual(stat.S_IMODE(workflow_path.stat().st_mode), 0o600)
+
+            workflow_path.write_text(
+                json.dumps(
+                    {
+                        "name": "ci-demo",
+                        "description": "Echo workflow",
+                        "trigger": {"type": "schedule", "schedule": "every 1h"},
+                        "start": "echo",
+                        "nodes": [
+                            {"id": "echo", "type": "tool", "tool": "echo", "args": {"text": "flow-ok"}}
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(workflow_path, 0o600)
+
+            res_list = _run("flow", "list", "--json")
+            self.assertEqual(res_list.returncode, 0, res_list.stderr)
+            names = {item["name"] for item in json.loads(res_list.stdout)["workflows"]}
+            self.assertIn("ci-demo", names)
+
+            res_run = _run("flow", "run", "ci-demo", "--json")
+            self.assertEqual(res_run.returncode, 0, res_run.stderr + res_run.stdout)
+            run_payload = json.loads(res_run.stdout)
+            self.assertTrue(run_payload["ok"])
+            self.assertEqual(run_payload["status"], "completed")
+            self.assertEqual(run_payload["steps"][0]["id"], "echo")
+            self.assertEqual(run_payload["output"], "flow-ok")
+
+            res_dry = _run("flow", "run", "ci-demo", "--dry-run", "--json")
+            self.assertEqual(res_dry.returncode, 0, res_dry.stderr)
+            self.assertEqual(json.loads(res_dry.stdout)["status"], "dry_run")
+
+            res_hist = _run("flow", "history", "--json")
+            self.assertEqual(res_hist.returncode, 0, res_hist.stderr)
+            history = json.loads(res_hist.stdout)
+            self.assertGreaterEqual(history["count"], 1)
+            runs_path = cfg_dir / "workflow_runs.jsonl"
+            self.assertTrue(runs_path.is_file())
+            self.assertEqual(stat.S_IMODE(runs_path.stat().st_mode), 0o600)
+
+            # Existing run-due fast path must defer to Python when workflows exist.
+            with patch.dict(os.environ, {"ZELYR_CONFIG_DIR": str(cfg_dir)}, clear=False):
+                self.assertFalse(_is_fast_path_invocation(["routine", "run-due", "--json"]))
+
+        help_code = (
+            "import sys\n"
+            "from zelyr.cli.main import main\n"
+            "sys.argv = ['zelyr', '--help']\n"
+            "try:\n"
+            "    main()\n"
+            "except SystemExit:\n"
+            "    pass\n"
+            "assert 'zelyr.engine.workflows' not in sys.modules\n"
+            "assert 'zelyr.tools.edit_file' not in sys.modules\n"
+            "assert 'litellm' not in sys.modules\n"
+        )
+        res_help = subprocess.run(
+            [sys.executable, "-c", help_code],
+            capture_output=True,
+            text=True,
+            env=os.environ.copy(),
+        )
+        self.assertEqual(res_help.returncode, 0, res_help.stderr)
+        res_usage = subprocess.run(
+            [sys.executable, "-m", "zelyr.cli.main", "flow", "--help"],
+            capture_output=True,
+            text=True,
+            env=os.environ.copy(),
+        )
+        self.assertEqual(res_usage.returncode, 0, res_usage.stderr)
+        self.assertIn("serve-webhooks", res_usage.stdout)

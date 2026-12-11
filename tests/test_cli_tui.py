@@ -387,6 +387,7 @@ def test_tui_command_palette_order_and_obsidian_style(monkeypatch: pytest.Monkey
         "/skill",
         "/memory",
         "/usage",
+        "/flow",
         "/soul",
         "/heartbeat",
         "/recall",
