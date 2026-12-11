@@ -225,3 +225,144 @@ def test_edit_file_surgical_replace_ambiguity_and_rollback(tmp_path):
     )
     assert passing.success is True
     assert "return 42" in target.read_text(encoding="utf-8")
+
+
+def test_edit_file_checkpoint_and_undo_restores_exact_bytes(tmp_path, monkeypatch):
+    """Every edit_file write records a checkpoint that /undo restores exactly."""
+    from zelyr.engine.checkpoints import list_checkpoints, undo_last_checkpoint
+
+    config_dir = tmp_path / "config"
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_dir))
+    target = tmp_path / "sample.py"
+    target.write_text("def f():\n    return 1\n", encoding="utf-8")
+    target.chmod(0o640)
+    before = target.read_bytes()
+    before_mode = stat.S_IMODE(target.stat().st_mode)
+
+    tool = EditFileTool()
+    result = tool.execute(
+        {"path": str(target), "old_text": "    return 1", "new_text": "    return 2"}
+    )
+    assert result.success is True
+    checkpoint_id = result.metadata["checkpoint_id"]
+    assert checkpoint_id and checkpoint_id.startswith("cp_")
+    assert target.read_bytes() != before
+
+    checkpoints = list_checkpoints(config_dir=config_dir)
+    assert len(checkpoints) == 1
+    assert checkpoints[0]["id"] == checkpoint_id
+    assert checkpoints[0]["path"] == str(target)
+    cp_dir = config_dir / "checkpoints"
+    assert stat.S_IMODE(cp_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE((cp_dir / "checkpoints.jsonl").stat().st_mode) == 0o600
+    assert stat.S_IMODE((cp_dir / checkpoints[0]["snapshot"]).stat().st_mode) == 0o600
+
+    undone = undo_last_checkpoint(config_dir=config_dir)
+    assert undone["ok"] is True
+    assert target.read_bytes() == before
+    assert stat.S_IMODE(target.stat().st_mode) == before_mode
+
+    # Explicit IDs work too.
+    again = tool.execute(
+        {"path": str(target), "old_text": "    return 1", "new_text": "    return 3"}
+    )
+    assert again.success is True
+    explicit = undo_last_checkpoint(again.metadata["checkpoint_id"], config_dir=config_dir)
+    assert explicit["ok"] is True
+    assert target.read_bytes() == before
+
+
+def test_telegram_bridge_allowlist_and_command_routing(tmp_path, monkeypatch):
+    """Unauthorized chats are dropped; authorized commands route offline via mock transport."""
+    from zelyr.engine import workflows as wf
+    from zelyr.engine.telegram_bridge import TelegramBridge, TelegramConfigStore
+
+    config_dir = tmp_path / "config"
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_dir))
+    monkeypatch.setenv("ZELYR_DISABLE_NOTIFY", "1")
+    store = TelegramConfigStore(config_dir)
+    store.setup("123456:test-token", "42")
+    assert stat.S_IMODE(store.path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(config_dir.stat().st_mode) == 0o700
+    assert json.loads(store.path.read_text(encoding="utf-8"))["allowed_chat_id"] == "42"
+
+    from zelyr.engine.skills_and_memory import init_heartbeat_file
+
+    init_heartbeat_file(config_dir)
+    (config_dir / "HEARTBEAT.md").write_text("- [ ] disk-usage-above-100%\n", encoding="utf-8")
+
+    wf.WorkflowStore(config_dir).save(
+        "tg-demo",
+        {
+            "name": "tg-demo",
+            "nodes": [{"id": "echo", "type": "tool", "tool": "echo", "args": {"text": "flow-ok"}}],
+        },
+    )
+
+    updates = [
+        {"update_id": 10, "message": {"chat": {"id": 999}, "text": "/status"}},
+        {"update_id": 11, "message": {"chat": {"id": 42}, "text": "/status"}},
+        {"update_id": 12, "message": {"chat": {"id": 42}, "text": "/heartbeat"}},
+        {"update_id": 13, "message": {"chat": {"id": 42}, "text": "/flow run tg-demo"}},
+        {"update_id": 14, "message": {"chat": {"id": 42}, "text": "/usage"}},
+        {"update_id": 15, "message": {"chat": {"id": 42}, "text": "summarize the host"}},
+    ]
+    calls = []
+
+    def transport(url, data=None, timeout=30.0):
+        calls.append((url, dict(data or {})))
+        assert url.startswith("https://api.telegram.org/bot123456:test-token/")
+        if "getUpdates" in url:
+            return {"ok": True, "result": updates}
+        return {"ok": True}
+
+    class _FakeOrchestrator:
+        async def generate_stream(self, payload):
+            yield {"choices": [{"delta": {"content": "bounded-remote-reply"}}]}
+
+    bridge = TelegramBridge(
+        config_dir, transport=transport, orchestrator_factory=lambda: _FakeOrchestrator()
+    )
+    result = bridge.poll_once()
+
+    assert result["ok"] is True
+    assert result["ignored"] == 1
+    assert result["processed"] == 5
+    sent_texts = [
+        data.get("text", "") for url, data in calls if "sendMessage" in url
+    ]
+    joined = "\n".join(sent_texts)
+    assert "Zelyr status" in joined
+    assert "HEARTBEAT_OK" in joined
+    assert "flow-ok" in joined
+    assert "Token Usage" in joined
+    assert "bounded-remote-reply" in joined
+    assert all(data.get("chat_id") == "42" for url, data in calls if "sendMessage" in url)
+    # Only the injected transport was used; getUpdates was called exactly once.
+    assert sum(1 for url, _ in calls if "getUpdates" in url) == 1
+
+
+def test_telegram_setup_persists_last_update_and_chunks_long_messages(tmp_path):
+    """Config persists last_update_id and replies chunk under Telegram's limit."""
+    from zelyr.engine.telegram_bridge import TelegramBridge, TelegramConfigStore
+
+    config_dir = tmp_path / "config"
+    store = TelegramConfigStore(config_dir)
+    store.setup("tok", "7")
+
+    sent = []
+
+    def transport(url, data=None, timeout=30.0):
+        if "getUpdates" in url:
+            return {"ok": True, "result": [{"update_id": 77, "message": {"chat": {"id": 7}, "text": "/flow list"}}]}
+        sent.append(dict(data or {}))
+        return {"ok": True}
+
+    bridge = TelegramBridge(config_dir, transport=transport)
+    assert bridge.handle_message("/flow list").startswith("Workflows:")
+    chunks = bridge._chunks("x" * 9000)
+    assert len(chunks) >= 3
+    assert all(len(chunk) <= 4000 for chunk in chunks)
+    result = bridge.poll_once()
+    assert result["ok"] is True
+    assert store.load()["last_update_id"] == 77

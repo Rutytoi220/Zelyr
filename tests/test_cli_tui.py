@@ -3844,3 +3844,59 @@ def test_tui_live_slash_menu_plain_meta_and_dynamic_height(
     assert slash_float.bottom == 5
     assert not slash_float.xcursor
     assert slash_window.content.show_cursor is False
+
+
+def test_tui_and_repl_undo_restore_checkpoint(tmp_path, monkeypatch):
+    """TUI/REPL /undo list and restore the latest checkpoint."""
+    import io
+    from rich.console import Console
+    import zelyr.cli.repl as repl_mod
+    from zelyr.config import ZelyrConfig
+    from zelyr.engine.checkpoints import record_file_checkpoint
+    from zelyr.tools.edit_file import EditFileTool
+
+    config_dir = tmp_path / "config"
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_dir))
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+    monkeypatch.setattr(tui_mod, "get_config", lambda: ZelyrConfig())
+
+    target = tmp_path / "undo_me.py"
+    target.write_text("value = 1\n", encoding="utf-8")
+    original = target.read_text(encoding="utf-8")
+    result = EditFileTool().execute(
+        {"path": str(target), "old_text": "value = 1", "new_text": "value = 2"}
+    )
+    assert result.success is True
+    checkpoint_id = result.metadata["checkpoint_id"]
+    assert checkpoint_id
+
+    app = create_tui_app()
+    accept = app.current_buffer.accept_handler
+    monkeypatch.setattr(tui_mod, "get_app", lambda: _FakeApp())
+    accept(SimpleNamespace(text="/undo list"))
+    history_text = app.layout.container.content.children[1].content.buffer.text
+    assert checkpoint_id in history_text
+    assert str(target) in history_text
+
+    accept(SimpleNamespace(text="/undo"))
+    assert target.read_text(encoding="utf-8") == original
+    assert "Restored" in app.layout.container.content.children[1].content.buffer.text
+
+    # REPL /undo uses the same checkpoint store.
+    EditFileTool().execute({"path": str(target), "old_text": "value = 1", "new_text": "value = 3"})
+    repl = repl_mod.InlineRepl.__new__(repl_mod.InlineRepl)
+    repl.config = ZelyrConfig()
+    repl.orchestrator = None
+    repl.session_id = "session-undo"
+    repl.session_usage = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "turns": 0}
+    buf = io.StringIO()
+    monkeypatch.setattr(
+        repl_mod,
+        "console",
+        Console(file=buf, theme=repl_mod.TOKYO_NIGHT_THEME, highlight=False, width=120),
+    )
+    assert repl.handle_command("/undo") is True
+    assert target.read_text(encoding="utf-8") == original
+    assert "Restored" in buf.getvalue()
+    assert record_file_checkpoint(target, "manual") is not None

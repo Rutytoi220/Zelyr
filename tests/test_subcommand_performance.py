@@ -3007,3 +3007,104 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
         )
         self.assertEqual(res_usage.returncode, 0, res_usage.stderr)
         self.assertIn("serve-webhooks", res_usage.stdout)
+
+    def test_undo_and_telegram_cli_json_and_help_hygiene(self):
+        """zelyr undo restores checkpoints; zelyr telegram setup/status persist 0o600."""
+        import json
+        import stat
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            cfg_dir = Path(env["ZELYR_CONFIG_DIR"])
+            target = Path(tmp) / "undo_cli.py"
+            target.write_text("answer = 1\n", encoding="utf-8")
+            original = target.read_text(encoding="utf-8")
+
+            from unittest.mock import patch
+            from zelyr.tools.edit_file import EditFileTool
+
+            with patch.dict(os.environ, {"ZELYR_CONFIG_DIR": str(cfg_dir)}, clear=False):
+                edited = EditFileTool().execute(
+                    {"path": str(target), "old_text": "answer = 1", "new_text": "answer = 2"}
+                )
+            self.assertTrue(edited.success)
+            self.assertIn("answer = 2", target.read_text(encoding="utf-8"))
+
+            def _run(*cli_args: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", *cli_args],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=60,
+                )
+
+            res_list = _run("undo", "--list", "--json")
+            self.assertEqual(res_list.returncode, 0, res_list.stderr + res_list.stdout)
+            listed = json.loads(res_list.stdout)
+            self.assertTrue(listed["ok"])
+            self.assertEqual(listed["count"], 1)
+            checkpoint_id = listed["checkpoints"][0]["id"]
+            self.assertTrue(checkpoint_id.startswith("cp_"))
+            checkpoints_jsonl = cfg_dir / "checkpoints" / "checkpoints.jsonl"
+            self.assertEqual(stat.S_IMODE(checkpoints_jsonl.stat().st_mode), 0o600)
+            self.assertEqual(
+                stat.S_IMODE(checkpoints_jsonl.parent.stat().st_mode), 0o700
+            )
+
+            res_undo = _run("undo", "--id", checkpoint_id, "--json")
+            self.assertEqual(res_undo.returncode, 0, res_undo.stderr + res_undo.stdout)
+            undone = json.loads(res_undo.stdout)
+            self.assertTrue(undone["ok"])
+            self.assertEqual(undone["path"], str(target))
+            self.assertEqual(target.read_text(encoding="utf-8"), original)
+
+            res_tg_setup = _run(
+                "telegram", "setup", "--token", "123456:wxyz", "--chat-id", "42", "--json"
+            )
+            self.assertEqual(res_tg_setup.returncode, 0, res_tg_setup.stderr + res_tg_setup.stdout)
+            tg_setup = json.loads(res_tg_setup.stdout)
+            self.assertTrue(tg_setup["ok"])
+            tg_path = Path(tg_setup["path"])
+            self.assertEqual(tg_path, cfg_dir / "telegram.json")
+            self.assertEqual(stat.S_IMODE(tg_path.stat().st_mode), 0o600)
+
+            res_tg_status = _run("telegram", "status", "--json")
+            self.assertEqual(res_tg_status.returncode, 0, res_tg_status.stderr)
+            tg_status = json.loads(res_tg_status.stdout)
+            self.assertTrue(tg_status["configured"])
+            self.assertEqual(tg_status["allowed_chat_id"], "42")
+            self.assertEqual(tg_status["token_suffix"], "wxyz")
+
+        help_code = (
+            "import sys\n"
+            "from zelyr.cli.main import main\n"
+            "sys.argv = ['zelyr', '--help']\n"
+            "try:\n"
+            "    main()\n"
+            "except SystemExit:\n"
+            "    pass\n"
+            "assert 'zelyr.engine.telegram_bridge' not in sys.modules\n"
+            "assert 'zelyr.engine.checkpoints' not in sys.modules\n"
+            "assert 'zelyr.tools.edit_file' not in sys.modules\n"
+            "assert 'litellm' not in sys.modules\n"
+        )
+        res_help = subprocess.run(
+            [sys.executable, "-c", help_code],
+            capture_output=True,
+            text=True,
+            env=os.environ.copy(),
+        )
+        self.assertEqual(res_help.returncode, 0, res_help.stderr)
+        res_usage = subprocess.run(
+            [sys.executable, "-m", "zelyr.cli.main", "--help"],
+            capture_output=True,
+            text=True,
+            env=os.environ.copy(),
+        )
+        self.assertEqual(res_usage.returncode, 0, res_usage.stderr)
+        self.assertIn("undo", res_usage.stdout)
+        self.assertIn("telegram", res_usage.stdout)

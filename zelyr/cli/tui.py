@@ -3418,25 +3418,31 @@ def create_tui_app() -> Application[None]:
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 return False
             if cmd == "/undo":
-                from zelyr.tools.workspace_file import ManageWorkspaceFileTool, get_last_modified_file
+                from zelyr.engine.checkpoints import list_checkpoints, undo_last_checkpoint
 
-                target = get_last_modified_file()
-                if target is None:
-                    chat_history.text += "\n[Undo] No recently modified workspace file to roll back.\n"
-                    chat_history.buffer.cursor_position = len(chat_history.text)
-                    return False
-
-                async def _undo_file() -> None:
-                    tool = ManageWorkspaceFileTool()
-                    res = await tool.execute({"action": "rollback", "path": str(target)})
-                    chat_history.text += (
-                        f"\n[Undo] {'✓' if res.success else '✗'} {target}"
-                        + (f" — {res.error}" if not res.success and res.error else "") + "\n"
-                    )
-                    chat_history.buffer.cursor_position = len(chat_history.text)
-                    get_app().invalidate()
-
-                get_app().create_background_task(_undo_file())
+                sub = parts[1].lower() if len(parts) > 1 else "restore"
+                if sub in ("list", "ls"):
+                    records = list_checkpoints(limit=10)
+                    if not records:
+                        chat_history.text += "\n[Undo] No file checkpoints recorded yet.\n"
+                    else:
+                        chat_history.text += "\n[Undo] Recent file checkpoints:\n" + "".join(
+                            f"  {rec.get('id')}  {rec.get('path')}\n" for rec in records
+                        )
+                else:
+                    checkpoint_id = None
+                    if len(parts) > 1 and sub not in ("restore", "last"):
+                        checkpoint_id = parts[1]
+                    result = undo_last_checkpoint(checkpoint_id)
+                    if result.get("ok"):
+                        chat_history.text += (
+                            f"\n[Undo] ✓ Restored {result.get('path')} "
+                            f"from checkpoint {result.get('checkpoint')}\n"
+                        )
+                    else:
+                        chat_history.text += f"\n[Undo] {result.get('error')}\n"
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                get_app().invalidate()
                 return False
             if cmd == "/doctor":
                 from zelyr.core.ipc import ACTIVE_DAEMONS

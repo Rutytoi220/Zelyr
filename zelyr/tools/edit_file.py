@@ -163,6 +163,15 @@ class EditFileTool(BaseTool):
             )
 
         mode = path.stat().st_mode & 0o7777
+        checkpoint_id = None
+        try:
+            from zelyr.engine.checkpoints import record_file_checkpoint
+
+            checkpoint = record_file_checkpoint(path, reason="edit_file")
+            if checkpoint:
+                checkpoint_id = checkpoint.get("id")
+        except Exception:
+            checkpoint_id = None
         backup = path.with_name(path.name + ".bak")
         try:
             shutil.copy2(path, backup)
@@ -246,6 +255,7 @@ class EditFileTool(BaseTool):
                 "replaced": 1,
                 "verify_cmd": verify_cmd or None,
                 "verify_output": verify_output[-4000:] if verify_output else "",
+                "checkpoint_id": checkpoint_id,
             },
         )
 

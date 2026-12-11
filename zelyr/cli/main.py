@@ -5144,6 +5144,133 @@ def cmd_routine_run(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def cmd_undo(args: argparse.Namespace) -> None:
+    """List or restore non-destructive pre-edit file checkpoints."""
+    from zelyr.engine.checkpoints import list_checkpoints, undo_last_checkpoint
+
+    want_json = bool(getattr(args, "json", False))
+    checkpoint_id = getattr(args, "checkpoint_id", None)
+    if bool(getattr(args, "list", False)):
+        records = list_checkpoints(limit=10)
+        payload = {"ok": True, "count": len(records), "checkpoints": records}
+        if want_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return
+        if not records:
+            _print("[dim]No file checkpoints recorded yet.[/dim]")
+            return
+        for record in records:
+            _print(
+                f"{record.get('id')}  {record.get('path')}  "
+                f"{'existed' if record.get('existed') else 'created'}  "
+                f"{record.get('reason', '')}"
+            )
+        return
+
+    result = undo_last_checkpoint(checkpoint_id)
+    if want_json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    elif result.get("ok"):
+        _print(
+            f"[green]✓[/green] Restored [bold]{result.get('path')}[/bold] "
+            f"from checkpoint {result.get('checkpoint')}"
+        )
+    else:
+        _print(f"[yellow]Undo:[/yellow] {result.get('error')}")
+    if not result.get("ok"):
+        sys.exit(1)
+
+
+def cmd_telegram(args: argparse.Namespace) -> None:
+    """Configure or run the outbound-only Telegram remote bridge."""
+    from zelyr.engine.telegram_bridge import TelegramBridge, TelegramConfigStore
+
+    want_json = bool(getattr(args, "json", False))
+    action = getattr(args, "telegram_cmd", None) or "status"
+    store = TelegramConfigStore()
+
+    if action == "setup":
+        token = str(getattr(args, "token", "") or "").strip()
+        chat_id = str(getattr(args, "chat_id", "") or "").strip()
+        if not token or not chat_id:
+            _routine_error(args, "Usage: zelyr telegram setup --token <BOT_TOKEN> --chat-id <CHAT_ID>")
+            return
+        try:
+            store.setup(token, chat_id)
+        except OSError as exc:
+            _routine_error(args, f"Could not save telegram.json: {exc}")
+            return
+        payload = {
+            "ok": True,
+            "path": str(store.path),
+            "configured": True,
+            "allowed_chat_id": chat_id,
+        }
+        if want_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            _print(f"[green]✓[/green] Telegram configured -> {store.path} (0o600)")
+        return
+
+    if action == "poll-once":
+        try:
+            result = TelegramBridge().poll_once(timeout=0)
+        except Exception as exc:
+            _routine_error(args, f"Telegram poll failed: {exc}")
+            return
+        if want_json:
+            print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+            return
+        if not result.get("ok"):
+            _print(f"[yellow]Telegram:[/yellow] {result.get('error')}")
+            sys.exit(1)
+        _print(
+            f"[bold]Telegram poll:[/bold] processed={result.get('processed', 0)} "
+            f"ignored={result.get('ignored', 0)}"
+        )
+        return
+
+    if action == "serve":
+        interval = float(getattr(args, "interval", 3.0) or 3.0)
+        bridge = TelegramBridge()
+        _print(f"[bold]Telegram bridge[/bold] polling outbound every {interval:.1f}s (Ctrl+C to stop)")
+        try:
+            summary = bridge.serve(interval=interval)
+        except KeyboardInterrupt:
+            summary = {"ok": True, "polls": 0, "processed": 0, "ignored": 0, "stopped": True}
+        if want_json:
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+        else:
+            _print(
+                f"[bold]Telegram bridge stopped:[/bold] polls={summary.get('polls', 0)} "
+                f"processed={summary.get('processed', 0)} ignored={summary.get('ignored', 0)}"
+            )
+        if not summary.get("ok"):
+            sys.exit(1)
+        return
+
+    config = store.load()
+    token = str(config.get("bot_token") or "")
+    payload = {
+        "ok": True,
+        "configured": bool(token and config.get("allowed_chat_id")),
+        "path": str(store.path),
+        "allowed_chat_id": str(config.get("allowed_chat_id") or ""),
+        "last_update_id": int(config.get("last_update_id") or 0),
+        "token_suffix": token[-4:] if token else "",
+    }
+    if want_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    if not payload["configured"]:
+        _print("[dim]Telegram is not configured. Run `zelyr telegram setup`.[/dim]")
+        return
+    _print(
+        f"[bold]Telegram:[/bold] configured (chat_id={payload['allowed_chat_id']}, "
+        f"token=…{payload['token_suffix']}, last_update_id={payload['last_update_id']})"
+    )
+
+
 def cmd_flow(args: argparse.Namespace) -> None:
     """List, create, run, or inspect declarative event-driven workflows."""
     import asyncio
@@ -5768,6 +5895,26 @@ def _build_parser() -> argparse.ArgumentParser:
     p_hb_run = hb_sub.add_parser("run", help="Evaluate HEARTBEAT.md silently; alert only on anomalies")
     p_hb_run.add_argument("--dry-run", action="store_true", default=False, help="Evaluate without logging or notifying")
     p_hb_run.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+
+    p_undo = sub.add_parser("undo", help="List or restore non-destructive pre-edit file checkpoints")
+    p_undo.add_argument("--list", action="store_true", default=False, help="List recent file checkpoints")
+    p_undo.add_argument("--id", dest="checkpoint_id", default=None, help="Restore a specific checkpoint ID")
+    p_undo.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+
+    p_telegram = sub.add_parser("telegram", help="Run the outbound-only Telegram remote bridge")
+    p_telegram.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+    telegram_sub = p_telegram.add_subparsers(dest="telegram_cmd")
+    p_tg_status = telegram_sub.add_parser("status", help="Show Telegram bridge configuration")
+    p_tg_status.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+    p_tg_setup = telegram_sub.add_parser("setup", help="Save bot token and allowlisted chat ID at 0o600")
+    p_tg_setup.add_argument("--token", default="", help="Telegram bot token")
+    p_tg_setup.add_argument("--chat-id", dest="chat_id", default="", help="Allowlisted Telegram chat ID")
+    p_tg_setup.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+    p_tg_poll = telegram_sub.add_parser("poll-once", help="Process one batch of Telegram updates")
+    p_tg_poll.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+    p_tg_serve = telegram_sub.add_parser("serve", help="Long-poll Telegram outbound continuously")
+    p_tg_serve.add_argument("--interval", type=float, default=3.0, help="Polling interval seconds (default 3)")
+    p_tg_serve.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
 
     p_flow = sub.add_parser("flow", help="Run declarative event-driven workflows (tool/branch/trajectory/llm)")
     p_flow.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
@@ -6596,6 +6743,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         "soul":       cmd_soul,
         "heartbeat":  cmd_heartbeat,
         "flow":       cmd_flow,
+        "undo":       cmd_undo,
+        "telegram":   cmd_telegram,
         "systemd":    cmd_systemd,
         "completion": cmd_completion,
         "context":    cmd_context,

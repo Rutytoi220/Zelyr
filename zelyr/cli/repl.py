@@ -2768,51 +2768,30 @@ class InlineRepl:
             return True
 
         elif cmd == "/undo":
-            from zelyr.tools.workspace_file import ManageWorkspaceFileTool, get_last_modified_file
+            from zelyr.engine.checkpoints import list_checkpoints, undo_last_checkpoint
 
-            if len(parts) > 1:
-                target_path_str = " ".join(parts[1:]).strip()
-            else:
-                last_file = get_last_modified_file()
-                if not last_file:
-                    console.print("[dim yellow]No recent file modification detected in this session.[/dim yellow]\n")
-                    return True
-                target_path_str = str(last_file)
-
-            def _run_coro(coro):
-                import concurrent.futures
-                try:
-                    loop = asyncio.get_running_loop()
-                except RuntimeError:
-                    loop = None
-                if loop and loop.is_running():
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-                        return executor.submit(asyncio.run, coro).result()
+            sub = parts[1].lower().strip() if len(parts) > 1 else "restore"
+            if sub in ("list", "ls"):
+                records = list_checkpoints(limit=10)
+                if not records:
+                    console.print("[dim]No file checkpoints recorded yet.[/dim]\n")
                 else:
-                    return asyncio.run(coro)
-
-            tool = ManageWorkspaceFileTool()
-            res = _run_coro(tool.execute({"action": "rollback", "path": target_path_str}))
-
-            if not res.success:
-                err_msg = res.error or "Unknown error occurred during rollback."
-                console.print(f"[error]✗ Rollback Failed: {err_msg}[/error]\n")
+                    console.print("[label]Recent file checkpoints:[/label]")
+                    for rec in records:
+                        console.print(f"  {rec.get('id')}  {rec.get('path')}")
+                    console.print()
             else:
-                out = res.output or {}
-                panel_text = (
-                    f"[#9ece6a bold]✓ Rollback Successful[/#9ece6a bold]\n\n"
-                    f"[label]Restored:[/label] [value]{out.get('restored_path', target_path_str)}[/value]\n"
-                    f"[label]From:[/label] [dim]{out.get('backup_source', 'N/A')}[/dim]\n"
-                    f"[label]Size:[/label] [value]{out.get('bytes', 0)}[/value] bytes"
-                )
-                console.print()
-                console.print(Panel(
-                    panel_text,
-                    title="[title]Zelyr File Rollback[/title]",
-                    border_style="#9ece6a",
-                    padding=(1, 2),
-                ))
-                console.print()
+                checkpoint_id = None
+                if len(parts) > 1 and sub not in ("restore", "last"):
+                    checkpoint_id = parts[1]
+                result = undo_last_checkpoint(checkpoint_id)
+                if result.get("ok"):
+                    console.print(
+                        f"[success]✓[/success] Restored {result.get('path')} "
+                        f"from checkpoint {result.get('checkpoint')}\n"
+                    )
+                else:
+                    console.print(f"[error]Undo:[/error] {result.get('error')}\n")
             return True
 
         elif cmd == "/doctor":
