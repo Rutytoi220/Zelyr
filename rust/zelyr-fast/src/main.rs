@@ -1846,6 +1846,231 @@ fn remove_routine_entry(config_dir: &Path, target: &str) -> Result<Value, String
     }))
 }
 
+/// Mirror of Python's ``_strip_quotes`` helper.
+fn strip_quotes(value: &str) -> String {
+    let trimmed = value.trim();
+    let mut chars = trimmed.chars();
+    if let (Some(first), Some(last)) = (chars.next(), trimmed.chars().last()) {
+        if trimmed.chars().count() >= 2 && first == last && (first == '"' || first == '\'') {
+            let mut inner = trimmed.chars();
+            inner.next();
+            inner.next_back();
+            return inner.as_str().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Parse python-compatible natural interval schedules (e.g. ``every 30m``,
+/// ``2 hours``, ``3600s``) into ``(normalized_expr, interval_seconds)``.
+///
+/// Returns ``None`` when the expression is not an interval (cron, ``daily``,
+/// shorthands, malformed), letting Python's full schedule parser handle it.
+fn parse_interval_schedule(raw: &str) -> Option<Result<(String, f64), String>> {
+    let cleaned = strip_quotes(raw);
+    if cleaned.is_empty() {
+        return None;
+    }
+    let lower = cleaned.to_lowercase();
+    let body = if let Some(rest) = lower.strip_prefix("every") {
+        if !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        rest.trim_start()
+    } else {
+        lower.as_str()
+    };
+    let num_end = body
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(body.len());
+    let (num_str, tail) = body.split_at(num_end);
+    if num_str.is_empty() || num_str == "." || num_str.matches('.').count() > 1 {
+        return None;
+    }
+    let Ok(val) = num_str.parse::<f64>() else {
+        return None;
+    };
+    let unit = tail.trim();
+    let mult = match unit {
+        "" | "s" | "sec" | "seconds" => 1.0,
+        "m" | "min" | "minutes" => 60.0,
+        "h" | "hr" | "hours" => 3600.0,
+        "d" | "days" => 86400.0,
+        _ => return None,
+    };
+    let total_sec = val * mult;
+    if total_sec <= 0.0 {
+        return Some(Err(
+            "Interval schedule must be greater than 0 seconds.".to_string()
+        ));
+    }
+    let norm = if total_sec.fract() == 0.0 {
+        format!("{}", total_sec as i64)
+    } else {
+        format!("{total_sec}")
+    };
+    Some(Ok((norm, total_sec)))
+}
+
+fn short_hex_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mixed = nanos
+        ^ ((process::id() as u64) << 32)
+        ^ count.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    format!("rtn_{:08x}", (mixed & 0xffff_ffff) as u32)
+}
+
+#[repr(C)]
+struct CTimeParts {
+    tm_sec: std::os::raw::c_int,
+    tm_min: std::os::raw::c_int,
+    tm_hour: std::os::raw::c_int,
+    tm_mday: std::os::raw::c_int,
+    tm_mon: std::os::raw::c_int,
+    tm_year: std::os::raw::c_int,
+    tm_wday: std::os::raw::c_int,
+    tm_yday: std::os::raw::c_int,
+    tm_isdst: std::os::raw::c_int,
+    tm_gmtoff: std::os::raw::c_long,
+    tm_zone: *const std::os::raw::c_char,
+}
+
+extern "C" {
+    fn localtime_r(timep: *const i64, result: *mut CTimeParts) -> *mut CTimeParts;
+}
+
+/// Format an epoch like Python's ``datetime.fromtimestamp(...).strftime``.
+fn format_local_time(epoch: f64) -> String {
+    let secs = epoch.floor() as i64;
+    let mut parts: CTimeParts = unsafe { std::mem::zeroed() };
+    let ok = unsafe { !localtime_r(&secs, &mut parts).is_null() };
+    if !ok {
+        return format!("{secs}");
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        parts.tm_year + 1900,
+        parts.tm_mon + 1,
+        parts.tm_mday,
+        parts.tm_hour,
+        parts.tm_min,
+        parts.tm_sec
+    )
+}
+
+/// Resolve a routine's skill name against installed user and built-in skills.
+fn find_skill_for_routine(config_dir: &Path, name: &str) -> Result<SkillEntry, String> {
+    let raw = name.trim();
+    let needle = raw.to_lowercase();
+    // Fast path: read only the expected user skill file instead of scanning built-ins.
+    let user_root = config_dir.join("skills");
+    let mut candidates: Vec<String> = vec![needle.clone()];
+    if let Ok(slug) = normalize_skill_slug(raw) {
+        if !candidates.contains(&slug) {
+            candidates.push(slug);
+        }
+    }
+    for cand in &candidates {
+        let md = user_root.join(cand).join("SKILL.md");
+        if let Some(skill) = load_one_skill(&md, "user") {
+            if skill.name.to_lowercase() == needle {
+                return Ok(skill);
+            }
+        }
+    }
+
+    let skills = load_skills(config_dir);
+    if let Some(found) = skills
+        .iter()
+        .find(|s| s.name.to_lowercase() == needle)
+    {
+        return Ok(found.clone());
+    }
+    let available = skills
+        .iter()
+        .map(|s| s.name.clone())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!(
+        "Unknown skill '{}'. Available: {}",
+        name,
+        if available.is_empty() {
+            "(none)".to_string()
+        } else {
+            available
+        }
+    ))
+}
+
+/// Schedule an interval routine, upserting by skill name like Python's
+/// ``SkillRoutineStore.add_routine`` (preserving id/created_at/last_* fields).
+fn add_interval_routine(
+    config_dir: &Path,
+    skill_name: &str,
+    raw_schedule: &str,
+    norm_expr: &str,
+    interval: f64,
+) -> Result<Value, String> {
+    let skill = find_skill_for_routine(config_dir, skill_name)?;
+    let clean_sched = strip_quotes(raw_schedule);
+    let now = current_epoch_secs();
+    let next_run = now + interval;
+    let (wrapper, mut routines) = read_routines_container(config_dir);
+
+    let mut updated: Option<Value> = None;
+    for entry in routines.iter_mut() {
+        let matches = entry
+            .get("skill_name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.eq_ignore_ascii_case(&skill.name))
+            .unwrap_or(false);
+        if matches {
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("skill_name".to_string(), json!(skill.name));
+                obj.insert("schedule".to_string(), json!(clean_sched));
+                obj.insert("schedule_type".to_string(), json!("interval"));
+                obj.insert("schedule_expr".to_string(), json!(norm_expr));
+                obj.insert("enabled".to_string(), json!(true));
+                obj.insert("updated_at".to_string(), json!(now));
+                obj.insert("next_run_at".to_string(), json!(next_run));
+            }
+            updated = Some(entry.clone());
+            break;
+        }
+    }
+
+    let entry = match updated {
+        Some(existing) => existing,
+        None => {
+            let created = json!({
+                "id": short_hex_id(),
+                "skill_name": skill.name,
+                "schedule": clean_sched,
+                "schedule_type": "interval",
+                "schedule_expr": norm_expr,
+                "enabled": true,
+                "created_at": now,
+                "updated_at": now,
+                "next_run_at": next_run,
+                "last_run_at": Value::Null,
+                "last_status": Value::Null,
+                "last_summary": "",
+            });
+            routines.push(created.clone());
+            created
+        }
+    };
+
+    save_routines_container(config_dir, wrapper, routines)?;
+    Ok(json!({ "ok": true, "routine": entry }))
+}
+
 fn print_help() {
     println!(
         "zelyr-fast {VERSION} — Instant Rust CLI fast-path for Zelyr\n\n\
@@ -1856,7 +2081,7 @@ fn print_help() {
            preset [list|show|use] [--json]  Inspect or switch model & context presets\n  \
            recall <query> [--limit N] [--json]  Search MEMORY.md and SKILL.md\n  \
            skill list|show|match|new|remove|rm [--json]  Inspect, scaffold, or remove SKILL.md playbooks\n  \
-           routine list|history|pause|resume|remove|run-due [--json]  Manage or fast-check routines\n  \
+           routine list|add|history|pause|resume|remove|run-due [--json]  Manage or fast-check routines\n  \
            memory [show|add <text>|clear] [--json]  Inspect, append to, or clear MEMORY.md\n  \
            mcp [list|add <name> <command> [args...]|remove|rm] [--json]  Manage MCP servers\n\n\
          All other commands transparently delegate to `zelyr`."
@@ -2245,6 +2470,85 @@ fn main() {
                             let sched = r.get("schedule").and_then(|v| v.as_str()).unwrap_or("");
                             println!("{id} ({skill}) @ {sched}");
                         }
+                    }
+                }
+                "add" => {
+                    let flags_to_python = ["--disabled", "--target", "--schedule", "-s", "--type", "--action", "--timeout", "-t"];
+                    let unsupported = flags_to_python
+                        .iter()
+                        .any(|flag| has_flag(rest, flag) || rest.iter().any(|a| a.starts_with(&format!("{flag}="))));
+                    let pos = positional_args(&rest[1..]);
+                    if unsupported || pos.len() < 2 {
+                        exec_python_fallback(&raw_args);
+                    }
+                    let skill_name = pos[0].clone();
+                    let schedule = pos[1].clone();
+                    match parse_interval_schedule(&schedule) {
+                        Some(Ok((norm_expr, interval))) => {
+                            match add_interval_routine(
+                                &config_dir,
+                                &skill_name,
+                                &schedule,
+                                &norm_expr,
+                                interval,
+                            ) {
+                                Ok(payload) => {
+                                    if want_json {
+                                        println!(
+                                            "{}",
+                                            serde_json::to_string_pretty(&payload).unwrap()
+                                        );
+                                    } else {
+                                        let routine = &payload["routine"];
+                                        let next_run = routine["next_run_at"]
+                                            .as_f64()
+                                            .map(format_local_time)
+                                            .unwrap_or_else(|| "Paused".to_string());
+                                        println!(
+                                            "✓ Added routine {} ({}: '{}')",
+                                            routine["skill_name"].as_str().unwrap_or(""),
+                                            routine["schedule_type"].as_str().unwrap_or(""),
+                                            routine["schedule"].as_str().unwrap_or(""),
+                                        );
+                                        println!(
+                                            "  ID: {} | Skill: {} | Next Run: {}",
+                                            routine["id"].as_str().unwrap_or(""),
+                                            routine["skill_name"].as_str().unwrap_or(""),
+                                            next_run,
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    if want_json {
+                                        println!(
+                                            "{}",
+                                            serde_json::to_string_pretty(
+                                                &json!({ "ok": false, "error": err })
+                                            )
+                                            .unwrap()
+                                        );
+                                    } else {
+                                        println!("Error: {err}");
+                                    }
+                                    process::exit(1);
+                                }
+                            }
+                        }
+                        Some(Err(err)) => {
+                            if want_json {
+                                println!(
+                                    "{}",
+                                    serde_json::to_string_pretty(
+                                        &json!({ "ok": false, "error": err })
+                                    )
+                                    .unwrap()
+                                );
+                            } else {
+                                println!("Error: {err}");
+                            }
+                            process::exit(1);
+                        }
+                        None => exec_python_fallback(&raw_args),
                     }
                 }
                 "history" if !has_flag(rest, "--clear") => {
@@ -3094,5 +3398,72 @@ mod tests {
         assert!(!detect_fast_cli_stale(Some(&root.join("no-such-binary"))));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_routine_add_interval_atomic_0600_and_missing_skill() {
+        let dir = make_temp_dir("routine_add");
+        let skill_dir = dir.join("skills").join("demo-one");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo-one\ndescription: \"Demo\"\n---\n",
+        )
+        .unwrap();
+
+        let payload = add_interval_routine(&dir, "demo-one", "every 30m", "1800", 1800.0).unwrap();
+        assert_eq!(payload["ok"], true);
+        let routine = &payload["routine"];
+        assert_eq!(routine["skill_name"], "demo-one");
+        assert_eq!(routine["schedule"], "every 30m");
+        assert_eq!(routine["schedule_type"], "interval");
+        assert_eq!(routine["schedule_expr"], "1800");
+        assert_eq!(routine["enabled"], true);
+        assert!(routine["id"].as_str().unwrap().starts_with("rtn_"));
+        assert_eq!(routine["last_run_at"], Value::Null);
+        assert_eq!(routine["last_status"], Value::Null);
+        assert_eq!(routine["last_summary"], "");
+        let created = routine["created_at"].as_f64().unwrap();
+        assert!((routine["next_run_at"].as_f64().unwrap() - created - 1800.0).abs() < 1e-6);
+
+        let path = dir.join("routines.json");
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        let stored = read_json_file(&path);
+        assert_eq!(stored["version"], 1);
+        assert_eq!(stored["routines"][0]["skill_name"], "demo-one");
+        let first_id = routine["id"].as_str().unwrap().to_string();
+
+        // Upsert by skill name preserves id/created_at and updates the schedule.
+        let updated = add_interval_routine(&dir, "demo-one", "every 1h", "3600", 3600.0).unwrap();
+        assert_eq!(updated["routine"]["id"], first_id);
+        assert_eq!(updated["routine"]["schedule_expr"], "3600");
+        assert!(
+            (updated["routine"]["created_at"].as_f64().unwrap() - created).abs() < 1e-9
+        );
+        assert_eq!(load_routines(&dir).len(), 1);
+
+        let missing =
+            add_interval_routine(&dir, "ghost", "every 30m", "1800", 1800.0).unwrap_err();
+        assert!(missing.starts_with("Unknown skill 'ghost'. Available: "));
+        assert_eq!(load_routines(&dir).len(), 1);
+
+        // Interval parsing normalizes common units; cron defers to Python.
+        assert_eq!(
+            parse_interval_schedule("every 30m").unwrap().unwrap().0,
+            "1800"
+        );
+        assert_eq!(
+            parse_interval_schedule("2 hours").unwrap().unwrap().0,
+            "7200"
+        );
+        assert_eq!(
+            parse_interval_schedule("3600s").unwrap().unwrap().0,
+            "3600"
+        );
+        assert!(parse_interval_schedule("0 8 * * *").is_none());
+        assert!(parse_interval_schedule("every 0s").unwrap().is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -375,7 +375,13 @@ class TestDoctorContextSummary(unittest.TestCase):
             from zelyr.engine.skills_and_memory import collect_subsystem_telemetry
 
             direct = collect_subsystem_telemetry(config_dir=config_dir)
-            self.assertEqual(payload["subsystems"], direct)
+            # All data subsystems must match the direct collector; rust_accel carries
+            # engine-specific extras (e.g. --help/doctor fast-path omits py_ext_stale).
+            self.assertEqual(
+                {k: v for k, v in payload["subsystems"].items() if k != "rust_accel"},
+                {k: v for k, v in direct.items() if k != "rust_accel"},
+            )
+            self.assertIn("py_ext_stale", direct["rust_accel"])
             self.assertEqual(payload["memory"], direct["memory"])
             self.assertEqual(payload["routines"], direct["routines"])
             self.assertEqual(payload["mcp_servers"], direct["mcp_servers"])
@@ -1450,7 +1456,8 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
         self.assertFalse(_is_fast_path_invocation(["--help"]))
         self.assertFalse(_is_fast_path_invocation(["doctor", "--fix", "--json"]))
         self.assertFalse(_is_fast_path_invocation(["routine", "history", "--clear"]))
-        self.assertFalse(_is_fast_path_invocation(["routine", "add", "s", "0 * * * *"]))
+        self.assertTrue(_is_fast_path_invocation(["routine", "add", "s", "0 * * * *"]))
+        self.assertFalse(_is_fast_path_invocation(["routine", "run", "s"]))
         self.assertFalse(_is_fast_path_invocation(["skill", "replay", "x"]))
 
         # When ZELYR_NO_RUST_FAST=1, main() must never os.execv even for fast-path commands.
@@ -2518,3 +2525,205 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
 
             restored = _doctor()
             self.assertIs(restored["rust_accel"]["fast_cli_stale"], False)
+
+    def test_routine_add_fast_path_0600_parity(self):
+        """zelyr routine add parses intervals natively with Python parity and cron fallback."""
+        import json
+        import stat
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from zelyr.cli.main import _is_fast_path_invocation
+
+        self.assertTrue(
+            _is_fast_path_invocation(["routine", "add", "demo-one", "every 30m", "--json"])
+        )
+        self.assertFalse(_is_fast_path_invocation(["routine", "history", "--clear"]))
+
+        fast_bin = Path(__file__).resolve().parents[1] / "rust" / "zelyr-fast" / "target" / "release" / "zelyr-fast"
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            env.pop("ZELYR_NO_RUST_FAST", None)
+            env_py = dict(env, ZELYR_NO_RUST_FAST="1")
+            cfg_dir = Path(env["ZELYR_CONFIG_DIR"])
+            skill_dir = cfg_dir / "skills" / "demo-one"
+            routines_file = cfg_dir / "routines.json"
+
+            def _run(*cli_args: str, use_python: bool = False) -> subprocess.CompletedProcess:
+                run_env = env_py if use_python else env
+                return subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", *cli_args],
+                    capture_output=True,
+                    text=True,
+                    env=run_env,
+                    timeout=30,
+                )
+
+            if fast_bin.is_file():
+                # Missing skills fail closed with Python-matching JSON and exit 1.
+                res_missing = _run("routine", "add", "ghost", "every 30m", "--json")
+                self.assertEqual(res_missing.returncode, 1)
+                missing_payload = json.loads(res_missing.stdout)
+                self.assertFalse(missing_payload["ok"])
+                self.assertIn("Unknown skill 'ghost'. Available:", missing_payload["error"])
+                res_missing_py = _run("routine", "add", "ghost", "every 30m", "--json", use_python=True)
+                self.assertEqual(res_missing_py.returncode, 1)
+                self.assertEqual(json.loads(res_missing_py.stdout), missing_payload)
+
+                skill_dir.mkdir(parents=True, exist_ok=True)
+                (skill_dir / "SKILL.md").write_text(
+                    '---\nname: demo-one\ndescription: "Demo"\n---\n\n## Goal\nDemo\n',
+                    encoding="utf-8",
+                )
+
+                res_add = _run("routine", "add", "demo-one", "every 30m", "--json")
+                self.assertEqual(res_add.returncode, 0, res_add.stderr + res_add.stdout)
+                fast_add = json.loads(res_add.stdout)
+                self.assertTrue(fast_add["ok"])
+                routine = fast_add["routine"]
+                self.assertEqual(routine["skill_name"], "demo-one")
+                self.assertEqual(routine["schedule"], "every 30m")
+                self.assertEqual(routine["schedule_type"], "interval")
+                self.assertEqual(routine["schedule_expr"], "1800")
+                self.assertTrue(routine["enabled"])
+                self.assertTrue(routine["id"].startswith("rtn_"))
+                self.assertIsNone(routine["last_run_at"])
+                self.assertEqual(stat.S_IMODE(routines_file.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(cfg_dir.stat().st_mode), 0o700)
+                first_id = routine["id"]
+                created_at = routine["created_at"]
+
+                # Upsert by skill name preserves the id/created_at and updates schedule.
+                res_up = _run("routine", "add", "demo-one", "every 1h", "--json")
+                self.assertEqual(res_up.returncode, 0, res_up.stderr + res_up.stdout)
+                updated = json.loads(res_up.stdout)["routine"]
+                self.assertEqual(updated["id"], first_id)
+                self.assertEqual(updated["schedule_expr"], "3600")
+                self.assertEqual(updated["created_at"], created_at)
+
+                # JSON parity with Python from an identical fresh routine state.
+                routines_file.unlink(missing_ok=True)
+                res_py = _run("routine", "add", "demo-one", "every 30m", "--json", use_python=True)
+                self.assertEqual(res_py.returncode, 0, res_py.stderr + res_py.stdout)
+                py_routine = json.loads(res_py.stdout)["routine"]
+                for key in (
+                    "skill_name",
+                    "schedule",
+                    "schedule_type",
+                    "schedule_expr",
+                    "enabled",
+                    "last_run_at",
+                    "last_status",
+                    "last_summary",
+                ):
+                    self.assertEqual(py_routine[key], routine[key])
+
+                # Non-interval schedules transparently fall back to Python's parser.
+                res_cron = _run("routine", "add", "demo-one", "0 8 * * *", "--json")
+                self.assertEqual(res_cron.returncode, 0, res_cron.stderr + res_cron.stdout)
+                cron_routine = json.loads(res_cron.stdout)["routine"]
+                self.assertEqual(cron_routine["schedule_type"], "cron")
+                self.assertEqual(cron_routine["schedule_expr"], "0 8 * * *")
+
+                # Text output matches Python's confirmation lines.
+                res_text = _run("routine", "add", "demo-one", "every 2d")
+                self.assertEqual(res_text.returncode, 0, res_text.stderr)
+                self.assertIn("Added routine demo-one (interval: 'every 2d')", res_text.stdout)
+                self.assertIn("ID: rtn_", res_text.stdout)
+                self.assertIn("Next Run:", res_text.stdout)
+
+    def test_waybar_rebuild_flag_json_and_help_hygiene(self):
+        """zelyr waybar --rebuild runs cargo then installs, with mocked subprocess.run."""
+        import io
+        import json
+        import subprocess
+        import tempfile
+        from contextlib import redirect_stdout
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from zelyr.cli import main as cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_repo = Path(tmp) / "repo"
+            fake_main = fake_repo / "zelyr" / "cli" / "main.py"
+            fake_bin = fake_repo / "rust" / "zelyr-fast" / "target" / "release" / "zelyr-fast"
+            manifest = fake_repo / "rust" / "zelyr-fast" / "Cargo.toml"
+            fake_main.parent.mkdir(parents=True)
+            fake_main.write_text("")
+            fake_bin.parent.mkdir(parents=True)
+            fake_bin.write_text("#!/bin/sh\n")
+            fake_bin.chmod(0o755)
+            manifest.write_text("")
+            bin_dir = Path(tmp) / "bin"
+
+            parser = cli._build_parser()
+            args = parser.parse_args(
+                ["waybar", "--rebuild", "--install-bin", "--bin-dir", str(bin_dir), "--json"]
+            )
+            calls = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append((cmd, kwargs))
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            buf = io.StringIO()
+            with patch.object(cli, "__file__", str(fake_main)), patch(
+                "subprocess.run", side_effect=fake_run
+            ), redirect_stdout(buf):
+                cli.cmd_waybar(args)
+
+            payload = json.loads(buf.getvalue())
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["rebuild"], {"requested": True, "ok": True, "error": None})
+            self.assertEqual(
+                calls[0][0],
+                ["cargo", "build", "--release", "--manifest-path", str(manifest)],
+            )
+            self.assertEqual(calls[0][1].get("timeout"), 900)
+            installed = bin_dir / "zelyr-fast"
+            self.assertTrue(installed.is_file())
+            self.assertTrue(os.access(installed, os.X_OK))
+            self.assertEqual(payload["installed_path"], str(installed))
+
+            # A failing cargo build reports JSON status and exits 1.
+            fail_args = parser.parse_args(["waybar", "--rebuild", "--json"])
+            fail_buf = io.StringIO()
+            with patch.object(cli, "__file__", str(fake_main)), patch(
+                "subprocess.run",
+                side_effect=lambda *a, **k: SimpleNamespace(
+                    returncode=1, stdout="", stderr="error: boom\n"
+                ),
+            ), redirect_stdout(fail_buf):
+                with self.assertRaises(SystemExit) as ctx:
+                    cli.cmd_waybar(fail_args)
+            self.assertEqual(ctx.exception.code, 1)
+            fail_payload = json.loads(fail_buf.getvalue())
+            self.assertFalse(fail_payload["ok"])
+            self.assertFalse(fail_payload["rebuild"]["ok"])
+            self.assertIn("rebuild failed", fail_payload["rebuild"]["error"])
+
+        # `zelyr --help` stays lazy and advertises waybar.
+        help_code = (
+            "import sys\n"
+            "from zelyr.cli.main import main\n"
+            "sys.argv = ['zelyr', '--help']\n"
+            "try:\n"
+            "    main()\n"
+            "except SystemExit:\n"
+            "    pass\n"
+            "assert 'zelyr.engine.skills_and_memory' not in sys.modules\n"
+            "assert 'zelyr.engine.routine' not in sys.modules\n"
+        )
+        res_help = subprocess.run(
+            [sys.executable, "-c", help_code], capture_output=True, text=True, env=os.environ.copy()
+        )
+        self.assertEqual(res_help.returncode, 0, res_help.stderr)
+        res_usage = subprocess.run(
+            [sys.executable, "-m", "zelyr.cli.main", "waybar", "--help"],
+            capture_output=True,
+            text=True,
+            env=os.environ.copy(),
+        )
+        self.assertEqual(res_usage.returncode, 0, res_usage.stderr)
+        self.assertIn("--rebuild", res_usage.stdout)

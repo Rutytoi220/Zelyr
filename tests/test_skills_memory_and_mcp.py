@@ -1898,3 +1898,44 @@ def test_collect_subsystem_telemetry_fast_cli_staleness(tmp_path, monkeypatch):
     missing = sms.collect_subsystem_telemetry(config_dir=cfg)
     assert missing["rust_accel"]["fast_cli"] is False
     assert missing["rust_accel"]["fast_cli_stale"] is False
+
+
+def test_collect_subsystem_telemetry_py_ext_staleness(tmp_path, monkeypatch):
+    """rust_accel.py_ext_stale tracks zelyr_native lib.rs versus the imported extension."""
+    import sys
+    import types
+
+    from zelyr.engine import skills_and_memory as sms
+
+    repo_root = tmp_path
+    source = repo_root / "rust" / "zelyr_native" / "src" / "lib.rs"
+    extension = repo_root / "ext" / "zelyr_native.so"
+    source.parent.mkdir(parents=True)
+    extension.parent.mkdir(parents=True)
+    source.write_text("// lib\n", encoding="utf-8")
+    extension.write_text("binary\n", encoding="utf-8")
+
+    fake_pkg_file = repo_root / "zelyr" / "engine" / "skills_and_memory.py"
+    monkeypatch.setattr(sms, "__file__", str(fake_pkg_file), raising=False)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "bin" / "python"))
+    fake_module = types.ModuleType("zelyr_native")
+    fake_module.__file__ = str(extension)
+    monkeypatch.setitem(sys.modules, "zelyr_native", fake_module)
+
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+
+    os.utime(extension, (1_700_000_000, 1_700_000_000))
+    os.utime(source, (1_699_999_900, 1_699_999_900))
+    fresh = sms.collect_subsystem_telemetry(config_dir=cfg)
+    assert "py_ext_stale" in fresh["rust_accel"]
+    assert fresh["rust_accel"]["py_ext_stale"] is False
+
+    os.utime(source, (1_700_000_100, 1_700_000_100))
+    stale = sms.collect_subsystem_telemetry(config_dir=cfg)
+    assert stale["rust_accel"]["py_ext_stale"] is True
+    assert stale["rust_accel"]["fast_cli_stale"] is False
+
+    monkeypatch.delitem(sys.modules, "zelyr_native", raising=False)
+    missing = sms.collect_subsystem_telemetry(config_dir=cfg)
+    assert missing["rust_accel"]["py_ext_stale"] is False

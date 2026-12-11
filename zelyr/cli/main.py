@@ -1889,6 +1889,33 @@ def cmd_waybar(args: argparse.Namespace) -> None:
     installed_path: Optional[str] = None
     error_msg: Optional[str] = None
 
+    rebuild_result: Optional[Dict[str, Any]] = None
+    if bool(getattr(args, "rebuild", False)):
+        import subprocess
+
+        manifest = repo_root / "rust" / "zelyr-fast" / "Cargo.toml"
+        try:
+            proc = subprocess.run(
+                ["cargo", "build", "--release", "--manifest-path", str(manifest)],
+                capture_output=True,
+                text=True,
+                timeout=900,
+            )
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+                error_msg = (
+                    f"zelyr-fast rebuild failed (exit {proc.returncode}): "
+                    f"{detail[-1] if detail else 'unknown error'}"
+                )
+                rebuild_result = {"requested": True, "ok": False, "error": error_msg}
+            else:
+                rebuild_result = {"requested": True, "ok": True, "error": None}
+        except Exception as exc:
+            error_msg = f"zelyr-fast rebuild failed: {exc}"
+            rebuild_result = {"requested": True, "ok": False, "error": error_msg}
+    else:
+        rebuild_result = {"requested": False, "ok": None, "error": None}
+
     if install_bin:
         if not compiled_fast.is_file():
             error_msg = f"Compiled zelyr-fast binary not found at {compiled_fast}"
@@ -1961,6 +1988,7 @@ def cmd_waybar(args: argparse.Namespace) -> None:
         "ok": error_msg is None,
         "fast_bin_source": str(compiled_fast) if compiled_fast.is_file() else None,
         "installed_path": installed_path,
+        "rebuild": rebuild_result,
         "waybar_written": waybar_written,
         "hyprland_written": hyprland_written,
         "error": error_msg,
@@ -1977,6 +2005,8 @@ def cmd_waybar(args: argparse.Namespace) -> None:
     if error_msg:
         _print(f"[#f7768e]Error:[/#f7768e] {error_msg}")
         sys.exit(1)
+    if rebuild_result and rebuild_result.get("requested"):
+        _print(f"[#9ece6a]Rebuilt zelyr-fast:[/#9ece6a] {compiled_fast}")
     if installed_path:
         _print(f"[#9ece6a]Installed zelyr-fast:[/#9ece6a] {installed_path}")
     if waybar_written:
@@ -5446,6 +5476,12 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="Append zero-VRAM keybind to Hyprland config (default: ~/.config/hypr/hyprland.conf) with .bak backup",
     )
+    p_waybar.add_argument(
+        "--rebuild",
+        action="store_true",
+        default=False,
+        help="Rebuild zelyr-fast from source (cargo build --release) before installing",
+    )
     p_waybar.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
 
     p_systemd = sub.add_parser(
@@ -6111,7 +6147,7 @@ def _is_fast_path_invocation(raw_args: List[str]) -> bool:
         return sub in ("list", "ls", "show", "match", "new", "create", "remove", "rm")
     if cmd == "routine":
         sub = rest[0] if rest and not rest[0].startswith("-") else "list"
-        if sub in ("list", "ls", "run-due", "pause", "resume", "remove", "rm"):
+        if sub in ("list", "ls", "run-due", "pause", "resume", "remove", "rm", "add"):
             return True
         if sub == "history":
             return "--clear" not in rest

@@ -3479,6 +3479,7 @@ def collect_subsystem_telemetry(
     py_accel = False
     fast_cli = False
     fast_cli_stale = False
+    py_ext_stale = False
     try:
         import sys
         from zelyr.engine.native_accel import HAS_RUST_ACCEL
@@ -3498,10 +3499,22 @@ def collect_subsystem_telemetry(
                     fast_cli_stale = True
             except OSError:
                 fast_cli_stale = False
+
+        ext_module = sys.modules.get("zelyr_native")
+        ext_raw = getattr(ext_module, "__file__", None) if ext_module is not None else None
+        if ext_raw:
+            ext_file = Path(ext_raw)
+            ext_source = repo_root / "rust" / "zelyr_native" / "src" / "lib.rs"
+            try:
+                if ext_file.is_file() and ext_source.is_file():
+                    py_ext_stale = ext_source.stat().st_mtime > ext_file.stat().st_mtime
+            except OSError:
+                py_ext_stale = False
     except Exception:
         pass
     rust_info: Dict[str, bool] = {
         "py_extension": py_accel,
+        "py_ext_stale": py_ext_stale,
         "fast_cli": fast_cli,
         "fast_cli_stale": fast_cli_stale,
     }
