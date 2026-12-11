@@ -26,7 +26,7 @@ import httpx
 from prompt_toolkit.application import Application
 from prompt_toolkit.application.current import get_app
 from prompt_toolkit.filters import Condition
-from prompt_toolkit.formatted_text import FormattedText
+from prompt_toolkit.formatted_text import FormattedText, fragment_list_to_text, to_formatted_text
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout.containers import (
@@ -40,6 +40,7 @@ from prompt_toolkit.layout.containers import (
 from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.layout.layout import Layout
 from prompt_toolkit.styles import Style
+from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.widgets import Frame, TextArea
 import re
 from prompt_toolkit.layout.margins import Margin, ScrollbarMargin
@@ -835,54 +836,116 @@ SESSION_USAGE: Dict[str, Any] = {
     "turns": 0,
     "estimated": False,
 }
+# Unified dismissible overlay (Context Usage / Token & Cost Usage).
+active_overlay_title: Optional[str] = None
+active_overlay_content: Optional[List[Tuple[str, str]]] = None
+# Backwards-compatible alias used by older tests/callers.
 CONTEXT_CARD_LINES: Optional[List[Tuple[str, str]]] = None
+
+SLASH_MENU_WIDTH = 58
+OVERLAY_WIDTH = 80
+OVERLAY_INNER_WIDTH = OVERLAY_WIDTH - 2
+
+
+def _cw(text: str) -> int:
+    return get_cwidth(str(text))
+
+
+def _pad_cells(text: str, width: int) -> str:
+    """Pad text with spaces to an exact terminal cell width."""
+    text = str(text)
+    current = _cw(text)
+    if current >= width:
+        return text
+    return text + " " * (width - current)
+
+
+def _truncate_cells(text: str, width: int) -> str:
+    """Truncate text to at most ``width`` terminal cells."""
+    text = str(text)
+    if _cw(text) <= width:
+        return text
+    out = ""
+    used = 0
+    for ch in text:
+        cw = _cw(ch)
+        if used + cw > width:
+            break
+        out += ch
+        used += cw
+    return out
+
+
+def _plain_meta(meta: Any) -> str:
+    """Extract plain text from str / FormattedText / fragment display_meta."""
+    if meta is None:
+        return ""
+    try:
+        return fragment_list_to_text(to_formatted_text(meta)).strip()
+    except Exception:
+        return str(meta).strip()
+
+
+def _menu_item_pair(item: Any) -> Tuple[str, str]:
+    if isinstance(item, (tuple, list)) and len(item) >= 2:
+        return str(item[0]), _plain_meta(item[1])
+    cmd = getattr(item, "text", None) or getattr(item, "display", None) or item
+    return str(cmd).strip(), _plain_meta(getattr(item, "display_meta", ""))
 
 
 def render_slash_menu(
-    items: List[Tuple[str, str]],
+    items: List[Any],
     selected_index: int,
     *,
     max_rows: int = SLASH_MENU_MAX_ROWS,
 ) -> "FormattedText":
     """Render the bordered slash-command popup with active row, overflow, and hints."""
-    if not items:
+    pairs = [_menu_item_pair(item) for item in (items or [])]
+    pairs = [(cmd, desc) for cmd, desc in pairs if cmd]
+    if not pairs:
         return FormattedText([])
-    total = len(items)
+    total = len(pairs)
     index = max(0, min(int(selected_index), total - 1))
     start = 0
     if total > max_rows:
         start = max(0, min(index - max_rows // 2, total - max_rows))
     end = min(total, start + max_rows)
-    cmd_width = max(len(cmd) for cmd, _ in items)
-    cmd_width = max(12, min(cmd_width, 24))
+    cmd_width = max(12, min(max(_cw(cmd) for cmd, _ in pairs), 24))
+    desc_width = SLASH_MENU_WIDTH - 2 - 2 - cmd_width - 2
 
     lines: List[Tuple[str, str]] = []
-    lines.append(("class:slash-menu.border", "╭─ Commands " + "─" * 49 + "╮\n"))
+    title = "╭─ Commands "
+    lines.append(
+        ("class:slash-menu.border", title + "─" * (SLASH_MENU_WIDTH - _cw(title) - 1) + "╮\n")
+    )
     for pos in range(start, end):
-        cmd, desc = items[pos]
+        cmd, desc = pairs[pos]
         is_active = pos == index
         marker = "> " if is_active else "  "
         row_style = "class:slash-menu.active" if is_active else "class:slash-menu.row"
         cmd_style = "class:slash-menu.active.cmd" if is_active else "class:slash-menu.cmd"
         desc_style = "class:slash-menu.active.desc" if is_active else "class:slash-menu.desc"
-        lines.append(("class:slash-menu.border", "│ "))
+        inner = (
+            marker
+            + _pad_cells(_truncate_cells(cmd, cmd_width), cmd_width)
+            + "  "
+            + _pad_cells(_truncate_cells(desc, desc_width), desc_width)
+        )
+        lines.append(("class:slash-menu.border", "│"))
         lines.append((row_style, marker))
-        lines.append((cmd_style, f"{cmd:<{cmd_width}}"))
-        lines.append(("class:slash-menu.border", " │ "))
-        lines.append((desc_style, desc[:44]))
-        lines.append(("class:slash-menu.border", " │\n"))
+        lines.append((cmd_style, inner[2 : 2 + cmd_width]))
+        lines.append(("class:slash-menu.border", "  "))
+        lines.append((desc_style, inner[2 + cmd_width + 2 :]))
+        lines.append(("class:slash-menu.border", "│\n"))
     if end < total:
-        lines.append(
-            ("class:slash-menu.more", f"│  ↓ {total - end} more{' ' * (46 - len(str(total - end)))}│\n")
-        )
-    lines.append(("class:slash-menu.border", "├" + "─" * 58 + "┤\n"))
-    lines.append(
-        (
-            "class:slash-menu.hint",
-            "│ ↑/↓ Navigate · enter Select · tab Complete · esc Close" + " " * 4 + "│\n",
-        )
+        more_text = _pad_cells(f"  ↓ {total - end} more", SLASH_MENU_WIDTH - 2)
+        lines.append(("class:slash-menu.more", "│" + more_text + "│\n"))
+    lines.append(("class:slash-menu.border", "├" + "─" * (SLASH_MENU_WIDTH - 2) + "┤\n"))
+    hint = _pad_cells(
+        " ↑/↓ Navigate · enter Select · tab Complete · esc Close", SLASH_MENU_WIDTH - 2
     )
-    lines.append(("class:slash-menu.border", "╰" + "─" * 58 + "╯"))
+    lines.append(("class:slash-menu.hint", "│" + hint + "│\n"))
+    lines.append(("class:slash-menu.border", "╰" + "─" * (SLASH_MENU_WIDTH - 2) + "╯"))
     return FormattedText(lines)
 
 
@@ -910,12 +973,10 @@ def _context_breakdown(snapshot: Dict[str, Any]) -> Dict[str, Any]:
 def _context_cells(breakdown: Dict[str, Any], total_cells: int = 100) -> List[str]:
     max_tokens = max(1, int(breakdown["max_tokens"]))
     counts = {
-        "system": round(breakdown["system"] / max_tokens * total_cells),
-        "messages": round(breakdown["messages"] / max_tokens * total_cells),
-        "tools": round(breakdown["tools"] / max_tokens * total_cells),
+        "system": max(0, round(breakdown["system"] / max_tokens * total_cells)),
+        "messages": max(0, round(breakdown["messages"] / max_tokens * total_cells)),
+        "tools": max(0, round(breakdown["tools"] / max_tokens * total_cells)),
     }
-    for key in ("system", "messages", "tools"):
-        counts[key] = max(0, counts[key])
     overflow = counts["system"] + counts["messages"] + counts["tools"] - total_cells
     if overflow > 0:
         for key in ("tools", "messages", "system"):
@@ -943,21 +1004,47 @@ _CONTEXT_STYLES = {
 }
 
 
+def _format_overlay(
+    title: str,
+    content: List[List[Tuple[str, str]]],
+) -> List[Tuple[str, str]]:
+    """Wrap inner content lines in a uniform-width bordered overlay card."""
+    width = OVERLAY_WIDTH
+    inner_width = width - 2
+    top_prefix = f"╭─ {title} "
+    top = top_prefix + "─" * max(0, width - _cw(top_prefix) - 1) + "╮"
+    out: List[Tuple[str, str]] = [("class:ctx.border", top + "\n")]
+    for frags in content:
+        frags = list(frags)
+        used = sum(_cw(text) for _style, text in frags)
+        if used < inner_width:
+            frags.append(("", " " * (inner_width - used)))
+        elif used > inner_width:
+            trimmed: List[Tuple[str, str]] = []
+            remaining = inner_width
+            for style, text in frags:
+                if remaining <= 0:
+                    break
+                piece = _truncate_cells(text, remaining)
+                trimmed.append((style, piece))
+                remaining -= _cw(piece)
+            frags = trimmed
+        out.append(("class:ctx.border", "│"))
+        out.extend(frags)
+        out.append(("class:ctx.border", "│\n"))
+    out.append(("class:ctx.border", "╰" + "─" * (width - 2) + "╯"))
+    return out
+
+
 def render_context_usage_card(snapshot: Dict[str, Any]) -> List[Tuple[str, str]]:
-    """Render the two-column Context Usage card with a 10x10 token grid."""
+    """Render the two-column Context Usage overlay (10x10 token grid + breakdown)."""
     b = _context_breakdown(snapshot)
     cells = _context_cells(b)
     model = str(snapshot.get("model") or "unknown")
     kv = snapshot.get("kv_cache") or {}
     cache_state = "warm" if kv.get("cache_warm") else "cold"
 
-    def cell_row(row: int) -> List[Tuple[str, str]]:
-        frags: List[Tuple[str, str]] = []
-        for ch in cells[row * 10 : row * 10 + 10]:
-            frags.append((_CONTEXT_STYLES[ch], _CONTEXT_GLYPHS[ch] + " "))
-        return frags
-
-    right_rows = [
+    right_rows: List[Tuple[str, str]] = [
         ("class:ctx.title", f"{model} · {b['used']:,}/{b['max_tokens']:,} tokens ({b['pct']:.0f}%)"),
         ("class:ctx.muted", f"cache={cache_state}"),
         ("", ""),
@@ -970,19 +1057,78 @@ def render_context_usage_card(snapshot: Dict[str, Any]) -> List[Tuple[str, str]]
         ("class:ctx.muted", "esc Close"),
     ]
 
-    lines: List[Tuple[str, str]] = []
-    width = 74
-    lines.append(("class:ctx.border", "╭─ Context Usage " + "─" * (width - 17) + "╮\n"))
+    grid_width = 20
+    gap = 3
+    right_width = OVERLAY_INNER_WIDTH - grid_width - gap
+    content: List[List[Tuple[str, str]]] = []
     for row in range(10):
-        frags: List[Tuple[str, str]] = [("class:ctx.border", "│  ")]
-        frags.extend(cell_row(row))
-        frags.append(("class:ctx.border", "   "))
+        frags: List[Tuple[str, str]] = []
+        for ch in cells[row * 10 : row * 10 + 10]:
+            frags.append((_CONTEXT_STYLES[ch], _CONTEXT_GLYPHS[ch] + " "))
+        frags.append(("", " " * gap))
         right_style, right_text = right_rows[row]
-        frags.append((right_style, f"{right_text:<48}"))
-        frags.append(("class:ctx.border", "│\n"))
-        lines.extend(frags)
-    lines.append(("class:ctx.border", "╰" + "─" * width + "╯"))
-    return lines
+        frags.append((right_style, _truncate_cells(right_text, right_width)))
+        content.append(frags)
+    return _format_overlay("Context Usage", content)
+
+
+def render_usage_overlay(report: Dict[str, Any]) -> List[Tuple[str, str]]:
+    """Render the Token & Cost Usage overlay card (local free vs cloud USD)."""
+    usage = report.get("usage") or {}
+    lines: List[List[Tuple[str, str]]] = [
+        [
+            ("class:ctx.title", f"{report.get('provider')} / {report.get('model')}"),
+            ("class:ctx.muted", f"   turns={usage.get('turns', 0)}"),
+        ],
+        [
+            (
+                "class:ctx.muted",
+                f"Prompt {int(usage.get('prompt_tokens', 0)):,}   "
+                f"Completion {int(usage.get('completion_tokens', 0)):,}   "
+                f"Cached {int(usage.get('cached_tokens', 0)):,}",
+            )
+        ],
+        [
+            (
+                "class:ctx.title",
+                f"Total: {int(usage.get('total_tokens', 0)):,} tokens",
+            )
+        ],
+        [("", "")],
+    ]
+    if report.get("mode") == "local":
+        lines.append([("class:ctx.system", str(report.get("message") or ""))])
+    else:
+        cost = report.get("cost") or {}
+        lines.extend(
+            [
+                [("class:ctx.messages", f"Prompt cost:     ${cost.get('prompt_cost', 0.0):.4f}")],
+                [
+                    (
+                        "class:ctx.messages",
+                        f"Completion cost: ${cost.get('completion_cost', 0.0):.4f}",
+                    )
+                ],
+                [
+                    (
+                        "class:ctx.tools",
+                        f"Cached savings:  ${cost.get('cached_savings', 0.0):.4f}",
+                    )
+                ],
+                [
+                    (
+                        "class:ctx.title",
+                        f"Estimated session total (${cost.get('total', 0.0):.4f})",
+                    )
+                ],
+            ]
+        )
+        if report.get("fallback_note"):
+            lines.append([("class:ctx.muted", str(report["fallback_note"]))])
+    lines.append([("", "")])
+    lines.append([("class:ctx.muted", "Related: /context · /memory · /skill")])
+    lines.append([("class:ctx.muted", "esc Close")])
+    return _format_overlay("Token & Cost Usage", lines)
 
 
 def render_context_usage_card_text(snapshot: Dict[str, Any]) -> str:
@@ -994,17 +1140,35 @@ def context_card_plain(snapshot: Dict[str, Any]) -> str:
     return render_context_usage_card_text(snapshot)
 
 
-def close_context_card() -> bool:
-    """Dismiss the Context Usage overlay; returns True when one was open."""
-    global CONTEXT_CARD_LINES
-    was_open = CONTEXT_CARD_LINES is not None
+def show_overlay(title: str, content: List[Tuple[str, str]]) -> None:
+    """Show a single mutually-exclusive overlay card (replaces any open card)."""
+    global active_overlay_title, active_overlay_content, CONTEXT_CARD_LINES
+    active_overlay_title = title
+    active_overlay_content = content
+    CONTEXT_CARD_LINES = content
+
+
+def close_overlay() -> bool:
+    """Dismiss the active overlay card; returns True when one was open."""
+    global active_overlay_title, active_overlay_content, CONTEXT_CARD_LINES
+    was_open = active_overlay_content is not None or CONTEXT_CARD_LINES is not None
+    active_overlay_title = None
+    active_overlay_content = None
     CONTEXT_CARD_LINES = None
     return was_open
 
 
+def close_context_card() -> bool:
+    """Backwards-compatible alias for :func:`close_overlay`."""
+    return close_overlay()
+
+
 def open_context_card(snapshot: Dict[str, Any]) -> None:
-    global CONTEXT_CARD_LINES
-    CONTEXT_CARD_LINES = render_context_usage_card(snapshot)
+    show_overlay("Context Usage", render_context_usage_card(snapshot))
+
+
+def open_usage_overlay(report: Dict[str, Any]) -> None:
+    show_overlay("Token & Cost Usage", render_usage_overlay(report))
 
 
 def record_session_usage(usage: Optional[Dict[str, Any]], *, estimated: bool = False) -> None:
@@ -1024,7 +1188,6 @@ def reset_session_usage() -> None:
     for key in ("prompt_tokens", "completion_tokens", "cached_tokens", "turns"):
         SESSION_USAGE[key] = 0
     SESSION_USAGE["estimated"] = False
-
 
 
 def render_model_modal_content() -> FormattedText:
@@ -2108,6 +2271,15 @@ def create_tui_app() -> Application[None]:
         except Exception:
             pass
         buff.text = ""
+        # Executing any command dismisses the slash menu immediately.
+        try:
+            buff.complete_state = None
+        except Exception:
+            pass
+        if active_overlay_content is not None:
+            _cmd_head = text.split()[0].lower() if text.split() else ""
+            if _cmd_head not in ("/context", "/usage"):
+                close_overlay()
 
         if text.startswith("/"):
             parts = text.split()
@@ -2245,12 +2417,12 @@ def create_tui_app() -> Application[None]:
                 from zelyr.engine.skills_and_memory import (
                     build_context_snapshot,
                     build_usage_report,
-                    render_usage_text as _render_usage_text_tui,
                 )
 
                 subcmd = parts[1].lower().strip() if len(parts) > 1 else "show"
                 if subcmd == "reset":
                     reset_session_usage()
+                    close_overlay()
                     chat_history.text += "\n[Usage] Session token counters reset.\n"
                 else:
                     try:
@@ -2262,7 +2434,7 @@ def create_tui_app() -> Application[None]:
                             snap.get("model"),
                             snap.get("ollama_base_url"),
                         )
-                        chat_history.text += "\n" + _render_usage_text_tui(report) + "\n"
+                        open_usage_overlay(report)
                     except Exception as exc:
                         chat_history.text += f"\n[Usage] Unavailable ({exc}).\n"
                 chat_history.buffer.cursor_position = len(chat_history.text)
@@ -4165,48 +4337,55 @@ def create_tui_app() -> Application[None]:
         except Exception:
             return 0
 
+    overlay_float = Float(
+        top=3,
+        left=4,
+        content=ConditionalContainer(
+            content=Window(
+                content=FormattedTextControl(
+                    lambda: FormattedText(active_overlay_content or [])
+                ),
+                style="class:ctx.card",
+                dont_extend_height=True,
+                dont_extend_width=True,
+                height=14,
+                width=OVERLAY_WIDTH,
+                wrap_lines=False,
+            ),
+            filter=Condition(lambda: active_overlay_content is not None),
+        ),
+    )
+
+    # The slash menu MUST stay last so it renders above any open overlay card.
+    slash_menu_float = Float(
+        xcursor=True,
+        ycursor=True,
+        content=ConditionalContainer(
+            content=Window(
+                content=FormattedTextControl(
+                    lambda: render_slash_menu(
+                        _slash_menu_items(),
+                        _slash_menu_index(),
+                    )
+                ),
+                style="class:slash-menu",
+                dont_extend_height=True,
+                dont_extend_width=True,
+                height=SLASH_MENU_MAX_ROWS + 4,
+                width=SLASH_MENU_WIDTH,
+                wrap_lines=False,
+            ),
+            filter=Condition(_slash_menu_visible),
+        ),
+    )
+
     root_container = FloatContainer(
         content=main_body,
         floats=[
-            modal_float, 
+            modal_float,
             ask_human_float,
-            Float(
-                xcursor=True,
-                ycursor=True,
-                content=ConditionalContainer(
-                    content=Window(
-                        content=FormattedTextControl(
-                            lambda: render_slash_menu(
-                                _slash_menu_items(),
-                                _slash_menu_index(),
-                            )
-                        ),
-                        style="class:slash-menu",
-                        dont_extend_height=True,
-                        dont_extend_width=True,
-                        height=SLASH_MENU_MAX_ROWS + 4,
-                        width=60,
-                    ),
-                    filter=Condition(_slash_menu_visible),
-                ),
-            ),
-            Float(
-                top=4,
-                left=6,
-                content=ConditionalContainer(
-                    content=Window(
-                        content=FormattedTextControl(
-                            lambda: FormattedText(CONTEXT_CARD_LINES or [])
-                        ),
-                        style="class:ctx.card",
-                        dont_extend_height=True,
-                        dont_extend_width=True,
-                        height=12,
-                        width=80,
-                    ),
-                    filter=Condition(lambda: CONTEXT_CARD_LINES is not None),
-                ),
-            ),
+            overlay_float,
+            slash_menu_float,
         ],
     )
 
@@ -4515,14 +4694,24 @@ def create_tui_app() -> Application[None]:
         input_field.buffer.complete_state = None
         event.app.invalidate()
 
-    @kb.add("escape")
-    def _close_context_card_key(event: Any) -> None:
-        if close_context_card():
-            event.app.invalidate()
+    @kb.add(
+        "escape",
+        filter=Condition(
+            lambda: _slash_menu_visible() or active_overlay_content is not None
+        ),
+        eager=True,
+    )
+    def _escape_dismiss_overlays(event: Any) -> None:
+        """Single Esc closes the slash menu first, then the active overlay card."""
+        if _slash_menu_visible():
+            input_field.buffer.complete_state = None
+        else:
+            close_overlay()
+        event.app.invalidate()
 
-    @kb.add("q", filter=Condition(lambda: CONTEXT_CARD_LINES is not None))
-    def _close_context_card_q(event: Any) -> None:
-        if close_context_card():
+    @kb.add("q", filter=Condition(lambda: active_overlay_content is not None))
+    def _close_overlay_q(event: Any) -> None:
+        if close_overlay():
             event.app.invalidate()
 
     @kb.add("c-p")

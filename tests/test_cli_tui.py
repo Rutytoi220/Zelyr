@@ -956,13 +956,14 @@ def test_tui_alt_hjkl_bindings_are_eager(tmp_path: Path, monkeypatch: pytest.Mon
         )
         assert binding.eager(), f"Alt+{letter} must be eager to beat TextArea"
 
-    # A bare eager Escape binding would swallow ESC before the following
-    # character arrives, breaking every Alt+key combination.
+    # A single eager Escape binding is intentionally gated: it only fires when
+    # the slash menu or an overlay card is open, so Alt+key chords still work
+    # during normal typing.
     standalone_escape = [
         b for b in app.key_bindings.bindings if b.keys == (Keys.Escape,)
     ]
     assert standalone_escape
-    assert all(not b.eager() for b in standalone_escape)
+    assert any(b.eager() and not b.filter() for b in standalone_escape)
 
 
 def test_tui_copy_mode_response_and_all_transcripts(
@@ -3548,12 +3549,13 @@ def test_tui_cold_launch_fresh_session_and_continue_resumes(
     )
     try:
         accept(SimpleNamespace(text="/usage"))
-        usage_text = app.layout.container.content.children[1].content.buffer.text
-        assert "Token Usage" in usage_text
+        assert tui_mod.active_overlay_title == "Token & Cost Usage"
+        usage_text = "".join(text for _style, text in (tui_mod.active_overlay_content or []))
         assert "Local model active" in usage_text
         assert "$0.00" in usage_text
         accept(SimpleNamespace(text="/usage reset"))
         assert tui_mod.SESSION_USAGE["turns"] == 0
+        assert tui_mod.active_overlay_content is None
     finally:
         tui_mod.reset_session_usage()
 
@@ -3653,3 +3655,135 @@ def test_usage_local_and_cloud_reports(tmp_path: Path, monkeypatch: pytest.Monke
     assert repl.handle_command("/usage reset") is True
     assert repl.session_usage["prompt_tokens"] == 0
     assert repl.session_usage["turns"] == 0
+
+
+def test_render_slash_menu_extracts_formatted_meta_and_uniform_width() -> None:
+    """Slash menu never leaks FormattedText repr and pads every row to one width."""
+    from prompt_toolkit.completion import Completion
+    from prompt_toolkit.formatted_text import FormattedText
+    from prompt_toolkit.utils import get_cwidth
+
+    completions = [
+        Completion(
+            "/context",
+            display_meta=FormattedText([("class:meta", "Show or set context size")]),
+        ),
+        Completion(
+            "/usage",
+            display_meta=FormattedText([("class:meta", "Show session token counts and cost")]),
+        ),
+        Completion(
+            "/conversations",
+            display_meta=FormattedText([("class:meta", "Browse saved conversations")]),
+        ),
+    ]
+    rendered = tui_mod.render_slash_menu(completions, 1)
+    text = "".join(fragment for _style, fragment in rendered)
+    assert "FormattedText(" not in text
+    assert "Show or set context size" in text
+    assert "Show session token counts and cost" in text
+    assert "Browse saved conversations" in text
+    assert "> /usage" in text
+    assert "↑/↓ Navigate · enter Select · tab Complete · esc Close" in text
+
+    line_widths = {get_cwidth(line) for line in text.splitlines() if line}
+    assert line_widths == {tui_mod.SLASH_MENU_WIDTH}, line_widths
+
+
+def test_tui_context_then_usage_replaces_single_overlay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """/context and /usage share one mutually-exclusive overlay card."""
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    from zelyr.config import ZelyrConfig
+
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config" / "zelyr"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+    monkeypatch.setattr(tui_mod, "CURRENT_NUM_CTX", None)
+    monkeypatch.setattr(tui_mod, "get_config", lambda: ZelyrConfig())
+
+    app = create_tui_app()
+    accept = app.current_buffer.accept_handler
+    monkeypatch.setattr(tui_mod, "get_app", lambda: _FakeApp())
+
+    accept(SimpleNamespace(text="/context"))
+    assert tui_mod.active_overlay_title == "Context Usage"
+    context_text = "".join(text for _style, text in (tui_mod.active_overlay_content or []))
+    assert "Context Usage" in context_text
+    assert "System & Memory" in context_text
+
+    accept(SimpleNamespace(text="/usage"))
+    assert tui_mod.active_overlay_title == "Token & Cost Usage"
+    usage_text = "".join(text for _style, text in (tui_mod.active_overlay_content or []))
+    assert "Token & Cost Usage" in usage_text
+    assert "Context Usage" not in usage_text
+    assert "System & Memory" not in usage_text
+    assert "esc Close" in usage_text
+
+    # Uniform bordered width on every line.
+    from prompt_toolkit.utils import get_cwidth
+
+    widths = {get_cwidth(line) for line in usage_text.splitlines() if line}
+    assert widths == {tui_mod.OVERLAY_WIDTH}, widths
+
+    # Any non-overlay command auto-clears the card.
+    accept(SimpleNamespace(text="/help"))
+    assert tui_mod.active_overlay_content is None
+    tui_mod.close_overlay()
+
+
+def test_tui_float_zorder_and_eager_escape_dismissal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Slash menu float is topmost and one eager Escape closes menu/overlay."""
+    from prompt_toolkit.keys import Keys
+    from zelyr.config import ZelyrConfig
+
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config" / "zelyr"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+    monkeypatch.setattr(tui_mod, "get_config", lambda: ZelyrConfig())
+
+    app = create_tui_app()
+    floats = app.layout.container.floats
+    assert len(floats) >= 2
+    overlay_window = floats[-2].content.content
+    slash_window = floats[-1].content.content
+    assert overlay_window.style == "class:ctx.card"
+    assert slash_window.style == "class:slash-menu"
+
+    eager_escape = next(
+        b
+        for b in app.key_bindings.bindings
+        if b.keys == (Keys.Escape,) and b.eager()
+    )
+
+    # Overlay dismissal via the real keybinding handler.
+    snapshot = {
+        "num_ctx": 1000,
+        "model": "qwen3.5:4b",
+        "kv_cache": {"cache_warm": False},
+        "context": {"system_prompt_tokens": 100, "total_estimated_tokens": 200},
+        "conversation": {"estimated_tokens": 50},
+    }
+    tui_mod.open_context_card(snapshot)
+    assert tui_mod.active_overlay_content is not None
+    class _EscapeEvent:
+        app = _FakeApp()
+    eager_escape.handler(_EscapeEvent())
+    assert tui_mod.active_overlay_content is None
+    assert tui_mod.CONTEXT_CARD_LINES is None
+
+    # Slash-menu dismissal branches on the menu instead of touching the overlay.
+    composer = app.layout.container.content.children[2]
+    composer_row = composer.children[1]
+    input_container = composer_row.children[2]
+    buffer = input_container.content.buffer
+    buffer.text = "/"
+    buffer.cursor_position = 1
+    buffer.complete_state = SimpleNamespace(completions=[object()], complete_index=0)
+    eager_escape.handler(_EscapeEvent())
+    assert buffer.complete_state is None
