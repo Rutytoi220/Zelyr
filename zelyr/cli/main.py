@@ -169,12 +169,22 @@ def cmd_chat(args: argparse.Namespace) -> None:
             _print(f"[bold red]✗[/bold red] Session not found: [value]{delete_id}[/value].")
         return
 
-    # 3. Determine session ID
+    # 3. Determine session ID (cold launch starts fresh unless explicitly resumed)
     session_id = None
     if getattr(args, "new", False):
         session_id = session_mgr.create_session(title="New Session", model_name=getattr(args, "model", None))
     elif getattr(args, "session", None):
         session_id = args.session
+    elif getattr(args, "resume_session", None):
+        resume_id = args.resume_session
+        if resume_id == "__LATEST__":
+            recent = session_mgr.list_sessions(limit=1)
+            session_id = recent[0]["session_id"] if recent else None
+        else:
+            session_id = resume_id
+    elif getattr(args, "continue_session", False):
+        recent = session_mgr.list_sessions(limit=1)
+        session_id = recent[0]["session_id"] if recent else None
 
     # 4. Handle model override
     model_override = getattr(args, "model", None)
@@ -5414,12 +5424,44 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("-v", "--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument(
+        "--continue",
+        dest="continue_session",
+        action="store_true",
+        default=False,
+        help="Reopen the most recent conversation instead of starting a fresh session",
+    )
+    parser.add_argument(
+        "--resume",
+        dest="resume_session",
+        nargs="?",
+        const="__LATEST__",
+        default=None,
+        metavar="SESSION_ID",
+        help="Reopen a saved conversation (latest when SESSION_ID is omitted)",
+    )
     sub = parser.add_subparsers(dest="command", metavar="<command>")
 
     # ── Primary commands ────────────────────────────────────────────────────
-    p_chat = sub.add_parser("chat", aliases=["repl"], help="Interactive streaming chat REPL with multi-turn persistence")
+    p_chat = sub.add_parser("chat", aliases=["repl", "tui"], help="Interactive streaming chat REPL with multi-turn persistence")
     p_chat.add_argument("--session", "-s", type=str, default=None, help="Resume an existing session by ID or slug")
     p_chat.add_argument("--new", "-n", action="store_true", help="Start a new conversation session")
+    p_chat.add_argument(
+        "--continue",
+        dest="continue_session",
+        action="store_true",
+        default=False,
+        help="Reopen the most recent conversation instead of starting fresh",
+    )
+    p_chat.add_argument(
+        "--resume",
+        dest="resume_session",
+        nargs="?",
+        const="__LATEST__",
+        default=None,
+        metavar="SESSION_ID",
+        help="Reopen a saved conversation (latest when SESSION_ID is omitted)",
+    )
     p_chat.add_argument("--list", "-l", action="store_true", help="List recent conversation sessions")
     p_chat.add_argument("--delete", "-d", type=str, default=None, help="Delete a stored session by ID")
     p_chat.add_argument("--model", "-m", type=str, default=None, help="Override model for the chat session")

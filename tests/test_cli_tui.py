@@ -346,7 +346,11 @@ def test_tui_context_command_updates_active_context(tmp_path: Path, monkeypatch:
         return re.sub(r"<[^>]+>", "", str(raw))
 
     accept(SimpleNamespace(text="/context"))
-    assert "32,768 tokens (32k)" in history_buf.text
+    assert tui_mod.CONTEXT_CARD_LINES is not None
+    card_text = "".join(text for _style, text in tui_mod.CONTEXT_CARD_LINES)
+    assert "Context Usage" in card_text
+    assert "32,768" in card_text
+    tui_mod.close_context_card()
 
     accept(SimpleNamespace(text="/context 64k"))
     assert cfg.ollama_num_ctx == 65536
@@ -382,6 +386,7 @@ def test_tui_command_palette_order_and_obsidian_style(monkeypatch: pytest.Monkey
         "/skills",
         "/skill",
         "/memory",
+        "/usage",
         "/soul",
         "/heartbeat",
         "/recall",
@@ -1923,9 +1928,6 @@ def test_tui_context_renders_snapshot_breakdown(
     cfg = ZelyrConfig()
     cfg.mcp_servers = {"files": {"command": ["x"]}}
     monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
-    from zelyr.engine.skills_and_memory import SkillEngine
-
-    expected_skills = len(SkillEngine(config_dir=config_root).discover())
     app = create_tui_app()
     history = app.layout.container.content.children[1]
     accept = app.current_buffer.accept_handler
@@ -1933,13 +1935,17 @@ def test_tui_context_renders_snapshot_breakdown(
     monkeypatch.setattr(tui_mod, "get_app", lambda: fake_app)
 
     accept(SimpleNamespace(text="/context"))
-    text = history.content.buffer.text
-    assert "system prompt:" in text
-    assert "cache=cold" in text
-    assert "MEMORY.md: 640 / 2,000 chars (32%)" in text
-    assert f"skills: {expected_skills} playbook(s)" in text
-    assert "MCP servers: 1" in text
-    assert "total:" in text and "remaining" in text
+    assert tui_mod.CONTEXT_CARD_LINES is not None
+    card_text = "".join(text for _style, text in tui_mod.CONTEXT_CARD_LINES)
+    assert "Context Usage" in card_text
+    assert "cache=cold" in card_text
+    assert "System & Memory" in card_text
+    assert "Messages" in card_text
+    assert "Tool calls" in card_text
+    assert "Free space" in card_text
+    assert "▪" in card_text and "▫" in card_text
+    assert "esc Close" in card_text
+    tui_mod.close_context_card()
 
 
 def test_repl_context_json_emits_snapshot(
@@ -1982,9 +1988,10 @@ def test_repl_context_json_emits_snapshot(
     buf.truncate(0)
     assert repl.handle_command("/context") is True
     rendered = buf.getvalue()
-    assert "Context:" in rendered
-    assert "MEMORY.md:" in rendered
-    assert "cache:" in rendered
+    assert "Context Usage" in rendered
+    assert "System & Memory" in rendered
+    assert "Free space" in rendered
+    assert "cache=cold" in rendered
 
 
 def test_tui_doctor_reports_context_and_kv_cache(
@@ -3449,3 +3456,200 @@ def test_tui_and_repl_doctor_display_rust_accel_telemetry(monkeypatch, tmp_path)
     assert "Rust Accel:" in out
     assert "py_extension=" in out
     assert "fast_cli=" in out
+
+
+def test_tui_slash_menu_renderer_highlight_overflow_and_footer() -> None:
+    """Slash popup renders `>` active row, aligned descriptions, overflow, and hints."""
+    items = [(f"/cmd{i}", f"Description number {i}") for i in range(10)]
+    first = "".join(text for _style, text in tui_mod.render_slash_menu(items, 0))
+    assert "> /cmd0" in first
+    assert "Description number 0" in first
+    assert "↓ 4 more" in first
+    assert "↑/↓ Navigate · enter Select · tab Complete · esc Close" in first
+    assert "╭" in first and "╯" in first
+
+    last = "".join(text for _style, text in tui_mod.render_slash_menu(items, 9))
+    assert "> /cmd9" in last
+    assert "more" not in last
+
+    empty = list(tui_mod.render_slash_menu([], 0))
+    assert empty == []
+
+
+def test_tui_cold_launch_fresh_session_and_continue_resumes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cold launch starts a new session; /conversations keeps history; --continue reopens it."""
+    from zelyr.db import memory as dbmem
+    from zelyr.cli import main as cli_main
+    from zelyr.config import ZelyrConfig
+
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config" / "zelyr"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+    monkeypatch.setattr(tui_mod, "get_config", lambda: ZelyrConfig())
+
+    from zelyr.memory.sessions import SessionManager
+
+    session_mgr = SessionManager()
+    session_mgr.create_session("session_prior", title="Prior Conversation")
+    session_mgr.append_message("session_prior", "user", "Remember the old thread")
+    dbmem.create_session("session_prior", title="Prior Conversation")
+    dbmem.add_message("session_prior", "user", "Remember the old thread")
+
+    app = create_tui_app()
+    fresh_id = tui_mod.CURRENT_SESSION_ID
+    assert fresh_id.startswith("session_")
+    assert fresh_id != "session_prior"
+    assert dbmem.get_session_messages(fresh_id) == []
+
+    # /conversations still lists the prior saved session.
+    accept = app.current_buffer.accept_handler
+    monkeypatch.setattr(tui_mod, "get_app", lambda: _FakeApp())
+    accept(SimpleNamespace(text="/conversations"))
+    listed_ids = {str(item.get("id") or item.get("session_id")) for item in tui_mod.CONVERSATIONS}
+    assert "session_prior" in listed_ids
+    assert fresh_id in listed_ids
+
+    # --continue explicitly reopens the most recent saved conversation.
+    captured: dict[str, Any] = {}
+
+    def _fake_run_tui(session_id=None) -> None:
+        captured["session_id"] = session_id
+
+    monkeypatch.setattr("zelyr.cli.tui.run_tui", _fake_run_tui)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    parser = cli_main._build_parser()
+    args = parser.parse_args(["chat", "--tui", "--continue"])
+    assert args.continue_session is True
+    cli_main.cmd_chat(args)
+    assert captured.get("session_id") == "session_prior"
+
+    session_mgr.create_session("session_newer", title="Newer")
+    session_mgr.append_message("session_newer", "user", "Newest thread")
+    dbmem.create_session("session_newer", title="Newer")
+    dbmem.add_message("session_newer", "user", "Newest thread")
+    args_resume = parser.parse_args(["tui", "--resume", "session_prior"])
+    cli_main.cmd_chat(args_resume)
+    assert captured.get("session_id") == "session_prior"
+
+    args_latest = parser.parse_args(["--resume"])
+    assert args_latest.resume_session == "__LATEST__"
+    cli_main.cmd_chat(args_latest)
+    assert captured.get("session_id") == "session_newer"
+
+    # TUI /usage renders the local-model zero-cost card.
+    tui_mod.SESSION_USAGE.update(
+        {"prompt_tokens": 120, "completion_tokens": 80, "cached_tokens": 0, "turns": 1}
+    )
+    try:
+        accept(SimpleNamespace(text="/usage"))
+        usage_text = app.layout.container.content.children[1].content.buffer.text
+        assert "Token Usage" in usage_text
+        assert "Local model active" in usage_text
+        assert "$0.00" in usage_text
+        accept(SimpleNamespace(text="/usage reset"))
+        assert tui_mod.SESSION_USAGE["turns"] == 0
+    finally:
+        tui_mod.reset_session_usage()
+
+
+def test_context_usage_card_renderer_and_close() -> None:
+    """The Context Usage card renders a 100-cell grid, breakdown, and dismisses cleanly."""
+    snapshot = {
+        "num_ctx": 1000,
+        "model": "qwen3.5:4b",
+        "kv_cache": {"cache_warm": False},
+        "context": {
+            "system_prompt_tokens": 200,
+            "total_estimated_tokens": 500,
+        },
+        "conversation": {"estimated_tokens": 100},
+    }
+    tui_mod.open_context_card(snapshot)
+    assert tui_mod.CONTEXT_CARD_LINES is not None
+    card = "".join(text for _style, text in tui_mod.CONTEXT_CARD_LINES)
+    assert "Context Usage" in card
+    assert "qwen3.5:4b · 500/1,000 tokens (50%)" in card
+    assert "cache=cold" in card
+    assert "● System & Memory" in card
+    assert "● Messages" in card
+    assert "● Tool calls" in card
+    assert "□ Free space" in card
+    assert "Related: /usage · /memory · /skill" in card
+    assert "esc Close" in card
+    assert card.count("▪") == 50
+    assert card.count("▫") == 50
+    assert tui_mod.close_context_card() is True
+    assert tui_mod.CONTEXT_CARD_LINES is None
+    assert tui_mod.close_context_card() is False
+
+
+def test_usage_local_and_cloud_reports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """/usage reports free local tokens and estimated USD costs for cloud providers."""
+    import io
+
+    from rich.console import Console
+    import zelyr.cli.repl as repl_mod
+    from zelyr.config import ZelyrConfig
+    from zelyr.engine.skills_and_memory import build_usage_report, render_usage_text
+
+    usage = {"prompt_tokens": 1000, "completion_tokens": 500, "cached_tokens": 200, "turns": 2}
+    local = build_usage_report(usage, "ollama", "qwen3.5:4b")
+    assert local["mode"] == "local"
+    assert local["cost"]["total"] == 0.0
+    assert "$0.00" in local["message"]
+    local_text = render_usage_text(local)
+    assert "Local model active" in local_text
+    assert "Prompt cost" not in local_text
+
+    cloud = build_usage_report(usage, "openai", "gpt-4o-mini")
+    assert cloud["mode"] == "cloud"
+    assert cloud["pricing_mapped"] is True
+    assert cloud["cost"]["prompt_cost"] > 0
+    assert cloud["cost"]["completion_cost"] > 0
+    assert cloud["cost"]["cached_savings"] > 0
+    cloud_text = render_usage_text(cloud)
+    assert "Prompt cost:" in cloud_text
+    assert "Completion cost:" in cloud_text
+    assert "Cached savings:" in cloud_text
+    assert "Estimated session total" in cloud_text
+
+    unmapped = build_usage_report(usage, "openrouter", "acme/unknown-model")
+    assert unmapped["pricing_mapped"] is False
+    assert "fallback estimate rates" in (unmapped["fallback_note"] or "")
+    anthropic = build_usage_report(usage, "anthropic", "claude-sonnet-4")
+    assert anthropic["mode"] == "cloud" and anthropic["cost"]["total"] > 0
+
+    # REPL /usage uses the same report (cloud provider path).
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config" / "zelyr"))
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    cfg = ZelyrConfig()
+    cfg.provider = "openai"
+    cfg.ollama_model = "gpt-4o-mini"
+    cfg.ollama_base_url = "https://api.openai.com/v1"
+    monkeypatch.setattr(cfg, "save", lambda: None)
+    repl = repl_mod.InlineRepl.__new__(repl_mod.InlineRepl)
+    repl.config = cfg
+    repl.orchestrator = None
+    repl.session_id = "session-usage"
+    repl.session_usage = dict(usage, estimated=False)
+    buf = io.StringIO()
+    monkeypatch.setattr(repl_mod, "get_config", lambda: cfg)
+    monkeypatch.setattr(
+        repl_mod,
+        "console",
+        Console(file=buf, theme=repl_mod.TOKYO_NIGHT_THEME, highlight=False, width=120),
+    )
+    assert repl.handle_command("/usage") is True
+    output = buf.getvalue()
+    assert "Token Usage" in output
+    assert "Prompt cost" in output
+    assert "Estimated session total" in output
+    assert repl.handle_command("/usage reset") is True
+    assert repl.session_usage["prompt_tokens"] == 0
+    assert repl.session_usage["turns"] == 0

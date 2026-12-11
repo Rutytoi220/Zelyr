@@ -2856,3 +2856,49 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
         self.assertEqual(res_usage.returncode, 0, res_usage.stderr)
         self.assertIn("soul", res_usage.stdout)
         self.assertIn("heartbeat", res_usage.stdout)
+
+    def test_tui_fresh_session_flags_parse_and_help_lazy_hygiene(self):
+        """zelyr/--continue/--resume parse correctly and --help stays lazy."""
+        import subprocess
+        from zelyr.cli.main import _build_parser, _is_fast_path_invocation
+
+        parser = _build_parser()
+        self.assertTrue(parser.parse_args(["--continue"]).continue_session)
+        self.assertTrue(parser.parse_args(["chat", "--continue"]).continue_session)
+        self.assertTrue(parser.parse_args(["tui", "--tui", "--continue"]).continue_session)
+        self.assertEqual(parser.parse_args(["--resume"]).resume_session, "__LATEST__")
+        self.assertEqual(parser.parse_args(["--resume", "session_abc"]).resume_session, "session_abc")
+        self.assertEqual(
+            parser.parse_args(["tui", "--resume", "session_xyz"]).resume_session, "session_xyz"
+        )
+        self.assertEqual(parser.parse_args(["chat", "--session", "sid"]).session, "sid")
+        self.assertFalse(_is_fast_path_invocation(["--continue"]))
+
+        help_code = (
+            "import sys\n"
+            "from zelyr.cli.main import main\n"
+            "sys.argv = ['zelyr', '--help']\n"
+            "try:\n"
+            "    main()\n"
+            "except SystemExit:\n"
+            "    pass\n"
+            "assert 'textual' not in sys.modules\n"
+            "assert 'litellm' not in sys.modules\n"
+            "assert 'PySide6' not in sys.modules\n"
+        )
+        res_help = subprocess.run(
+            [sys.executable, "-c", help_code],
+            capture_output=True,
+            text=True,
+            env=os.environ.copy(),
+        )
+        self.assertEqual(res_help.returncode, 0, res_help.stderr)
+        res_usage = subprocess.run(
+            [sys.executable, "-m", "zelyr.cli.main", "--help"],
+            capture_output=True,
+            text=True,
+            env=os.environ.copy(),
+        )
+        self.assertEqual(res_usage.returncode, 0, res_usage.stderr)
+        self.assertIn("--continue", res_usage.stdout)
+        self.assertIn("--resume", res_usage.stdout)

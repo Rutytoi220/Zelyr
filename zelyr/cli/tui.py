@@ -20,7 +20,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 from prompt_toolkit.application import Application
@@ -37,7 +37,6 @@ from prompt_toolkit.layout.containers import (
     VSplit,
     Window,
 )
-from prompt_toolkit.layout.menus import CompletionsMenu
 from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.layout.layout import Layout
 from prompt_toolkit.styles import Style
@@ -611,6 +610,7 @@ COMMAND_REGISTRY: dict[str, str] = {
     "/skills": "List installed PC skill playbooks",
     "/skill": "Manage SKILL.md playbooks (list, show, match, replay, export, import, new, remove)",
     "/memory": "Show MEMORY.md profile budget and usage",
+    "/usage": "Show session token counts and local/cloud cost estimate (/usage [reset])",
     "/soul": "Inspect or initialize SOUL.md persona and operating boundaries (/soul [show|init|edit-path])",
     "/heartbeat": "Inspect, initialize, or run HEARTBEAT.md proactive checks (/heartbeat [status|init|run])",
     "/recall": "Search MEMORY.md, SKILL.md playbooks, and past sessions",
@@ -660,6 +660,7 @@ SLASH_PALETTE: tuple[tuple[str, str], ...] = tuple(
         "/skills",
         "/skill",
         "/memory",
+        "/usage",
         "/soul",
         "/heartbeat",
         "/recall",
@@ -821,6 +822,209 @@ class SlashCommandCompleter(Completer):
                         display=cmd,
                         display_meta=desc
                     )
+
+
+# ---------------------------------------------------------------------------
+# Antigravity-style slash menu + usage telemetry renderers
+# ---------------------------------------------------------------------------
+SLASH_MENU_MAX_ROWS = 6
+SESSION_USAGE: Dict[str, Any] = {
+    "prompt_tokens": 0,
+    "completion_tokens": 0,
+    "cached_tokens": 0,
+    "turns": 0,
+    "estimated": False,
+}
+CONTEXT_CARD_LINES: Optional[List[Tuple[str, str]]] = None
+
+
+def render_slash_menu(
+    items: List[Tuple[str, str]],
+    selected_index: int,
+    *,
+    max_rows: int = SLASH_MENU_MAX_ROWS,
+) -> "FormattedText":
+    """Render the bordered slash-command popup with active row, overflow, and hints."""
+    if not items:
+        return FormattedText([])
+    total = len(items)
+    index = max(0, min(int(selected_index), total - 1))
+    start = 0
+    if total > max_rows:
+        start = max(0, min(index - max_rows // 2, total - max_rows))
+    end = min(total, start + max_rows)
+    cmd_width = max(len(cmd) for cmd, _ in items)
+    cmd_width = max(12, min(cmd_width, 24))
+
+    lines: List[Tuple[str, str]] = []
+    lines.append(("class:slash-menu.border", "╭─ Commands " + "─" * 49 + "╮\n"))
+    for pos in range(start, end):
+        cmd, desc = items[pos]
+        is_active = pos == index
+        marker = "> " if is_active else "  "
+        row_style = "class:slash-menu.active" if is_active else "class:slash-menu.row"
+        cmd_style = "class:slash-menu.active.cmd" if is_active else "class:slash-menu.cmd"
+        desc_style = "class:slash-menu.active.desc" if is_active else "class:slash-menu.desc"
+        lines.append(("class:slash-menu.border", "│ "))
+        lines.append((row_style, marker))
+        lines.append((cmd_style, f"{cmd:<{cmd_width}}"))
+        lines.append(("class:slash-menu.border", " │ "))
+        lines.append((desc_style, desc[:44]))
+        lines.append(("class:slash-menu.border", " │\n"))
+    if end < total:
+        lines.append(
+            ("class:slash-menu.more", f"│  ↓ {total - end} more{' ' * (46 - len(str(total - end)))}│\n")
+        )
+    lines.append(("class:slash-menu.border", "├" + "─" * 58 + "┤\n"))
+    lines.append(
+        (
+            "class:slash-menu.hint",
+            "│ ↑/↓ Navigate · enter Select · tab Complete · esc Close" + " " * 4 + "│\n",
+        )
+    )
+    lines.append(("class:slash-menu.border", "╰" + "─" * 58 + "╯"))
+    return FormattedText(lines)
+
+
+def _context_breakdown(snapshot: Dict[str, Any]) -> Dict[str, Any]:
+    ctx = snapshot.get("context") or {}
+    max_tokens = int(snapshot.get("num_ctx") or 0) or 1
+    used = max(0, int(ctx.get("total_estimated_tokens") or 0))
+    system = max(0, int(ctx.get("system_prompt_tokens") or 0))
+    messages = max(0, int((snapshot.get("conversation") or {}).get("estimated_tokens") or 0))
+    if system + messages > used:
+        used = system + messages
+    tools = max(0, used - system - messages)
+    free = max(0, max_tokens - used)
+    return {
+        "max_tokens": max_tokens,
+        "used": used,
+        "system": system,
+        "messages": messages,
+        "tools": tools,
+        "free": free,
+        "pct": (used / max_tokens * 100.0) if max_tokens else 0.0,
+    }
+
+
+def _context_cells(breakdown: Dict[str, Any], total_cells: int = 100) -> List[str]:
+    max_tokens = max(1, int(breakdown["max_tokens"]))
+    counts = {
+        "system": round(breakdown["system"] / max_tokens * total_cells),
+        "messages": round(breakdown["messages"] / max_tokens * total_cells),
+        "tools": round(breakdown["tools"] / max_tokens * total_cells),
+    }
+    for key in ("system", "messages", "tools"):
+        counts[key] = max(0, counts[key])
+    overflow = counts["system"] + counts["messages"] + counts["tools"] - total_cells
+    if overflow > 0:
+        for key in ("tools", "messages", "system"):
+            take = min(counts[key], overflow)
+            counts[key] -= take
+            overflow -= take
+            if overflow <= 0:
+                break
+    free = max(0, total_cells - counts["system"] - counts["messages"] - counts["tools"])
+    cells = (
+        ["system"] * counts["system"]
+        + ["messages"] * counts["messages"]
+        + ["tools"] * counts["tools"]
+        + ["free"] * free
+    )
+    return cells[:total_cells] + ["free"] * max(0, total_cells - len(cells))
+
+
+_CONTEXT_GLYPHS = {"system": "▪", "messages": "▪", "tools": "▪", "free": "▫"}
+_CONTEXT_STYLES = {
+    "system": "class:ctx.system",
+    "messages": "class:ctx.messages",
+    "tools": "class:ctx.tools",
+    "free": "class:ctx.free",
+}
+
+
+def render_context_usage_card(snapshot: Dict[str, Any]) -> List[Tuple[str, str]]:
+    """Render the two-column Context Usage card with a 10x10 token grid."""
+    b = _context_breakdown(snapshot)
+    cells = _context_cells(b)
+    model = str(snapshot.get("model") or "unknown")
+    kv = snapshot.get("kv_cache") or {}
+    cache_state = "warm" if kv.get("cache_warm") else "cold"
+
+    def cell_row(row: int) -> List[Tuple[str, str]]:
+        frags: List[Tuple[str, str]] = []
+        for ch in cells[row * 10 : row * 10 + 10]:
+            frags.append((_CONTEXT_STYLES[ch], _CONTEXT_GLYPHS[ch] + " "))
+        return frags
+
+    right_rows = [
+        ("class:ctx.title", f"{model} · {b['used']:,}/{b['max_tokens']:,} tokens ({b['pct']:.0f}%)"),
+        ("class:ctx.muted", f"cache={cache_state}"),
+        ("", ""),
+        ("class:ctx.system", f"● System & Memory  {b['system']:,} tokens"),
+        ("class:ctx.messages", f"● Messages         {b['messages']:,} tokens"),
+        ("class:ctx.tools", f"● Tool calls       {b['tools']:,} tokens"),
+        ("class:ctx.free", f"□ Free space       {b['free']:,} tokens"),
+        ("", ""),
+        ("class:ctx.muted", "Related: /usage · /memory · /skill"),
+        ("class:ctx.muted", "esc Close"),
+    ]
+
+    lines: List[Tuple[str, str]] = []
+    width = 74
+    lines.append(("class:ctx.border", "╭─ Context Usage " + "─" * (width - 17) + "╮\n"))
+    for row in range(10):
+        frags: List[Tuple[str, str]] = [("class:ctx.border", "│  ")]
+        frags.extend(cell_row(row))
+        frags.append(("class:ctx.border", "   "))
+        right_style, right_text = right_rows[row]
+        frags.append((right_style, f"{right_text:<48}"))
+        frags.append(("class:ctx.border", "│\n"))
+        lines.extend(frags)
+    lines.append(("class:ctx.border", "╰" + "─" * width + "╯"))
+    return lines
+
+
+def render_context_usage_card_text(snapshot: Dict[str, Any]) -> str:
+    """Plain-text variant of the Context Usage card for the inline REPL."""
+    return "".join(text for _style, text in render_context_usage_card(snapshot))
+
+
+def context_card_plain(snapshot: Dict[str, Any]) -> str:
+    return render_context_usage_card_text(snapshot)
+
+
+def close_context_card() -> bool:
+    """Dismiss the Context Usage overlay; returns True when one was open."""
+    global CONTEXT_CARD_LINES
+    was_open = CONTEXT_CARD_LINES is not None
+    CONTEXT_CARD_LINES = None
+    return was_open
+
+
+def open_context_card(snapshot: Dict[str, Any]) -> None:
+    global CONTEXT_CARD_LINES
+    CONTEXT_CARD_LINES = render_context_usage_card(snapshot)
+
+
+def record_session_usage(usage: Optional[Dict[str, Any]], *, estimated: bool = False) -> None:
+    """Accumulate one completed turn's token usage into the session totals."""
+    data = usage or {}
+    try:
+        SESSION_USAGE["prompt_tokens"] += max(0, int(data.get("prompt_tokens") or 0))
+        SESSION_USAGE["completion_tokens"] += max(0, int(data.get("completion_tokens") or 0))
+        SESSION_USAGE["cached_tokens"] += max(0, int(data.get("cached_tokens") or 0))
+    except (TypeError, ValueError):
+        pass
+    SESSION_USAGE["turns"] += 1
+    SESSION_USAGE["estimated"] = bool(SESSION_USAGE.get("estimated")) or bool(estimated)
+
+
+def reset_session_usage() -> None:
+    for key in ("prompt_tokens", "completion_tokens", "cached_tokens", "turns"):
+        SESSION_USAGE[key] = 0
+    SESSION_USAGE["estimated"] = False
+
 
 
 def render_model_modal_content() -> FormattedText:
@@ -1204,12 +1408,11 @@ def create_tui_app() -> Application[None]:
     )
 
     if not CURRENT_SESSION_ID:
-        latest = get_latest_session_id()
-        if latest:
-            CURRENT_SESSION_ID = latest
-        else:
-            CURRENT_SESSION_ID = f"session_{uuid.uuid4().hex[:12]}"
-            create_session(CURRENT_SESSION_ID, title="New Conversation")
+        # Cold launch always starts a clean conversation. Prior sessions stay
+        # saved in the SessionManager and remain reachable via /conversations
+        # (or by explicitly launching with --continue / --resume <id>).
+        CURRENT_SESSION_ID = f"session_{uuid.uuid4().hex[:12]}"
+        create_session(CURRENT_SESSION_ID, title="New Conversation")
     session_record = get_session(CURRENT_SESSION_ID)
     CURRENT_SESSION_TITLE = (
         str(session_record.get("title") or "New Conversation")
@@ -1420,6 +1623,12 @@ def create_tui_app() -> Application[None]:
         current_tool_status = ""
         active_thinking_index: Optional[int] = None
         reported_reasoning_tokens = 0
+        turn_usage: Dict[str, int] = {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+        }
+        turn_usage_reported = False
         turn_tool_events: list[dict[str, Any]] = []
         turn_thinking_parts: list[str] = []
         turn_response_parts: list[str] = []
@@ -1660,6 +1869,25 @@ def create_tui_app() -> Application[None]:
                             reported_reasoning_tokens = max(reported_reasoning_tokens, int(reported))
                         except Exception:
                             pass
+                    for usage_key in ("prompt_tokens", "completion_tokens"):
+                        try:
+                            usage_val = int(usage.get(usage_key) or 0)
+                        except (TypeError, ValueError):
+                            usage_val = 0
+                        if usage_val:
+                            turn_usage[usage_key] += usage_val
+                            turn_usage_reported = True
+                    prompt_details = usage.get("prompt_tokens_details") or {}
+                    cached_val = usage.get("cached_tokens")
+                    if cached_val is None and isinstance(prompt_details, dict):
+                        cached_val = prompt_details.get("cached_tokens") or prompt_details.get("cache_read_input_tokens")
+                    try:
+                        cached_int = int(cached_val or 0)
+                    except (TypeError, ValueError):
+                        cached_int = 0
+                    if cached_int:
+                        turn_usage["cached_tokens"] += cached_int
+                        turn_usage_reported = True
 
                 reasoning_text = delta.get("reasoning_content") or delta.get("reasoning")
                 if reasoning_text:
@@ -1752,6 +1980,19 @@ def create_tui_app() -> Application[None]:
 
             _finish_thinking()
             await flush_ui(force=True)
+
+            if not turn_usage_reported:
+                est_prompt = 0
+                for _msg in payload.get("messages", []):
+                    _content = _msg.get("content", "")
+                    if isinstance(_content, str):
+                        est_prompt += max(1, len(_content) // 4)
+                turn_usage = {
+                    "prompt_tokens": est_prompt,
+                    "completion_tokens": max(0, len(full_response) // 4),
+                    "cached_tokens": 0,
+                }
+            record_session_usage(turn_usage, estimated=not turn_usage_reported)
 
             if execution_trace:
                 chat_history.text += format_tool_done(len(execution_trace)) + "\n"
@@ -1990,33 +2231,40 @@ def create_tui_app() -> Application[None]:
                                 display_ctx = int(orchestrator.max_context_tokens)
                             except Exception:
                                 pass
-                        ctx = snapshot["context"]
-                        mem = snapshot["memory"]
-                        kv = snapshot["kv_cache"]
-                        chat_history.text += (
-                            f"\n[Context] {format_num_ctx(display_ctx)} · "
-                            f"{snapshot['provider']} / {snapshot['model']}\n"
-                            f"  preset={snapshot['active_preset'] or 'custom'}  "
-                            f"endpoint={snapshot['ollama_base_url']}\n"
-                            f"  system prompt: {ctx['system_prompt_tokens']:,} tokens "
-                            f"({ctx['system_prompt_chars']:,} chars)  "
-                            f"cache={'warm' if kv['cache_warm'] else 'cold'}  "
-                            f"sha={kv['prefix_hash'] or '-'}\n"
-                            f"  MEMORY.md: {mem['used_chars']:,} / {mem['max_chars']:,} chars "
-                            f"({mem['pct_used']:.0f}%) · ~{mem['estimated_tokens']:,} tokens\n"
-                            f"  skills: {snapshot['skills']['count']} playbook(s)  "
-                            f"MCP servers: {snapshot['mcp_servers']['count']}\n"
-                            f"  history: {snapshot['conversation']['message_count']} message(s) "
-                            f"· ~{snapshot['conversation']['estimated_tokens']:,} tokens\n"
-                            f"  total: ~{ctx['total_estimated_tokens']:,} / {display_ctx:,} tokens "
-                            f"({ctx['pct_context_used']:.0f}%) · "
-                            f"{ctx['remaining_tokens']:,} remaining\n"
-                        )
+                        snapshot["num_ctx"] = display_ctx
+                        open_context_card(snapshot)
                     except Exception as exc:
                         chat_history.text += (
                             f"\n[Context] {format_num_ctx(get_display_num_ctx())} "
                             f"(snapshot unavailable: {exc})\n"
                         )
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                get_app().invalidate()
+                return False
+            if cmd == "/usage":
+                from zelyr.engine.skills_and_memory import (
+                    build_context_snapshot,
+                    build_usage_report,
+                    render_usage_text as _render_usage_text_tui,
+                )
+
+                subcmd = parts[1].lower().strip() if len(parts) > 1 else "show"
+                if subcmd == "reset":
+                    reset_session_usage()
+                    chat_history.text += "\n[Usage] Session token counters reset.\n"
+                else:
+                    try:
+                        cfg = get_config()
+                        snap = build_context_snapshot(config=cfg)
+                        report = build_usage_report(
+                            SESSION_USAGE,
+                            snap.get("provider"),
+                            snap.get("model"),
+                            snap.get("ollama_base_url"),
+                        )
+                        chat_history.text += "\n" + _render_usage_text_tui(report) + "\n"
+                    except Exception as exc:
+                        chat_history.text += f"\n[Usage] Unavailable ({exc}).\n"
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 get_app().invalidate()
                 return False
@@ -3890,6 +4138,33 @@ def create_tui_app() -> Application[None]:
         footer_window,
     ], style="class:canvas")
 
+    def _slash_menu_visible() -> bool:
+        try:
+            state_cs = input_field.buffer.complete_state
+            return bool(
+                state_cs is not None
+                and state_cs.completions
+                and input_field.buffer.document.text_before_cursor.lstrip().startswith("/")
+            )
+        except Exception:
+            return False
+
+    def _slash_menu_items() -> List[Tuple[str, str]]:
+        try:
+            cs = input_field.buffer.complete_state
+            if cs is None:
+                return []
+            return [(c.text, str(c.display_meta)) for c in cs.completions]
+        except Exception:
+            return []
+
+    def _slash_menu_index() -> int:
+        try:
+            cs = input_field.buffer.complete_state
+            return int(cs.complete_index or 0) if cs is not None else 0
+        except Exception:
+            return 0
+
     root_container = FloatContainer(
         content=main_body,
         floats=[
@@ -3898,12 +4173,40 @@ def create_tui_app() -> Application[None]:
             Float(
                 xcursor=True,
                 ycursor=True,
-                content=CompletionsMenu(
-                    max_height=6,
-                    scroll_offset=1,
-                    display_arrows=False,
+                content=ConditionalContainer(
+                    content=Window(
+                        content=FormattedTextControl(
+                            lambda: render_slash_menu(
+                                _slash_menu_items(),
+                                _slash_menu_index(),
+                            )
+                        ),
+                        style="class:slash-menu",
+                        dont_extend_height=True,
+                        dont_extend_width=True,
+                        height=SLASH_MENU_MAX_ROWS + 4,
+                        width=60,
+                    ),
+                    filter=Condition(_slash_menu_visible),
                 ),
-            )
+            ),
+            Float(
+                top=4,
+                left=6,
+                content=ConditionalContainer(
+                    content=Window(
+                        content=FormattedTextControl(
+                            lambda: FormattedText(CONTEXT_CARD_LINES or [])
+                        ),
+                        style="class:ctx.card",
+                        dont_extend_height=True,
+                        dont_extend_width=True,
+                        height=12,
+                        width=80,
+                    ),
+                    filter=Condition(lambda: CONTEXT_CARD_LINES is not None),
+                ),
+            ),
         ],
     )
 
@@ -4194,11 +4497,33 @@ def create_tui_app() -> Application[None]:
     @kb.add("tab")
     def _agents_key(event: Any) -> None:
         global active_modal, MODAL_VISIBLE
+        if _slash_menu_visible():
+            input_field.buffer.complete_next()
+            event.app.invalidate()
+            return
         active_modal = None if active_modal == "agents" else "agents"
         MODAL_VISIBLE = active_modal is not None
         if not MODAL_VISIBLE:
             event.app.layout.focus(input_field)
         event.app.invalidate()
+
+    @kb.add("enter", filter=Condition(lambda: _slash_menu_visible()))
+    def _slash_menu_select(event: Any) -> None:
+        cs = input_field.buffer.complete_state
+        if cs is not None and cs.current_completion is not None:
+            input_field.buffer.apply_completion(cs.current_completion)
+        input_field.buffer.complete_state = None
+        event.app.invalidate()
+
+    @kb.add("escape")
+    def _close_context_card_key(event: Any) -> None:
+        if close_context_card():
+            event.app.invalidate()
+
+    @kb.add("q", filter=Condition(lambda: CONTEXT_CARD_LINES is not None))
+    def _close_context_card_q(event: Any) -> None:
+        if close_context_card():
+            event.app.invalidate()
 
     @kb.add("c-p")
     def _commands_key(event: Any) -> None:
@@ -4449,6 +4774,26 @@ def create_tui_app() -> Application[None]:
         "completion-menu.completion.current": "bg:#26233a #a78bfa bold",
         "completion-menu.meta.completion": "bg:#191a26 #71718a",
         "completion-menu.meta.completion.current": "bg:#26233a #c4b5fd",
+        # Opaque bordered slash-command overlay (no transcript bleed-through).
+        "slash-menu": "bg:#11121a",
+        "slash-menu.border": "bg:#11121a #565f89",
+        "slash-menu.row": "bg:#11121a #9a9ab2",
+        "slash-menu.active": "bg:#1f2335 #7dcfff bold",
+        "slash-menu.cmd": "bg:#11121a #e6e6f0",
+        "slash-menu.active.cmd": "bg:#1f2335 #7dcfff bold",
+        "slash-menu.desc": "bg:#11121a #71718a",
+        "slash-menu.active.desc": "bg:#1f2335 #c4b5fd",
+        "slash-menu.more": "bg:#11121a #7aa2f7",
+        "slash-menu.hint": "bg:#11121a #565f89 italic",
+        # Visual context-usage card.
+        "ctx.card": "bg:#11121a",
+        "ctx.border": "bg:#11121a #565f89",
+        "ctx.title": "bg:#11121a #7dcfff bold",
+        "ctx.muted": "bg:#11121a #71718a",
+        "ctx.system": "bg:#11121a #7aa2f7",
+        "ctx.messages": "bg:#11121a #9ece6a",
+        "ctx.tools": "bg:#11121a #e0af68",
+        "ctx.free": "bg:#11121a #414868",
         "scrollbar.background": "bg:#191a26",
         "scrollbar.button": "bg:#33364d",
     })
@@ -4556,6 +4901,29 @@ async def background_animation_loop(app: Application[None]) -> None:
 async def async_run_tui() -> None:
     """Run the TUI application asynchronously."""
     app = create_tui_app()
+
+    async def _deferred_startup_hydration() -> None:
+        """Warm session index and subsystem counters without blocking first paint."""
+        try:
+            def _hydrate() -> None:
+                from zelyr.db.memory import get_all_sessions
+
+                get_all_sessions(limit=50)
+
+            await asyncio.to_thread(_hydrate)
+        except Exception:
+            pass
+        try:
+            def _hydrate_counts() -> None:
+                from zelyr.engine.skills_and_memory import SkillEngine
+
+                SkillEngine().list_skills()
+
+            await asyncio.to_thread(_hydrate_counts)
+        except Exception:
+            pass
+
+    app.create_background_task(_deferred_startup_hydration())
     app.create_background_task(background_animation_loop(app))
     await app.run_async()
 

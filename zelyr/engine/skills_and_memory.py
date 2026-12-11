@@ -3668,6 +3668,206 @@ def run_heartbeat_check(
     return payload
 
 
+# Per-1M-token USD rates for common hosted models: (input, output, cached_input).
+MODEL_PRICING_PER_MILLION: Dict[str, Tuple[float, float, float]] = {
+    "gpt-4o-mini": (0.15, 0.60, 0.075),
+    "gpt-4o": (2.50, 10.00, 1.25),
+    "gpt-4.1-mini": (0.40, 1.60, 0.10),
+    "gpt-4.1": (2.00, 8.00, 0.50),
+    "o3-mini": (1.10, 4.40, 0.55),
+    "o3": (2.00, 8.00, 0.50),
+    "claude-3-5-haiku": (0.80, 4.00, 0.08),
+    "claude-3-5-sonnet": (3.00, 15.00, 0.30),
+    "claude-3-7-sonnet": (3.00, 15.00, 0.30),
+    "claude-sonnet-4": (3.00, 15.00, 0.30),
+    "claude-opus-4": (15.00, 75.00, 1.50),
+    "deepseek-chat": (0.27, 1.10, 0.07),
+    "deepseek-v3": (0.27, 1.10, 0.07),
+    "gemini-2.0-flash": (0.10, 0.40, 0.025),
+    "gemini-2.5-pro": (1.25, 10.00, 0.31),
+    "llama-3.3-70b": (0.59, 0.79, 0.10),
+}
+
+# Clearly labeled fallback for unmapped custom model IDs.
+FALLBACK_PRICING_PER_MILLION: Tuple[float, float, float] = (0.50, 1.50, 0.10)
+
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0"}
+
+
+def _host_is_local(host: str) -> bool:
+    host = (host or "").strip().lower()
+    if not host:
+        return True
+    if host in _LOCAL_HOSTS:
+        return True
+    if host.startswith(("192.168.", "10.")):
+        return True
+    if host.startswith("172."):
+        try:
+            second = int(host.split(".")[1])
+            if 16 <= second <= 31:
+                return True
+        except (IndexError, ValueError):
+            pass
+    return False
+
+
+def is_local_model_endpoint(provider: Optional[str], base_url: Optional[str] = None) -> bool:
+    """Return True for Ollama or loopback/LAN endpoints."""
+    if str(provider or "").strip().lower() == "ollama":
+        return True
+    if not base_url:
+        return str(provider or "").strip().lower() not in {
+            "openrouter",
+            "openai",
+            "anthropic",
+            "custom",
+        }
+    try:
+        from urllib.parse import urlparse
+
+        host = urlparse(str(base_url)).hostname or ""
+        return _host_is_local(host)
+    except Exception:
+        return False
+
+
+def resolve_model_pricing(model: Optional[str]) -> Tuple[Tuple[float, float, float], bool]:
+    """Resolve per-1M pricing for a model, falling back with a ``mapped=False`` flag."""
+    key = str(model or "").strip().lower()
+    if not key:
+        return FALLBACK_PRICING_PER_MILLION, False
+    if key in MODEL_PRICING_PER_MILLION:
+        return MODEL_PRICING_PER_MILLION[key], True
+    # OpenRouter-style IDs ("openai/gpt-4o") match by suffix.
+    short = key.rsplit("/", 1)[-1]
+    if short in MODEL_PRICING_PER_MILLION:
+        return MODEL_PRICING_PER_MILLION[short], True
+    for known, pricing in sorted(
+        MODEL_PRICING_PER_MILLION.items(), key=lambda item: len(item[0]), reverse=True
+    ):
+        if known in key or known in short:
+            return pricing, True
+    return FALLBACK_PRICING_PER_MILLION, False
+
+
+def build_usage_report(
+    usage: Optional[Mapping[str, Any]],
+    provider: Optional[str],
+    model: Optional[str],
+    base_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build a local-free or cloud-cost token usage report for `/usage`."""
+    raw = usage or {}
+    try:
+        prompt = max(0, int(raw.get("prompt_tokens") or 0))
+        completion = max(0, int(raw.get("completion_tokens") or 0))
+        cached = min(prompt, max(0, int(raw.get("cached_tokens") or 0)))
+    except (TypeError, ValueError):
+        prompt = completion = cached = 0
+    try:
+        turns = max(0, int(raw.get("turns") or 0))
+    except (TypeError, ValueError):
+        turns = 0
+    total = prompt + completion
+    provider_label = str(provider or "ollama")
+    model_label = str(model or "unknown")
+    report: Dict[str, Any] = {
+        "usage": {
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "cached_tokens": cached,
+            "total_tokens": total,
+            "turns": turns,
+            "estimated": bool(raw.get("estimated", False)),
+        },
+        "provider": provider_label,
+        "model": model_label,
+    }
+    if is_local_model_endpoint(provider_label, base_url):
+        report.update(
+            {
+                "mode": "local",
+                "message": (
+                    f"Local model active ({provider_label} / {model_label}) — $0.00. "
+                    "Running on your own hardware, so tokens are completely free."
+                ),
+                "cost": {
+                    "prompt_cost": 0.0,
+                    "completion_cost": 0.0,
+                    "cached_savings": 0.0,
+                    "total": 0.0,
+                },
+                "pricing": None,
+                "pricing_mapped": True,
+                "fallback_note": None,
+            }
+        )
+        return report
+
+    (input_rate, output_rate, cached_rate), mapped = resolve_model_pricing(model_label)
+    uncached = max(0, prompt - cached)
+    prompt_cost = uncached / 1_000_000 * input_rate
+    cached_cost = cached / 1_000_000 * cached_rate
+    completion_cost = completion / 1_000_000 * output_rate
+    cached_savings = cached / 1_000_000 * max(0.0, input_rate - cached_rate)
+    report.update(
+        {
+            "mode": "cloud",
+            "message": (
+                f"Cloud model active ({provider_label} / {model_label}). "
+                "Estimated USD cost for this session:"
+            ),
+            "cost": {
+                "prompt_cost": prompt_cost,
+                "completion_cost": completion_cost,
+                "cached_savings": cached_savings,
+                "total": prompt_cost + cached_cost + completion_cost,
+            },
+            "pricing": {
+                "input_per_million": input_rate,
+                "output_per_million": output_rate,
+                "cached_input_per_million": cached_rate,
+            },
+            "pricing_mapped": mapped,
+            "fallback_note": (
+                None
+                if mapped
+                else (
+                    "Model not in the pricing table; using fallback estimate rates "
+                    f"(${input_rate:.2f}/${output_rate:.2f} per 1M input/output tokens)."
+                )
+            ),
+        }
+    )
+    return report
+
+
+def render_usage_text(report: Dict[str, Any]) -> str:
+    """Plain-text `/usage` card shared by TUI and REPL."""
+    usage = report.get("usage") or {}
+    lines = ["╭─ Token Usage " + "─" * 62 + "╮"]
+    lines.append(f"│  {report.get('provider')} / {report.get('model')}  ·  turns={usage.get('turns', 0)}")
+    lines.append(
+        f"│  Prompt: {int(usage.get('prompt_tokens', 0)):,}   "
+        f"Completion: {int(usage.get('completion_tokens', 0)):,}   "
+        f"Cached: {int(usage.get('cached_tokens', 0)):,}"
+    )
+    lines.append(f"│  Total: {int(usage.get('total_tokens', 0)):,} tokens")
+    if report.get("mode") == "local":
+        lines.append(f"│  {report.get('message')}")
+    else:
+        cost = report.get("cost") or {}
+        lines.append(f"│  Prompt cost:     ${cost.get('prompt_cost', 0.0):.4f}")
+        lines.append(f"│  Completion cost: ${cost.get('completion_cost', 0.0):.4f}")
+        lines.append(f"│  Cached savings:  ${cost.get('cached_savings', 0.0):.4f}")
+        lines.append(f"│  Estimated session total (${cost.get('total', 0.0):.4f})")
+        if report.get("fallback_note"):
+            lines.append(f"│  {report['fallback_note']}")
+    lines.append("╰" + "─" * 78 + "╯")
+    return "\n".join(lines)
+
+
 def collect_subsystem_telemetry(
     config_dir: Optional[Any] = None,
     pty_manager: Optional[Any] = None,
@@ -3817,6 +4017,12 @@ __all__ = [
     "init_heartbeat_file",
     "parse_heartbeat_checks",
     "run_heartbeat_check",
+    "MODEL_PRICING_PER_MILLION",
+    "FALLBACK_PRICING_PER_MILLION",
+    "is_local_model_endpoint",
+    "resolve_model_pricing",
+    "build_usage_report",
+    "render_usage_text",
     "append_memory_fact",
     "remove_memory_entries",
     "compact_memory_file",

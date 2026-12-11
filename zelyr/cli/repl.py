@@ -105,6 +105,7 @@ COMMANDS = {
     "/routine": "Schedule and run SKILL.md playbooks (/routine [list|add|run|pause|resume|history|remove])",
     "/pty": "Inspect and control active PTY terminal sessions (/pty [list|open [--name <alias>] <cmd...>|send <id> <text>|read <id>|resize <id> <cols> <rows>|log <id> [limit]|save <id> [path]|learn <id> [skill]|close <id|all>])",
     "/memory": "Manage MEMORY.md and semantic memories (/memory show|add|remove|compact|list)",
+    "/usage": "Show session token counts and local/cloud cost estimate (/usage [reset])",
     "/soul": "Inspect or initialize SOUL.md persona and boundaries (/soul show|init|edit-path)",
     "/heartbeat": "Inspect, initialize, or run HEARTBEAT.md checks (/heartbeat status|init|run)",
     "/recall": "Search MEMORY.md, SKILL.md, and past sessions (/recall <query>)",
@@ -128,6 +129,8 @@ slash_completer = WordCompleter(
         "/memory show",
         "/memory remove",
         "/memory compact",
+        "/usage",
+        "/usage reset",
         "/soul",
         "/soul show",
         "/soul init",
@@ -560,6 +563,19 @@ class InlineRepl:
 
         self.last_thought: str = ""
         self.turn_transcripts: List[Dict[str, Any]] = []
+        self.session_usage: Dict[str, Any] = {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "turns": 0,
+            "estimated": False,
+        }
+        self._turn_usage: Dict[str, Any] = {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "_reported": False,
+        }
         self.last_suggested_learn_slug: Optional[str] = None
         self._current_task: Optional[asyncio.Task] = None
         self._session_approved_tools: set[str] = set()
@@ -793,28 +809,10 @@ class InlineRepl:
                 if want_json:
                     console.print(json.dumps(snapshot, indent=2))
                     return True
-                ctx = snapshot["context"]
-                mem = snapshot["memory"]
-                kv = snapshot["kv_cache"]
-                console.print(
-                    f"[label]Context:[/label] [value]{format_num_ctx(snapshot['num_ctx'])}[/value] "
-                    f"[dim]· {snapshot['provider']} / {snapshot['model']}[/dim]\n"
-                    f"  [label]preset:[/label] [value]{snapshot['active_preset'] or 'custom'}[/value]  "
-                    f"[label]endpoint:[/label] [value]{snapshot['ollama_base_url']}[/value]\n"
-                    f"  [label]system prompt:[/label] [value]{ctx['system_prompt_tokens']:,} tokens[/value] "
-                    f"([dim]{ctx['system_prompt_chars']:,} chars[/dim])  "
-                    f"[label]cache:[/label] [value]{'warm' if kv['cache_warm'] else 'cold'}[/value]  "
-                    f"[dim]sha={kv['prefix_hash'] or '-'}[/dim]\n"
-                    f"  [label]MEMORY.md:[/label] [value]{mem['used_chars']:,} / {mem['max_chars']:,} chars[/value] "
-                    f"({mem['pct_used']:.0f}%) [dim]· ~{mem['estimated_tokens']:,} tokens[/dim]\n"
-                    f"  [label]skills:[/label] [value]{snapshot['skills']['count']}[/value] playbook(s)  "
-                    f"[label]MCP servers:[/label] [value]{snapshot['mcp_servers']['count']}[/value]\n"
-                    f"  [label]history:[/label] [value]{snapshot['conversation']['message_count']}[/value] message(s) "
-                    f"[dim]· ~{snapshot['conversation']['estimated_tokens']:,} tokens[/dim]\n"
-                    f"  [label]total:[/label] [value]~{ctx['total_estimated_tokens']:,} / "
-                    f"{snapshot['num_ctx']:,} tokens ({ctx['pct_context_used']:.0f}%)[/value] "
-                    f"[dim]· {ctx['remaining_tokens']:,} remaining[/dim]\n"
-                )
+                from zelyr.cli.tui import render_context_usage_card_text
+
+                console.print(render_context_usage_card_text(snapshot))
+                console.print()
                 return True
             parsed = parse_num_ctx_value(parts[1])
             if parsed is None:
@@ -2126,6 +2124,37 @@ class InlineRepl:
                 console.print(f"[error]Heartbeat command failed: {exc}[/error]\n")
             return True
 
+        elif cmd == "/usage":
+            from zelyr.engine.skills_and_memory import (
+                build_context_snapshot,
+                build_usage_report,
+                render_usage_text as _render_usage_text_repl,
+            )
+
+            subcmd = parts[1].lower().strip() if len(parts) > 1 else "show"
+            if subcmd == "reset":
+                for _key in ("prompt_tokens", "completion_tokens", "cached_tokens", "turns"):
+                    self.session_usage[_key] = 0
+                self.session_usage["estimated"] = False
+                console.print("[success]✓[/success] Session token counters reset.\n")
+                return True
+            try:
+                snapshot = build_context_snapshot(
+                    config=self.config,
+                    orchestrator=getattr(self, "orchestrator", None),
+                )
+                report = build_usage_report(
+                    self.session_usage,
+                    snapshot.get("provider"),
+                    snapshot.get("model"),
+                    snapshot.get("ollama_base_url"),
+                )
+                console.print(_render_usage_text_repl(report))
+                console.print()
+            except Exception as exc:
+                console.print(f"[error]Usage unavailable: {exc}[/error]\n")
+            return True
+
         elif cmd == "/memory":
             from zelyr.engine.skills_and_memory import (
                 UserMemory,
@@ -3307,6 +3336,28 @@ class InlineRepl:
         async def _consume_stream_pass() -> List[Dict[str, Any]]:
             pass_tool_calls: List[Dict[str, Any]] = []
             async for chunk in self.orchestrator.generate_stream(payload):
+                usage_chunk = chunk.get("usage") if isinstance(chunk, dict) else None
+                if isinstance(usage_chunk, dict):
+                    for usage_key in ("prompt_tokens", "completion_tokens"):
+                        try:
+                            usage_val = int(usage_chunk.get(usage_key) or 0)
+                        except (TypeError, ValueError):
+                            usage_val = 0
+                        if usage_val:
+                            self._turn_usage[usage_key] += usage_val
+                            self._turn_usage["_reported"] = True
+                    prompt_details = usage_chunk.get("prompt_tokens_details") or {}
+                    cached_val = usage_chunk.get("cached_tokens")
+                    if cached_val is None and isinstance(prompt_details, dict):
+                        cached_val = prompt_details.get("cached_tokens") or prompt_details.get("cache_read_input_tokens")
+                    try:
+                        cached_int = int(cached_val or 0)
+                    except (TypeError, ValueError):
+                        cached_int = 0
+                    if cached_int:
+                        self._turn_usage["cached_tokens"] += cached_int
+                        self._turn_usage["_reported"] = True
+
                 choices = chunk.get("choices", [])
                 if not choices:
                     continue
@@ -3366,6 +3417,12 @@ class InlineRepl:
             return pass_tool_calls
 
         stream_failed = False
+        self._turn_usage = {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "_reported": False,
+        }
         try:
             active_budget = (
                 self.orchestrator.resolve_budget(payload)
@@ -3452,6 +3509,37 @@ class InlineRepl:
         # 5. Store accumulated reasoning trace for inspection / Ctrl+O
         if last_thought_buffer:
             self.last_thought = "".join(last_thought_buffer).strip()
+
+        # 5b. Accumulate token usage for /usage (reported counts or deterministic estimate).
+        if getattr(self, "session_usage", None) is None:
+            self.session_usage = {
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "cached_tokens": 0,
+                "turns": 0,
+                "estimated": False,
+            }
+        turn_usage = self._turn_usage or {}
+        if not turn_usage.get("_reported"):
+            est_prompt = 0
+            for _msg in payload.get("messages", []):
+                _content = _msg.get("content", "")
+                if isinstance(_content, str):
+                    est_prompt += max(1, len(_content) // 4)
+            turn_usage = {
+                "prompt_tokens": est_prompt,
+                "completion_tokens": max(0, len("".join(full_content)) // 4),
+                "cached_tokens": 0,
+            }
+        for _key in ("prompt_tokens", "completion_tokens", "cached_tokens"):
+            try:
+                self.session_usage[_key] += max(0, int(turn_usage.get(_key) or 0))
+            except (TypeError, ValueError):
+                pass
+        self.session_usage["turns"] += 1
+        self.session_usage["estimated"] = bool(self.session_usage.get("estimated")) or not bool(
+            (self._turn_usage or {}).get("_reported")
+        )
 
         # 6. Persist assistant output to SessionManager and DB
         final_text = "".join(full_content).strip()
