@@ -5144,12 +5144,72 @@ def cmd_routine_run(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def cmd_approve(args: argparse.Namespace) -> None:
+    """List, approve, or deny pending remote policy approval tickets."""
+    from zelyr.engine.approvals import list_pending_approvals, resolve_approval
+
+    want_json = bool(getattr(args, "json", False))
+    action = getattr(args, "approve_cmd", None) or "list"
+
+    if action in ("list", "ls", None):
+        tickets = list_pending_approvals()
+        payload = {"ok": True, "count": len(tickets), "approvals": tickets}
+        if want_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return
+        if not tickets:
+            _print("[dim]No pending approvals.[/dim]")
+            return
+        for ticket in tickets:
+            _print(
+                f"{ticket.get('id')}  {ticket.get('tool')}  "
+                f"source={ticket.get('source')}  {ticket.get('reason')}"
+            )
+        return
+
+    approval_id = str(getattr(args, "approval_id", "") or "").strip()
+    if not approval_id:
+        _routine_error(args, f"Usage: zelyr approve {action} <approval_id>")
+        return
+    result = resolve_approval(approval_id, approved=(action == "allow"))
+    if want_json:
+        print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+    elif result.get("ok"):
+        _print(
+            f"[green]✓[/green] Approval {approval_id} {result.get('status')}"
+            + (
+                f" — execution: {result.get('execution', {}).get('status')}"
+                if action == "allow"
+                else ""
+            )
+        )
+    else:
+        _print(f"[yellow]Approval:[/yellow] {result.get('error')}")
+    if not result.get("ok"):
+        sys.exit(1)
+
+
 def cmd_undo(args: argparse.Namespace) -> None:
     """List or restore non-destructive pre-edit file checkpoints."""
     from zelyr.engine.checkpoints import list_checkpoints, undo_last_checkpoint
 
     want_json = bool(getattr(args, "json", False))
     checkpoint_id = getattr(args, "checkpoint_id", None)
+    if bool(getattr(args, "diff", False)):
+        from zelyr.engine.checkpoints import diff_checkpoint
+
+        result = diff_checkpoint(checkpoint_id)
+        if want_json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        elif not result.get("ok"):
+            _print(f"[yellow]Diff:[/yellow] {result.get('error')}")
+        elif not result.get("changed"):
+            _print(f"[dim]No changes since checkpoint {result.get('checkpoint')}.[/dim]")
+        else:
+            print(result.get("diff") or "")
+        if not result.get("ok"):
+            sys.exit(1)
+        return
     if bool(getattr(args, "list", False)):
         records = list_checkpoints(limit=10)
         payload = {"ok": True, "count": len(records), "checkpoints": records}
@@ -6351,9 +6411,22 @@ def _build_parser() -> argparse.ArgumentParser:
     p_wa_setup.add_argument("--phone-number-id", dest="phone_number_id", default="", help="Meta phone_number_id")
     p_wa_setup.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
 
+    p_approve = sub.add_parser("approve", help="List, approve, or deny pending remote policy tickets")
+    p_approve.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+    approve_sub = p_approve.add_subparsers(dest="approve_cmd")
+    p_ap_list = approve_sub.add_parser("list", help="List pending approvals")
+    p_ap_list.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+    p_ap_allow = approve_sub.add_parser("allow", help="Approve and execute a pending tool call")
+    p_ap_allow.add_argument("approval_id", help="Approval ticket ID (apr_...)")
+    p_ap_allow.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+    p_ap_deny = approve_sub.add_parser("deny", help="Reject and remove a pending tool call")
+    p_ap_deny.add_argument("approval_id", help="Approval ticket ID (apr_...)")
+    p_ap_deny.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+
     p_undo = sub.add_parser("undo", help="List or restore non-destructive pre-edit file checkpoints")
     p_undo.add_argument("--list", action="store_true", default=False, help="List recent file checkpoints")
     p_undo.add_argument("--id", dest="checkpoint_id", default=None, help="Restore a specific checkpoint ID")
+    p_undo.add_argument("--diff", action="store_true", default=False, help="Preview a unified diff without restoring")
     p_undo.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
 
     p_telegram = sub.add_parser("telegram", help="Run the outbound-only Telegram remote bridge")
@@ -7199,6 +7272,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         "heartbeat":  cmd_heartbeat,
         "flow":       cmd_flow,
         "undo":       cmd_undo,
+        "approve":    cmd_approve,
         "telegram":   cmd_telegram,
         "gateway":    cmd_gateway,
         "bridge":     cmd_bridge,

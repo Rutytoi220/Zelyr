@@ -1299,6 +1299,12 @@ BUILTIN_TOOLS: Dict[str, BuiltinToolDef] = {
         module_path="zelyr.tools.edit_file",
         class_name="EditFileTool",
     ),
+    "search_codebase": BuiltinToolDef(
+        tool_id="search_codebase",
+        description="Bounded line-numbered codebase search (rg with stdlib fallback) for small local context windows.",
+        module_path="zelyr.tools.search_codebase",
+        class_name="SearchCodebaseTool",
+    ),
 }
 
 SWARM_TOOLS: Dict[str, BuiltinToolDef] = {

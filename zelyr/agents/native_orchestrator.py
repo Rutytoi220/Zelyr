@@ -681,6 +681,9 @@ class NativeOrchestrator:
         "workflow": "run_workflow",
         "spawn_agent": "spawn_subagent",
         "subagent": "spawn_subagent",
+        "grep": "search_codebase",
+        "ripgrep": "search_codebase",
+        "find_in_files": "search_codebase",
     }
 
     _DESKTOP_READ_ONLY_ACTIONS = ActuatorArbiter.DESKTOP_READ_ONLY_ACTIONS

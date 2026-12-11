@@ -3331,3 +3331,103 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
         )
         self.assertEqual(res_gateway_help.returncode, 0, res_gateway_help.stderr)
         self.assertIn("pair", res_gateway_help.stdout)
+
+    def test_approve_queue_and_undo_diff_cli_json_and_help_hygiene(self):
+        """zelyr approve and undo --diff work via JSON without touching real config."""
+        import json
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            cfg_dir = Path(env["ZELYR_CONFIG_DIR"])
+
+            def _run(*cli_args: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", *cli_args],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=60,
+                )
+
+            from zelyr.engine import approvals
+
+            with patch.dict(os.environ, {"ZELYR_CONFIG_DIR": str(cfg_dir)}, clear=False):
+                ticket = approvals.create_approval_request(
+                    "echo", {"text": "deny-me"}, "confirm deny", config_dir=cfg_dir
+                )["approval"]
+            res_list = _run("approve", "list", "--json")
+            self.assertEqual(res_list.returncode, 0, res_list.stderr + res_list.stdout)
+            listed = json.loads(res_list.stdout)
+            self.assertEqual(listed["count"], 1)
+            self.assertEqual(listed["approvals"][0]["id"], ticket["id"])
+
+            res_deny = _run("approve", "deny", ticket["id"], "--json")
+            self.assertEqual(res_deny.returncode, 0, res_deny.stderr + res_deny.stdout)
+            self.assertEqual(json.loads(res_deny.stdout)["status"], "denied")
+
+            with patch.dict(os.environ, {"ZELYR_CONFIG_DIR": str(cfg_dir)}, clear=False):
+                allow_ticket = approvals.create_approval_request(
+                    "echo", {"text": "allow-me"}, "confirm allow", config_dir=cfg_dir
+                )["approval"]
+            res_allow = _run("approve", "allow", allow_ticket["id"], "--json")
+            self.assertEqual(res_allow.returncode, 0, res_allow.stderr + res_allow.stdout)
+            allowed = json.loads(res_allow.stdout)
+            self.assertTrue(allowed["ok"])
+            self.assertEqual(allowed["status"], "approved")
+            self.assertEqual(allowed["execution"]["status"], "completed")
+
+            target = Path(tmp) / "diff_cli.py"
+            target.write_text("flag = False\n", encoding="utf-8")
+            from zelyr.tools.edit_file import EditFileTool
+
+            with patch.dict(os.environ, {"ZELYR_CONFIG_DIR": str(cfg_dir)}, clear=False):
+                edit = EditFileTool().execute(
+                    {"path": str(target), "old_text": "flag = False", "new_text": "flag = True"}
+                )
+            self.assertTrue(edit.success)
+
+            res_diff = _run("undo", "--diff", "--json")
+            self.assertEqual(res_diff.returncode, 0, res_diff.stderr + res_diff.stdout)
+            diff = json.loads(res_diff.stdout)
+            self.assertTrue(diff["ok"])
+            self.assertTrue(diff["changed"])
+            self.assertIn("-flag = False", diff["diff"])
+            self.assertIn("+flag = True", diff["diff"])
+            self.assertEqual(target.read_text(encoding="utf-8"), "flag = True\n")
+
+            res_undo = _run("undo", "--json")
+            self.assertEqual(res_undo.returncode, 0, res_undo.stderr + res_undo.stdout)
+            self.assertEqual(target.read_text(encoding="utf-8"), "flag = False\n")
+
+        help_code = (
+            "import sys\n"
+            "from zelyr.cli.main import main\n"
+            "sys.argv = ['zelyr', '--help']\n"
+            "try:\n"
+            "    main()\n"
+            "except SystemExit:\n"
+            "    pass\n"
+            "assert 'zelyr.engine.approvals' not in sys.modules\n"
+            "assert 'zelyr.tools.search_codebase' not in sys.modules\n"
+            "assert 'litellm' not in sys.modules\n"
+        )
+        res_help = subprocess.run(
+            [sys.executable, "-c", help_code],
+            capture_output=True,
+            text=True,
+            env=os.environ.copy(),
+        )
+        self.assertEqual(res_help.returncode, 0, res_help.stderr)
+        res_usage = subprocess.run(
+            [sys.executable, "-m", "zelyr.cli.main", "--help"],
+            capture_output=True,
+            text=True,
+            env=os.environ.copy(),
+        )
+        self.assertEqual(res_usage.returncode, 0, res_usage.stderr)
+        self.assertIn("approve", res_usage.stdout)
+        self.assertIn("undo", res_usage.stdout)

@@ -357,3 +357,70 @@ def test_heartbeat_alert_forwards_to_remote_transport_only(tmp_path, monkeypatch
     assert healthy["status"] == "HEARTBEAT_OK"
     assert "remote" not in healthy
     assert len(calls) == 1
+
+
+def test_approval_queue_notify_deny_allow_and_hard_denial(tmp_path, monkeypatch):
+    """Approval tickets persist 0o600, notify, deny/approve, and never execute hard denials."""
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config"))
+    config_dir = tmp_path / "config"
+    monkeypatch.setenv("ZELYR_DISABLE_NOTIFY", "1")
+    from zelyr.engine import approvals
+    from zelyr.engine.telegram_bridge import TelegramConfigStore
+
+    TelegramConfigStore(config_dir).setup("tg-token", "42")
+    sent = []
+
+    def tg_transport(url, data=None, timeout=30.0):
+        sent.append(dict(data or {}))
+        return {"ok": True}
+
+    created = approvals.create_approval_request(
+        "echo",
+        {"text": "approved-text"},
+        "Policy confirmation required.",
+        config_dir=config_dir,
+        notify_transports={"telegram": tg_transport},
+    )
+    ticket = created["approval"]
+    approval_id = ticket["id"]
+    assert approval_id.startswith("apr_")
+    assert created["notification"]["sent"][0]["channel"] == "telegram"
+    assert any(approval_id in str(msg.get("text")) for msg in sent)
+    approvals_path = config_dir / "pending_approvals.json"
+    assert stat.S_IMODE(approvals_path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(config_dir.stat().st_mode) == 0o700
+    assert [t["id"] for t in approvals.list_pending_approvals(config_dir)] == [approval_id]
+    assert approval_id in dispatch_remote_message("/approvals", config_dir=config_dir)
+
+    denied = dispatch_remote_message(f"/deny {approval_id}", config_dir=config_dir)
+    assert "denied" in denied
+    assert approvals.list_pending_approvals(config_dir) == []
+    assert approvals.resolve_approval(approval_id, approved=True, config_dir=config_dir)["ok"] is False
+
+    approved_created = approvals.create_approval_request(
+        "echo",
+        {"text": "execute-me"},
+        "Confirm echo",
+        config_dir=config_dir,
+        notify_transports={"telegram": tg_transport},
+    )
+    approved_id = approved_created["approval"]["id"]
+    result = dispatch_remote_message(f"/approve {approved_id}", config_dir=config_dir)
+    assert "execution=completed" in result
+    assert "execute-me" in result
+    assert approvals.list_pending_approvals(config_dir) == []
+
+    dangerous = approvals.create_approval_request(
+        "execute_command",
+        {"command": "rm -rf / --no-preserve-root"},
+        "Destructive command",
+        config_dir=config_dir,
+        notify_transports={"telegram": tg_transport},
+    )
+    blocked_id = dangerous["approval"]["id"]
+    routed = dispatch_remote_message(f"/approve {blocked_id}", config_dir=config_dir)
+    assert "blocked" in routed
+    assert approvals.list_pending_approvals(config_dir) == []
+    again = approvals.resolve_approval(blocked_id, approved=True, config_dir=config_dir)
+    assert again["ok"] is False
+    assert "already" in (again.get("error") or "").lower()

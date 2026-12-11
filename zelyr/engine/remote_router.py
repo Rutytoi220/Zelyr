@@ -106,6 +106,14 @@ def _undo_text(command: str) -> str:
     from zelyr.engine.checkpoints import list_checkpoints, undo_last_checkpoint
 
     parts = command.split()
+    if len(parts) > 1 and parts[1].lower() == "diff":
+        from zelyr.engine.checkpoints import diff_checkpoint
+
+        checkpoint_id = parts[2] if len(parts) > 2 and parts[2].startswith("cp_") else None
+        result = diff_checkpoint(checkpoint_id)
+        if not result.get("ok"):
+            return f"Diff failed: {result.get('error')}"
+        return str(result.get("diff") or "No changes since checkpoint.")
     if len(parts) > 1 and parts[1].lower() in ("list", "ls"):
         records = list_checkpoints(limit=10)
         if not records:
@@ -179,6 +187,40 @@ def dispatch_remote_message(
         return _usage_text(usage)
     if lowered == "/undo" or lowered.startswith("/undo "):
         return _undo_text(command)
+    if lowered in ("/approvals", "/pending"):
+        from zelyr.engine.approvals import list_pending_approvals
+
+        tickets = list_pending_approvals(config_dir)
+        if not tickets:
+            return "No pending approvals."
+        return "Pending approvals:\n" + "\n".join(
+            f"  {t.get('id')}  {t.get('tool')}  {t.get('reason')}" for t in tickets
+        )
+    if lowered.startswith("/approve ") or lowered.startswith("/deny "):
+        from zelyr.engine.approvals import resolve_approval
+
+        parts = command.split()
+        approval_id = parts[1] if len(parts) > 1 else ""
+        if not approval_id:
+            return "Usage: /approve <apr_id> or /deny <apr_id>"
+        approved = lowered.startswith("/approve ")
+        result = resolve_approval(approval_id, approved=approved, config_dir=config_dir)
+        if not result.get("ok"):
+            return f"Approval failed: {result.get('error')}"
+        if not approved:
+            return f"Approval {approval_id} denied."
+        execution = result.get("execution") or {}
+        output = execution.get("result")
+        if isinstance(output, dict):
+            inner = output.get("result")
+            if isinstance(inner, dict):
+                output = inner.get("output") or inner.get("error") or ""
+            else:
+                output = output.get("output") or output.get("error") or ""
+        return (
+            f"Approval {approval_id} {result.get('status')}; "
+            f"execution={execution.get('status')}: {str(output)[:1500]}"
+        )
     if lowered.startswith("/"):
         return f"Unknown command ({source}). {REMOTE_HELP}"
     try:

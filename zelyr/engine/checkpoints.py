@@ -235,9 +235,69 @@ def undo_last_checkpoint(
     }
 
 
+def diff_checkpoint(
+    checkpoint_id: Optional[str] = None,
+    *,
+    config_dir: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Return a unified diff between a checkpoint snapshot and the current file."""
+    import difflib
+
+    records = _read_index(config_dir)
+    if not records:
+        return {"ok": False, "error": "No file checkpoints recorded yet."}
+    target_record: Optional[Dict[str, Any]] = None
+    if checkpoint_id:
+        wanted = str(checkpoint_id).strip()
+        for item in reversed(records):
+            if item.get("id") == wanted:
+                target_record = item
+                break
+        if target_record is None:
+            return {"ok": False, "error": f"Checkpoint '{wanted}' not found."}
+    else:
+        target_record = records[-1]
+
+    path = Path(str(target_record.get("path") or "")).expanduser()
+    root = _dir(config_dir)
+    snapshot = ""
+    if target_record.get("existed"):
+        snap_path = root / str(target_record.get("snapshot") or "")
+        try:
+            snapshot = snap_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            return {"ok": False, "error": f"Could not read snapshot: {exc}"}
+    current = ""
+    current_exists = path.is_file()
+    if current_exists:
+        try:
+            current = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            return {"ok": False, "error": f"Could not read current file: {exc}"}
+    diff_lines = list(
+        difflib.unified_diff(
+            snapshot.splitlines(keepends=True),
+            current.splitlines(keepends=True),
+            fromfile=f"{path} (checkpoint {target_record['id']})",
+            tofile=f"{path} (current)",
+        )
+    )
+    diff_text = "".join(diff_lines)
+    return {
+        "ok": True,
+        "checkpoint": target_record["id"],
+        "path": str(path),
+        "changed": bool(diff_text),
+        "existed": bool(target_record.get("existed")),
+        "current_exists": current_exists,
+        "diff": diff_text,
+    }
+
+
 __all__ = [
     "record_file_checkpoint",
     "list_checkpoints",
     "undo_last_checkpoint",
+    "diff_checkpoint",
     "MAX_CHECKPOINTS",
 ]

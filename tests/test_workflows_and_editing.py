@@ -366,3 +366,61 @@ def test_telegram_setup_persists_last_update_and_chunks_long_messages(tmp_path):
     result = bridge.poll_once()
     assert result["ok"] is True
     assert store.load()["last_update_id"] == 77
+
+
+def test_search_codebase_line_matches_and_exclusions(tmp_path, monkeypatch):
+    """search_codebase returns bounded line matches and skips noisy directories."""
+    from zelyr.tools.search_codebase import SearchCodebaseTool
+
+    root = tmp_path / "repo"
+    (root / "src").mkdir(parents=True)
+    (root / ".git").mkdir()
+    (root / ".venv").mkdir()
+    (root / "target").mkdir()
+    (root / "node_modules").mkdir()
+    (root / "src" / "app.py").write_text("alpha\nneedle here\nomega\n", encoding="utf-8")
+    (root / "src" / "other.py").write_text("still needle\n", encoding="utf-8")
+    for noisy in (".git", ".venv", "target", "node_modules"):
+        (root / noisy / "noisy.py").write_text("needle noisy\n", encoding="utf-8")
+
+    tool = SearchCodebaseTool()
+    result = tool.execute(
+        {"query": "needle", "path": str(root), "glob": "*.py", "context_lines": 1, "max_matches": 1}
+    )
+    assert result.success is True
+    assert result.metadata["count"] == 1
+    assert "app.py:2:" in result.output
+    assert "needle here" in result.output
+    for noisy in (".git", ".venv", "target", "node_modules"):
+        assert noisy not in result.output
+
+    all_result = tool.execute({"query": "needle", "path": str(root), "glob": "*.py", "max_matches": 25})
+    assert all_result.metadata["count"] == 2
+    assert "other.py:1:" in all_result.output
+
+
+def test_checkpoint_diff_preview_does_not_revert(tmp_path, monkeypatch):
+    """diff_checkpoint returns a unified diff and leaves the file untouched."""
+    from zelyr.engine.checkpoints import diff_checkpoint, undo_last_checkpoint
+
+    config_dir = tmp_path / "config"
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_dir))
+    target = tmp_path / "diff_me.py"
+    target.write_text("value = 1\n", encoding="utf-8")
+    edited = EditFileTool().execute(
+        {"path": str(target), "old_text": "value = 1", "new_text": "value = 2"}
+    )
+    assert edited.success is True
+
+    diff = diff_checkpoint(config_dir=config_dir)
+    assert diff["ok"] is True
+    assert diff["changed"] is True
+    assert "--- " in diff["diff"] and "+++ " in diff["diff"]
+    assert "-value = 1" in diff["diff"] and "+value = 2" in diff["diff"]
+    assert target.read_text(encoding="utf-8") == "value = 2\n"
+
+    undone = undo_last_checkpoint(config_dir=config_dir)
+    assert undone["ok"] is True
+    assert target.read_text(encoding="utf-8") == "value = 1\n"
+    clean_diff = diff_checkpoint(config_dir=config_dir)
+    assert clean_diff["changed"] is False

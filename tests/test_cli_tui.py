@@ -388,6 +388,9 @@ def test_tui_command_palette_order_and_obsidian_style(monkeypatch: pytest.Monkey
         "/memory",
         "/usage",
         "/flow",
+        "/approvals",
+        "/approve",
+        "/deny",
         "/soul",
         "/heartbeat",
         "/recall",
@@ -3874,6 +3877,11 @@ def test_tui_and_repl_undo_restore_checkpoint(tmp_path, monkeypatch):
     app = create_tui_app()
     accept = app.current_buffer.accept_handler
     monkeypatch.setattr(tui_mod, "get_app", lambda: _FakeApp())
+    accept(SimpleNamespace(text="/undo diff"))
+    diff_text = app.layout.container.content.children[1].content.buffer.text
+    assert "value = 1" in diff_text and "value = 2" in diff_text
+    assert target.read_text(encoding="utf-8") == "value = 2\n"
+
     accept(SimpleNamespace(text="/undo list"))
     history_text = app.layout.container.content.children[1].content.buffer.text
     assert checkpoint_id in history_text
@@ -3900,3 +3908,58 @@ def test_tui_and_repl_undo_restore_checkpoint(tmp_path, monkeypatch):
     assert target.read_text(encoding="utf-8") == original
     assert "Restored" in buf.getvalue()
     assert record_file_checkpoint(target, "manual") is not None
+
+
+def test_tui_and_repl_approval_commands(tmp_path, monkeypatch):
+    """TUI/REPL /approvals, /approve, and /deny operate on the shared queue."""
+    import io
+    from rich.console import Console
+    import zelyr.cli.repl as repl_mod
+    from zelyr.config import ZelyrConfig
+    from zelyr.engine import approvals
+
+    config_dir = tmp_path / "config"
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_dir))
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setenv("ZELYR_DISABLE_NOTIFY", "1")
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+    monkeypatch.setattr(tui_mod, "get_config", lambda: ZelyrConfig())
+
+    deny_ticket = approvals.create_approval_request(
+        "echo", {"text": "deny-me"}, "confirm deny", config_dir=config_dir
+    )["approval"]
+    approve_ticket = approvals.create_approval_request(
+        "echo", {"text": "allow-me"}, "confirm allow", config_dir=config_dir
+    )["approval"]
+
+    app = create_tui_app()
+    accept = app.current_buffer.accept_handler
+    monkeypatch.setattr(tui_mod, "get_app", lambda: _FakeApp())
+    accept(SimpleNamespace(text="/approvals"))
+    listed = app.layout.container.content.children[1].content.buffer.text
+    assert deny_ticket["id"] in listed and approve_ticket["id"] in listed
+
+    accept(SimpleNamespace(text=f"/deny {deny_ticket['id']}"))
+    assert approvals.list_pending_approvals(config_dir) == [approve_ticket]
+    accept(SimpleNamespace(text=f"/approve {approve_ticket['id']}"))
+    assert "approved" in app.layout.container.content.children[1].content.buffer.text
+    assert approvals.list_pending_approvals(config_dir) == []
+
+    repl_ticket = approvals.create_approval_request(
+        "echo", {"text": "repl-deny"}, "confirm repl", config_dir=config_dir
+    )["approval"]
+    repl = repl_mod.InlineRepl.__new__(repl_mod.InlineRepl)
+    repl.config = ZelyrConfig()
+    repl.orchestrator = None
+    repl.session_id = "session-approve"
+    repl.session_usage = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "turns": 0}
+    buf = io.StringIO()
+    monkeypatch.setattr(
+        repl_mod,
+        "console",
+        Console(file=buf, theme=repl_mod.TOKYO_NIGHT_THEME, highlight=False, width=120),
+    )
+    assert repl.handle_command("/approvals") is True
+    assert repl_ticket["id"] in buf.getvalue()
+    assert repl.handle_command(f"/deny {repl_ticket['id']}") is True
+    assert approvals.list_pending_approvals(config_dir) == []

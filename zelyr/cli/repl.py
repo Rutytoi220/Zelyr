@@ -107,6 +107,9 @@ COMMANDS = {
     "/memory": "Manage MEMORY.md and semantic memories (/memory show|add|remove|compact|list)",
     "/usage": "Show session token counts and local/cloud cost estimate (/usage [reset])",
     "/flow": "Run declarative event-driven workflows (/flow list|new <name>|run <name> [--dry-run]|history)",
+    "/approvals": "List pending remote policy approval tickets",
+    "/approve": "Approve and execute a pending tool call (/approve <apr_id>)",
+    "/deny": "Deny a pending tool call (/deny <apr_id>)",
     "/soul": "Inspect or initialize SOUL.md persona and boundaries (/soul show|init|edit-path)",
     "/heartbeat": "Inspect, initialize, or run HEARTBEAT.md checks (/heartbeat status|init|run)",
     "/recall": "Search MEMORY.md, SKILL.md, and past sessions (/recall <query>)",
@@ -136,6 +139,10 @@ slash_completer = WordCompleter(
         "/flow list",
         "/flow run",
         "/flow history",
+        "/approvals",
+        "/approve",
+        "/deny",
+        "/undo diff",
         "/soul",
         "/soul show",
         "/soul init",
@@ -2129,6 +2136,31 @@ class InlineRepl:
                 console.print(f"[error]Heartbeat command failed: {exc}[/error]\n")
             return True
 
+        elif cmd in ("/approvals", "/approve", "/deny"):
+            from zelyr.engine.approvals import list_pending_approvals, resolve_approval
+
+            if cmd == "/approvals":
+                tickets = list_pending_approvals()
+                if not tickets:
+                    console.print("[dim]No pending approvals.[/dim]\n")
+                else:
+                    for ticket in tickets:
+                        console.print(
+                            f"  {ticket.get('id')}  {ticket.get('tool')}  {ticket.get('reason')}"
+                        )
+                    console.print()
+            else:
+                approval_id = parts[1] if len(parts) > 1 else ""
+                if not approval_id:
+                    console.print(f"[label]Usage:[/label] {cmd} <apr_id>\n")
+                else:
+                    result = resolve_approval(approval_id, approved=(cmd == "/approve"))
+                    if result.get("ok"):
+                        console.print(f"[success]✓[/success] {approval_id} -> {result.get('status')}\n")
+                    else:
+                        console.print(f"[error]Approval:[/error] {result.get('error')}\n")
+            return True
+
         elif cmd == "/flow":
             import asyncio as _asyncio
 
@@ -2771,6 +2803,19 @@ class InlineRepl:
             from zelyr.engine.checkpoints import list_checkpoints, undo_last_checkpoint
 
             sub = parts[1].lower().strip() if len(parts) > 1 else "restore"
+            if sub == "diff":
+                from zelyr.engine.checkpoints import diff_checkpoint
+
+                cp_id = parts[2] if len(parts) > 2 and parts[2].startswith("cp_") else None
+                diff = diff_checkpoint(cp_id)
+                if not diff.get("ok"):
+                    console.print(f"[error]Diff failed:[/error] {diff.get('error')}\n")
+                elif not diff.get("changed"):
+                    console.print(f"[dim]No changes since checkpoint {diff.get('checkpoint')}.[/dim]\n")
+                else:
+                    console.print(str(diff.get("diff") or ""))
+                    console.print()
+                return True
             if sub in ("list", "ls"):
                 records = list_checkpoints(limit=10)
                 if not records:

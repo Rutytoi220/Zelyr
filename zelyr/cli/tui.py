@@ -613,6 +613,9 @@ COMMAND_REGISTRY: dict[str, str] = {
     "/memory": "Show MEMORY.md profile budget and usage",
     "/usage": "Show session token counts and local/cloud cost estimate (/usage [reset])",
     "/flow": "Run declarative event-driven workflows (/flow [list|new <name>|run <name> [--dry-run]|history])",
+    "/approvals": "List pending remote policy approval tickets",
+    "/approve": "Approve and execute a pending tool call (/approve <apr_id>)",
+    "/deny": "Deny a pending tool call (/deny <apr_id>)",
     "/soul": "Inspect or initialize SOUL.md persona and operating boundaries (/soul [show|init|edit-path])",
     "/heartbeat": "Inspect, initialize, or run HEARTBEAT.md proactive checks (/heartbeat [status|init|run])",
     "/recall": "Search MEMORY.md, SKILL.md playbooks, and past sessions",
@@ -664,6 +667,9 @@ SLASH_PALETTE: tuple[tuple[str, str], ...] = tuple(
         "/memory",
         "/usage",
         "/flow",
+        "/approvals",
+        "/approve",
+        "/deny",
         "/soul",
         "/heartbeat",
         "/recall",
@@ -3190,6 +3196,35 @@ def create_tui_app() -> Application[None]:
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 get_app().invalidate()
                 return False
+            if cmd in ("/approvals", "/approve", "/deny"):
+                from zelyr.engine.approvals import list_pending_approvals, resolve_approval
+
+                if cmd == "/approvals":
+                    tickets = list_pending_approvals()
+                    if not tickets:
+                        chat_history.text += "\n[Approvals] No pending approvals.\n"
+                    else:
+                        chat_history.text += "\n[Approvals] Pending:\n" + "".join(
+                            f"  {t.get('id')}  {t.get('tool')}  {t.get('reason')}\n"
+                            for t in tickets
+                        )
+                else:
+                    approval_id = parts[1] if len(parts) > 1 else ""
+                    if not approval_id:
+                        chat_history.text += f"\n[Approvals] Usage: {cmd} <apr_id>\n"
+                    else:
+                        result = resolve_approval(approval_id, approved=(cmd == "/approve"))
+                        if result.get("ok"):
+                            chat_history.text += (
+                                f"\n[Approvals] {approval_id} -> {result.get('status')}\n"
+                            )
+                        else:
+                            chat_history.text += (
+                                f"\n[Approvals] {result.get('error')}\n"
+                            )
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                get_app().invalidate()
+                return False
             if cmd == "/flow":
                 from zelyr.engine.workflows import WorkflowStore, run_workflow
 
@@ -3421,7 +3456,18 @@ def create_tui_app() -> Application[None]:
                 from zelyr.engine.checkpoints import list_checkpoints, undo_last_checkpoint
 
                 sub = parts[1].lower() if len(parts) > 1 else "restore"
-                if sub in ("list", "ls"):
+                if sub == "diff":
+                    from zelyr.engine.checkpoints import diff_checkpoint
+
+                    cp_id = parts[2] if len(parts) > 2 and parts[2].startswith("cp_") else None
+                    diff = diff_checkpoint(cp_id)
+                    if not diff.get("ok"):
+                        chat_history.text += f"\n[Undo] Diff failed: {diff.get('error')}\n"
+                    elif not diff.get("changed"):
+                        chat_history.text += f"\n[Undo] No changes since checkpoint {diff.get('checkpoint')}.\n"
+                    else:
+                        chat_history.text += "\n" + str(diff.get("diff") or "") + "\n"
+                elif sub in ("list", "ls"):
                     records = list_checkpoints(limit=10)
                     if not records:
                         chat_history.text += "\n[Undo] No file checkpoints recorded yet.\n"
