@@ -1126,6 +1126,163 @@ fn write_json_atomic_0600(config_dir: &Path, path: &Path, value: &Value) -> Resu
     Ok(())
 }
 
+/// Atomically write raw text to ``path`` with ``0o700`` parent dir and ``0o600`` file modes.
+fn write_text_atomic_0600(config_dir: &Path, path: &Path, content: &str) -> Result<(), String> {
+    if !config_dir.exists() {
+        fs::create_dir_all(config_dir)
+            .map_err(|e| format!("Failed creating {}: {e}", config_dir.display()))?;
+    }
+    // Mirror Python's `_atomic_write_private_text`, which tightens the parent dir on every write.
+    let _ = fs::set_permissions(config_dir, fs::Permissions::from_mode(0o700));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("data");
+    let tmp_path = config_dir.join(format!(".{}.{}.{}.tmp", fname, process::id(), nanos));
+    fs::write(&tmp_path, content)
+        .map_err(|e| format!("Failed writing {}: {e}", tmp_path.display()))?;
+    if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed setting 0o600 on temp file: {e}"));
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed replacing {}: {e}", path.display()));
+    }
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    Ok(())
+}
+
+/// Normalize and validate a skill name into a safe single-segment kebab-case slug.
+///
+/// Mirrors Python's ``_normalize_skill_slug_strict``: separators, NUL bytes, and
+/// traversal segments are rejected before any filesystem access happens.
+fn normalize_skill_slug(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "Invalid skill name '{raw}': skill name cannot be empty."
+        ));
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") || trimmed.contains('\0') {
+        return Err(format!(
+            "Invalid skill name '{raw}': path separators and traversal segments are not allowed."
+        ));
+    }
+    let mut slug = String::with_capacity(trimmed.len());
+    let mut last_dash = false;
+    for ch in trimmed.chars().flat_map(char::to_lowercase) {
+        let mapped = if ch.is_whitespace() || ch == '_' { '-' } else { ch };
+        if mapped == '-' {
+            if !last_dash && !slug.is_empty() {
+                slug.push('-');
+            }
+            last_dash = true;
+        } else {
+            slug.push(mapped);
+            last_dash = false;
+        }
+    }
+    let slug = slug.trim_end_matches('-').to_string();
+    let valid = !slug.is_empty()
+        && slug
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            .unwrap_or(false)
+        && slug
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
+    if !valid {
+        return Err(format!(
+            "Invalid skill name '{raw}': use lowercase letters, digits, or hyphens."
+        ));
+    }
+    Ok(slug)
+}
+
+/// Remove a user ``<config_dir>/skills/<slug>`` directory without touching built-in skills.
+fn remove_user_skill(config_dir: &Path, raw_name: &str) -> Result<Value, String> {
+    let raw = raw_name.trim();
+    let slug = normalize_skill_slug(raw)?;
+    let skills_root = config_dir.join("skills");
+    if !skills_root.is_dir() {
+        return Err(format!("User skill '{raw}' not found."));
+    }
+    let root_resolved = fs::canonicalize(&skills_root).unwrap_or_else(|_| skills_root.clone());
+
+    let mut candidates: Vec<String> = vec![raw.to_lowercase()];
+    if slug != candidates[0] {
+        candidates.push(slug);
+    }
+
+    for cand in candidates {
+        let candidate = skills_root.join(&cand);
+        let meta = match fs::symlink_metadata(&candidate) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let resolved = match fs::canonicalize(&candidate) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        if resolved.parent() != Some(root_resolved.as_path()) {
+            continue;
+        }
+        let skill_file = resolved.join("SKILL.md");
+        let skill_meta = match fs::symlink_metadata(&skill_file) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if skill_meta.file_type().is_symlink() || !skill_meta.is_file() {
+            continue;
+        }
+        fs::remove_dir_all(&resolved)
+            .map_err(|e| format!("Failed removing user skill '{raw}': {e}"))?;
+        return Ok(json!({ "ok": true, "removed": raw }));
+    }
+    Err(format!("User skill '{raw}' not found."))
+}
+
+fn format_thousands(value: usize) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (digits.len() - idx) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Atomically clear ``MEMORY.md`` to ``""`` with ``0o600`` permissions.
+fn clear_memory_file(config_dir: &Path) -> Result<Value, String> {
+    let mem_path = config_dir.join("MEMORY.md");
+    let before_chars = fs::read_to_string(&mem_path)
+        .map(|raw| raw.chars().count())
+        .unwrap_or(0);
+    write_text_atomic_0600(config_dir, &mem_path, "")?;
+    let (path, _, used_chars, budget_chars, remaining_chars, pct_used, near_limit) =
+        load_memory_stats(config_dir);
+    Ok(json!({
+        "used_chars": used_chars,
+        "max_chars": budget_chars,
+        "remaining_chars": remaining_chars,
+        "pct_used": pct_used,
+        "near_limit": near_limit,
+        "path": path.to_string_lossy(),
+        "ok": true,
+        "cleared": true,
+        "before_chars": before_chars,
+        "budget_chars": budget_chars,
+    }))
+}
+
 fn read_routines_container(config_dir: &Path) -> (Option<serde_json::Map<String, Value>>, Vec<Value>) {
     let path = config_dir.join("routines.json");
     let raw = read_json_file(&path);
@@ -1244,9 +1401,9 @@ fn print_help() {
            context [--json]                 Show context window & KV-cache snapshot\n  \
            preset [list|show|use] [--json]  Inspect or switch model & context presets\n  \
            recall <query> [--limit N] [--json]  Search MEMORY.md and SKILL.md\n  \
-           skill list|show|match [--json]   Inspect local SKILL.md playbooks\n  \
+           skill list|show|match|remove|rm [--json]  Inspect or remove local SKILL.md playbooks\n  \
            routine list|history|pause|resume|remove|run-due [--json]  Manage or fast-check routines\n  \
-           memory [show] [--json]           Inspect MEMORY.md and budget\n  \
+           memory [show|clear] [--json]     Inspect or clear MEMORY.md and budget\n  \
            mcp [list] [--json]              List configured MCP servers\n\n\
          All other commands transparently delegate to `zelyr`."
     );
@@ -1522,6 +1679,34 @@ fn main() {
                         process::exit(1);
                     }
                 }
+                "remove" | "rm" => {
+                    let pos = positional_args(&rest[1..]);
+                    let Some(target) = pos.first() else {
+                        eprintln!("Usage: zelyr-fast skill remove <name> [--json]");
+                        process::exit(2);
+                    };
+                    match remove_user_skill(&config_dir, target) {
+                        Ok(payload) => {
+                            if want_json {
+                                println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+                            } else {
+                                println!("✓ Removed skill {}.", target);
+                            }
+                        }
+                        Err(err) => {
+                            if want_json {
+                                println!(
+                                    "{}",
+                                    serde_json::to_string_pretty(&json!({ "ok": false, "error": err }))
+                                        .unwrap()
+                                );
+                            } else {
+                                eprintln!("Error: {err}");
+                            }
+                            process::exit(1);
+                        }
+                    }
+                }
                 "match" => {
                     let pos = positional_args(&rest[1..]);
                     if pos.is_empty() {
@@ -1699,6 +1884,37 @@ fn main() {
                     println!("{}", serde_json::to_string_pretty(&payload).unwrap());
                 } else {
                     print!("{}", payload["content"].as_str().unwrap_or(""));
+                }
+            } else if sub == "clear" {
+                match clear_memory_file(&config_dir) {
+                    Ok(payload) => {
+                        if want_json {
+                            println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+                        } else {
+                            println!(
+                                "✓ Cleared MEMORY.md (Memory: {} / {} chars ({}%))",
+                                format_thousands(
+                                    payload["used_chars"].as_u64().unwrap_or(0) as usize
+                                ),
+                                format_thousands(
+                                    payload["max_chars"].as_u64().unwrap_or(0) as usize
+                                ),
+                                payload["pct_used"].as_f64().unwrap_or(0.0).round() as i64,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        if want_json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&json!({ "ok": false, "error": err }))
+                                    .unwrap()
+                            );
+                        } else {
+                            eprintln!("Error: {err}");
+                        }
+                        process::exit(1);
+                    }
                 }
             } else {
                 exec_python_fallback(&raw_args);
@@ -2035,5 +2251,70 @@ mod tests {
         assert!(remove_routine_entry(&dir, "missing").is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_skill_remove_user_skill_and_reject_traversal() {
+        let dir = make_temp_dir("skill_remove");
+        let skill_dir = dir.join("skills").join("deploy-check");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: deploy-check\ndescription: \"Check deploy status\"\n---\n\n## Goal\nVerify deploy\n",
+        )
+        .unwrap();
+
+        let removed = remove_user_skill(&dir, "deploy-check").unwrap();
+        assert_eq!(removed["ok"], true);
+        assert_eq!(removed["removed"], "deploy-check");
+        assert!(!dir.join("skills").join("deploy-check").exists());
+
+        // Built-in repo skills and anything outside `<config_dir>/skills` must be untouched.
+        assert!(remove_user_skill(&dir, "../escape").is_err());
+        assert!(remove_user_skill(&dir, "..").is_err());
+        assert!(remove_user_skill(&dir, "nested/skill").is_err());
+        assert!(remove_user_skill(&dir, "").is_err());
+        assert!(remove_user_skill(&dir, "does-not-exist").is_err());
+
+        // A directory without SKILL.md is not a removable playbook.
+        let empty_dir = dir.join("skills").join("no-manifest");
+        fs::create_dir_all(&empty_dir).unwrap();
+        assert!(remove_user_skill(&dir, "no-manifest").is_err());
+        assert!(empty_dir.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_memory_clear_atomic_0600() {
+        let dir = make_temp_dir("memory_clear");
+        let mem_path = dir.join("MEMORY.md");
+        fs::write(&mem_path, "# Notes\n- Remembered fact\n").unwrap();
+
+        let payload = clear_memory_file(&dir).unwrap();
+        assert_eq!(payload["ok"], true);
+        assert_eq!(payload["cleared"], true);
+        assert_eq!(payload["used_chars"], 0);
+        assert!(payload["before_chars"].as_u64().unwrap() > 0);
+        assert_eq!(fs::read_to_string(&mem_path).unwrap(), "");
+        assert_eq!(fs::metadata(&mem_path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")));
+
+        // Clearing a missing MEMORY.md still creates a clean, private file.
+        let second = make_temp_dir("memory_clear_missing");
+        let missing_payload = clear_memory_file(&second).unwrap();
+        assert_eq!(missing_payload["cleared"], true);
+        assert_eq!(fs::read_to_string(second.join("MEMORY.md")).unwrap(), "");
+        assert_eq!(
+            fs::metadata(second.join("MEMORY.md")).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&second);
     }
 }

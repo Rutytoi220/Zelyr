@@ -2089,3 +2089,127 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
                 timeout=30,
             )
             self.assertEqual(res_help.returncode, 0, res_help.stderr)
+
+    def test_skill_remove_and_memory_clear_fast_path_0600_parity(self):
+        """zelyr skill remove / memory clear run through zelyr-fast with Python parity."""
+        import json
+        import stat
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from zelyr.cli.main import _is_fast_path_invocation
+
+        self.assertTrue(_is_fast_path_invocation(["skill", "remove", "demo-skill", "--json"]))
+        self.assertTrue(_is_fast_path_invocation(["skill", "rm", "demo-skill"]))
+        self.assertTrue(_is_fast_path_invocation(["skill", "remove", "demo-skill"]))
+        self.assertTrue(_is_fast_path_invocation(["memory", "clear", "--json"]))
+        self.assertTrue(_is_fast_path_invocation(["memory", "clear"]))
+        self.assertFalse(_is_fast_path_invocation(["memory", "add", "some fact"]))
+        self.assertFalse(_is_fast_path_invocation(["memory", "compact", "--json"]))
+        self.assertFalse(_is_fast_path_invocation(["skill", "new", "demo-skill"]))
+
+        fast_bin = Path(__file__).resolve().parents[1] / "rust" / "zelyr-fast" / "target" / "release" / "zelyr-fast"
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            env.pop("ZELYR_NO_RUST_FAST", None)
+            env_py = dict(env, ZELYR_NO_RUST_FAST="1")
+            cfg_dir = Path(env["ZELYR_CONFIG_DIR"])
+            skill_dir = cfg_dir / "skills" / "rm-demo"
+            memory_path = cfg_dir / "MEMORY.md"
+
+            def _write_skill() -> None:
+                skill_dir.mkdir(parents=True, exist_ok=True)
+                (skill_dir / "SKILL.md").write_text(
+                    '---\nname: rm-demo\ndescription: "Removable demo skill"\n---\n\n## Goal\nRemove me\n',
+                    encoding="utf-8",
+                )
+
+            def _run(*cli_args: str, use_python: bool = False) -> subprocess.CompletedProcess:
+                run_env = env_py if use_python else env
+                return subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", *cli_args],
+                    capture_output=True,
+                    text=True,
+                    env=run_env,
+                    timeout=30,
+                )
+
+            if fast_bin.is_file():
+                _write_skill()
+                res_fast_rm = _run("skill", "remove", "rm-demo", "--json")
+                self.assertEqual(res_fast_rm.returncode, 0, res_fast_rm.stderr + res_fast_rm.stdout)
+                fast_rm = json.loads(res_fast_rm.stdout)
+                self.assertTrue(fast_rm["ok"])
+                self.assertEqual(fast_rm["removed"], "rm-demo")
+                self.assertFalse(skill_dir.exists())
+
+                _write_skill()
+                res_py_rm = _run("skill", "remove", "rm-demo", "--json", use_python=True)
+                self.assertEqual(res_py_rm.returncode, 0, res_py_rm.stderr + res_py_rm.stdout)
+                self.assertEqual(json.loads(res_py_rm.stdout), fast_rm)
+
+                # Text output matches Python's confirmation line.
+                _write_skill()
+                res_fast_rm_text = _run("skill", "rm", "rm-demo")
+                self.assertEqual(res_fast_rm_text.returncode, 0, res_fast_rm_text.stderr)
+                self.assertIn("Removed skill rm-demo", res_fast_rm_text.stdout)
+                self.assertFalse(skill_dir.exists())
+
+                # Path traversal and missing skills both fail closed with exit 1.
+                res_traversal = _run("skill", "remove", "../escape", "--json")
+                self.assertEqual(res_traversal.returncode, 1)
+                self.assertFalse(json.loads(res_traversal.stdout)["ok"])
+                res_traversal_py = _run("skill", "remove", "../escape", "--json", use_python=True)
+                self.assertEqual(res_traversal_py.returncode, 1)
+                self.assertFalse(json.loads(res_traversal_py.stdout)["ok"])
+
+                res_missing = _run("skill", "remove", "ghost-skill", "--json")
+                self.assertEqual(res_missing.returncode, 1)
+                missing_fast = json.loads(res_missing.stdout)
+                self.assertFalse(missing_fast["ok"])
+                res_missing_py = _run("skill", "remove", "ghost-skill", "--json", use_python=True)
+                self.assertEqual(res_missing_py.returncode, 1)
+                self.assertEqual(json.loads(res_missing_py.stdout), missing_fast)
+
+                # memory clear: atomic reset, 0o700 dir, 0o600 file, JSON parity.
+                memory_path.write_text("# Notes\n- Remembered fact\n", encoding="utf-8")
+                os.chmod(memory_path, 0o600)
+                res_fast_clear = _run("memory", "clear", "--json")
+                self.assertEqual(res_fast_clear.returncode, 0, res_fast_clear.stderr + res_fast_clear.stdout)
+                fast_clear = json.loads(res_fast_clear.stdout)
+                self.assertTrue(fast_clear["ok"])
+                self.assertTrue(fast_clear["cleared"])
+                self.assertEqual(fast_clear["used_chars"], 0)
+                self.assertEqual(memory_path.read_text(encoding="utf-8"), "")
+                self.assertEqual(stat.S_IMODE(memory_path.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(cfg_dir.stat().st_mode), 0o700)
+                self.assertEqual(
+                    sorted(p.name for p in cfg_dir.iterdir() if p.name.endswith(".tmp")), []
+                )
+
+                memory_path.write_text("# Notes\n- Remembered fact\n", encoding="utf-8")
+                os.chmod(memory_path, 0o600)
+                res_py_clear = _run("memory", "clear", "--json", use_python=True)
+                self.assertEqual(res_py_clear.returncode, 0, res_py_clear.stderr + res_py_clear.stdout)
+                self.assertEqual(json.loads(res_py_clear.stdout), fast_clear)
+
+                res_fast_clear_text = _run("memory", "clear")
+                self.assertEqual(res_fast_clear_text.returncode, 0, res_fast_clear_text.stderr)
+                self.assertIn("Cleared MEMORY.md", res_fast_clear_text.stdout)
+
+            # `zelyr --help` must still avoid eager skill/memory module imports.
+            help_code = (
+                "import sys\n"
+                "from zelyr.cli.main import main\n"
+                "sys.argv = ['zelyr', '--help']\n"
+                "try:\n"
+                "    main()\n"
+                "except SystemExit:\n"
+                "    pass\n"
+                "assert 'zelyr.engine.skills_and_memory' not in sys.modules\n"
+                "assert 'zelyr.core.routine' not in sys.modules\n"
+            )
+            res_help = subprocess.run(
+                [sys.executable, "-c", help_code], capture_output=True, text=True, env=env_py
+            )
+            self.assertEqual(res_help.returncode, 0, res_help.stderr)
