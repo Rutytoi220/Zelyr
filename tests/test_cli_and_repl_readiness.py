@@ -51,7 +51,7 @@ def test_top_level_help_lists_everyday_commands(tmp_path: Path) -> None:
     res = _run_cli(["--help"], tmp_path=tmp_path)
     assert res.returncode == 0, res.stderr
     combined = res.stdout + res.stderr
-    assert "chat (repl)" in combined
+    assert "chat (repl, tui)" in combined
     assert "run" in combined
     assert "resume" in combined
     assert "doctor" in combined
