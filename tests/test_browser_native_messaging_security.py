@@ -401,7 +401,7 @@ class TestNativeHostProtocolAndRecovery:
                         "action": "pong",
                         "success": True,
                         "extension_id": ext_id,
-                        "extension_version": "1.2.0.1",
+                        "extension_version": "1.5.0.0",
                     })
                 elif msg.get("action") == "list_tabs":
                     write_native_message(to_host, {

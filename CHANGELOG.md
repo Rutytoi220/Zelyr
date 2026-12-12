@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-12
+
 ### Added
 - **Workflow Engine & Templates (`zelyr flow`)**: Declarative `tool` / `branch` / `llm` / `notify` / `trajectory` pipelines with manual, schedule, file-change, and webhook triggers; per-node `retries`, `retry_delay_ms`, and `on_error` recovery branches; plain-English `flow generate`; four built-in starter templates with idempotent `flow install-template`; cycle-safe Unicode and Mermaid topology rendering via `flow graph`; and loopback `flow serve-webhooks`.
 - **Durable Goals, Approvals & Briefings**: durably persisted milestone goals (`zelyr goal`), a `pending_approvals.json` queue for headless/remote confirmation-required calls with `/approve` and `/deny` execution through `ExecutionPolicyEngine`, and workstation briefings aggregating goals, approvals, routines, heartbeat, and git state.
@@ -18,6 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Desktop Autonomy Panel**: The PySide6 HUD gained an **Autonomy & Ops** panel for briefings, workflow runs, goal stepping, and approval approve/deny actions without blocking the Qt thread.
 - **TUI/REPL Continuity & Slash Commands**: `--continue` / `--resume` session continuity plus `/context`, `/usage`, `/distill`, `/flow`, `/goal`, `/fix`, `/init`, and `/briefing`.
 - **Regression & Integration Coverage**: Deterministic offline test suites for workflows, goals, approvals, checkpoints, coding tools, remote channels, GUI panels, MCP round-trips, CLI performance/lazy imports, and a cross-module autonomy integration audit.
+
+### Fixed
+- **Browser Bridge Coroutine Cleanup**: `BrowserExtensionBridge.stop_server()` now closes only on the owning live event loop, drops servers owned by a closed loop, and schedules cross-loop shutdown safely instead of leaking an unawaited `Server._close` coroutine.
+- **Legacy Routine Fast-Path Parity**: `routine list`, `history`, `pause`, `resume`, and `remove` defer to the Python implementation when a legacy `routines.db` exists, so `routine add --target` entries remain visible and manageable.
+- **Private Memory Writes**: `MEMORY.md` creation and updates now use the atomic `0o600` writer instead of umask-dependent `0o644` writes.
+- **Faster CLI Help**: `zelyr --help` skips unnecessary Rich initialization and config-directory provisioning, restoring cold-start latency below the 100 ms local budget.
 
 ## [1.4.1] - 2026-11-19
 
@@ -284,7 +292,8 @@ This release hardens the build system, wires in OTA capabilities, and eliminates
 - **AppImage Build Resilience:** Fortified `scripts/build_appimage.sh` with correct `usr/share/applications` AppDir directory structure and explicit `set -e` failure trapping.
 - **Circuit Breakers:** `SystemHealthWatchdog` now survives nested permission errors silently rather than stalling the central EventBus.
 
-[Unreleased]: https://github.com/Rutytoi220/Zelyr/compare/v1.4.1...HEAD
+[Unreleased]: https://github.com/Rutytoi220/Zelyr/compare/v1.5.0...HEAD
+[1.5.0]: https://github.com/Rutytoi220/Zelyr/compare/v1.4.1...v1.5.0
 [1.4.1]: https://github.com/Rutytoi220/Zelyr/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/Rutytoi220/Zelyr/compare/v1.2.0-rc1...v1.4.0
 [1.3.0]: https://github.com/Rutytoi220/Zelyr/compare/v1.2.0-rc1...addcb1d

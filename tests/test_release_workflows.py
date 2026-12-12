@@ -431,7 +431,7 @@ class TestCheckReleaseAssets:
                 "pypi",
             ],
             cwd=tmp_path,
-            env={**os.environ, "RELEASE_TAG": "v1.4.1"},
+            env={**os.environ, "RELEASE_TAG": "v1.5.0"},
             capture_output=True,
             text=True,
             check=False,
@@ -477,7 +477,7 @@ class TestVerifyReleaseTag:
         assert check_release_tag.verify_version_match("v1.4.0", pyproject) == "1.4.0"
 
         with pytest.raises(ValueError, match="does not match"):
-            check_release_tag.verify_version_match("v1.4.1", pyproject)
+            check_release_tag.verify_version_match("v1.5.0", pyproject)
 
         with pytest.raises(ValueError, match="does not match"):
             check_release_tag.verify_version_match("v1.4.0-rc1", pyproject)
@@ -658,16 +658,16 @@ class TestDistributionMetadataIntegrity:
         ],
     )
     def test_rejects_reserved_and_special_use_email_domains(self, bad_email: str) -> None:
-        metadata = f"Metadata-Version: 2.1\nName: zelyr-core\nVersion: 1.4.1\nAuthor-email: Zelyr Contributors <{bad_email}>\n"
+        metadata = f"Metadata-Version: 2.1\nName: zelyr-core\nVersion: 1.5.0\nAuthor-email: Zelyr Contributors <{bad_email}>\n"
         with pytest.raises(AssertionError, match="Reserved or special-use email domain"):
             _assert_no_reserved_email_domains(metadata)
 
     def test_accepts_author_without_email_and_valid_public_email(self) -> None:
         _assert_no_reserved_email_domains(
-            "Metadata-Version: 2.1\nName: zelyr-core\nVersion: 1.4.1\nAuthor: Zelyr Contributors\n"
+            "Metadata-Version: 2.1\nName: zelyr-core\nVersion: 1.5.0\nAuthor: Zelyr Contributors\n"
         )
         _assert_no_reserved_email_domains(
-            "Metadata-Version: 2.1\nName: zelyr-core\nVersion: 1.4.1\nAuthor-email: Zelyr Contributors <dev@zelyr.org>\n"
+            "Metadata-Version: 2.1\nName: zelyr-core\nVersion: 1.5.0\nAuthor-email: Zelyr Contributors <dev@zelyr.org>\n"
         )
 
     def test_pyproject_authors_have_no_reserved_emails(self) -> None:
