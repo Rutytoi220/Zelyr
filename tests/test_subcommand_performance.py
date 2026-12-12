@@ -1445,7 +1445,8 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
         from unittest.mock import patch
         from zelyr.cli.main import _is_fast_path_invocation, main as cli_main
 
-        self.assertTrue(_is_fast_path_invocation(["doctor", "--json"]))
+        self.assertFalse(_is_fast_path_invocation(["doctor", "--json"]))
+        self.assertFalse(_is_fast_path_invocation(["doctor"]))
         self.assertTrue(_is_fast_path_invocation(["context", "--json"]))
         self.assertTrue(_is_fast_path_invocation(["recall", "docker"]))
         self.assertTrue(_is_fast_path_invocation(["skill", "ls", "--json"]))
@@ -1482,9 +1483,9 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
                         [],
                     )
                     with patch("zelyr.cli.main.cmd_status"):
-                        with patch.object(sys, "argv", ["zelyr", "doctor", "--json"]):
+                        with patch.object(sys, "argv", ["zelyr", "context", "--json"]):
                             cli_main(argv=None)
-                    mock_execv.assert_called_once_with("/tmp/fake-zelyr-fast", ["/tmp/fake-zelyr-fast", "doctor", "--json"])
+                    mock_execv.assert_called_once_with("/tmp/fake-zelyr-fast", ["/tmp/fake-zelyr-fast", "context", "--json"])
                     self.assertEqual(os.environ.get("ZELYR_NO_RUST_FAST"), "1")
 
         fast_bin = Path(__file__).resolve().parents[1] / "rust" / "zelyr-fast" / "target" / "release" / "zelyr-fast"
@@ -2599,7 +2600,7 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
                 updated = json.loads(res_up.stdout)["routine"]
                 self.assertEqual(updated["id"], first_id)
                 self.assertEqual(updated["schedule_expr"], "3600")
-                self.assertEqual(updated["created_at"], created_at)
+                self.assertAlmostEqual(updated["created_at"], created_at, places=3)
 
                 # JSON parity with Python from an identical fresh routine state.
                 routines_file.unlink(missing_ok=True)

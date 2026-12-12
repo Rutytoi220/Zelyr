@@ -2440,6 +2440,16 @@ def cmd_doctor(args: argparse.Namespace) -> None:
         "routines": {"total": 0, "enabled": 0, "recent_failures": 0},
         "mcp_servers": {"configured": 0, "names": []},
         "pty_sessions": {"active": 0},
+        "autonomy": {
+            "soul_present": False,
+            "heartbeat_present": False,
+            "workflow_count": 0,
+            "active_goals": 0,
+            "pending_approvals": 0,
+            "checkpoint_count": 0,
+            "remote_channels": {},
+            "configured_channels": [],
+        },
     }
 
     try:
@@ -2504,13 +2514,23 @@ def cmd_doctor(args: argparse.Namespace) -> None:
     rt_sub = subsystems["routines"]
     mcp_sub = subsystems["mcp_servers"]
     mcp_names_lbl = ", ".join(mcp_sub["names"][:6]) or "none"
+    auto_sub = subsystems.get("autonomy") or {}
+    autonomy_channels = auto_sub.get("configured_channels") or []
+    autonomy_channel_lbl = ", ".join(str(name) for name in autonomy_channels) or "none"
     _panel(
         "Subsystem Telemetry",
         f"  [cyan]MEMORY.md:[/cyan]    {mem_sub['used_chars']:,}/{mem_sub['budget_chars']:,} chars ({mem_sub['pct_used']:.0f}%)\n"
         f"  [cyan]Skills:[/cyan]       {subsystems['skills']['count']} discovered\n"
         f"  [cyan]Routines:[/cyan]     {rt_sub['enabled']}/{rt_sub['total']} enabled · {rt_sub['recent_failures']} recent failure(s)\n"
         f"  [cyan]MCP Servers:[/cyan]  {mcp_sub['configured']} configured ({mcp_names_lbl})\n"
-        f"  [cyan]PTY Sessions:[/cyan] {subsystems['pty_sessions']['active']} active",
+        f"  [cyan]PTY Sessions:[/cyan] {subsystems['pty_sessions']['active']} active\n"
+        f"  [cyan]Autonomy:[/cyan]     SOUL={'yes' if auto_sub.get('soul_present') else 'no'} · "
+        f"HEARTBEAT={'yes' if auto_sub.get('heartbeat_present') else 'no'} · "
+        f"{auto_sub.get('workflow_count', 0)} workflow(s) · "
+        f"{auto_sub.get('active_goals', 0)} active goal(s) · "
+        f"{auto_sub.get('pending_approvals', 0)} approval(s) · "
+        f"{auto_sub.get('checkpoint_count', 0)} checkpoint(s)\n"
+        f"  [cyan]Remote:[/cyan]      {autonomy_channel_lbl}",
         style="bold cyan",
     )
 
@@ -7528,7 +7548,9 @@ def _is_fast_path_invocation(raw_args: List[str]) -> bool:
             return False
         return "--waybar" in rest or "--json" in rest
     if cmd == "doctor":
-        return "--fix" not in rest
+        # Autonomy readiness reads live Python engines (goals, approvals,
+        # checkpoints, workflows); the Rust fast path cannot report those yet.
+        return False
     if cmd == "preset":
         sub = rest[0] if rest and not rest[0].startswith("-") else "list"
         return sub in ("list", "ls", "show", "use")

@@ -13,6 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 import hashlib
+import json
 import logging
 import os
 from pathlib import Path
@@ -4182,6 +4183,83 @@ def distill_memory_from_messages(
     }
 
 
+def collect_autonomy_readiness(config_dir: Optional[Any] = None) -> Dict[str, Any]:
+    """Summarize autonomy state without ever returning raw channel secrets."""
+    root = _resolve_config_dir(config_dir)
+
+    def _read_json(name: str) -> Dict[str, Any]:
+        try:
+            data = json.loads((root / name).read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    workflow_dir = root / "workflows"
+    workflow_count = 0
+    if workflow_dir.is_dir():
+        workflow_count = sum(1 for path in workflow_dir.glob("*.json") if path.is_file())
+
+    goals = _read_json("goals.json").get("goals") or {}
+    active_goals = sum(
+        1
+        for goal in goals.values()
+        if isinstance(goal, dict) and str(goal.get("status")) == "active"
+    )
+
+    pending = 0
+    approvals = _read_json("pending_approvals.json").get("approvals") or {}
+    now = datetime.now().timestamp()
+    for ticket in approvals.values():
+        if not isinstance(ticket, dict) or str(ticket.get("status") or "pending") != "pending":
+            continue
+        try:
+            expires = float(ticket.get("expires_at") or 0)
+        except (TypeError, ValueError):
+            expires = 0
+        if not expires or expires >= now:
+            pending += 1
+
+    checkpoint_count = 0
+    index_path = root / "checkpoints" / "checkpoints.jsonl"
+    if index_path.is_file():
+        try:
+            for line in index_path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(record, dict) and record.get("id"):
+                    checkpoint_count += 1
+        except OSError:
+            checkpoint_count = 0
+
+    gateway = _read_json("gateway.json")
+    telegram = _read_json("telegram.json")
+    discord = _read_json("discord.json")
+    stoat = _read_json("stoat.json")
+    whatsapp = _read_json("whatsapp.json")
+    channels = {
+        "gateway": bool(gateway.get("bearer_token")),
+        "telegram": bool(telegram.get("bot_token") and telegram.get("allowed_chat_id")),
+        "discord": bool(discord.get("bot_token")),
+        "stoat": bool(stoat.get("bot_token")),
+        "whatsapp": bool(whatsapp.get("allowed_phone_numbers")),
+    }
+    return {
+        "soul_present": (root / SOUL_FILENAME).is_file(),
+        "heartbeat_present": (root / HEARTBEAT_FILENAME).is_file(),
+        "workflow_count": int(workflow_count),
+        "active_goals": int(active_goals),
+        "pending_approvals": int(pending),
+        "checkpoint_count": int(checkpoint_count),
+        "remote_channels": channels,
+        "configured_channels": [name for name, ready in channels.items() if ready],
+    }
+
+
 def collect_subsystem_telemetry(
     config_dir: Optional[Any] = None,
     pty_manager: Optional[Any] = None,
@@ -4303,6 +4381,8 @@ def collect_subsystem_telemetry(
         "fast_cli_stale": fast_cli_stale,
     }
 
+    autonomy_info = collect_autonomy_readiness(resolved_dir)
+
     return {
         "memory": memory_info,
         "skills": skills_info,
@@ -4310,6 +4390,7 @@ def collect_subsystem_telemetry(
         "mcp_servers": mcp_info,
         "pty_sessions": pty_info,
         "rust_accel": rust_info,
+        "autonomy": autonomy_info,
     }
 
 
@@ -4348,6 +4429,7 @@ __all__ = [
     "search_local_knowledge",
     "build_context_snapshot",
     "collect_subsystem_telemetry",
+    "collect_autonomy_readiness",
     "UserMemory",
     "UserMemoryStore",
     "MemoryManager",

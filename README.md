@@ -93,6 +93,9 @@ Run `zelyr` to enter the full-screen TUI. The same surface is available explicit
 | `/skills` | List installed playbooks; `/skills <name>` shows the full recipe |
 | `/learn` | Distill the current session into a reusable `SKILL.md` playbook |
 | `/mcp` | Manage stdio MCP servers and presets (`list`, `add`, `remove`) |
+| `/context` / `/usage` | Inspect or set the context budget and show token/cost usage |
+| `/distill` / `/learn` | Distill successful trajectories into reusable skills |
+| `/flow` / `/goal` | Generate, graph, install, and run workflows; manage durable goals |
 
 ### Context & Copy Mode
 
@@ -110,6 +113,60 @@ Zelyr keeps its long-term context small and human-editable:
 - **`/learn [name]`** — distills the current session's successful tool trajectory into `<config_dir>/skills/<kebab-name>/SKILL.md` with valid YAML frontmatter (`name`, `description`, `triggers`) and numbered tool steps. The skill index refreshes immediately, so the new playbook is available on the next turn without restarting Zelyr. Deterministic trajectory extraction is used offline; a model-connected orchestrator can refine the body through its distillation hook.
 
 Built-in playbooks ship under `zelyr/skills_builtin/`; user playbooks live under `~/.config/zelyr/skills/`.
+
+### Session continuity
+
+`zelyr chat --continue` resumes the most recent conversation, while `zelyr chat --resume <session_id>` reopens a specific durable session. The desktop GUI and TUI share the same session store.
+
+---
+
+## Autonomy, Workflows & Remote Operations
+
+Zelyr can run as a bounded autonomous operator rather than a single-turn chat surface. All durable state uses owner-only (`0600` files, `0700` directories) paths under the configured data directory.
+
+```bash
+# Bootstrap SOUL.md, HEARTBEAT.md, and starter workflows (idempotent)
+zelyr init
+
+# Declarative workflows (code/preview/test without a model call in tests)
+zelyr flow list
+zelyr flow generate 'run `pytest -q` and if it fails notify telegram'
+zelyr flow templates
+zelyr flow install-template repo-test-guard --as my-guard
+zelyr flow graph my-guard --mermaid
+zelyr flow run my-guard
+zelyr flow serve-webhooks --port 8787
+
+# Durable goals with bounded milestone advancement
+zelyr goal add "Ship the release" "inspect" "build" "verify"
+zelyr goal list
+zelyr goal step <goal_id>
+
+# Safe checkpoints, self-repair, approvals, and briefings
+zelyr fix "Repair the failing parser test"
+zelyr undo --diff
+zelyr approve list
+zelyr approve allow <apr_id>
+zelyr approve deny <apr_id>
+zelyr briefing
+
+# Identity, health, and remote channels
+zelyr soul
+zelyr heartbeat
+zelyr bridge
+zelyr gateway pair
+zelyr telegram setup --token <token> --chat-id <chat_id>
+zelyr discord setup --token <token> --channel-id <channel_id>
+zelyr stoat setup --token <token> --channel-id <channel_id>
+zelyr whatsapp setup --mode bridge --api-url <url> --token <token> --phone-number <number>
+```
+
+- **Workflow nodes** support per-node `retries` / `retry_delay_ms`, `on_error` recovery branches, tool/branch/llm/notify/trajectory nodes, file-change/schedule/webhook/manual triggers, and a cycle-safe topology visualizer (`zelyr flow graph`).
+- **Approvals** pause confirmation-required remote/headless calls into `pending_approvals.json`; `/approve <id>` and `/deny <id>` execute through `ExecutionPolicyEngine`, while hard-denied destructive commands remain blocked even after approval.
+- **Remote channels** share a single policy-gated router. Configured tokens are stored `0600` and are never printed by `zelyr doctor` or briefing output.
+- **`zelyr doctor --json`** now includes a secret-free `autonomy` block: SOUL/HEARTBEAT presence, workflow/goal/approval/checkpoint counts, and configured remote channels (booleans only).
+- **MCP federation** (`zelyr mcp serve`) advertises the autonomy and coding tools added in this wave—`repo_map`, `search_codebase`, `edit_file`, `run_tests`, `git_workspace`, `run_workflow`, `manage_goal`, `spawn_subagent`, and `parallel_subagents`—through `tools/list` and dispatches them through `tools/call` under registry authorization and execution policy.
+- **Desktop HUD** (`zelyr ui`) includes an **Autonomy & Ops** panel for briefings, one-click workflow runs, goal stepping, and approval approve/deny actions.
 
 ---
 
@@ -261,6 +318,27 @@ zelyr mcp serve
 
 # Remote shell token (0600, no secret in argv or logs)
 zelyr remote-shell init-token
+
+# Autonomy, workflows, goals, and remote channels
+zelyr init
+zelyr flow generate 'run `pytest -q` and if it fails notify telegram'
+zelyr flow templates
+zelyr flow install-template repo-test-guard --as my-guard
+zelyr flow graph my-guard --mermaid
+zelyr flow run my-guard
+zelyr goal add "Ship the release" "inspect" "build" "verify"
+zelyr fix "Repair the failing parser test"
+zelyr undo --diff
+zelyr approve allow <apr_id>
+zelyr briefing
+zelyr soul
+zelyr heartbeat
+zelyr bridge
+zelyr gateway pair
+zelyr telegram setup --token <token> --chat-id <chat_id>
+zelyr discord setup --token <token> --channel-id <channel_id>
+zelyr stoat setup --token <token> --channel-id <channel_id>
+zelyr whatsapp setup --mode bridge --api-url <url> --token <token> --phone-number <number>
 
 # Status, tests, benchmarks
 zelyr status

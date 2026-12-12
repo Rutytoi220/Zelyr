@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Workflow Engine & Templates (`zelyr flow`)**: Declarative `tool` / `branch` / `llm` / `notify` / `trajectory` pipelines with manual, schedule, file-change, and webhook triggers; per-node `retries`, `retry_delay_ms`, and `on_error` recovery branches; plain-English `flow generate`; four built-in starter templates with idempotent `flow install-template`; cycle-safe Unicode and Mermaid topology rendering via `flow graph`; and loopback `flow serve-webhooks`.
+- **Durable Goals, Approvals & Briefings**: durably persisted milestone goals (`zelyr goal`), a `pending_approvals.json` queue for headless/remote confirmation-required calls with `/approve` and `/deny` execution through `ExecutionPolicyEngine`, and workstation briefings aggregating goals, approvals, routines, heartbeat, and git state.
+- **Workstation Identity & Health**: `zelyr init` bootstraps owner-only `SOUL.md`, `HEARTBEAT.md`, and starter workflows; `zelyr soul` and `zelyr heartbeat` inspect identity and health checks.
+- **Remote Channel Federation**: Shared policy-gated routing for Telegram, Discord, Stoat, WhatsApp, and the HTTP gateway, including `zelyr gateway pair`, channel setup commands, and mock-transport-safe notification delivery.
+- **Coding & Autonomy Tools**: Compact AST `repo_map`, bounded `search_codebase`, surgical `edit_file` with checkpoint/undo, `run_tests` with compact summaries and a bounded self-repair loop (`zelyr fix`), policy-gated explicit-file `git_workspace`, read-only `parallel_subagents`, and durable `manage_goal`.
+- **Intent-Aware Tool Manifest & MCP Federation**: Deterministic per-turn tool narrowing by coding/automation/web-desktop intent while preserving full dispatch; the MCP server gateway advertises and dispatches the new autonomy/coding tools under registry authorization and execution policy.
+- **Doctor Autonomy Readiness**: `zelyr doctor --json` now reports a secret-free `autonomy` block (SOUL/HEARTBEAT presence, workflow/goal/approval/checkpoint counts, and configured remote channels) while preserving existing keys. `zelyr doctor` stays on the Python diagnostics surface so live agent state is accurate.
+- **Desktop Autonomy Panel**: The PySide6 HUD gained an **Autonomy & Ops** panel for briefings, workflow runs, goal stepping, and approval approve/deny actions without blocking the Qt thread.
+- **TUI/REPL Continuity & Slash Commands**: `--continue` / `--resume` session continuity plus `/context`, `/usage`, `/distill`, `/flow`, `/goal`, `/fix`, `/init`, and `/briefing`.
+- **Regression & Integration Coverage**: Deterministic offline test suites for workflows, goals, approvals, checkpoints, coding tools, remote channels, GUI panels, MCP round-trips, CLI performance/lazy imports, and a cross-module autonomy integration audit.
+
 ## [1.4.1] - 2026-11-19
 
 Patch release fixing PyPI package metadata so `zelyr-core` passes PyPI Core Metadata validation. The `v1.4.0` tag was pushed but that version was never published to PyPI (or as a GitHub Release) because PyPI rejected its distribution metadata.
