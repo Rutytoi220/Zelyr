@@ -844,3 +844,62 @@ def test_parallel_subagents_fanout_readonly_and_depth_guard():
         _subagent_depth.reset(token)
     assert nested.success is False
     assert nested.error_type == "recursion_limit"
+
+
+class TestIntentToolManifest:
+    """Intent-aware narrowing keeps the manifest small without losing dispatch coverage."""
+
+    def test_coding_and_automation_manifests_prioritize_domains(self):
+        from zelyr.agents.native_orchestrator import (
+            CORE_UNIVERSAL_TOOLS,
+            select_tool_manifest_for_prompt,
+        )
+        from zelyr.tool_registry import ToolRegistry
+
+        schemas = ToolRegistry().get_tool_schemas()
+        assert len(schemas) > 8
+
+        def names(selected):
+            return [schema["function"]["name"] for schema in selected]
+
+        coding = select_tool_manifest_for_prompt(
+            "Please inspect the repository and fix the failing python test bug in this module, then run git diff.",
+            schemas,
+            max_tools=8,
+        )
+        coding_names = names(coding)
+        assert len(coding_names) <= 8
+        assert {"repo_map", "edit_file", "run_tests", "git_workspace"}.issubset(set(coding_names))
+        assert "manage_memory" in coding_names
+        # Byte-stable ordering: schema order preserved from the source manifest.
+        original_order = [schema["function"]["name"] for schema in schemas]
+        assert coding_names == [name for name in original_order if name in coding_names]
+
+        automation = select_tool_manifest_for_prompt(
+            "Automate this workflow: schedule a background goal and spawn a subagent pipeline, then notify me.",
+            schemas,
+            max_tools=8,
+        )
+        automation_names = names(automation)
+        assert len(automation_names) <= 8
+        assert {"run_workflow", "manage_goal", "spawn_subagent", "parallel_subagents"}.issubset(
+            set(automation_names)
+        )
+
+        web = select_tool_manifest_for_prompt(
+            "Open the browser, fetch this url, search the web, and take a screenshot of the page.",
+            schemas,
+            max_tools=8,
+        )
+        web_names = names(web)
+        assert {"interact_with_browser", "web_search", "fetch_web_page"}.issubset(set(web_names))
+
+        for core in CORE_UNIVERSAL_TOOLS:
+            if any(schema["function"]["name"] == core for schema in schemas):
+                assert core in coding_names
+        # A tool omitted from the manifest is still dispatchable by name.
+        from zelyr.agents.native_orchestrator import NativeOrchestrator
+
+        omitted = [name for name in original_order if name not in coding_names]
+        assert omitted
+        assert NativeOrchestrator.normalize_tool_name(omitted[0]) == omitted[0]

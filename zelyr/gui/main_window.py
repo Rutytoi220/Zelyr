@@ -497,6 +497,203 @@ class MainWindow(QMainWindow):
         self._refresh_routine_telemetry()
         self._refresh_mcp_telemetry()
         self._refresh_accel_telemetry()
+        self._init_autonomy_panel()
+
+    def _init_autonomy_panel(self) -> None:
+        """Create the collapsible Autonomy & Ops dock (workflows, goals, approvals)."""
+        if getattr(self, "_autonomy_dock", None) is not None:
+            return
+        dock = QDockWidget("Autonomy & Ops", self)
+        dock.setObjectName("autonomyDock")
+        dock.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea)
+        container = QWidget()
+        outer = QVBoxLayout(container)
+        outer.setContentsMargins(8, 8, 8, 8)
+        outer.setSpacing(6)
+
+        self.autonomy_briefing_label = QLabel("Loading workstation briefing...")
+        self.autonomy_briefing_label.setWordWrap(True)
+        self.autonomy_briefing_label.setObjectName("autonomyBriefingLabel")
+        outer.addWidget(self.autonomy_briefing_label)
+
+        refresh_btn = QPushButton("⟳ Refresh")
+        refresh_btn.setObjectName("autonomyRefreshButton")
+        refresh_btn.clicked.connect(lambda _checked=False: self.refresh_autonomy_panel())
+        outer.addWidget(refresh_btn)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        inner = QWidget()
+        sections = QVBoxLayout(inner)
+        sections.setContentsMargins(0, 0, 0, 0)
+        sections.setSpacing(10)
+
+        sections.addWidget(QLabel("Saved workflows"))
+        self.autonomy_workflows_layout = QVBoxLayout()
+        sections.addLayout(self.autonomy_workflows_layout)
+        sections.addWidget(QLabel("Active goals"))
+        self.autonomy_goals_layout = QVBoxLayout()
+        sections.addLayout(self.autonomy_goals_layout)
+        sections.addWidget(QLabel("Pending approvals"))
+        self.autonomy_approvals_layout = QVBoxLayout()
+        sections.addLayout(self.autonomy_approvals_layout)
+        sections.addStretch(1)
+        scroll.setWidget(inner)
+        outer.addWidget(scroll, 1)
+
+        dock.setWidget(container)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
+        self._autonomy_dock = dock
+        self._autonomy_workflow_names = []
+        self._autonomy_goal_ids = []
+        self._autonomy_approval_ids = []
+        self._autonomy_last_run = None
+        self._autonomy_last_approval = None
+        self._autonomy_last_goal = None
+
+    @staticmethod
+    def _clear_qt_layout(layout: Any) -> None:
+        while layout is not None and layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget() if item is not None else None
+            if widget is not None:
+                widget.deleteLater()
+
+    def _toggle_autonomy_panel(self) -> None:
+        dock = getattr(self, "_autonomy_dock", None)
+        if dock is not None:
+            if dock.isHidden():
+                dock.show()
+            else:
+                dock.hide()
+
+    def refresh_autonomy_panel(self) -> dict:
+        """Reload briefing, workflows, goals, and approvals into the Autonomy dock."""
+        from zelyr.engine.approvals import list_pending_approvals
+        from zelyr.engine.briefing import build_workstation_briefing
+        from zelyr.engine.goals import list_goals
+        from zelyr.engine.workflows import WorkflowStore
+
+        self._init_autonomy_panel()
+        report = build_workstation_briefing()
+        goals = report.get("goals") or {}
+        approvals = report.get("approvals") or {}
+        heartbeat = report.get("heartbeat") or {}
+        git = report.get("git") or {}
+        self.autonomy_briefing_label.setText(
+            f"Goals: {goals.get('active', 0)} active · {goals.get('blocked', 0)} blocked\n"
+            f"Approvals: {approvals.get('count', 0)} pending\n"
+            f"Heartbeat: {heartbeat.get('status') if heartbeat.get('available') else 'not configured'}\n"
+            f"Git: {('branch=' + str(git.get('branch'))) if git.get('is_repo') else 'not a repository'} "
+            f"(dirty={git.get('dirty_files', 0)})"
+        )
+
+        store = WorkflowStore()
+        workflow_names = store.names()
+        self._autonomy_workflow_names = list(workflow_names)
+        self._clear_qt_layout(self.autonomy_workflows_layout)
+        for name in workflow_names:
+            row = QWidget()
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.addWidget(QLabel(name), 1)
+            run_btn = QPushButton("Run")
+            run_btn.setObjectName(f"autonomyRun_{name}")
+            run_btn.clicked.connect(lambda _checked=False, n=name: self.run_autonomy_workflow(n))
+            row_layout.addWidget(run_btn)
+            self.autonomy_workflows_layout.addWidget(row)
+        if not workflow_names:
+            self.autonomy_workflows_layout.addWidget(QLabel("(no saved workflows)"))
+
+        active_goals = [g for g in list_goals() if str(g.get("status")) in ("active", "blocked", "paused")]
+        self._autonomy_goal_ids = [str(g.get("id")) for g in active_goals]
+        self._clear_qt_layout(self.autonomy_goals_layout)
+        for goal in active_goals:
+            row = QWidget()
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.addWidget(QLabel(f"{goal.get('title')} [{goal.get('status')}]"), 1)
+            step_btn = QPushButton("Step")
+            step_btn.setObjectName(f"autonomyStep_{goal.get('id')}")
+            step_btn.clicked.connect(
+                lambda _checked=False, gid=str(goal.get("id")): self.step_autonomy_goal(gid)
+            )
+            row_layout.addWidget(step_btn)
+            self.autonomy_goals_layout.addWidget(row)
+        if not active_goals:
+            self.autonomy_goals_layout.addWidget(QLabel("(no active goals)"))
+
+        pending = list_pending_approvals()
+        self._autonomy_approval_ids = [str(t.get("id")) for t in pending]
+        self._clear_qt_layout(self.autonomy_approvals_layout)
+        for ticket in pending:
+            row = QWidget()
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.addWidget(
+                QLabel(f"{ticket.get('id')} {ticket.get('tool')}"), 1
+            )
+            approve_btn = QPushButton("Approve")
+            approve_btn.setObjectName(f"autonomyApprove_{ticket.get('id')}")
+            approve_btn.clicked.connect(
+                lambda _checked=False, aid=str(ticket.get("id")): self.approve_autonomy_ticket(aid)
+            )
+            deny_btn = QPushButton("Deny")
+            deny_btn.setObjectName(f"autonomyDeny_{ticket.get('id')}")
+            deny_btn.clicked.connect(
+                lambda _checked=False, aid=str(ticket.get("id")): self.deny_autonomy_ticket(aid)
+            )
+            row_layout.addWidget(approve_btn)
+            row_layout.addWidget(deny_btn)
+            self.autonomy_approvals_layout.addWidget(row)
+        if not pending:
+            self.autonomy_approvals_layout.addWidget(QLabel("(no pending approvals)"))
+        return report
+
+    def _execute_autonomy_workflow(self, name: str) -> dict:
+        import asyncio
+
+        from zelyr.engine.workflows import run_workflow
+
+        try:
+            result = asyncio.run(run_workflow(name))
+        except Exception as exc:
+            result = {"ok": False, "status": "error", "error": str(exc)}
+        self._autonomy_last_run = result
+        return result
+
+    def run_autonomy_workflow(self, name: str) -> None:
+        import threading
+
+        def _worker() -> None:
+            self._execute_autonomy_workflow(name)
+            QTimer.singleShot(0, self.refresh_autonomy_panel)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def approve_autonomy_ticket(self, approval_id: str) -> dict:
+        from zelyr.engine.approvals import resolve_approval
+
+        result = resolve_approval(approval_id, approved=True)
+        self._autonomy_last_approval = result
+        self.refresh_autonomy_panel()
+        return result
+
+    def deny_autonomy_ticket(self, approval_id: str) -> dict:
+        from zelyr.engine.approvals import resolve_approval
+
+        result = resolve_approval(approval_id, approved=False)
+        self._autonomy_last_approval = result
+        self.refresh_autonomy_panel()
+        return result
+
+    def step_autonomy_goal(self, goal_id: str) -> dict:
+        from zelyr.engine.goals import advance_goal
+
+        result = advance_goal(goal_id)
+        self._autonomy_last_goal = result
+        self.refresh_autonomy_panel()
+        return result
 
     def _build_workspace_bar(self) -> QFrame:
         bar = QFrame()
@@ -588,6 +785,14 @@ class MainWindow(QMainWindow):
         self.accel_telemetry_label.setToolTip("Native Rust acceleration & software rendering status — click to refresh")
         self.accel_telemetry_label.clicked.connect(lambda _checked=False: self._run_palette_doctor_refresh())
         layout.addWidget(self.accel_telemetry_label)
+
+        self.autonomy_toggle_btn = QPushButton("Autonomy")
+        self.autonomy_toggle_btn.setObjectName("autonomyToggleButton")
+        self.autonomy_toggle_btn.setFlat(True)
+        self.autonomy_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.autonomy_toggle_btn.setToolTip("Toggle the Autonomy & Ops panel")
+        self.autonomy_toggle_btn.clicked.connect(lambda _checked=False: self._toggle_autonomy_panel())
+        layout.addWidget(self.autonomy_toggle_btn)
 
         layout.addStretch()
 

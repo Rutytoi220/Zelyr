@@ -5939,6 +5939,36 @@ def cmd_flow(args: argparse.Namespace) -> None:
             _print(f"  {node.get('id')}: {node.get('type')} -> {node.get('next') or '(end)'}")
         return
 
+    if action == "graph":
+        from zelyr.engine.workflows import render_workflow_graph
+
+        name = str(getattr(args, "name", "") or "").strip()
+        if not name:
+            _routine_error(args, "Usage: zelyr flow graph <name> [--mermaid] [--json]")
+            return
+        try:
+            data = store.load(name)
+            graph = render_workflow_graph(data, mermaid=bool(getattr(args, "mermaid", False)))
+        except Exception as exc:
+            _routine_error(args, f"Could not render workflow graph: {exc}")
+            return
+        if want_json:
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "name": name,
+                        "mermaid": bool(getattr(args, "mermaid", False)),
+                        "graph": graph,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return
+        print(graph)
+        return
+
     if action == "templates":
         from zelyr.engine.workflows import list_workflow_templates
 
@@ -6747,6 +6777,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_flow = sub.add_parser("flow", help="Run declarative event-driven workflows (tool/branch/trajectory/llm)")
     p_flow.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
     flow_sub = p_flow.add_subparsers(dest="flow_cmd")
+    p_flow_graph = flow_sub.add_parser("graph", help="Render a workflow topology graph")
+    p_flow_graph.add_argument("name", help="Workflow name")
+    p_flow_graph.add_argument("--mermaid", action="store_true", default=False, help="Emit a Mermaid flowchart TD diagram")
+    p_flow_graph.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+
     p_flow_templates = flow_sub.add_parser("templates", help="List built-in workflow templates")
     p_flow_templates.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
     p_flow_install = flow_sub.add_parser("install-template", help="Install a built-in workflow template")

@@ -3820,3 +3820,68 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
         self.assertEqual(res_flow_help.returncode, 0, res_flow_help.stderr)
         self.assertIn("templates", res_flow_help.stdout)
         self.assertIn("install-template", res_flow_help.stdout)
+
+    def test_flow_graph_cli_json_mermaid_and_help_hygiene(self):
+        """zelyr flow graph renders Unicode/Mermaid topology without eager imports."""
+        import json
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            cfg_dir = Path(env["ZELYR_CONFIG_DIR"])
+            from zelyr.engine.workflows import WorkflowStore
+
+            WorkflowStore(cfg_dir).save(
+                "graph-demo",
+                {
+                    "name": "graph-demo",
+                    "entry": "check",
+                    "nodes": [
+                        {
+                            "id": "check",
+                            "type": "branch",
+                            "condition": {"on_true": "ok", "on_false": "alert"},
+                            "on_error": "recover",
+                        },
+                        {"id": "ok", "type": "notify", "next": "check"},
+                        {"id": "alert", "type": "notify"},
+                        {"id": "recover", "type": "notify"},
+                    ],
+                },
+            )
+
+            def _run(*cli_args: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", *cli_args],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=60,
+                )
+
+            res = _run("flow", "graph", "graph-demo", "--json")
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            payload = json.loads(res.stdout)
+            self.assertTrue(payload["ok"])
+            graph = payload["graph"]
+            self.assertIn("[entry] check (branch)", graph)
+            self.assertIn("true ─▶ ok (notify)", graph)
+            self.assertIn("false ─▶ alert (notify)", graph)
+            self.assertIn("error ─▶ recover (notify)", graph)
+            self.assertIn("cycle", graph)
+
+            res_mermaid = _run("flow", "graph", "graph-demo", "--mermaid")
+            self.assertEqual(res_mermaid.returncode, 0, res_mermaid.stderr)
+            self.assertIn("flowchart TD", res_mermaid.stdout)
+            self.assertIn("check -->|true| ok", res_mermaid.stdout)
+
+        missing = subprocess.run(
+            [sys.executable, "-m", "zelyr.cli.main", "flow", "graph", "does-not-exist"],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "ZELYR_DISABLE_NOTIFY": "1", "QT_QPA_PLATFORM": "offscreen"},
+            timeout=60,
+        )
+        self.assertNotEqual(missing.returncode, 0)

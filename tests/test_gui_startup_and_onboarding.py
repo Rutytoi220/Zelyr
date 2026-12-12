@@ -2557,3 +2557,72 @@ def test_mainwindow_accel_telemetry_pill_and_low_vram_badge(qapp, tmp_path, monk
         win.close()
         win.deleteLater()
         qapp.processEvents()
+
+
+def test_mainwindow_autonomy_panel_workflows_goals_and_approvals(qapp, tmp_path, monkeypatch):
+    """Offscreen MainWindow loads autonomy state and resolves approval tickets."""
+    monkeypatch.setenv("ZELYR_DISABLE_NOTIFY", "1")
+    window, bridge, cfg = _build_main_window(qapp, tmp_path, monkeypatch)
+    from zelyr.engine.approvals import (
+        create_approval_request,
+        list_pending_approvals,
+    )
+    from zelyr.engine.goals import create_goal
+    from zelyr.engine.workflows import WorkflowStore
+
+    cfg_dir = tmp_path / "config" / "zelyr"
+    store = WorkflowStore(cfg_dir)
+    store.save(
+        "ops-guard",
+        {
+            "name": "ops-guard",
+            "trigger": {"type": "schedule", "schedule": "every 1h"},
+            "entry": "check",
+            "nodes": [
+                {
+                    "id": "check",
+                    "type": "tool",
+                    "tool": "echo",
+                    "args": {"text": "ok"},
+                }
+            ],
+        },
+    )
+    goal = create_goal("Harden the parser", config_dir=cfg_dir)["goal"]
+    first = create_approval_request(
+        "echo", {"text": "approved"}, "safe test ticket", config_dir=cfg_dir
+    )["approval"]
+    second = create_approval_request(
+        "echo", {"text": "denied"}, "safe deny ticket", config_dir=cfg_dir
+    )["approval"]
+
+    try:
+        report = window.refresh_autonomy_panel()
+        assert window._autonomy_dock is not None
+        assert "ops-guard" in window._autonomy_workflow_names
+        assert goal["id"] in window._autonomy_goal_ids
+        assert first["id"] in window._autonomy_approval_ids
+        assert second["id"] in window._autonomy_approval_ids
+        briefing_text = window.autonomy_briefing_label.text()
+        assert "Goals:" in briefing_text
+        assert "Approvals: 2 pending" in briefing_text
+        assert report["approvals"]["count"] == 2
+
+        approved = window.approve_autonomy_ticket(first["id"])
+        assert approved["ok"] is True
+        assert approved["status"] == "approved"
+        denied = window.deny_autonomy_ticket(second["id"])
+        assert denied["status"] == "denied"
+        assert list_pending_approvals(cfg_dir) == []
+        assert first["id"] not in window._autonomy_approval_ids
+
+        window.refresh_autonomy_panel()
+        assert "Approvals: 0 pending" in window.autonomy_briefing_label.text()
+
+        window._toggle_autonomy_panel()
+        assert window._autonomy_dock.isHidden() is True
+        window._toggle_autonomy_panel()
+        assert window._autonomy_dock.isHidden() is False
+    finally:
+        window.deleteLater()
+        bridge.deleteLater()

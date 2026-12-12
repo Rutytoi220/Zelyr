@@ -2283,7 +2283,23 @@ class InlineRepl:
 
             sub = parts[1].lower().strip() if len(parts) > 1 else "list"
             store = WorkflowStore()
-            if sub == "templates":
+            if sub == "graph":
+                from zelyr.engine.workflows import render_workflow_graph
+
+                graph_name = parts[2] if len(parts) > 2 else ""
+                if not graph_name:
+                    console.print("[label]Usage:[/label] /flow graph <name> [--mermaid]\n")
+                else:
+                    try:
+                        graph = render_workflow_graph(
+                            store.load(graph_name),
+                            mermaid="--mermaid" in parts[3:],
+                        )
+                        console.print(graph)
+                        console.print()
+                    except Exception as exc:
+                        console.print(f"[error]Graph failed:[/error] {exc}\n")
+            elif sub == "templates":
                 from zelyr.engine.workflows import list_workflow_templates
 
                 templates = list_workflow_templates()

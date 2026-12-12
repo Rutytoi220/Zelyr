@@ -12,6 +12,109 @@ from typing import Any, AsyncGenerator, Awaitable, Callable, Dict, Iterable, Lis
 from zelyr.agents.actuator_arbiter import ActuatorArbiter
 from zelyr.core.plugins import get_tool_schemas, execute_tool, get_tier_timeout
 
+TOOL_INTENT_PACKS: Dict[str, tuple[str, ...]] = {
+    "coding": (
+        "repo_map",
+        "search_codebase",
+        "edit_file",
+        "run_tests",
+        "git_workspace",
+        "manage_workspace_file",
+        "file_read",
+        "file_search",
+    ),
+    "automation": (
+        "run_workflow",
+        "manage_goal",
+        "spawn_subagent",
+        "parallel_subagents",
+        "manage_routine",
+        "verify_outcome",
+    ),
+    "web_desktop": (
+        "interact_with_browser",
+        "web_search",
+        "fetch_web_page",
+        "manage_desktop_window",
+        "desktop_control",
+        "capture_screen",
+    ),
+}
+
+TOOL_INTENT_KEYWORDS: Dict[str, tuple[str, ...]] = {
+    "coding": (
+        "code", "repo", "repository", "file", "function", "class", "test", "tests",
+        "bug", "refactor", "implement", "edit", "compile", "lint", "git", "patch",
+        "symbol", "traceback", "import", "module", "fix",
+    ),
+    "automation": (
+        "workflow", "automate", "automation", "goal", "schedule", "routine",
+        "background", "agent", "subagent", "parallel", "notify", "pipeline", "orchestrate",
+    ),
+    "web_desktop": (
+        "browser", "web", "url", "fetch", "page", "screenshot", "window", "desktop",
+        "click", "scroll", "tab", "research", "search the web",
+    ),
+}
+
+CORE_UNIVERSAL_TOOLS = ("execute_command", "manage_memory")
+
+
+def select_tool_manifest_for_prompt(
+    prompt: str,
+    all_schemas: List[Dict[str, Any]],
+    *,
+    max_tools: int = 8,
+) -> List[Dict[str, Any]]:
+    """Deterministically narrow tool schemas by prompt intent while keeping full dispatch."""
+    schemas = [s for s in (all_schemas or []) if isinstance(s, dict)]
+    if not schemas:
+        return []
+    try:
+        cap = max(1, int(max_tools))
+    except (TypeError, ValueError):
+        cap = 8
+    if len(schemas) <= cap:
+        return list(schemas)
+    low = str(prompt or "").lower()
+    domain_scores = {
+        domain: sum(1 for keyword in keywords if keyword in low)
+        for domain, keywords in TOOL_INTENT_KEYWORDS.items()
+    }
+    scores: Dict[str, int] = {}
+    for domain, names in TOOL_INTENT_PACKS.items():
+        bonus = domain_scores.get(domain, 0) * 5
+        for name in names:
+            scores[name] = scores.get(name, 0) + bonus
+    for core in CORE_UNIVERSAL_TOOLS:
+        scores[core] = scores.get(core, 0) + 1000
+
+    def _name(schema: Dict[str, Any]) -> str:
+        fn = schema.get("function") if isinstance(schema.get("function"), dict) else {}
+        return str(fn.get("name") or schema.get("name") or "")
+
+    ranked = sorted(
+        schemas,
+        key=lambda schema: scores.get(_name(schema), 0),
+        reverse=True,
+    )
+    selected = ranked[:cap]
+    # Always keep core universal tools even if the cap is tiny.
+    selected_names = {_name(schema) for schema in selected}
+    for core in CORE_UNIVERSAL_TOOLS:
+        if core in selected_names:
+            continue
+        for schema in schemas:
+            if _name(schema) == core:
+                selected.insert(0, schema)
+                selected_names.add(core)
+                break
+    # Preserve the original schema ordering for byte-stable tool manifests.
+    order = {id(schema): index for index, schema in enumerate(schemas)}
+    selected = selected[: max(cap, len(CORE_UNIVERSAL_TOOLS))]
+    return sorted(selected, key=lambda schema: order.get(id(schema), 999))
+
+
 FAILURE_RECOVERY_DIRECTIVES = """\
 [FAILURE RECOVERY & TOOL ESCALATION]
 - Never repeat an identical failing tool call with the same arguments; the cycle guard will block it.
@@ -3057,6 +3160,25 @@ class NativeOrchestrator:
                         parameter_size=getattr(config, "model_parameter_size", None),
                         override=narrow_override,
                     )
+            except Exception:
+                pass
+
+        # Intent-aware narrowing: cap the per-turn manifest while keeping every
+        # registered tool dispatchable if the model names it explicitly.
+        if (
+            not disable_tools
+            and eff_task_local_scope is None
+            and eff_tool_schemas is None
+            and user_query_for_intent
+            and payload.get("tools")
+            and len(payload["tools"]) > 8
+        ):
+            try:
+                payload["tools"] = select_tool_manifest_for_prompt(
+                    user_query_for_intent,
+                    list(payload["tools"]),
+                    max_tools=8,
+                )
             except Exception:
                 pass
 

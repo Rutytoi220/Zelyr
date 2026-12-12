@@ -1143,6 +1143,77 @@ def install_workflow_template(
     }
 
 
+def render_workflow_graph(workflow: Mapping[str, Any], *, mermaid: bool = False) -> str:
+    """Render a workflow topology as Unicode flow tree or Mermaid ``flowchart TD``."""
+    nodes = {}
+    order: List[str] = []
+    for idx, node in enumerate(workflow.get("nodes") or []):
+        if not isinstance(node, Mapping):
+            continue
+        node_id = str(node.get("id") or f"step{idx + 1}")
+        nodes[node_id] = dict(node)
+        order.append(node_id)
+    if not nodes:
+        return "flowchart TD\n  empty[\"empty workflow\"]" if mermaid else "[empty workflow]"
+    entry = str(workflow.get("entry") or workflow.get("start") or order[0])
+    if entry not in nodes:
+        entry = order[0]
+
+    def _edges(node: Mapping[str, Any]) -> List[tuple[str, str]]:
+        edges: List[tuple[str, str]] = []
+        if str(node.get("type") or "").lower() == "branch":
+            condition = node.get("condition") if isinstance(node.get("condition"), Mapping) else {}
+            on_true = node.get("on_true") or condition.get("on_true")
+            on_false = node.get("on_false") or condition.get("on_false")
+            if on_true:
+                edges.append(("true", str(on_true)))
+            if on_false:
+                edges.append(("false", str(on_false)))
+        elif node.get("next"):
+            edges.append(("next", str(node["next"])))
+        if node.get("on_error"):
+            edges.append(("error", str(node["on_error"])))
+        return edges
+
+    if mermaid:
+        lines = ["flowchart TD"]
+        for node_id in order:
+            node = nodes[node_id]
+            label = f"{node_id} ({node.get('type') or 'tool'})".replace('"', "'")
+            lines.append(f'  {node_id}["{label}"]')
+        for node_id in order:
+            for edge_label, target in _edges(nodes[node_id]):
+                if target in nodes:
+                    lines.append(f"  {node_id} -->|{edge_label}| {target}")
+        return "\n".join(lines)
+
+    lines = [f"[entry] {entry} ({nodes[entry].get('type') or 'tool'})"]
+    visited: set[str] = {entry}
+
+    def _walk(node_id: str, prefix: str) -> None:
+        edges = _edges(nodes[node_id])
+        for index, (edge_label, target) in enumerate(edges):
+            last = index == len(edges) - 1
+            connector = "└──" if last else "├──"
+            if target not in nodes:
+                lines.append(f"{prefix}{connector} {edge_label} ─▶ {target} (missing)")
+                continue
+            node_type = nodes[target].get("type") or "tool"
+            if target in visited:
+                lines.append(f"{prefix}{connector} {edge_label} ─▶ {target} ({node_type}, cycle)")
+                continue
+            lines.append(f"{prefix}{connector} {edge_label} ─▶ {target} ({node_type})")
+            visited.add(target)
+            _walk(target, prefix + ("    " if last else "│   "))
+
+    _walk(entry, "")
+    # Include unreachable nodes so the full pipeline stays visible.
+    for node_id in order:
+        if node_id not in visited:
+            lines.append(f"[unlinked] {node_id} ({nodes[node_id].get('type') or 'tool'})")
+    return "\n".join(lines)
+
+
 __all__ = [
     "WorkflowStore",
     "run_workflow",
@@ -1154,5 +1225,6 @@ __all__ = [
     "generate_workflow_from_prompt",
     "list_workflow_templates",
     "install_workflow_template",
+    "render_workflow_graph",
     "WORKFLOW_TEMPLATES",
 ]

@@ -909,3 +909,57 @@ def test_git_workspace_read_only_and_explicit_commit(tmp_path):
         }
     )
     assert forbidden.success is False
+
+
+def test_render_workflow_graph_all_edges_cycles_and_mermaid(tmp_path):
+    """render_workflow_graph walks next/true/false/error edges and protects cycles."""
+    workflow = {
+        "name": "graph-demo",
+        "entry": "guard",
+        "nodes": [
+            {
+                "id": "guard",
+                "type": "branch",
+                "condition": {
+                    "left": "{{steps.fetch.output}}",
+                    "op": "contains",
+                    "value": "ok",
+                    "on_true": "done",
+                    "on_false": "alert",
+                },
+                "on_error": "recover",
+            },
+            {"id": "done", "type": "notify", "next": "guard"},
+            {"id": "alert", "type": "notify"},
+            {"id": "recover", "type": "tool", "tool": "echo", "args": {"text": "recover"}},
+            {"id": "orphan", "type": "llm"},
+        ],
+    }
+    graph = wf.render_workflow_graph(workflow)
+    assert "[entry] guard (branch)" in graph
+    assert "true ─▶ done (notify)" in graph
+    assert "false ─▶ alert (notify)" in graph
+    assert "error ─▶ recover (tool)" in graph
+    assert "guard (branch, cycle)" in graph
+    assert "[unlinked] orphan (llm)" in graph
+    assert graph.count("guard") >= 2
+
+    mermaid = wf.render_workflow_graph(workflow, mermaid=True)
+    assert mermaid.startswith("flowchart TD")
+    assert 'guard["guard (branch)"]' in mermaid
+    assert "guard -->|true| done" in mermaid
+    assert "guard -->|false| alert" in mermaid
+    assert "guard -->|error| recover" in mermaid
+    assert "done -->|next| guard" in mermaid
+
+    # A pure cycle must terminate and render cleanly.
+    cyclic = {
+        "entry": "a",
+        "nodes": [
+            {"id": "a", "type": "tool", "tool": "echo", "next": "b"},
+            {"id": "b", "type": "tool", "tool": "echo", "next": "a"},
+        ],
+    }
+    rendered = wf.render_workflow_graph(cyclic)
+    assert "a (tool)" in rendered and "b (tool)" in rendered
+    assert "cycle" in rendered
