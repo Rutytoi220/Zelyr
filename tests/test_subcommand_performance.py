@@ -3542,3 +3542,98 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
         )
         self.assertEqual(res_memory_help.returncode, 0, res_memory_help.stderr)
         self.assertIn("distill", res_memory_help.stdout)
+
+    def test_flow_generate_briefing_cli_json_and_help_hygiene(self):
+        """zelyr flow generate and briefing persist/aggregate JSON and stay lazy."""
+        import json
+        import stat
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            cfg_dir = Path(env["ZELYR_CONFIG_DIR"])
+
+            def _run(*cli_args: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", *cli_args],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=60,
+                )
+
+            res_gen = _run(
+                "flow", "generate",
+                "run `echo hello` and if output contains hello notify telegram",
+                "--name", "generated-demo", "--json",
+            )
+            self.assertEqual(res_gen.returncode, 0, res_gen.stderr + res_gen.stdout)
+            generated = json.loads(res_gen.stdout)
+            self.assertTrue(generated["ok"])
+            workflow = generated["workflow"]
+            self.assertEqual(workflow["name"], "generated-demo")
+            self.assertEqual([node["type"] for node in workflow["nodes"]], ["tool", "branch", "notify"])
+            workflow_path = Path(generated["path"])
+            self.assertEqual(workflow_path, cfg_dir / "workflows" / "generated-demo.json")
+            self.assertEqual(stat.S_IMODE(workflow_path.stat().st_mode), 0o600)
+
+            res_watch = _run(
+                "flow", "generate", "when /tmp/watch.txt changes, check disk",
+                "--name", "watch-demo", "--json",
+            )
+            self.assertEqual(res_watch.returncode, 0, res_watch.stderr)
+            watch = json.loads(res_watch.stdout)["workflow"]
+            self.assertEqual(watch["triggers"][0]["type"], "file_change")
+
+            res_brief = _run("briefing", "--json")
+            self.assertEqual(res_brief.returncode, 0, res_brief.stderr + res_brief.stdout)
+            briefing = json.loads(res_brief.stdout)
+            for key in ("goals", "approvals", "workflow_runs", "routine_runs", "heartbeat", "git"):
+                self.assertIn(key, briefing)
+            self.assertTrue(briefing["ok"])
+
+            res_notify = _run("briefing", "--notify", "--json")
+            self.assertEqual(res_notify.returncode, 0, res_notify.stderr + res_notify.stdout)
+            notified = json.loads(res_notify.stdout)
+            self.assertIn("notification", notified)
+            self.assertTrue(notified["notification"]["ok"])
+            self.assertEqual(notified["notification"]["sent"], [])
+            self.assertTrue(notified["notification"]["skipped"])
+
+        help_code = (
+            "import sys\n"
+            "from zelyr.cli.main import main\n"
+            "sys.argv = ['zelyr', '--help']\n"
+            "try:\n"
+            "    main()\n"
+            "except SystemExit:\n"
+            "    pass\n"
+            "assert 'zelyr.engine.briefing' not in sys.modules\n"
+            "assert 'zelyr.tools.parallel_subagents' not in sys.modules\n"
+            "assert 'litellm' not in sys.modules\n"
+        )
+        res_help = subprocess.run(
+            [sys.executable, "-c", help_code],
+            capture_output=True,
+            text=True,
+            env=os.environ.copy(),
+        )
+        self.assertEqual(res_help.returncode, 0, res_help.stderr)
+        res_usage = subprocess.run(
+            [sys.executable, "-m", "zelyr.cli.main", "--help"],
+            capture_output=True,
+            text=True,
+            env=os.environ.copy(),
+        )
+        self.assertEqual(res_usage.returncode, 0, res_usage.stderr)
+        self.assertIn("briefing", res_usage.stdout)
+        res_flow_help = subprocess.run(
+            [sys.executable, "-m", "zelyr.cli.main", "flow", "--help"],
+            capture_output=True,
+            text=True,
+            env=os.environ.copy(),
+        )
+        self.assertEqual(res_flow_help.returncode, 0, res_flow_help.stderr)
+        self.assertIn("generate", res_flow_help.stdout)

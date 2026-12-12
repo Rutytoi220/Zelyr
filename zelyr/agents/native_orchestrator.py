@@ -688,6 +688,9 @@ class NativeOrchestrator:
         "grep": "search_codebase",
         "ripgrep": "search_codebase",
         "find_in_files": "search_codebase",
+        "fan_out": "parallel_subagents",
+        "parallel_research": "parallel_subagents",
+        "spawn_subagents": "parallel_subagents",
     }
 
     _DESKTOP_READ_ONLY_ACTIONS = ActuatorArbiter.DESKTOP_READ_ONLY_ACTIONS

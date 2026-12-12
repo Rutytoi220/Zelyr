@@ -725,6 +725,249 @@ def create_webhook_server(
     return ThreadingHTTPServer(("127.0.0.1", int(port)), _Handler)
 
 
+_WORKFLOW_NODE_TYPES = {"tool", "branch", "notify", "llm", "trajectory"}
+_MAX_GENERATED_NODES = 20
+_READONLY_COMMANDS = {
+    "df -h": "disk",
+    "free -h": "memory",
+    "uptime": "uptime",
+    "systemctl --failed": "services",
+    "journalctl -p err -n 50": "logs",
+    "git status --short": "git",
+    "docker ps": "docker",
+}
+
+
+def _slugify(value: str, fallback: str = "workflow") -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", str(value or "").lower()).strip("-")
+    slug = re.sub(r"-{2,}", "-", slug)
+    return slug[:48] or fallback
+
+
+def _validate_generated_workflow(data: Mapping[str, Any]) -> Dict[str, Any]:
+    if not isinstance(data, Mapping):
+        raise ValueError("Workflow must be a JSON object.")
+    nodes_list = data.get("nodes")
+    if not isinstance(nodes_list, list) or not nodes_list:
+        raise ValueError("Workflow requires a non-empty 'nodes' list.")
+    if len(nodes_list) > _MAX_GENERATED_NODES:
+        raise ValueError(f"Workflow exceeds {_MAX_GENERATED_NODES} nodes.")
+    ids = set()
+    cleaned_nodes = []
+    for idx, node in enumerate(nodes_list):
+        if not isinstance(node, Mapping):
+            raise ValueError(f"Node {idx} must be an object.")
+        node_id = str(node.get("id") or f"step{idx + 1}").strip()
+        if not node_id or node_id in ids:
+            raise ValueError(f"Node id '{node_id}' is empty or duplicated.")
+        ntype = str(node.get("type") or "").strip().lower()
+        if ntype not in _WORKFLOW_NODE_TYPES:
+            raise ValueError(f"Node '{node_id}' has invalid type '{ntype}'.")
+        entry = dict(node)
+        entry["id"] = node_id
+        entry["type"] = ntype
+        cleaned_nodes.append(entry)
+        ids.add(node_id)
+    targets: List[tuple[str, str]] = []
+    for node in cleaned_nodes:
+        for key in ("next", "on_true", "on_false"):
+            target = node.get(key)
+            if target:
+                targets.append((node["id"], str(target)))
+        condition = node.get("condition")
+        if isinstance(condition, Mapping):
+            for key in ("on_true", "on_false"):
+                target = condition.get(key)
+                if target:
+                    targets.append((node["id"], str(target)))
+    for source, target in targets:
+        if target not in ids:
+            raise ValueError(f"Node '{source}' references unknown target '{target}'.")
+    entry_id = str(data.get("entry") or data.get("start") or cleaned_nodes[0]["id"])
+    if entry_id not in ids:
+        raise ValueError(f"Workflow entry '{entry_id}' does not exist.")
+    triggers = data.get("triggers")
+    if not isinstance(triggers, list) or not triggers:
+        triggers = [data.get("trigger") or {"type": "manual"}]
+    result = {
+        "name": _slugify(str(data.get("name") or "workflow")),
+        "description": str(data.get("description") or ""),
+        "triggers": [dict(t) if isinstance(t, Mapping) else {"type": str(t)} for t in triggers],
+        "entry": entry_id,
+        "start": entry_id,
+        "trigger": dict(triggers[0]) if isinstance(triggers[0], Mapping) else {"type": "manual"},
+        "nodes": cleaned_nodes,
+    }
+    return result
+
+
+def _deterministic_workflow(prompt: str, name: Optional[str] = None) -> Dict[str, Any]:
+    text = str(prompt or "").strip()
+    low = text.lower()
+    if not text:
+        raise ValueError("Prompt must be non-empty.")
+
+    # Trigger detection.
+    triggers: List[Dict[str, Any]] = []
+    watch_match = re.search(
+        r"when\s+([~/.\w\-]+)\s+(?:changes|is modified|updates?)", text, re.IGNORECASE
+    )
+    if watch_match:
+        triggers.append({"type": "file_change", "paths": [watch_match.group(1)]})
+    every_match = re.search(r"\bevery\s+\d+\s*(?:s|m|h|d)\b", low)
+    if every_match:
+        triggers.append({"type": "schedule", "schedule": every_match.group(0)})
+    if "webhook" in low:
+        triggers.append({"type": "webhook"})
+    if not triggers:
+        triggers.append({"type": "manual"})
+
+    # Command detection.
+    command = ""
+    backtick = re.search(r"`([^`]+)`", text)
+    if backtick:
+        command = backtick.group(1).strip()
+    else:
+        for candidate, keyword in _READONLY_COMMANDS.items():
+            if keyword in low:
+                command = candidate
+                break
+    if not command:
+        trailing = re.search(r"\b(?:run|exec(?:ute)?|check)\s+([a-z][a-z0-9 .\-]{0,80})", low)
+        if trailing and any(word in trailing.group(1) for word in ("disk", "memory", "uptime", "service", "log", "git", "docker")):
+            command = _READONLY_COMMANDS.get(trailing.group(1).strip().rstrip("."), "")
+    if not command:
+        command = f'echo "{text[:80].replace(chr(34), chr(39))}"'
+
+    nodes: List[Dict[str, Any]] = [
+        {
+            "id": "check",
+            "type": "tool",
+            "tool": "execute_command",
+            "args": {"command": command},
+        }
+    ]
+
+    # Conditional alert detection.
+    notify_match = re.search(
+        r"notify\s+(all|telegram|discord|stoat|whatsapp)\b", low
+    )
+    condition_match = re.search(r"\bif\s+(.+?)\s+notify\b", text, re.IGNORECASE)
+    channel = notify_match.group(1).lower() if notify_match else ""
+    if channel and condition_match:
+        condition_text = condition_match.group(1).lower()
+        value_match = re.search(r"(?:contains|includes|matches|equals)\s+[\"']?([^\"']+)[\"']?", condition_text)
+        if re.search(r"\b(fail(?:s|ed)?|error|non[- ]?zero|exit code)\b", condition_text):
+            condition = {
+                "left": "{{steps.check.exit_code}}",
+                "op": "exit_code != 0",
+                "on_true": "alert",
+            }
+        else:
+            condition = {
+                "left": "{{steps.check.output}}",
+                "op": "contains",
+                "value": (value_match.group(1).strip() if value_match else "error"),
+                "on_true": "alert",
+            }
+        nodes[0]["next"] = "condition"
+        nodes.append({"id": "condition", "type": "branch", "condition": condition})
+        nodes.append(
+            {
+                "id": "alert",
+                "type": "notify",
+                "channel": channel,
+                "message": f"Alert for workflow {{{{workflow.name}}}}: {{{{steps.check.output}}}}",
+            }
+        )
+        if re.search(r"\b(summari[sz]e|summary|report)\b", low):
+            nodes[len(nodes) - 1]["next"] = "summary"
+            nodes.append(
+                {
+                    "id": "summary",
+                    "type": "llm",
+                    "prompt": "Summarize the automation result: {{steps.check.output}}",
+                }
+            )
+    elif re.search(r"\b(summari[sz]e|summary|report)\b", low):
+        nodes[0]["next"] = "summary"
+        nodes.append(
+            {
+                "id": "summary",
+                "type": "llm",
+                "prompt": "Summarize the automation result: {{steps.check.output}}",
+            }
+        )
+
+    replay_match = re.search(r"\breplay\s+(?:skill\s+)?([a-z0-9][a-z0-9\-]{1,40})", low)
+    if replay_match and not channel:
+        nodes.append(
+            {
+                "id": "trajectory",
+                "type": "trajectory",
+                "skill": replay_match.group(1),
+                "next": None,
+            }
+        )
+        nodes[0]["next"] = "trajectory"
+
+    workflow_name = name or _slugify(text.split(".")[0][:40])
+    return {
+        "name": workflow_name,
+        "description": text[:240],
+        "triggers": triggers,
+        "entry": "check",
+        "nodes": nodes,
+    }
+
+
+def generate_workflow_from_prompt(
+    prompt: str,
+    *,
+    name: Optional[str] = None,
+    llm_generator: Optional[Callable[[str], Any]] = None,
+    config_dir: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Compile a plain-English automation request into a validated saved workflow."""
+    store = WorkflowStore(config_dir)
+    generator = "deterministic"
+    data: Any = None
+    if llm_generator is not None:
+        try:
+            raw = llm_generator(str(prompt))
+            if hasattr(raw, "__await__"):
+                raw = asyncio.run(raw)
+            if isinstance(raw, str):
+                raw = json.loads(raw)
+            if isinstance(raw, Mapping):
+                data = _validate_generated_workflow(dict(raw))
+                generator = "llm"
+        except Exception:
+            data = None
+            generator = "deterministic"
+    if data is None:
+        data = _deterministic_workflow(prompt, name=name)
+    workflow = _validate_generated_workflow(data)
+    if name:
+        workflow["name"] = _slugify(name)
+    base_name = workflow["name"]
+    candidate = base_name
+    counter = 2
+    while store.path_for(candidate).exists() and candidate != base_name:
+        candidate = f"{base_name}-{counter}"
+        counter += 1
+    if store.path_for(candidate).exists():
+        candidate = f"{base_name}-{int(time.time()) % 100000}"
+    path = store.save(candidate, workflow)
+    workflow["name"] = candidate
+    return {
+        "ok": True,
+        "workflow": workflow,
+        "path": str(path),
+        "generator": generator,
+    }
+
+
 __all__ = [
     "WorkflowStore",
     "run_workflow",
@@ -733,4 +976,5 @@ __all__ = [
     "workflow_webhook_token",
     "create_webhook_server",
     "interpolate",
+    "generate_workflow_from_prompt",
 ]

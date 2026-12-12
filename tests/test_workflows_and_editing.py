@@ -481,3 +481,115 @@ def test_goal_store_advances_steps_completes_and_notifies(tmp_path, monkeypatch)
     assert result.success is True
     listed = json.loads(tool.execute({"action": "list"}).output)
     assert any(g["title"] == "Tool goal" for g in listed["goals"])
+
+
+def test_generate_workflow_from_prompt_deterministic_and_llm(tmp_path, monkeypatch):
+    """Plain-English prompts compile to validated, executable 0o600 workflows."""
+    from zelyr.engine.workflows import generate_workflow_from_prompt, run_workflow
+
+    config_dir = tmp_path / "config"
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_dir))
+
+    generated = generate_workflow_from_prompt(
+        "run `echo hello` and if output contains hello notify telegram",
+        name="hello-alert",
+        config_dir=config_dir,
+    )
+    workflow = generated["workflow"]
+    assert generated["ok"] is True
+    assert workflow["name"] == "hello-alert"
+    assert [n["id"] for n in workflow["nodes"]] == ["check", "condition", "alert"]
+    types = [n["type"] for n in workflow["nodes"]]
+    assert types == ["tool", "branch", "notify"]
+    path = Path(generated["path"])
+    assert path == config_dir / "workflows" / "hello-alert.json"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+    watch = generate_workflow_from_prompt(
+        "when /tmp/watch.txt changes, check disk", name="watch-disk", config_dir=config_dir
+    )
+    assert watch["workflow"]["triggers"][0]["type"] == "file_change"
+    assert watch["workflow"]["triggers"][0]["paths"] == ["/tmp/watch.txt"]
+    assert stat.S_IMODE(Path(watch["path"]).stat().st_mode) == 0o600
+
+    # LLM output is schema-validated; invalid JSON falls back deterministically.
+    llm_workflow = {
+        "name": "llm-flow",
+        "description": "LLM generated",
+        "triggers": [{"type": "manual"}],
+        "entry": "t",
+        "nodes": [{"id": "t", "type": "tool", "tool": "echo", "args": {"text": "llm"}}],
+    }
+
+    def _llm(_prompt):
+        return json.dumps(llm_workflow)
+
+    llm_generated = generate_workflow_from_prompt("anything", llm_generator=_llm, config_dir=config_dir)
+    assert llm_generated["generator"] == "llm"
+    assert llm_generated["workflow"]["name"] == "llm-flow"
+
+    def _bad_llm(_prompt):
+        return json.dumps({"nodes": [{"id": "x", "type": "not-a-type"}], "entry": "x"})
+
+    fallback = generate_workflow_from_prompt(
+        "run echo hi", llm_generator=_bad_llm, name="fallback", config_dir=config_dir
+    )
+    assert fallback["generator"] == "deterministic"
+    assert fallback["workflow"]["nodes"][0]["type"] == "tool"
+
+    executed = asyncio.run(run_workflow("hello-alert", config_dir=config_dir))
+    assert executed["status"] == "completed"
+    assert "hello" in executed["steps"][0]["output"]
+
+
+def test_briefing_aggregates_goals_approvals_heartbeat_and_git(tmp_path, monkeypatch):
+    """build_workstation_briefing reports goals, approvals, heartbeat, runs, and git."""
+    import subprocess
+
+    from zelyr.engine import approvals, goals
+    from zelyr.engine.briefing import build_workstation_briefing, render_briefing_text
+    from zelyr.engine.skills_and_memory import init_heartbeat_file
+    from zelyr.engine.workflows import WorkflowStore, run_workflow
+
+    config_dir = tmp_path / "config"
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_dir))
+    monkeypatch.setenv("ZELYR_DISABLE_NOTIFY", "1")
+
+    goals.create_goal("Briefing goal", ["one"], config_dir=config_dir)
+    approvals.create_approval_request(
+        "echo", {"text": "brief"}, "confirm", config_dir=config_dir
+    )
+    heartbeat = init_heartbeat_file(config_dir)
+    heartbeat.write_text("- [ ] disk-usage-above-100%\n", encoding="utf-8")
+    WorkflowStore(config_dir).save(
+        "brief-flow",
+        {"name": "brief-flow", "nodes": [{"id": "e", "type": "tool", "tool": "echo", "args": {"text": "ok"}}]},
+    )
+    asyncio.run(run_workflow("brief-flow", config_dir=config_dir))
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for argv in (
+        ["git", "init", "-b", "main"],
+        ["git", "config", "user.email", "test@example.com"],
+        ["git", "config", "user.name", "Test"],
+    ):
+        subprocess.run(argv, cwd=repo, capture_output=True, text=True, check=False)
+    (repo / "dirty.txt").write_text("dirty", encoding="utf-8")
+
+    report = build_workstation_briefing(workspace_dir=repo, config_dir=config_dir)
+    assert report["goals"]["active"] == 1
+    assert report["goals"]["active_titles"] == ["Briefing goal"]
+    assert report["approvals"]["count"] == 1
+    assert report["heartbeat"]["status"] == "HEARTBEAT_OK"
+    assert report["git"]["is_repo"] is True
+    assert report["git"]["branch"] == "main"
+    assert report["git"]["dirty_files"] >= 1
+    assert report["workflow_runs"]
+
+    text = render_briefing_text(report)
+    assert "Zelyr workstation briefing" in text
+    assert "Briefing goal" in text
+    assert "Approvals: 1 pending" in text
+    assert "Heartbeat: HEARTBEAT_OK" in text
+    assert "Git: branch=main" in text

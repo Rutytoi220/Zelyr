@@ -388,6 +388,7 @@ def test_tui_command_palette_order_and_obsidian_style(monkeypatch: pytest.Monkey
         "/memory",
         "/usage",
         "/flow",
+        "/briefing",
         "/goal",
         "/distill",
         "/approvals",
@@ -4021,3 +4022,38 @@ def test_tui_and_repl_distill_goal_commands(tmp_path, monkeypatch):
     add_message(repl.session_id, "user", "I use Arch Linux.")
     assert repl.handle_command("/distill") is True
     assert "Distill" in buf.getvalue()
+
+
+def test_tui_flow_generate_and_briefing_commands(tmp_path, monkeypatch):
+    """TUI /flow generate and /briefing render generated workflows and executive summary."""
+    import stat
+    from zelyr.config import ZelyrConfig
+
+    config_dir = tmp_path / "config"
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_dir))
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setenv("ZELYR_DISABLE_NOTIFY", "1")
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+    monkeypatch.setattr(tui_mod, "get_config", lambda: ZelyrConfig())
+
+    app = create_tui_app()
+    accept = app.current_buffer.accept_handler
+    monkeypatch.setattr(tui_mod, "get_app", lambda: _FakeApp())
+
+    accept(SimpleNamespace(text="/flow generate run `echo hi` and if output contains hi notify telegram"))
+    history = app.layout.container.content.children[1].content.buffer.text
+    assert "Generated" in history
+    workflow_files = list((config_dir / "workflows").glob("*.json"))
+    assert workflow_files
+    assert stat.S_IMODE(workflow_files[0].stat().st_mode) == 0o600
+
+    accept(SimpleNamespace(text="/briefing"))
+    history = app.layout.container.content.children[1].content.buffer.text
+    assert "Zelyr workstation briefing" in history
+    assert "Goals:" in history
+    assert "Approvals:" in history
+    assert "Git:" in history
+
+    accept(SimpleNamespace(text="/briefing notify"))
+    history = app.layout.container.content.children[1].content.buffer.text
+    assert "pushed to configured remote channels" in history

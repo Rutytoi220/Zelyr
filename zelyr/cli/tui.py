@@ -612,7 +612,8 @@ COMMAND_REGISTRY: dict[str, str] = {
     "/skill": "Manage SKILL.md playbooks (list, show, match, replay, export, import, new, remove)",
     "/memory": "Show MEMORY.md profile budget and usage",
     "/usage": "Show session token counts and local/cloud cost estimate (/usage [reset])",
-    "/flow": "Run declarative event-driven workflows (/flow [list|new <name>|run <name> [--dry-run]|history])",
+    "/flow": "Run declarative event-driven workflows (/flow [list|new <name>|generate <prompt>|run <name>|history])",
+    "/briefing": "Executive workstation briefing (goals, approvals, heartbeat, git)",
     "/goal": "Manage durable multi-step goals (/goal [list|add <title>|step <id>])",
     "/distill": "Distill durable user facts from this session into MEMORY.md",
     "/approvals": "List pending remote policy approval tickets",
@@ -669,6 +670,7 @@ SLASH_PALETTE: tuple[tuple[str, str], ...] = tuple(
         "/memory",
         "/usage",
         "/flow",
+        "/briefing",
         "/goal",
         "/distill",
         "/approvals",
@@ -3200,6 +3202,23 @@ def create_tui_app() -> Application[None]:
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 get_app().invalidate()
                 return False
+            if cmd == "/briefing":
+                from zelyr.engine.briefing import build_workstation_briefing, render_briefing_text
+
+                report = build_workstation_briefing()
+                text = render_briefing_text(report)
+                if len(parts) > 1 and parts[1].lower() == "notify":
+                    try:
+                        from zelyr.engine.remote_router import send_remote_notification
+
+                        send_remote_notification(text)
+                        text += "\n[briefing] pushed to configured remote channels"
+                    except Exception as exc:
+                        text += f"\n[briefing] notify failed: {exc}"
+                chat_history.text += "\n" + text + "\n"
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                get_app().invalidate()
+                return False
             if cmd == "/goal":
                 from zelyr.engine import goals
 
@@ -3294,7 +3313,22 @@ def create_tui_app() -> Application[None]:
 
                 sub = parts[1].lower() if len(parts) > 1 else "list"
                 store = WorkflowStore()
-                if sub == "new":
+                if sub == "generate":
+                    from zelyr.engine.workflows import generate_workflow_from_prompt
+
+                    prompt = " ".join(parts[2:]).strip()
+                    if not prompt:
+                        chat_history.text += "\n[Flow] Usage: /flow generate <plain-English prompt>\n"
+                    else:
+                        try:
+                            generated = generate_workflow_from_prompt(prompt)
+                            chat_history.text += (
+                                f"\n[Flow] ✓ Generated {generated['workflow']['name']} "
+                                f"-> {generated['path']} (0o600)\n"
+                            )
+                        except Exception as exc:
+                            chat_history.text += f"\n[Flow] Generate failed: {exc}\n"
+                elif sub == "new":
                     name = parts[2] if len(parts) > 2 else ""
                     if not name:
                         chat_history.text += "\n[Flow] Usage: /flow new <name>\n"

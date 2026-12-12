@@ -5816,6 +5816,33 @@ def cmd_goal(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def cmd_briefing(args: argparse.Namespace) -> None:
+    """Render the executive workstation briefing (goals, approvals, heartbeat, git)."""
+    from zelyr.engine.briefing import build_workstation_briefing, render_briefing_text
+
+    want_json = bool(getattr(args, "json", False))
+    notify = bool(getattr(args, "notify", False))
+    report = build_workstation_briefing()
+    text = render_briefing_text(report)
+    if notify:
+        try:
+            from zelyr.engine.remote_router import send_remote_notification
+
+            report["notification"] = send_remote_notification(text)
+        except Exception as exc:
+            report["notification"] = {"ok": False, "error": str(exc)}
+    if want_json:
+        print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
+        return
+    print(text)
+    if notify:
+        notification = report.get("notification") or {}
+        if notification.get("sent"):
+            _print(f"[green]✓[/green] Briefing sent to {len(notification['sent'])} channel(s).")
+        elif notification.get("skipped"):
+            _print("[dim]Briefing notification skipped (no configured remote channels).[/dim]")
+
+
 def cmd_flow(args: argparse.Namespace) -> None:
     """List, create, run, or inspect declarative event-driven workflows."""
     import asyncio
@@ -5825,6 +5852,34 @@ def cmd_flow(args: argparse.Namespace) -> None:
     want_json = bool(getattr(args, "json", False))
     action = getattr(args, "flow_cmd", None) or "list"
     store = WorkflowStore()
+
+    if action == "generate":
+        from zelyr.engine.workflows import generate_workflow_from_prompt
+
+        prompt_parts = getattr(args, "prompt", None) or []
+        prompt = " ".join(str(part) for part in prompt_parts).strip()
+        if not prompt:
+            _routine_error(args, "Usage: zelyr flow generate \"<plain-English prompt>\"")
+            return
+        try:
+            result = generate_workflow_from_prompt(
+                prompt, name=str(getattr(args, "name", None) or "").strip() or None
+            )
+        except Exception as exc:
+            _routine_error(args, f"Workflow generation failed: {exc}")
+            return
+        payload = {"ok": True, **result}
+        if want_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return
+        workflow = result["workflow"]
+        _print(
+            f"[green]✓[/green] Generated workflow [bold]{workflow['name']}[/bold] "
+            f"({result.get('generator')}) -> {result.get('path')} (0o600)"
+        )
+        for node in workflow.get("nodes") or []:
+            _print(f"  {node.get('id')}: {node.get('type')} -> {node.get('next') or '(end)'}")
+        return
 
     if action == "new":
         name = str(getattr(args, "name", "") or "").strip()
@@ -6565,6 +6620,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_tg_serve.add_argument("--interval", type=float, default=3.0, help="Polling interval seconds (default 3)")
     p_tg_serve.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
 
+    p_briefing = sub.add_parser("briefing", help="Render an executive workstation briefing")
+    p_briefing.add_argument("--notify", action="store_true", default=False, help="Push the briefing to configured remote channels")
+    p_briefing.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+
     p_goal = sub.add_parser("goal", help="Create, advance, pause, or remove durable multi-step goals")
     p_goal.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
     goal_sub = p_goal.add_subparsers(dest="goal_cmd")
@@ -6582,6 +6641,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_flow = sub.add_parser("flow", help="Run declarative event-driven workflows (tool/branch/trajectory/llm)")
     p_flow.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
     flow_sub = p_flow.add_subparsers(dest="flow_cmd")
+    p_flow_generate = flow_sub.add_parser("generate", help="Compile a plain-English prompt into a workflow")
+    p_flow_generate.add_argument("prompt", nargs="+", help="Natural-language automation description")
+    p_flow_generate.add_argument("--name", default=None, help="Optional workflow name")
+    p_flow_generate.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+
     p_flow_list = flow_sub.add_parser("list", help="List configured workflows")
     p_flow_list.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
     p_flow_new = flow_sub.add_parser("new", help="Create a starter workflow at 0o600")
@@ -7410,6 +7474,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         "heartbeat":  cmd_heartbeat,
         "flow":       cmd_flow,
         "goal":       cmd_goal,
+        "briefing":   cmd_briefing,
         "undo":       cmd_undo,
         "approve":    cmd_approve,
         "telegram":   cmd_telegram,

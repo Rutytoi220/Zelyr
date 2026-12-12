@@ -1299,6 +1299,12 @@ BUILTIN_TOOLS: Dict[str, BuiltinToolDef] = {
         module_path="zelyr.tools.edit_file",
         class_name="EditFileTool",
     ),
+    "parallel_subagents": BuiltinToolDef(
+        tool_id="parallel_subagents",
+        description="Fan out 1-4 read-only research subtasks to isolated child orchestrators in parallel with bounded summaries.",
+        module_path="zelyr.tools.parallel_subagents",
+        class_name="ParallelSubagentsTool",
+    ),
     "manage_goal": BuiltinToolDef(
         tool_id="manage_goal",
         description="Create, list, advance, pause, or remove durable multi-step goals with milestone progression.",

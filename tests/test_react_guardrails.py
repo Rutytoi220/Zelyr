@@ -771,3 +771,76 @@ def test_failure_recovery_directives_and_tool_aliases(tmp_path, monkeypatch):
     assert NativeOrchestrator.normalize_tool_name("apply_patch") == "edit_file"
     assert NativeOrchestrator.normalize_tool_name("run_flow") == "run_workflow"
     assert NativeOrchestrator.normalize_tool_name("subagent") == "spawn_subagent"
+
+
+def test_parallel_subagents_fanout_readonly_and_depth_guard():
+    """parallel_subagents runs read-only children concurrently and blocks nesting."""
+    import threading
+    import time
+
+    from zelyr.tools import parallel_subagents as mod
+
+    active = 0
+    max_active = 0
+    lock = threading.Lock()
+
+    class FakeChild:
+        def __init__(self, task):
+            self.task = task
+
+        async def generate_stream(self, payload):
+            nonlocal active, max_active
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+            await asyncio.sleep(0.05)
+            yield {"choices": [{"delta": {"content": f"summary:{self.task}"}}]}
+            with lock:
+                active -= 1
+
+    seen = []
+
+    def factory(*, task, max_steps, allowed_tools):
+        seen.append((task, max_steps, tuple(allowed_tools)))
+        return FakeChild(task)
+
+    tool = mod.ParallelSubagentsTool()
+    result = asyncio.run(
+        tool.execute({"tasks": ["alpha", "beta", "gamma"], "max_steps": 4, "orchestrator_factory": factory})
+    )
+    assert result.success is True
+    payload = json.loads(result.output)
+    assert payload["count"] == 3
+    assert {item["summary"] for item in payload["results"]} == {
+        "summary:alpha",
+        "summary:beta",
+        "summary:gamma",
+    }
+    assert max_active >= 2, "workers must run concurrently"
+    assert len(seen) == 3
+    for _task, max_steps, allowed in seen:
+        assert max_steps == 4
+        assert "execute_command" not in allowed
+        assert "edit_file" not in allowed
+        assert "search_codebase" in allowed
+    assert payload["denied_mutating_tools"]
+    assert all(len(item["summary"]) <= 1500 for item in payload["results"])
+
+    # Clamping: at most four tasks.
+    many = asyncio.run(
+        tool.execute(
+            {"tasks": [f"t{i}" for i in range(8)], "orchestrator_factory": factory}
+        )
+    )
+    assert json.loads(many.output)["count"] == 4
+
+    # Nested fan-out from inside a subagent is rejected.
+    from zelyr.tools.spawn_subagent import _subagent_depth
+
+    token = _subagent_depth.set(1)
+    try:
+        nested = asyncio.run(tool.execute({"tasks": ["blocked"], "orchestrator_factory": factory}))
+    finally:
+        _subagent_depth.reset(token)
+    assert nested.success is False
+    assert nested.error_type == "recursion_limit"

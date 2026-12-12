@@ -106,7 +106,8 @@ COMMANDS = {
     "/pty": "Inspect and control active PTY terminal sessions (/pty [list|open [--name <alias>] <cmd...>|send <id> <text>|read <id>|resize <id> <cols> <rows>|log <id> [limit]|save <id> [path]|learn <id> [skill]|close <id|all>])",
     "/memory": "Manage MEMORY.md and semantic memories (/memory show|add|remove|compact|list)",
     "/usage": "Show session token counts and local/cloud cost estimate (/usage [reset])",
-    "/flow": "Run declarative event-driven workflows (/flow list|new <name>|run <name> [--dry-run]|history)",
+    "/flow": "Run declarative event-driven workflows (/flow list|new <name>|generate <prompt>|run <name>|history)",
+    "/briefing": "Executive workstation briefing (goals, approvals, heartbeat, git)",
     "/goal": "Manage durable multi-step goals (/goal list|add <title>|step <id>)",
     "/distill": "Distill durable user facts from this session into MEMORY.md",
     "/approvals": "List pending remote policy approval tickets",
@@ -2140,6 +2141,23 @@ class InlineRepl:
                 console.print(f"[error]Heartbeat command failed: {exc}[/error]\n")
             return True
 
+        elif cmd == "/briefing":
+            from zelyr.engine.briefing import build_workstation_briefing, render_briefing_text
+
+            report = build_workstation_briefing()
+            text = render_briefing_text(report)
+            if len(parts) > 1 and parts[1].lower() == "notify":
+                try:
+                    from zelyr.engine.remote_router import send_remote_notification
+
+                    send_remote_notification(text)
+                    text += "\n[briefing] pushed to configured remote channels"
+                except Exception as exc:
+                    text += f"\n[briefing] notify failed: {exc}"
+            console.print(text)
+            console.print()
+            return True
+
         elif cmd == "/goal":
             from zelyr.engine import goals
 
@@ -2228,7 +2246,22 @@ class InlineRepl:
 
             sub = parts[1].lower().strip() if len(parts) > 1 else "list"
             store = WorkflowStore()
-            if sub == "new":
+            if sub == "generate":
+                from zelyr.engine.workflows import generate_workflow_from_prompt
+
+                prompt = " ".join(parts[2:]).strip()
+                if not prompt:
+                    console.print("[label]Usage:[/label] /flow generate <plain-English prompt>\n")
+                else:
+                    try:
+                        generated = generate_workflow_from_prompt(prompt)
+                        console.print(
+                            f"[success]✓[/success] Generated {generated['workflow']['name']} "
+                            f"-> {generated['path']} (0o600)\n"
+                        )
+                    except Exception as exc:
+                        console.print(f"[error]Flow generate failed:[/error] {exc}\n")
+            elif sub == "new":
                 name = parts[2] if len(parts) > 2 else ""
                 if not name:
                     console.print("[label]Usage:[/label] /flow new <name>\n")
