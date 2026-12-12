@@ -5939,6 +5939,43 @@ def cmd_flow(args: argparse.Namespace) -> None:
             _print(f"  {node.get('id')}: {node.get('type')} -> {node.get('next') or '(end)'}")
         return
 
+    if action == "templates":
+        from zelyr.engine.workflows import list_workflow_templates
+
+        templates = list_workflow_templates()
+        payload = {"ok": True, "count": len(templates), "templates": templates}
+        if want_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return
+        for template in templates:
+            _print(
+                f"{template['name']:<26} [{template['trigger']}] "
+                f"{template['nodes']} node(s)  {template['description']}"
+            )
+        return
+
+    if action == "install-template":
+        from zelyr.engine.workflows import install_workflow_template
+
+        template_name = str(getattr(args, "name", "") or "").strip()
+        if not template_name:
+            _routine_error(args, "Usage: zelyr flow install-template <name> [--as NEW_NAME]")
+            return
+        try:
+            result = install_workflow_template(
+                template_name,
+                custom_name=getattr(args, "custom_name", None) or None,
+            )
+        except (ValueError, OSError) as exc:
+            _routine_error(args, str(exc))
+            return
+        if want_json:
+            print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+            return
+        action_label = "Installed" if result.get("installed") else "Already installed"
+        _print(f"[green]✓[/green] {action_label} {result.get('name')} -> {result.get('path')}")
+        return
+
     if action == "new":
         name = str(getattr(args, "name", "") or "").strip()
         if not name:
@@ -6710,6 +6747,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_flow = sub.add_parser("flow", help="Run declarative event-driven workflows (tool/branch/trajectory/llm)")
     p_flow.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
     flow_sub = p_flow.add_subparsers(dest="flow_cmd")
+    p_flow_templates = flow_sub.add_parser("templates", help="List built-in workflow templates")
+    p_flow_templates.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+    p_flow_install = flow_sub.add_parser("install-template", help="Install a built-in workflow template")
+    p_flow_install.add_argument("name", help="Template name")
+    p_flow_install.add_argument("--as", dest="custom_name", default=None, help="Install under a custom workflow name")
+    p_flow_install.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+
     p_flow_generate = flow_sub.add_parser("generate", help="Compile a plain-English prompt into a workflow")
     p_flow_generate.add_argument("prompt", nargs="+", help="Natural-language automation description")
     p_flow_generate.add_argument("--name", default=None, help="Optional workflow name")

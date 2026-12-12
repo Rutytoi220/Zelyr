@@ -2283,7 +2283,35 @@ class InlineRepl:
 
             sub = parts[1].lower().strip() if len(parts) > 1 else "list"
             store = WorkflowStore()
-            if sub == "generate":
+            if sub == "templates":
+                from zelyr.engine.workflows import list_workflow_templates
+
+                templates = list_workflow_templates()
+                for template in templates:
+                    console.print(
+                        f"  {template.get('name')} [{template.get('trigger')}] "
+                        f"{template.get('description')}"
+                    )
+                console.print()
+            elif sub == "install":
+                from zelyr.engine.workflows import install_workflow_template
+
+                template_name = parts[2] if len(parts) > 2 else ""
+                custom_name = parts[4] if len(parts) > 4 and parts[3] == "--as" else None
+                if not template_name:
+                    console.print("[label]Usage:[/label] /flow install <template> [--as NEW_NAME]\n")
+                else:
+                    try:
+                        installed = install_workflow_template(
+                            template_name, custom_name=custom_name
+                        )
+                        console.print(
+                            f"[success]✓[/success] {installed.get('name')} -> "
+                            f"{installed.get('path')}\n"
+                        )
+                    except Exception as exc:
+                        console.print(f"[error]Install failed:[/error] {exc}\n")
+            elif sub == "generate":
                 from zelyr.engine.workflows import generate_workflow_from_prompt
 
                 prompt = " ".join(parts[2:]).strip()

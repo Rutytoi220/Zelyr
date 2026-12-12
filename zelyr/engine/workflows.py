@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import re
 import secrets
 import time
@@ -366,128 +367,151 @@ async def run_workflow(
             break
         node_id = current
         node_type = str(node.get("type") or "tool").strip().lower()
-        step_started = time.time()
-        result: Dict[str, Any] = {
-            "id": node_id,
-            "type": node_type,
-            "status": "ok",
-            "output": "",
-            "error": "",
-            "started_at": step_started,
-        }
-        branch_next: Optional[str] = None
         try:
-            if dry_run:
-                result["status"] = "dry_run"
-                result["output"] = f"validated {node_type} node '{node_id}'"
-            elif node_type == "tool":
-                tool_id = str(node.get("tool") or "").strip()
-                if not tool_id:
-                    raise ValueError(f"Tool node '{node_id}' is missing 'tool'.")
-                args = interpolate(node.get("args") or {}, steps, {"workflow.name": name})
-                if not isinstance(args, Mapping):
-                    raise ValueError(f"Tool node '{node_id}' args must be an object.")
-                decision = evaluate_direct_tool_policy(
-                    tool_id,
-                    dict(args),
-                    workspace_root=workspace_root,
-                    policy_engine=pol_engine,
-                    zelyr_config=cfg,
-                    source_surface="workflow.tool",
-                )
-                if not bool(getattr(decision, "allowed", False)):
-                    result.update(
-                        {
-                            "status": "blocked",
-                            "error": f"Blocked by execution policy: {getattr(decision, 'reason', 'denied')}",
-                        }
-                    )
-                else:
-                    from zelyr.core.plugins import execute_tool
+            retries = max(0, min(int(node.get("retries") or 0), 3))
+        except (TypeError, ValueError):
+            retries = 0
+        try:
+            retry_delay_ms = float(node.get("retry_delay_ms", 0 if (os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("ZELYR_TESTING") == "1") else 250))
+        except (TypeError, ValueError):
+            retry_delay_ms = 0.0
+        retry_delay = max(0.0, retry_delay_ms) / 1000.0
+        attempts_allowed = retries + 1
+        result: Optional[Dict[str, Any]] = None
+        for attempt in range(1, attempts_allowed + 1):
+            step_started = time.time()
+            result: Dict[str, Any] = {
+                "id": node_id,
+                "type": node_type,
+                "status": "ok",
+                "output": "",
+                "error": "",
+                "started_at": step_started,
+            }
+            branch_next: Optional[str] = None
+            try:
+                    if dry_run:
+                        result["status"] = "dry_run"
+                        result["output"] = f"validated {node_type} node '{node_id}'"
+                    elif node_type == "tool":
+                        tool_id = str(node.get("tool") or "").strip()
+                        if not tool_id:
+                            raise ValueError(f"Tool node '{node_id}' is missing 'tool'.")
+                        args = interpolate(node.get("args") or {}, steps, {"workflow.name": name})
+                        if not isinstance(args, Mapping):
+                            raise ValueError(f"Tool node '{node_id}' args must be an object.")
+                        decision = evaluate_direct_tool_policy(
+                            tool_id,
+                            dict(args),
+                            workspace_root=workspace_root,
+                            policy_engine=pol_engine,
+                            zelyr_config=cfg,
+                            source_surface="workflow.tool",
+                        )
+                        if not bool(getattr(decision, "allowed", False)):
+                            result.update(
+                                {
+                                    "status": "blocked",
+                                    "error": f"Blocked by execution policy: {getattr(decision, 'reason', 'denied')}",
+                                }
+                            )
+                        else:
+                            from zelyr.core.plugins import execute_tool
 
-                    raw = await execute_tool(tool_id, **dict(args))
-                    parsed = _parse_args_result(raw)
-                    result["output"] = str(parsed.get("output", raw))
-                    result["exit_code"] = parsed.get("exit_code")
-                    if parsed.get("success") is False or parsed.get("status") in ("error", "blocked", "failed"):
-                        result["status"] = "failed"
-                        result["error"] = str(parsed.get("error") or parsed.get("output") or "tool failed")
-            elif node_type == "trajectory":
-                from zelyr.engine.skills_and_memory import replay_cached_trajectory
+                            raw = await execute_tool(tool_id, **dict(args))
+                            parsed = _parse_args_result(raw)
+                            result["output"] = str(parsed.get("output", raw))
+                            result["exit_code"] = parsed.get("exit_code")
+                            if parsed.get("success") is False or parsed.get("status") in ("error", "blocked", "failed"):
+                                result["status"] = "failed"
+                                result["error"] = str(parsed.get("error") or parsed.get("output") or "tool failed")
+                    elif node_type == "trajectory":
+                        from zelyr.engine.skills_and_memory import replay_cached_trajectory
 
-                skill = str(node.get("skill") or "").strip()
-                if not skill:
-                    raise ValueError(f"Trajectory node '{node_id}' is missing 'skill'.")
-                replay = replay_cached_trajectory(
-                    skill,
-                    config_dir=config_dir,
-                    dry_run=False,
-                    policy_engine=pol_engine,
-                )
-                result["status"] = "ok" if replay.get("status") == "ok" else str(replay.get("status") or "failed")
-                result["output"] = str(replay.get("output", ""))
-                if replay.get("status") not in ("ok",):
-                    result["error"] = result["output"] or "trajectory replay failed"
-            elif node_type == "notify":
-                message_template = str(node.get("message") or "").strip()
-                if not message_template:
-                    raise ValueError(f"Notify node '{node_id}' requires a 'message'.")
-                message = str(
-                    interpolate(message_template, steps, {"workflow.name": name})
-                )
-                channel = str(node.get("channel") or "all").strip().lower()
-                channels = None if channel in ("all", "*", "") else [channel]
-                from zelyr.engine.remote_router import send_remote_notification
+                        skill = str(node.get("skill") or "").strip()
+                        if not skill:
+                            raise ValueError(f"Trajectory node '{node_id}' is missing 'skill'.")
+                        replay = replay_cached_trajectory(
+                            skill,
+                            config_dir=config_dir,
+                            dry_run=False,
+                            policy_engine=pol_engine,
+                        )
+                        result["status"] = "ok" if replay.get("status") == "ok" else str(replay.get("status") or "failed")
+                        result["output"] = str(replay.get("output", ""))
+                        if replay.get("status") not in ("ok",):
+                            result["error"] = result["output"] or "trajectory replay failed"
+                    elif node_type == "notify":
+                        message_template = str(node.get("message") or "").strip()
+                        if not message_template:
+                            raise ValueError(f"Notify node '{node_id}' requires a 'message'.")
+                        message = str(
+                            interpolate(message_template, steps, {"workflow.name": name})
+                        )
+                        channel = str(node.get("channel") or "all").strip().lower()
+                        channels = None if channel in ("all", "*", "") else [channel]
+                        from zelyr.engine.remote_router import send_remote_notification
 
-                summary = send_remote_notification(
-                    message,
-                    channels=channels,
-                    config_dir=config_dir,
-                    transports=dict(notification_transports or {}),
-                )
-                result["output"] = json.dumps(summary, default=str)
-                if summary.get("errors"):
-                    result["status"] = "failed"
-                    result["error"] = "; ".join(
-                        f"{err.get('channel')}: {err.get('error')}"
-                        for err in summary.get("errors") or []
-                    )
-            elif node_type == "llm":
-                prompt_template = str(node.get("prompt") or "")
-                if not prompt_template:
-                    prompt_template = (
-                        "Summarize the prior workflow step outputs for workflow "
-                        f"'{name}'.\n" + json.dumps({k: v.get("output") for k, v in steps.items()})
-                    )
-                prompt = str(interpolate(prompt_template, steps, {"workflow.name": name}))
-                runner = llm_runner or _default_llm_runner
-                llm_out = runner(prompt)
-                if hasattr(llm_out, "__await__"):
-                    llm_out = await llm_out
-                result["output"] = str(llm_out).strip()
-            elif node_type == "branch":
-                condition = node.get("condition") or {}
-                if not isinstance(condition, Mapping):
-                    raise ValueError(f"Branch node '{node_id}' requires a condition object.")
-                truthy = _evaluate_branch(condition, steps)
-                resolved = interpolate(dict(condition), steps)
-                result["output"] = "true" if truthy else "false"
-                result["condition"] = truthy
-                branch_next = str(
-                    resolved.get("on_true" if truthy else "on_false")
-                    or node.get("on_true" if truthy else "on_false")
-                    or ""
-                ) or None
-            else:
-                raise ValueError(f"Unsupported node type '{node_type}'.")
-        except Exception as exc:  # node isolation: failures do not crash the run
-            result["status"] = "failed"
-            result["error"] = str(exc)
-        result["ended_at"] = time.time()
+                        summary = send_remote_notification(
+                            message,
+                            channels=channels,
+                            config_dir=config_dir,
+                            transports=dict(notification_transports or {}),
+                        )
+                        result["output"] = json.dumps(summary, default=str)
+                        if summary.get("errors"):
+                            result["status"] = "failed"
+                            result["error"] = "; ".join(
+                                f"{err.get('channel')}: {err.get('error')}"
+                                for err in summary.get("errors") or []
+                            )
+                    elif node_type == "llm":
+                        prompt_template = str(node.get("prompt") or "")
+                        if not prompt_template:
+                            prompt_template = (
+                                "Summarize the prior workflow step outputs for workflow "
+                                f"'{name}'.\n" + json.dumps({k: v.get("output") for k, v in steps.items()})
+                            )
+                        prompt = str(interpolate(prompt_template, steps, {"workflow.name": name}))
+                        runner = llm_runner or _default_llm_runner
+                        llm_out = runner(prompt)
+                        if hasattr(llm_out, "__await__"):
+                            llm_out = await llm_out
+                        result["output"] = str(llm_out).strip()
+                    elif node_type == "branch":
+                        condition = node.get("condition") or {}
+                        if not isinstance(condition, Mapping):
+                            raise ValueError(f"Branch node '{node_id}' requires a condition object.")
+                        truthy = _evaluate_branch(condition, steps)
+                        resolved = interpolate(dict(condition), steps)
+                        result["output"] = "true" if truthy else "false"
+                        result["condition"] = truthy
+                        branch_next = str(
+                            resolved.get("on_true" if truthy else "on_false")
+                            or node.get("on_true" if truthy else "on_false")
+                            or ""
+                        ) or None
+                    else:
+                        raise ValueError(f"Unsupported node type '{node_type}'.")
+            except Exception as exc:  # node isolation: failures do not crash the run
+                result["status"] = "failed"
+                result["error"] = str(exc)
+            result["ended_at"] = time.time()
+            result["attempt"] = attempt
+            if result["status"] not in ("failed", "blocked") or attempt >= attempts_allowed:
+                break
+            if retry_delay > 0:
+                await asyncio.sleep(retry_delay)
+
         steps[node_id] = result
         results.append(result)
         last_output = str(result.get("output") or "")
         if result["status"] in ("failed", "blocked"):
+            on_error_target = str(node.get("on_error") or "").strip()
+            if on_error_target and on_error_target in nodes:
+                current = on_error_target
+                after_branch_jump = False
+                continue
             status = "blocked" if result["status"] == "blocked" else "failed"
             error_text = str(result.get("error") or "")
             break
@@ -995,6 +1019,130 @@ def generate_workflow_from_prompt(
     }
 
 
+WORKFLOW_TEMPLATES: Dict[str, Dict[str, Any]] = {
+    "service-auto-heal": {
+        "name": "service-auto-heal",
+        "description": "Check failed systemd units and alert remote channels.",
+        "trigger": {"type": "schedule", "schedule": "every 6h"},
+        "triggers": [{"type": "schedule", "schedule": "every 6h"}],
+        "entry": "check",
+        "start": "check",
+        "nodes": [
+            {"id": "check", "type": "tool", "tool": "execute_command",
+             "args": {"command": "systemctl --failed --no-legend --plain"}, "next": "branch"},
+            {"id": "branch", "type": "branch",
+             "condition": {"left": "{{steps.check.output}}", "op": "contains",
+                           "value": "failed", "on_true": "notify"}},
+            {"id": "notify", "type": "notify", "channel": "all",
+             "message": "Failed systemd services: {{steps.check.output}}"},
+        ],
+    },
+    "repo-test-guard": {
+        "name": "repo-test-guard",
+        "description": "Run the test suite when workspace sources change and alert on failure.",
+        "trigger": {"type": "file_change", "paths": ["."]},
+        "triggers": [{"type": "file_change", "paths": ["."]}],
+        "entry": "tests",
+        "start": "tests",
+        "nodes": [
+            {"id": "tests", "type": "tool", "tool": "run_tests",
+             "args": {"path": "."}, "next": "branch"},
+            {"id": "branch", "type": "branch",
+             "condition": {"left": "{{steps.tests.exit_code}}", "op": "exit_code != 0",
+                           "on_true": "notify"}},
+            {"id": "notify", "type": "notify", "channel": "all",
+             "message": "Repo tests failed: {{steps.tests.output}}"},
+        ],
+    },
+    "web-page-watcher": {
+        "name": "web-page-watcher",
+        "description": "Watch a web page for expected content and alert on change.",
+        "trigger": {"type": "schedule", "schedule": "every 1h"},
+        "triggers": [{"type": "schedule", "schedule": "every 1h"}],
+        "entry": "fetch",
+        "start": "fetch",
+        "nodes": [
+            {"id": "fetch", "type": "tool", "tool": "fetch_web_page",
+             "args": {"url": "https://example.com"}, "next": "branch"},
+            {"id": "branch", "type": "branch",
+             "condition": {"left": "{{steps.fetch.output}}", "op": "contains",
+                           "value": "Example Domain", "on_true": "ok", "on_false": "alert"}},
+            {"id": "ok", "type": "notify", "channel": "all",
+             "message": "Web page unchanged."},
+            {"id": "alert", "type": "notify", "channel": "all",
+             "message": "Web page changed: {{steps.fetch.output}}"},
+        ],
+    },
+    "daily-workstation-digest": {
+        "name": "daily-workstation-digest",
+        "description": "Daily 09:00 workstation briefing and health summary.",
+        "trigger": {"type": "schedule", "schedule": "daily at 09:00"},
+        "triggers": [{"type": "schedule", "schedule": "daily at 09:00"}],
+        "entry": "check",
+        "start": "check",
+        "nodes": [
+            {"id": "check", "type": "tool", "tool": "execute_command",
+             "args": {"command": "uptime"}, "next": "summarize"},
+            {"id": "summarize", "type": "llm",
+             "prompt": "Write a concise morning workstation briefing from: {{steps.check.output}}",
+             "next": "notify"},
+            {"id": "notify", "type": "notify", "channel": "all",
+             "message": "Daily briefing: {{steps.summarize.output}}"},
+        ],
+    },
+}
+
+
+def list_workflow_templates() -> List[Dict[str, Any]]:
+    """Return curated starter workflow templates."""
+    return [
+        {
+            "name": name,
+            "description": str(template.get("description") or ""),
+            "trigger": str((template.get("trigger") or {}).get("type") or "manual"),
+            "nodes": len(template.get("nodes") or []),
+        }
+        for name, template in WORKFLOW_TEMPLATES.items()
+    ]
+
+
+def install_workflow_template(
+    name: str,
+    *,
+    custom_name: Optional[str] = None,
+    config_dir: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Install a curated template into the workflow store at 0o600 (idempotent)."""
+    template_name = str(name or "").strip()
+    if template_name not in WORKFLOW_TEMPLATES:
+        raise ValueError(
+            f"Unknown workflow template '{template_name}'. Available: "
+            + ", ".join(sorted(WORKFLOW_TEMPLATES))
+        )
+    target_name = _slugify(custom_name or template_name)
+    store = WorkflowStore(config_dir)
+    target = store.path_for(target_name)
+    if target.is_file():
+        return {
+            "ok": True,
+            "installed": False,
+            "existing": True,
+            "name": target_name,
+            "path": str(target),
+        }
+    data = _validate_generated_workflow(dict(WORKFLOW_TEMPLATES[template_name]))
+    data["name"] = target_name
+    path = store.save(target_name, data)
+    return {
+        "ok": True,
+        "installed": True,
+        "existing": False,
+        "name": target_name,
+        "path": str(path),
+        "workflow": data,
+    }
+
+
 __all__ = [
     "WorkflowStore",
     "run_workflow",
@@ -1004,4 +1152,7 @@ __all__ = [
     "create_webhook_server",
     "interpolate",
     "generate_workflow_from_prompt",
+    "list_workflow_templates",
+    "install_workflow_template",
+    "WORKFLOW_TEMPLATES",
 ]

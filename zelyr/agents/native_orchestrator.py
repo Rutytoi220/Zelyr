@@ -694,6 +694,12 @@ class NativeOrchestrator:
         "test_runner": "run_tests",
         "verify_tests": "run_tests",
         "run_linter": "run_tests",
+        "codebase_map": "repo_map",
+        "outline_repo": "repo_map",
+        "list_symbols": "repo_map",
+        "git_status": "git_workspace",
+        "git_diff": "git_workspace",
+        "git_commit": "git_workspace",
     }
 
     _DESKTOP_READ_ONLY_ACTIONS = ActuatorArbiter.DESKTOP_READ_ONLY_ACTIONS

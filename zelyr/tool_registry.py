@@ -1299,6 +1299,18 @@ BUILTIN_TOOLS: Dict[str, BuiltinToolDef] = {
         module_path="zelyr.tools.edit_file",
         class_name="EditFileTool",
     ),
+    "repo_map": BuiltinToolDef(
+        tool_id="repo_map",
+        description="Compact AST/symbol architectural outline of the workspace with line numbers.",
+        module_path="zelyr.tools.repo_map",
+        class_name="RepoMapTool",
+    ),
+    "git_workspace": BuiltinToolDef(
+        tool_id="git_workspace",
+        description="Safe git status/diff/log/branch and explicit-file policy-gated commit.",
+        module_path="zelyr.tools.git_workspace",
+        class_name="GitWorkspaceTool",
+    ),
     "run_tests": BuiltinToolDef(
         tool_id="run_tests",
         description="Run workspace tests/lint (auto-detected) and return compact passed/failed file:line summaries.",

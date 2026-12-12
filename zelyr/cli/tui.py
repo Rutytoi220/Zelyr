@@ -3358,7 +3358,32 @@ def create_tui_app() -> Application[None]:
 
                 sub = parts[1].lower() if len(parts) > 1 else "list"
                 store = WorkflowStore()
-                if sub == "generate":
+                if sub == "templates":
+                    from zelyr.engine.workflows import list_workflow_templates
+
+                    templates = list_workflow_templates()
+                    chat_history.text += "\n[Flow] Templates:\n" + "".join(
+                        f"  {t.get('name')} [{t.get('trigger')}] {t.get('description')}\n"
+                        for t in templates
+                    )
+                elif sub == "install":
+                    from zelyr.engine.workflows import install_workflow_template
+
+                    template_name = parts[2] if len(parts) > 2 else ""
+                    custom_name = parts[4] if len(parts) > 4 and parts[3] == "--as" else None
+                    if not template_name:
+                        chat_history.text += "\n[Flow] Usage: /flow install <template> [--as NEW_NAME]\n"
+                    else:
+                        try:
+                            installed = install_workflow_template(
+                                template_name, custom_name=custom_name
+                            )
+                            chat_history.text += (
+                                f"\n[Flow] ✓ {installed.get('name')} -> {installed.get('path')}\n"
+                            )
+                        except Exception as exc:
+                            chat_history.text += f"\n[Flow] Install failed: {exc}\n"
+                elif sub == "generate":
                     from zelyr.engine.workflows import generate_workflow_from_prompt
 
                     prompt = " ".join(parts[2:]).strip()

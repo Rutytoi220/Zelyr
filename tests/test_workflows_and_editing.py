@@ -701,3 +701,211 @@ def test_scheduled_workflow_fires_with_human_schedule(tmp_path):
 
     # No duplicate firing in the same minute.
     assert asyncio.run(wf.check_event_triggers(config_dir, now=now_ts)) == []
+
+
+def test_repo_map_python_and_rust_symbols_with_exclusions(tmp_path):
+    """repo_map extracts line-numbered symbols and skips noisy directories."""
+    from zelyr.tools.repo_map import RepoMapTool
+
+    root = tmp_path / "repo"
+    (root / "pkg").mkdir(parents=True)
+    for noise in (".git", ".venv", "target"):
+        (root / noise).mkdir()
+        (root / noise / "hidden.py").write_text("class Hidden:\n    pass\n", encoding="utf-8")
+    (root / "pkg" / "engine.py").write_text(
+        "class Engine:\n"
+        "    def run(self):\n"
+        "        pass\n\n"
+        "def helper():\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    (root / "lib.rs").write_text(
+        "pub struct Widget { x: i32 }\n"
+        "impl Widget { fn new() {} }\n"
+        "pub fn main() {}\n",
+        encoding="utf-8",
+    )
+
+    tool = RepoMapTool()
+    result = tool.execute({"path": str(root), "max_chars": 3000})
+    assert result.success is True
+    assert "pkg/engine.py: Engine (L1)" in result.output
+    assert "run (L2)" in result.output
+    assert "helper (L5)" in result.output
+    assert "lib.rs" in result.output and "Widget" in result.output and "main" in result.output
+    for noise in (".git", ".venv", "target", "Hidden"):
+        assert noise not in result.output
+
+    capped = tool.execute({"path": str(root), "max_chars": 60})
+    assert capped.success is True
+    assert len(capped.output) <= 80
+    assert capped.metadata["truncated"] is True
+
+
+def test_workflow_node_retries_and_on_error_recovery(tmp_path):
+    """retries retry transient tool failures; on_error routes to a recovery node."""
+    config_dir = tmp_path / "config"
+    monkeypatch_env = {"ZELYR_CONFIG_DIR": str(config_dir)}
+    import os as _os
+
+    old = _os.environ.get("ZELYR_CONFIG_DIR")
+    _os.environ.update(monkeypatch_env)
+    try:
+        counter = tmp_path / "counter.txt"
+        flaky = tmp_path / "flaky.py"
+        flaky.write_text(
+            "import pathlib, sys\n"
+            f"p = pathlib.Path({str(counter)!r})\n"
+            "n = int(p.read_text()) if p.exists() else 0\n"
+            "p.write_text(str(n + 1))\n"
+            "sys.exit(0 if n >= 2 else 1)\n",
+            encoding="utf-8",
+        )
+        store = wf.WorkflowStore(config_dir)
+        store.save(
+            "flaky-flow",
+            {
+                "name": "flaky-flow",
+                "nodes": [
+                    {
+                        "id": "check",
+                        "type": "tool",
+                        "tool": "execute_command",
+                        "args": {"command": f"python {flaky}"},
+                        "retries": 2,
+                        "retry_delay_ms": 0,
+                    }
+                ],
+            },
+        )
+        result = asyncio.run(wf.run_workflow("flaky-flow", config_dir=config_dir))
+        assert result["status"] == "completed"
+        assert result["steps"][0]["status"] == "ok"
+        assert result["steps"][0]["attempt"] == 3
+
+        always_fail = tmp_path / "always_fail.py"
+        always_fail.write_text("raise SystemExit(1)\n", encoding="utf-8")
+        store.save(
+            "recovery-flow",
+            {
+                "name": "recovery-flow",
+                "entry": "check",
+                "nodes": [
+                    {
+                        "id": "check",
+                        "type": "tool",
+                        "tool": "execute_command",
+                        "args": {"command": f"python {always_fail}"},
+                        "max_retries_placeholder": 0,
+                        "on_error": "recover",
+                    },
+                    {
+                        "id": "recover",
+                        "type": "tool",
+                        "tool": "echo",
+                        "args": {"text": "recovered"},
+                    },
+                ],
+            },
+        )
+        recovered = asyncio.run(wf.run_workflow("recovery-flow", config_dir=config_dir))
+        assert recovered["status"] == "completed"
+        ids = [step["id"] for step in recovered["steps"]]
+        assert ids == ["check", "recover"]
+        assert recovered["steps"][0]["status"] == "failed"
+        assert "recovered" in recovered["steps"][1]["output"]
+
+        templates = wf.list_workflow_templates()
+        names = {template["name"] for template in templates}
+        assert {
+            "service-auto-heal",
+            "repo-test-guard",
+            "web-page-watcher",
+            "daily-workstation-digest",
+        }.issubset(names)
+        installed = wf.install_workflow_template(
+            "daily-workstation-digest", custom_name="my-digest", config_dir=config_dir
+        )
+        assert installed["installed"] is True
+        installed_path = Path(installed["path"])
+        assert installed_path == config_dir / "workflows" / "my-digest.json"
+        assert stat.S_IMODE(installed_path.stat().st_mode) == 0o600
+        payload = json.loads(installed_path.read_text(encoding="utf-8"))
+        assert payload["trigger"]["schedule"] == "daily at 09:00"
+        again = wf.install_workflow_template(
+            "daily-workstation-digest", custom_name="my-digest", config_dir=config_dir
+        )
+        assert again["installed"] is False and again["existing"] is True
+    finally:
+        if old is None:
+            _os.environ.pop("ZELYR_CONFIG_DIR", None)
+        else:
+            _os.environ["ZELYR_CONFIG_DIR"] = old
+
+
+def test_git_workspace_read_only_and_explicit_commit(tmp_path):
+    """git_workspace reads status/diff/log and commits only explicit files."""
+    import subprocess
+
+    from zelyr.tools.git_workspace import GitWorkspaceTool
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for argv in (
+        ["git", "init", "-b", "main"],
+        ["git", "config", "user.email", "test@example.com"],
+        ["git", "config", "user.name", "Test"],
+    ):
+        subprocess.run(argv, cwd=repo, capture_output=True, text=True, check=False)
+    first = repo / "first.txt"
+    first.write_text("one", encoding="utf-8")
+    second = repo / "second.txt"
+    second.write_text("two", encoding="utf-8")
+
+    tool = GitWorkspaceTool()
+    status = tool.execute({"action": "status", "path": str(repo)})
+    assert status.success is True
+    assert "first.txt" in status.output and "second.txt" in status.output
+
+    diff = tool.execute({"action": "diff", "path": str(repo)})
+    assert diff.success is True
+
+    rejected = tool.execute({"action": "commit", "path": str(repo), "files": [], "message": "empty"})
+    assert rejected.success is False
+    rejected_dot = tool.execute({"action": "commit", "path": str(repo), "files": ["."], "message": "bad"})
+    assert rejected_dot.success is False
+
+    commit = tool.execute(
+        {
+            "action": "commit",
+            "path": str(repo),
+            "files": ["first.txt"],
+            "message": "Add first file",
+            "confirmed": True,
+        }
+    )
+    assert commit.success is True, commit.error
+    assert commit.metadata["sha"]
+    log = tool.execute({"action": "log", "path": str(repo), "limit": 5})
+    assert log.success is True and "Add first file" in log.output
+    branch = tool.execute({"action": "branch", "path": str(repo)})
+    assert branch.output == "main"
+
+    # second.txt stayed untracked (only explicit files were staged).
+    remaining = subprocess.run(
+        ["git", "status", "--porcelain"], cwd=repo, capture_output=True, text=True
+    )
+    assert "second.txt" in remaining.stdout
+    assert "first.txt" not in remaining.stdout
+
+    forbidden = tool.execute(
+        {
+            "action": "commit",
+            "path": str(repo),
+            "files": ["--force"],
+            "message": "bad",
+            "confirmed": True,
+        }
+    )
+    assert forbidden.success is False

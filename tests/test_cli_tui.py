@@ -4090,3 +4090,39 @@ def test_tui_init_and_fix_commands(tmp_path, monkeypatch):
     accept(SimpleNamespace(text="/init"))
     history = app.layout.container.content.children[1].content.buffer.text
     assert "0 created" in history.split("[Init]")[-1]
+
+
+def test_tui_flow_templates_and_install(tmp_path, monkeypatch):
+    """TUI /flow templates and /flow install surface built-in workflow templates."""
+    import json
+    import stat
+    from zelyr.config import ZelyrConfig
+
+    config_dir = tmp_path / "config"
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_dir))
+    monkeypatch.setenv("ZELYR_DISABLE_NOTIFY", "1")
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+    monkeypatch.setattr(tui_mod, "get_config", lambda: ZelyrConfig())
+
+    app = create_tui_app()
+    accept = app.current_buffer.accept_handler
+    monkeypatch.setattr(tui_mod, "get_app", lambda: _FakeApp())
+
+    accept(SimpleNamespace(text="/flow templates"))
+    history = app.layout.container.content.children[1].content.buffer.text
+    for name in (
+        "service-auto-heal",
+        "repo-test-guard",
+        "web-page-watcher",
+        "daily-workstation-digest",
+    ):
+        assert name in history
+
+    accept(SimpleNamespace(text="/flow install repo-test-guard --as guard-demo"))
+    history = app.layout.container.content.children[1].content.buffer.text
+    assert "guard-demo" in history
+    installed = config_dir / "workflows" / "guard-demo.json"
+    assert installed.is_file()
+    assert stat.S_IMODE(installed.stat().st_mode) == 0o600
+    payload = json.loads(installed.read_text(encoding="utf-8"))
+    assert payload["trigger"]["type"] == "file_change"

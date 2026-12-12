@@ -3734,3 +3734,89 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
         self.assertEqual(res_usage.returncode, 0, res_usage.stderr)
         self.assertIn("fix", res_usage.stdout)
         self.assertIn("init", res_usage.stdout)
+
+    def test_flow_templates_install_cli_json_and_help_hygiene(self):
+        """zelyr flow templates/install-template persist 0o600 and stay lazy."""
+        import json
+        import stat
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            cfg_dir = Path(env["ZELYR_CONFIG_DIR"])
+
+            def _run(*cli_args: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", *cli_args],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=60,
+                )
+
+            res_list = _run("flow", "templates", "--json")
+            self.assertEqual(res_list.returncode, 0, res_list.stderr + res_list.stdout)
+            listed = json.loads(res_list.stdout)
+            names = {item["name"] for item in listed["templates"]}
+            self.assertEqual(listed["count"], 4)
+            self.assertTrue(
+                {
+                    "service-auto-heal",
+                    "repo-test-guard",
+                    "web-page-watcher",
+                    "daily-workstation-digest",
+                }.issubset(names)
+            )
+
+            res_install = _run(
+                "flow", "install-template", "web-page-watcher", "--as", "watched-page", "--json"
+            )
+            self.assertEqual(res_install.returncode, 0, res_install.stderr + res_install.stdout)
+            installed = json.loads(res_install.stdout)
+            self.assertTrue(installed["installed"])
+            path = Path(installed["path"])
+            self.assertEqual(path, cfg_dir / "workflows" / "watched-page.json")
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(payload["name"], "watched-page")
+            self.assertEqual(payload["trigger"]["type"], "schedule")
+
+            res_again = _run(
+                "flow", "install-template", "web-page-watcher", "--as", "watched-page", "--json"
+            )
+            self.assertEqual(res_again.returncode, 0, res_again.stderr)
+            again = json.loads(res_again.stdout)
+            self.assertFalse(again["installed"])
+            self.assertTrue(again["existing"])
+
+        help_code = (
+            "import sys\n"
+            "from zelyr.cli.main import main\n"
+            "sys.argv = ['zelyr', '--help']\n"
+            "try:\n"
+            "    main()\n"
+            "except SystemExit:\n"
+            "    pass\n"
+            "assert 'zelyr.tools.repo_map' not in sys.modules\n"
+            "assert 'zelyr.tools.git_workspace' not in sys.modules\n"
+            "assert 'zelyr.engine.workflows' not in sys.modules\n"
+            "assert 'litellm' not in sys.modules\n"
+        )
+        res_help = subprocess.run(
+            [sys.executable, "-c", help_code],
+            capture_output=True,
+            text=True,
+            env=os.environ.copy(),
+        )
+        self.assertEqual(res_help.returncode, 0, res_help.stderr)
+        res_flow_help = subprocess.run(
+            [sys.executable, "-m", "zelyr.cli.main", "flow", "--help"],
+            capture_output=True,
+            text=True,
+            env=os.environ.copy(),
+        )
+        self.assertEqual(res_flow_help.returncode, 0, res_flow_help.stderr)
+        self.assertIn("templates", res_flow_help.stdout)
+        self.assertIn("install-template", res_flow_help.stdout)
