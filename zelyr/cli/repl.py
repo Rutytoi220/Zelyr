@@ -108,6 +108,8 @@ COMMANDS = {
     "/usage": "Show session token counts and local/cloud cost estimate (/usage [reset])",
     "/flow": "Run declarative event-driven workflows (/flow list|new <name>|generate <prompt>|run <name>|history)",
     "/briefing": "Executive workstation briefing (goals, approvals, heartbeat, git)",
+    "/fix": "Run a bounded self-repair loop (/fix <issue>)",
+    "/init": "Bootstrap SOUL.md, HEARTBEAT.md, and starter workflows",
     "/goal": "Manage durable multi-step goals (/goal list|add <title>|step <id>)",
     "/distill": "Distill durable user facts from this session into MEMORY.md",
     "/approvals": "List pending remote policy approval tickets",
@@ -2139,6 +2141,41 @@ class InlineRepl:
                     console.print()
             except Exception as exc:
                 console.print(f"[error]Heartbeat command failed: {exc}[/error]\n")
+            return True
+
+        elif cmd == "/fix":
+            issue = " ".join(parts[1:]).strip()
+            if not issue:
+                console.print("[label]Usage:[/label] /fix <issue>\n")
+                return True
+            from zelyr.tools.run_tests import run_self_repair_loop
+
+            try:
+                result = asyncio.run(asyncio.to_thread(run_self_repair_loop, issue))
+                if result.get("ok"):
+                    console.print(
+                        f"[success]✓[/success] Repaired after "
+                        f"{len(result.get('attempts') or [])} attempt(s).\n"
+                    )
+                else:
+                    console.print(f"[error]Fix:[/error] {result.get('error')}\n")
+            except Exception as exc:
+                console.print(f"[error]Fix failed:[/error] {exc}\n")
+            return True
+
+        elif cmd == "/init":
+            from zelyr.engine.briefing import bootstrap_workstation
+
+            try:
+                report = bootstrap_workstation(
+                    force=(len(parts) > 1 and parts[1].lower() == "force")
+                )
+                console.print(
+                    f"[success]✓[/success] Initialized -> {report['config_dir']} "
+                    f"({len(report['created'])} created, {len(report['existing'])} existing)\n"
+                )
+            except Exception as exc:
+                console.print(f"[error]Init failed:[/error] {exc}\n")
             return True
 
         elif cmd == "/briefing":

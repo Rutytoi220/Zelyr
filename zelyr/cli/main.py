@@ -5816,6 +5816,64 @@ def cmd_goal(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def cmd_fix(args: argparse.Namespace) -> None:
+    """Run a bounded self-repair loop: repair -> test -> repeat."""
+    from zelyr.tools.run_tests import run_self_repair_loop
+
+    want_json = bool(getattr(args, "json", False))
+    issue = " ".join(str(part) for part in (getattr(args, "issue", None) or [])).strip()
+    if not issue:
+        _routine_error(args, "Usage: zelyr fix \"<issue>\" [--path FILE] [--test-cmd CMD]")
+        return
+    try:
+        result = run_self_repair_loop(
+            issue,
+            target_path=getattr(args, "path", None) or None,
+            test_cmd=getattr(args, "test_cmd", None) or None,
+            max_attempts=int(getattr(args, "max_attempts", 3) or 3),
+        )
+    except Exception as exc:
+        _routine_error(args, f"Self-repair failed: {exc}")
+        return
+    if want_json:
+        print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+    elif result.get("ok"):
+        _print(
+            f"[green]✓[/green] Repair loop succeeded after "
+            f"{len(result.get('attempts') or [])} attempt(s)."
+        )
+    else:
+        _print(f"[yellow]Repair loop:[/yellow] {result.get('error')}")
+        test = result.get("test") or {}
+        for failed in (test.get("failed_tests") or [])[:5]:
+            _print(f"  {failed}")
+    if not result.get("ok"):
+        sys.exit(1)
+
+
+def cmd_init(args: argparse.Namespace) -> None:
+    """Idempotently bootstrap SOUL.md, HEARTBEAT.md, and starter workflows."""
+    from zelyr.engine.briefing import bootstrap_workstation
+
+    want_json = bool(getattr(args, "json", False))
+    try:
+        report = bootstrap_workstation(force=bool(getattr(args, "force", False)))
+    except Exception as exc:
+        _routine_error(args, f"Initialization failed: {exc}")
+        return
+    if want_json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return
+    _print(f"[bold]Zelyr initialized[/bold] -> {report['config_dir']} (0o600 files)")
+    for path in report["created"]:
+        _print(f"  [green]+[/green] {path}")
+    for path in report["existing"]:
+        _print(f"  [dim]=[/dim] {path}")
+    _print("[bold]Next steps:[/bold]")
+    for step in report["next_steps"]:
+        _print(f"  - {step}")
+
+
 def cmd_briefing(args: argparse.Namespace) -> None:
     """Render the executive workstation briefing (goals, approvals, heartbeat, git)."""
     from zelyr.engine.briefing import build_workstation_briefing, render_briefing_text
@@ -6619,6 +6677,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_tg_serve = telegram_sub.add_parser("serve", help="Long-poll Telegram outbound continuously")
     p_tg_serve.add_argument("--interval", type=float, default=3.0, help="Polling interval seconds (default 3)")
     p_tg_serve.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+
+    p_fix = sub.add_parser("fix", help="Run a bounded self-repair loop (repair -> test -> repeat)")
+    p_fix.add_argument("issue", nargs="+", help="Issue description")
+    p_fix.add_argument("--path", default=None, help="Target file hint")
+    p_fix.add_argument("--test-cmd", dest="test_cmd", default=None, help="Explicit test command")
+    p_fix.add_argument("--max-attempts", dest="max_attempts", type=int, default=3, help="Repair attempts (default 3)")
+    p_fix.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+
+    p_init = sub.add_parser("init", help="Bootstrap SOUL.md, HEARTBEAT.md, and starter workflows")
+    p_init.add_argument("--force", action="store_true", default=False, help="Overwrite existing files")
+    p_init.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
 
     p_briefing = sub.add_parser("briefing", help="Render an executive workstation briefing")
     p_briefing.add_argument("--notify", action="store_true", default=False, help="Push the briefing to configured remote channels")
@@ -7475,6 +7544,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         "flow":       cmd_flow,
         "goal":       cmd_goal,
         "briefing":   cmd_briefing,
+        "fix":        cmd_fix,
+        "init":       cmd_init,
         "undo":       cmd_undo,
         "approve":    cmd_approve,
         "telegram":   cmd_telegram,

@@ -11,6 +11,7 @@ This module intentionally keeps the on-wire context small:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 import hashlib
 import logging
 import os
@@ -2697,7 +2698,17 @@ class SkillRoutineStore:
             raise ValueError("Routine schedule cannot be empty.")
         stype, norm_expr = parse_schedule_expression(clean_sched)
         ts = _time.time() if now is None else float(now)
-        next_run = calculate_next_run(stype, norm_expr, base_time=ts, now_time=ts) if enabled else None
+        next_run = None
+        if enabled:
+            from datetime import datetime as _dt
+
+            try:
+                human = parse_human_schedule(clean_sched, now=_dt.fromtimestamp(ts))
+                next_run = float(human["next_run_at"])
+                stype = str(human.get("schedule_type") or stype)
+                norm_expr = str(human.get("schedule_expr") or norm_expr)
+            except Exception:
+                next_run = calculate_next_run(stype, norm_expr, base_time=ts, now_time=ts)
 
         routines = self._read_all()
         for idx, existing in enumerate(routines):
@@ -3443,6 +3454,205 @@ class SkillRoutineRunner:
         return results
 
 
+_WEEKDAY_NAMES = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
+_WEEKDAY_LABELS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+
+def _parse_cron_field(field: str, lo: int, hi: int) -> list[int]:
+    values: set[int] = set()
+    for part in str(field or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        step = 1
+        if "/" in part:
+            part, step_str = part.split("/", 1)
+            try:
+                step = max(1, int(step_str))
+            except ValueError:
+                step = 1
+        if part == "*":
+            start, end = lo, hi
+        elif "-" in part:
+            a, b = part.split("-", 1)
+            try:
+                start, end = int(a), int(b)
+            except ValueError as exc:
+                raise ValueError(f"Invalid cron field '{field}'.") from exc
+        else:
+            try:
+                start = end = int(part)
+            except ValueError as exc:
+                raise ValueError(f"Invalid cron field '{field}'.") from exc
+        if start < lo or end > hi or start > end:
+            raise ValueError(f"Cron field '{field}' out of range {lo}-{hi}.")
+        values.update(range(start, end + 1, step))
+    if not values:
+        raise ValueError(f"Empty cron field '{field}'.")
+    return sorted(values)
+
+
+def _parse_clock(value: str) -> tuple[int, int]:
+    text = str(value or "").strip().lower().replace(" ", "")
+    ampm = ""
+    if text.endswith("am") or text.endswith("pm"):
+        ampm = text[-2:]
+        text = text[:-2]
+    if ":" in text:
+        hh, mm = text.split(":", 1)
+    elif ampm:
+        hh, mm = text, "00"
+    else:
+        raise ValueError(f"Invalid time '{value}'.")
+    try:
+        hour, minute = int(hh), int(mm)
+    except ValueError as exc:
+        raise ValueError(f"Invalid time '{value}'.") from exc
+    if ampm == "pm" and hour < 12:
+        hour += 12
+    if ampm == "am" and hour == 12:
+        hour = 0
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(f"Invalid time '{value}'.")
+    return hour, minute
+
+
+def _next_matching(cron: dict[str, list[int]], now: datetime) -> datetime:
+    """Find the next minute matching a parsed 5-field cron spec."""
+    from datetime import timedelta
+
+    candidate = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    for _ in range(366 * 24 * 60):
+        python_wd = candidate.weekday()
+        cron_dow = (python_wd + 1) % 7  # cron: 0=Sun
+        if (
+            candidate.minute in cron["minute"]
+            and candidate.hour in cron["hour"]
+            and candidate.day in cron["dom"]
+            and candidate.month in cron["month"]
+            and cron_dow in cron["dow"]
+        ):
+            return candidate
+        candidate += timedelta(minutes=1)
+    raise ValueError("Cron expression has no occurrence in the next year.")
+
+
+def parse_human_schedule(expr: str, now: Optional[datetime] = None) -> dict[str, Any]:
+    """Parse intervals, human wall-clock schedules, or 5-field cron expressions."""
+    from datetime import datetime as _dt, timedelta
+
+    raw = str(expr or "").strip()
+    if not raw:
+        raise ValueError("Schedule expression cannot be empty.")
+    current = now or _dt.now()
+    low = raw.lower()
+
+    interval = re.match(r"^(?:every\s+)?(\d+(?:\.\d+)?)\s*(s|sec|seconds|m|min|minutes|h|hr|hours|d|days)?$", low)
+    if interval:
+        mult = {"s": 1, "sec": 1, "seconds": 1, "m": 60, "min": 60, "minutes": 60,
+                "h": 3600, "hr": 3600, "hours": 3600, "d": 86400, "days": 86400}.get(
+            interval.group(2) or "s", 1
+        )
+        seconds = float(interval.group(1)) * mult
+        if seconds <= 0:
+            raise ValueError("Interval schedule must be greater than 0 seconds.")
+        normalized = str(int(seconds) if float(seconds).is_integer() else seconds)
+        return {
+            "schedule_type": "interval",
+            "schedule_expr": normalized,
+            "next_run_at": (current + timedelta(seconds=seconds)).timestamp(),
+            "kind": "interval",
+            "description": f"every {normalized}s",
+        }
+
+    if low == "hourly":
+        nxt = (current.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1))
+        return {
+            "schedule_type": "cron",
+            "schedule_expr": "0 * * * *",
+            "next_run_at": nxt.timestamp(),
+            "kind": "hourly",
+            "description": "hourly",
+        }
+
+    daily = re.match(r"^daily(?:\s+at)?\s+(.+)$", low)
+    if daily:
+        hour, minute = _parse_clock(daily.group(1))
+        nxt = current.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if nxt <= current:
+            nxt += timedelta(days=1)
+        return {
+            "schedule_type": "cron",
+            "schedule_expr": f"{minute} {hour} * * *",
+            "next_run_at": nxt.timestamp(),
+            "kind": "daily",
+            "description": f"daily at {hour:02d}:{minute:02d}",
+        }
+
+    weekdays = re.match(r"^weekdays(?:\s+at)?\s+(.+)$", low)
+    if weekdays:
+        hour, minute = _parse_clock(weekdays.group(1))
+        nxt = current.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if nxt <= current:
+            nxt += timedelta(days=1)
+        while nxt.weekday() > 4:
+            nxt += timedelta(days=1)
+        return {
+            "schedule_type": "cron",
+            "schedule_expr": f"{minute} {hour} * * 1-5",
+            "next_run_at": nxt.timestamp(),
+            "kind": "weekdays",
+            "description": f"weekdays at {hour:02d}:{minute:02d}",
+        }
+
+    weekly = re.match(r"^weekly\s+on\s+([a-z, ]+)\s+at\s+(.+)$", low)
+    if weekly:
+        days = []
+        for name in re.split(r"[, ]+", weekly.group(1)):
+            if name and name in _WEEKDAY_NAMES:
+                days.append(_WEEKDAY_NAMES[name])
+        if not days:
+            raise ValueError(f"Invalid weekly schedule '{raw}'.")
+        hour, minute = _parse_clock(weekly.group(2))
+        nxt = current.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if nxt <= current:
+            nxt += timedelta(days=1)
+        for _ in range(8):
+            if nxt.weekday() in days:
+                break
+            nxt += timedelta(days=1)
+        dow_cron = ",".join(sorted({str((d + 1) % 7) for d in days}))
+        return {
+            "schedule_type": "cron",
+            "schedule_expr": f"{minute} {hour} * * {dow_cron}",
+            "next_run_at": nxt.timestamp(),
+            "kind": "weekly",
+            "description": "weekly on "
+            + ",".join(_WEEKDAY_LABELS[d].lower() for d in sorted(set(days)))
+            + f" at {hour:02d}:{minute:02d}",
+        }
+
+    fields = raw.split()
+    if len(fields) == 5:
+        cron = {
+            "minute": _parse_cron_field(fields[0], 0, 59),
+            "hour": _parse_cron_field(fields[1], 0, 23),
+            "dom": _parse_cron_field(fields[2], 1, 31),
+            "month": _parse_cron_field(fields[3], 1, 12),
+            "dow": _parse_cron_field(fields[4].replace("7", "0"), 0, 6),
+        }
+        nxt = _next_matching(cron, current)
+        return {
+            "schedule_type": "cron",
+            "schedule_expr": raw,
+            "next_run_at": nxt.timestamp(),
+            "kind": "cron",
+            "description": raw,
+        }
+
+    raise ValueError(f"Unsupported schedule expression: '{raw}'")
+
+
 def soul_path(config_dir: Optional[Any] = None) -> Path:
     """Return `<config_dir>/SOUL.md`."""
     return _resolve_config_dir(config_dir) / SOUL_FILENAME
@@ -4121,6 +4331,7 @@ __all__ = [
     "init_heartbeat_file",
     "parse_heartbeat_checks",
     "run_heartbeat_check",
+    "parse_human_schedule",
     "MODEL_PRICING_PER_MILLION",
     "FALLBACK_PRICING_PER_MILLION",
     "is_local_model_endpoint",

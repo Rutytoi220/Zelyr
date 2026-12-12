@@ -614,6 +614,8 @@ COMMAND_REGISTRY: dict[str, str] = {
     "/usage": "Show session token counts and local/cloud cost estimate (/usage [reset])",
     "/flow": "Run declarative event-driven workflows (/flow [list|new <name>|generate <prompt>|run <name>|history])",
     "/briefing": "Executive workstation briefing (goals, approvals, heartbeat, git)",
+    "/fix": "Run a bounded self-repair loop (/fix <issue>)",
+    "/init": "Bootstrap SOUL.md, HEARTBEAT.md, and starter workflows",
     "/goal": "Manage durable multi-step goals (/goal [list|add <title>|step <id>])",
     "/distill": "Distill durable user facts from this session into MEMORY.md",
     "/approvals": "List pending remote policy approval tickets",
@@ -671,6 +673,8 @@ SLASH_PALETTE: tuple[tuple[str, str], ...] = tuple(
         "/usage",
         "/flow",
         "/briefing",
+        "/fix",
+        "/init",
         "/goal",
         "/distill",
         "/approvals",
@@ -3199,6 +3203,47 @@ def create_tui_app() -> Application[None]:
                         )
                 except Exception as exc:
                     chat_history.text += f"\n[Heartbeat] Failed ({exc}).\n"
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                get_app().invalidate()
+                return False
+            if cmd == "/fix":
+                issue = " ".join(parts[1:]).strip()
+                if not issue:
+                    chat_history.text += "\n[Fix] Usage: /fix <issue>\n"
+                    chat_history.buffer.cursor_position = len(chat_history.text)
+                    get_app().invalidate()
+                else:
+                    async def _run_fix_task(issue_text: str = issue) -> None:
+                        from zelyr.tools.run_tests import run_self_repair_loop
+
+                        try:
+                            result = await asyncio.to_thread(run_self_repair_loop, issue_text)
+                            if result.get("ok"):
+                                chat_history.text += (
+                                    f"\n[Fix] ✓ Repaired after {len(result.get('attempts') or [])} attempt(s).\n"
+                                )
+                            else:
+                                chat_history.text += f"\n[Fix] ✗ {result.get('error')}\n"
+                                for failed in (result.get("test") or {}).get("failed_tests", [])[:5]:
+                                    chat_history.text += f"  {failed}\n"
+                        except Exception as exc:
+                            chat_history.text += f"\n[Fix] Failed: {exc}\n"
+                        chat_history.buffer.cursor_position = len(chat_history.text)
+                        get_app().invalidate()
+
+                    get_app().create_background_task(_run_fix_task())
+                return False
+            if cmd == "/init":
+                from zelyr.engine.briefing import bootstrap_workstation
+
+                try:
+                    report = bootstrap_workstation(force=(len(parts) > 1 and parts[1].lower() == "force"))
+                    chat_history.text += (
+                        f"\n[Init] Zelyr initialized -> {report['config_dir']} "
+                        f"({len(report['created'])} created, {len(report['existing'])} existing)\n"
+                    )
+                except Exception as exc:
+                    chat_history.text += f"\n[Init] Failed: {exc}\n"
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 get_app().invalidate()
                 return False

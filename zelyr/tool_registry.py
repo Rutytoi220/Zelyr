@@ -1299,6 +1299,12 @@ BUILTIN_TOOLS: Dict[str, BuiltinToolDef] = {
         module_path="zelyr.tools.edit_file",
         class_name="EditFileTool",
     ),
+    "run_tests": BuiltinToolDef(
+        tool_id="run_tests",
+        description="Run workspace tests/lint (auto-detected) and return compact passed/failed file:line summaries.",
+        module_path="zelyr.tools.run_tests",
+        class_name="RunTestsTool",
+    ),
     "parallel_subagents": BuiltinToolDef(
         tool_id="parallel_subagents",
         description="Fan out 1-4 read-only research subtasks to isolated child orchestrators in parallel with bounded summaries.",

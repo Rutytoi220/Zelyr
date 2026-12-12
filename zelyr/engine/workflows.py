@@ -570,6 +570,9 @@ async def check_event_triggers(
             continue
         trigger = data.get("trigger") or {}
         if not isinstance(trigger, Mapping):
+            triggers = data.get("triggers")
+            trigger = triggers[0] if isinstance(triggers, list) and triggers else {}
+        if not isinstance(trigger, Mapping):
             continue
         ttype = str(trigger.get("type") or "").strip().lower()
         wf_state = state.get(name)
@@ -595,11 +598,35 @@ async def check_event_triggers(
                 )
                 fired.append({"workflow": name, "trigger": "file_change", "run": result})
         elif ttype == "schedule":
-            interval = _interval_seconds(str(trigger.get("schedule") or ""))
+            from datetime import datetime as _dt
+
+            from zelyr.engine.skills_and_memory import parse_human_schedule
+
+            schedule_expr = str(trigger.get("schedule") or trigger.get("cron") or "")
             last = float(wf_state.get("last_schedule_run") or 0.0)
-            due = interval > 0 and (last <= 0 or ts - last >= interval)
+            baseline = last if last > 0 else ts
+            next_run_at = 0.0
+            try:
+                parsed_schedule = parse_human_schedule(
+                    schedule_expr, now=_dt.fromtimestamp(baseline)
+                )
+                next_run_at = float(parsed_schedule["next_run_at"])
+                wf_state["schedule_next_run_at"] = next_run_at
+            except Exception:
+                interval = _interval_seconds(schedule_expr)
+                if interval > 0:
+                    next_run_at = baseline + interval
+                    wf_state["schedule_next_run_at"] = next_run_at
+            due = last > 0 and next_run_at > 0 and ts >= next_run_at
             if due:
                 wf_state["last_schedule_run"] = ts
+                try:
+                    parsed_after = parse_human_schedule(
+                        schedule_expr, now=_dt.fromtimestamp(ts)
+                    )
+                    wf_state["schedule_next_run_at"] = float(parsed_after["next_run_at"])
+                except Exception:
+                    wf_state["schedule_next_run_at"] = ts + (_interval_seconds(schedule_expr) or 3600)
                 result = await run_workflow(
                     name, config_dir=config_dir, trigger={"type": "schedule"}
                 )

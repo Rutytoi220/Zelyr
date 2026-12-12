@@ -593,3 +593,111 @@ def test_briefing_aggregates_goals_approvals_heartbeat_and_git(tmp_path, monkeyp
     assert "Approvals: 1 pending" in text
     assert "Heartbeat: HEARTBEAT_OK" in text
     assert "Git: branch=main" in text
+
+
+def test_run_tests_auto_detect_and_compact_failure_summary(tmp_path):
+    """run_tests detects runners and compresses noisy output into compact failures."""
+    from zelyr.tools.run_tests import RunTestsTool, detect_test_command, execute_test_command
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text("[tool.pytest.ini_options]\n", encoding="utf-8")
+    assert detect_test_command(repo) == "pytest -q"
+    (repo / "Cargo.toml").write_text("[package]\nname='x'\n", encoding="utf-8")
+    assert detect_test_command(repo) == "pytest -q"  # pyproject/tests wins
+    empty = tmp_path / "cargo"
+    empty.mkdir()
+    (empty / "Cargo.toml").write_text("[package]\nname='x'\n", encoding="utf-8")
+    assert detect_test_command(empty) == "cargo test"
+
+    noise_script = repo / "noisy_pass.py"
+    noise_script.write_text(
+        "\n".join(["print('passed line')"] * 200 + ["print('10 passed in 0.1s')"]),
+        encoding="utf-8",
+    )
+    passing = execute_test_command(f"python {noise_script}", root=repo)
+    assert passing["exit_code"] == 0, passing
+    assert passing["passed"] == 10
+
+    failing_script = repo / "noisy_fail.py"
+    failing_script.write_text(
+        "print('FAILED tests/test_math.py::test_add - assert 1 == 2')\n"
+        "print('tests/test_math.py:12: AssertionError')\n"
+        "raise SystemExit(1)\n",
+        encoding="utf-8",
+    )
+    failing = execute_test_command(f"python {failing_script}", root=repo)
+    assert failing["exit_code"] == 1
+    assert any("FAILED tests/test_math.py::test_add" in item for item in failing["failed_tests"])
+    assert "tests/test_math.py:12" in failing["excerpt"]
+    assert len(failing["excerpt"]) <= 2500
+
+    small_script = repo / "small_pass.py"
+    small_script.write_text("print('3 passed')\n", encoding="utf-8")
+    tool = RunTestsTool()
+    result = tool.execute({"path": str(repo), "command": f"python {small_script}"})
+    assert result.success is True
+    assert json.loads(result.output)["passed"] == 3
+
+
+def test_self_repair_loop_runs_bounded_attempts(tmp_path):
+    """run_self_repair_loop repairs, re-tests, and succeeds within max_attempts."""
+    from zelyr.tools.run_tests import run_self_repair_loop
+
+    marker = tmp_path / "fixed.marker"
+    checker = tmp_path / "check_fix.py"
+    checker.write_text(
+        "import os, sys\n"
+        f"sys.exit(0 if os.path.exists({str(marker)!r}) else 1)\n",
+        encoding="utf-8",
+    )
+    test_cmd = f"python {checker}"
+    prompts = []
+
+    def runner(prompt):
+        prompts.append(prompt)
+        marker.write_text("fixed", encoding="utf-8")
+        return "Applied fix"
+
+    result = run_self_repair_loop(
+        "tests failing",
+        test_cmd=test_cmd,
+        max_attempts=2,
+        orchestrator_runner=runner,
+        root=tmp_path,
+    )
+    assert result["ok"] is True
+    assert len(result["attempts"]) == 1
+    assert "Latest failure summary" in prompts[0]
+    assert result["attempts"][0]["repair_summary"] == "Applied fix"
+
+
+def test_scheduled_workflow_fires_with_human_schedule(tmp_path):
+    """daily-at human schedules fire during check_event_triggers and advance state."""
+    from datetime import datetime
+
+    config_dir = tmp_path / "config"
+    store = wf.WorkflowStore(config_dir)
+    store.save(
+        "daily-run",
+        {
+            "name": "daily-run",
+            "trigger": {"type": "schedule", "schedule": "daily at 09:00"},
+            "nodes": [{"id": "echo", "type": "tool", "tool": "echo", "args": {"text": "scheduled"}}],
+        },
+    )
+    now_dt = datetime(2026, 12, 12, 10, 0, 0)
+    now_ts = now_dt.timestamp()
+    state = store.read_state()
+    state["daily-run"] = {"last_schedule_run": now_ts - 2 * 86400}
+    store.write_state(state)
+
+    fired = asyncio.run(wf.check_event_triggers(config_dir, now=now_ts))
+    assert [item["workflow"] for item in fired] == ["daily-run"]
+    assert fired[0]["run"]["status"] == "completed"
+    new_state = store.read_state()
+    assert new_state["daily-run"]["last_schedule_run"] == now_ts
+    assert new_state["daily-run"]["schedule_next_run_at"] > now_ts
+
+    # No duplicate firing in the same minute.
+    assert asyncio.run(wf.check_event_triggers(config_dir, now=now_ts)) == []

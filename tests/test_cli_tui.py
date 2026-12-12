@@ -389,6 +389,8 @@ def test_tui_command_palette_order_and_obsidian_style(monkeypatch: pytest.Monkey
         "/usage",
         "/flow",
         "/briefing",
+        "/fix",
+        "/init",
         "/goal",
         "/distill",
         "/approvals",
@@ -4057,3 +4059,34 @@ def test_tui_flow_generate_and_briefing_commands(tmp_path, monkeypatch):
     accept(SimpleNamespace(text="/briefing notify"))
     history = app.layout.container.content.children[1].content.buffer.text
     assert "pushed to configured remote channels" in history
+
+
+def test_tui_init_and_fix_commands(tmp_path, monkeypatch):
+    """TUI /init bootstraps files; /fix is registered and dispatches a repair loop."""
+    import stat
+    from zelyr.config import ZelyrConfig
+
+    config_dir = tmp_path / "config"
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_dir))
+    monkeypatch.setenv("ZELYR_DISABLE_NOTIFY", "1")
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+    monkeypatch.setattr(tui_mod, "get_config", lambda: ZelyrConfig())
+
+    assert "/fix" in tui_mod.COMMAND_REGISTRY
+    assert "/init" in tui_mod.COMMAND_REGISTRY
+
+    app = create_tui_app()
+    accept = app.current_buffer.accept_handler
+    monkeypatch.setattr(tui_mod, "get_app", lambda: _FakeApp())
+
+    accept(SimpleNamespace(text="/init"))
+    history = app.layout.container.content.children[1].content.buffer.text
+    assert "[Init]" in history
+    assert (config_dir / "SOUL.md").is_file()
+    assert (config_dir / "HEARTBEAT.md").is_file()
+    assert (config_dir / "workflows" / "workstation-health-guard.json").is_file()
+    assert stat.S_IMODE((config_dir / "SOUL.md").stat().st_mode) == 0o600
+
+    accept(SimpleNamespace(text="/init"))
+    history = app.layout.container.content.children[1].content.buffer.text
+    assert "0 created" in history.split("[Init]")[-1]

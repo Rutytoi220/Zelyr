@@ -2636,6 +2636,7 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
         """zelyr waybar --rebuild runs cargo then installs, with mocked subprocess.run."""
         import io
         import json
+        import stat
         import subprocess
         import tempfile
         from contextlib import redirect_stdout
@@ -3637,3 +3638,99 @@ class TestRoutineAndRecallSubcommands(unittest.TestCase):
         )
         self.assertEqual(res_flow_help.returncode, 0, res_flow_help.stderr)
         self.assertIn("generate", res_flow_help.stdout)
+
+    def test_init_and_fix_cli_json_and_help_hygiene(self):
+        """zelyr init bootstraps idempotently and zelyr fix runs a mocked repair loop."""
+        import io
+        import json
+        import stat
+        import subprocess
+        import tempfile
+        from contextlib import redirect_stdout
+        from pathlib import Path
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            cfg_dir = Path(env["ZELYR_CONFIG_DIR"])
+
+            def _run(*cli_args: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, "-m", "zelyr.cli.main", *cli_args],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=60,
+                )
+
+            res_init = _run("init", "--json")
+            self.assertEqual(res_init.returncode, 0, res_init.stderr + res_init.stdout)
+            first = json.loads(res_init.stdout)
+            self.assertEqual(len(first["created"]), 4)
+            self.assertEqual(first["existing"], [])
+            for path in first["created"]:
+                self.assertEqual(stat.S_IMODE(Path(path).stat().st_mode), 0o600)
+            self.assertTrue((cfg_dir / "SOUL.md").is_file())
+            self.assertTrue((cfg_dir / "HEARTBEAT.md").is_file())
+            self.assertTrue((cfg_dir / "workflows" / "daily-briefing.json").is_file())
+            workflow = json.loads(
+                (cfg_dir / "workflows" / "daily-briefing.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(workflow["trigger"]["schedule"], "daily at 09:00")
+            self.assertIn("zelyr waybar --install-bin", first["next_steps"])
+
+            res_again = _run("init", "--json")
+            self.assertEqual(res_again.returncode, 0, res_again.stderr)
+            second = json.loads(res_again.stdout)
+            self.assertEqual(second["created"], [])
+            self.assertEqual(len(second["existing"]), 4)
+
+            res_force = _run("init", "--force", "--json")
+            self.assertEqual(res_force.returncode, 0, res_force.stderr)
+            self.assertEqual(len(json.loads(res_force.stdout)["created"]), 4)
+
+        # zelyr fix with a mocked repair runner (in-process to inject the mock).
+        from zelyr.cli import main as cli_main
+
+        parser = cli_main._build_parser()
+        args = parser.parse_args(["fix", "tests are failing", "--json"])
+        fake_result = {
+            "ok": True,
+            "issue": "tests are failing",
+            "attempts": [{"attempt": 1, "repair_summary": "fixed", "exit_code": 0}],
+            "test": {"exit_code": 0, "passed": 10, "failed_tests": []},
+        }
+        buf = io.StringIO()
+        with patch("zelyr.tools.run_tests.run_self_repair_loop", return_value=fake_result), redirect_stdout(buf):
+            cli_main.cmd_fix(args)
+        self.assertTrue(json.loads(buf.getvalue())["ok"])
+        self.assertEqual(len(json.loads(buf.getvalue())["attempts"]), 1)
+
+        help_code = (
+            "import sys\n"
+            "from zelyr.cli.main import main\n"
+            "sys.argv = ['zelyr', '--help']\n"
+            "try:\n"
+            "    main()\n"
+            "except SystemExit:\n"
+            "    pass\n"
+            "assert 'zelyr.tools.run_tests' not in sys.modules\n"
+            "assert 'zelyr.engine.briefing' not in sys.modules\n"
+            "assert 'litellm' not in sys.modules\n"
+        )
+        res_help = subprocess.run(
+            [sys.executable, "-c", help_code],
+            capture_output=True,
+            text=True,
+            env=os.environ.copy(),
+        )
+        self.assertEqual(res_help.returncode, 0, res_help.stderr)
+        res_usage = subprocess.run(
+            [sys.executable, "-m", "zelyr.cli.main", "--help"],
+            capture_output=True,
+            text=True,
+            env=os.environ.copy(),
+        )
+        self.assertEqual(res_usage.returncode, 0, res_usage.stderr)
+        self.assertIn("fix", res_usage.stdout)
+        self.assertIn("init", res_usage.stdout)

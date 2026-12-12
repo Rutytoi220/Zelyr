@@ -691,6 +691,9 @@ class NativeOrchestrator:
         "fan_out": "parallel_subagents",
         "parallel_research": "parallel_subagents",
         "spawn_subagents": "parallel_subagents",
+        "test_runner": "run_tests",
+        "verify_tests": "run_tests",
+        "run_linter": "run_tests",
     }
 
     _DESKTOP_READ_ONLY_ACTIONS = ActuatorArbiter.DESKTOP_READ_ONLY_ACTIONS

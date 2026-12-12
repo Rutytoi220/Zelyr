@@ -2060,3 +2060,42 @@ def test_heartbeat_silent_pass_and_alert_notification(tmp_path, monkeypatch):
     assert missing["available"] is False
     assert missing["ok"] is True
     assert missing["status"] == "HEARTBEAT_OK"
+
+
+def test_parse_human_schedule_intervals_wall_clock_and_cron():
+    """parse_human_schedule handles intervals, wall-clock phrases, and 5-field cron."""
+    from datetime import datetime
+
+    from zelyr.engine.skills_and_memory import parse_human_schedule
+
+    now = datetime(2026, 12, 12, 8, 0, 0)  # Saturday
+    interval = parse_human_schedule("every 30m", now=now)
+    assert interval["schedule_type"] == "interval"
+    assert interval["schedule_expr"] == "1800"
+    assert datetime.fromtimestamp(interval["next_run_at"]) == datetime(2026, 12, 12, 8, 30)
+
+    daily = parse_human_schedule("daily at 09:00", now=now)
+    assert daily["schedule_type"] == "cron"
+    assert daily["schedule_expr"] == "0 9 * * *"
+    assert datetime.fromtimestamp(daily["next_run_at"]) == datetime(2026, 12, 12, 9, 0)
+
+    am = parse_human_schedule("daily at 9am", now=now)
+    assert am["schedule_expr"] == "0 9 * * *"
+
+    weekdays = parse_human_schedule("weekdays at 08:30", now=now)
+    assert weekdays["schedule_expr"] == "30 8 * * 1-5"
+    assert datetime.fromtimestamp(weekdays["next_run_at"]).weekday() < 5
+    assert datetime.fromtimestamp(weekdays["next_run_at"]) == datetime(2026, 12, 14, 8, 30)
+
+    weekly = parse_human_schedule("weekly on mon,fri at 10:00", now=now)
+    assert weekly["schedule_expr"] == "0 10 * * 1,5"
+    assert datetime.fromtimestamp(weekly["next_run_at"]) == datetime(2026, 12, 14, 10, 0)
+
+    cron = parse_human_schedule("0 9 * * 1-5", now=now)
+    assert cron["schedule_type"] == "cron"
+    assert datetime.fromtimestamp(cron["next_run_at"]) == datetime(2026, 12, 14, 9, 0)
+    steps = parse_human_schedule("*/15 * * * *", now=now)
+    assert datetime.fromtimestamp(steps["next_run_at"]) == datetime(2026, 12, 12, 8, 15)
+
+    with pytest.raises(ValueError):
+        parse_human_schedule("never ever", now=now)

@@ -162,3 +162,124 @@ def render_briefing_text(report: Dict[str, Any]) -> str:
 
 
 __all__ = ["build_workstation_briefing", "render_briefing_text"]
+
+
+def bootstrap_workstation(
+    config_dir: Optional[Any] = None,
+    *,
+    force: bool = False,
+) -> Dict[str, Any]:
+    """Idempotently initialize SOUL.md, HEARTBEAT.md, and starter workflows."""
+    from zelyr.compat import config_dir as default_config_dir
+    from zelyr.engine.skills_and_memory import init_heartbeat_file, init_soul_file
+    from zelyr.engine.workflows import WorkflowStore
+
+    root = Path(str(config_dir)).expanduser() if config_dir else Path(default_config_dir()).expanduser()
+    root.mkdir(parents=True, exist_ok=True)
+    try:
+        import os
+
+        os.chmod(root, 0o700)
+    except OSError:
+        pass
+    created: List[str] = []
+    existing: List[str] = []
+
+    soul_path = root / "SOUL.md"
+    if soul_path.is_file() and not force:
+        existing.append(str(soul_path))
+    else:
+        created.append(str(init_soul_file(root, overwrite=force)))
+
+    heartbeat_path = root / "HEARTBEAT.md"
+    if heartbeat_path.is_file() and not force:
+        existing.append(str(heartbeat_path))
+    else:
+        created.append(str(init_heartbeat_file(root, overwrite=force)))
+
+    store = WorkflowStore(root)
+    health_guard = {
+        "name": "workstation-health-guard",
+        "description": "Check for failed systemd services and alert remote channels.",
+        "trigger": {"type": "schedule", "schedule": "every 6h"},
+        "triggers": [{"type": "schedule", "schedule": "every 6h"}],
+        "entry": "check",
+        "start": "check",
+        "nodes": [
+            {
+                "id": "check",
+                "type": "tool",
+                "tool": "execute_command",
+                "args": {"command": "systemctl --failed --no-legend --plain"},
+                "next": "condition",
+            },
+            {
+                "id": "condition",
+                "type": "branch",
+                "condition": {
+                    "left": "{{steps.check.output}}",
+                    "op": "contains",
+                    "value": "failed",
+                    "on_true": "alert",
+                },
+            },
+            {
+                "id": "alert",
+                "type": "notify",
+                "channel": "all",
+                "message": "Workstation health alert: {{steps.check.output}}",
+            },
+        ],
+    }
+    daily_briefing = {
+        "name": "daily-briefing",
+        "description": "Summarize workstation status every morning and push a briefing.",
+        "trigger": {"type": "schedule", "schedule": "daily at 09:00"},
+        "triggers": [{"type": "schedule", "schedule": "daily at 09:00"}],
+        "entry": "check",
+        "start": "check",
+        "nodes": [
+            {
+                "id": "check",
+                "type": "tool",
+                "tool": "execute_command",
+                "args": {"command": "uptime"},
+                "next": "summarize",
+            },
+            {
+                "id": "summarize",
+                "type": "llm",
+                "prompt": "Write a concise morning workstation briefing from: {{steps.check.output}}",
+                "next": "notify",
+            },
+            {
+                "id": "notify",
+                "type": "notify",
+                "channel": "all",
+                "message": "Daily briefing: {{steps.summarize.output}}",
+            },
+        ],
+    }
+    for workflow in (health_guard, daily_briefing):
+        target = store.path_for(workflow["name"])
+        if target.is_file() and not force:
+            existing.append(str(target))
+            continue
+        created.append(str(store.save(workflow["name"], workflow)))
+
+    return {
+        "ok": True,
+        "config_dir": str(root),
+        "force": bool(force),
+        "created": created,
+        "existing": existing,
+        "next_steps": [
+            "zelyr waybar --install-bin",
+            "zelyr systemd --write",
+            "zelyr gateway pair",
+            "zelyr bridge systemd --write",
+        ],
+    }
+
+
+__all__ = ["build_workstation_briefing", "render_briefing_text", "bootstrap_workstation"]
