@@ -838,7 +838,7 @@ class UserMemory:
             return
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(DEFAULT_MEMORY_TEMPLATE, encoding="utf-8")
+            _write_private_atomic(self.path, DEFAULT_MEMORY_TEMPLATE)
         except Exception as exc:
             logger.warning("Could not create %s: %s", self.path, exc)
 
@@ -856,7 +856,7 @@ class UserMemory:
         cleaned = _redact_memory_text(content, self.max_chars)
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(cleaned, encoding="utf-8")
+            _write_private_atomic(self.path, cleaned)
         except Exception as exc:
             logger.warning("Could not write %s: %s", self.path, exc)
         return cleaned

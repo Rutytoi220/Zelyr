@@ -7561,7 +7561,19 @@ def _is_fast_path_invocation(raw_args: List[str]) -> bool:
         return sub in ("list", "ls", "show", "match", "new", "create", "remove", "rm")
     if cmd == "routine":
         sub = rest[0] if rest and not rest[0].startswith("-") else "list"
-        if sub in ("list", "ls", "pause", "resume", "remove", "rm", "add"):
+        if sub in ("list", "ls", "pause", "resume", "remove", "rm"):
+            # Legacy --target routines live in routines.db; the fast path only
+            # knows SKILL.md routines in routines.json.
+            try:
+                from zelyr.compat import data_dir
+
+                legacy_db = Path(data_dir()) / "routines.db"
+                if legacy_db.is_file() and legacy_db.stat().st_size > 0:
+                    return False
+            except OSError:
+                pass
+            return True
+        if sub == "add":
             return True
         if sub == "run-due":
             # Python must drive run-due when a HEARTBEAT.md checklist needs evaluation.
@@ -7582,7 +7594,17 @@ def _is_fast_path_invocation(raw_args: List[str]) -> bool:
                 pass
             return True
         if sub == "history":
-            return "--clear" not in rest
+            if "--clear" in rest:
+                return False
+            try:
+                from zelyr.compat import data_dir
+
+                legacy_db = Path(data_dir()) / "routines.db"
+                if legacy_db.is_file() and legacy_db.stat().st_size > 0:
+                    return False
+            except OSError:
+                pass
+            return True
         return False
     if cmd == "memory":
         sub = rest[0] if rest and not rest[0].startswith("-") else "show"
@@ -7616,16 +7638,19 @@ def main(argv: Optional[List[str]] = None) -> None:
                 os.environ["ZELYR_NO_RUST_FAST"] = "1"
                 os.execv(fast_bin, [fast_bin, *raw_args])
 
-    _ensure_rich()
-
     active_argv = sys.argv[1:] if argv is None else list(argv)
     if active_argv and active_argv[0] in ("-v", "--version"):
         from zelyr import __version__
         print(f"zelyr {__version__}")
         return
 
-    from zelyr.config import initialize_directories
-    initialize_directories()
+    # Help is pure argparse: importing Rich and provisioning config directories
+    # is unnecessary and pushes cold `zelyr --help` over the latency budget.
+    is_help = any(tok in ("-h", "--help") for tok in active_argv)
+    if not is_help:
+        _ensure_rich()
+        from zelyr.config import initialize_directories
+        initialize_directories()
 
     parser = _build_parser()
     args, extra = parser.parse_known_args(active_argv)

@@ -542,13 +542,26 @@ class BrowserExtensionBridge:
             self.active_clients.clear()
 
             if self.server is not None:
+                server = self.server
+                self.server = None
                 try:
-                    self.server.close()
-                    await self.server.wait_closed()
+                    server_loop = server.get_loop()
+                    running_loop = asyncio.get_running_loop()
+                    if server_loop is running_loop:
+                        server.close()
+                        await server.wait_closed()
+                    elif server_loop.is_closed():
+                        # The owning loop is gone; scheduling Server._close here
+                        # would create an orphan coroutine that can never run.
+                        logger.debug(
+                            "[Zelyr Extension Bridge] Dropping server owned by a closed event loop."
+                        )
+                    else:
+                        # Owned by another live loop: close there without awaiting
+                        # from this loop, which prevents cross-loop task leakage.
+                        server_loop.call_soon_threadsafe(server.close)
                 except Exception as exc:
                     logger.debug("[Zelyr Extension Bridge] Error closing server: %s", exc)
-                finally:
-                    self.server = None
             logger.info("[Zelyr Extension Bridge] Daemon shut down.")
 
     async def ensure_server(self) -> None:
