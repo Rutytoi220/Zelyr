@@ -270,8 +270,13 @@ def resolve_copy_payload(
 
 
 def format_you_turn(text: str) -> str:
-    """Render a website-style user turn: ``you ›``."""
-    return f"\n  you ›  {str(text or '').strip()}\n"
+    """Render a website-style user turn: ``you ›`` with hanging indent."""
+    cleaned = str(text or "").strip()
+    lines = cleaned.splitlines() or [""]
+    prefix = "  you ›  "
+    indent = " " * len(prefix)
+    body = "\n".join([prefix + lines[0], *(indent + ln for ln in lines[1:])])
+    return f"\n{body}\n"
 
 
 def format_zelyr_turn(text: str) -> str:
@@ -1850,7 +1855,7 @@ def create_tui_app() -> Application[None]:
             
         async def spinner_loop():
             i = 0
-            frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+            frames = ["-", "\\", "|", "/"]
             while is_loading:
                 frame = frames[i % len(frames)]
                 msg = f"\n[* {frame} Zelyr is spinning up compute node...]"
@@ -4185,11 +4190,26 @@ def create_tui_app() -> Application[None]:
         PROMPT_HISTORY_STRINGS = []
     PROMPT_HISTORY_INDEX = len(PROMPT_HISTORY_STRINGS)
 
+    from prompt_toolkit.layout.dimension import Dimension
+
+    def _composer_height() -> int:
+        try:
+            cols = max(20, int(get_app().output.get_size().columns) - 8)
+        except Exception:
+            cols = 72
+        text_val = input_field.buffer.text or ""
+        total_lines = 0
+        for line in text_val.split("\n"):
+            total_lines += max(1, (len(line) + cols - 1) // cols) if line else 1
+        return max(1, min(6, total_lines))
+
     input_field = TextArea(
-        height=1,
-        prompt="  ❯ ",
-        multiline=False,
-        wrap_lines=False,
+        height=lambda: Dimension(min=1, max=6, preferred=_composer_height()),
+        multiline=True,
+        wrap_lines=True,
+        get_line_prefix=lambda lineno, wrap_count: [
+            ("class:input-prompt", "  ❯ " if lineno == 0 and wrap_count == 0 else "    ")
+        ],
         accept_handler=handle_accept,
         completer=SlashCommandCompleter(),
         complete_while_typing=True,

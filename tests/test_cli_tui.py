@@ -4260,7 +4260,10 @@ def test_tui_real_pty_kitty_alt_screen_order(tmp_path: Path) -> None:
                 buf += os.read(master, 4096)
                 if b"\x1b[>1u" in buf:
                     break
-        os.write(master, b"hello\x1b[13;2uworld")
+        time.sleep(0.2)
+        os.write(master, b"hello")
+        time.sleep(0.15)
+        os.write(master, b"\x1b[13;2uworld")
         time.sleep(0.3)
         while select.select([master], [], [], 0.1)[0]:
             buf += os.read(master, 4096)
@@ -4277,7 +4280,52 @@ def test_tui_real_pty_kitty_alt_screen_order(tmp_path: Path) -> None:
     assert idx_1049h != -1
     assert idx_push != -1
     assert idx_1049h < idx_push
+    assert b"hello" in buf
+    assert b"wor" in buf
     assert b"spinning up compute node" not in buf
+
+
+def test_tui_composer_height_and_gutter_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Composer grows from 1 to 6 lines and keeps gutter alignment on continuation lines."""
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config" / "zelyr"))
+    monkeypatch.setenv("ZELYR_DISABLE_NOTIFY", "1")
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+
+    from zelyr.config import ZelyrConfig
+
+    monkeypatch.setattr(tui_mod, "get_config", lambda: ZelyrConfig())
+    app = create_tui_app()
+    buf = app.current_buffer
+    win = app.layout.current_window
+
+    assert win.height().preferred == 1
+    buf.text = "hello"
+    assert win.height().preferred == 1
+    buf.text = "hello\nworld"
+    assert win.height().preferred == 2
+    buf.text = "a\nb\nc"
+    assert win.height().preferred == 3
+    buf.text = "\n".join(f"line{i}" for i in range(10))
+    assert win.height().preferred == 6
+    buf.text = "x" * 200
+    assert win.height().preferred >= 2
+
+    prefix_fn = win.get_line_prefix
+    assert prefix_fn is not None
+    assert prefix_fn(0, 0)[0][1] == "  ❯ "
+    assert prefix_fn(1, 0)[0][1] == "    "
+
+
+def test_tui_format_you_turn_hanging_indent_and_ascii_spinner() -> None:
+    """Multi-line user turns align continuation lines under line 1; spinner is ASCII."""
+    rendered = tui_mod.format_you_turn("hello\nworld")
+    lines = rendered.strip("\n").splitlines()
+    assert lines[0] == "  you ›  hello"
+    assert lines[1] == "         world"
+    assert len(lines[0]) - len("hello") == len(lines[1]) - len("world")
 
 
 def test_inline_think_parser_handles_split_tags_without_leaking() -> None:
