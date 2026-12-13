@@ -54,8 +54,38 @@ _MODIFIED_ENTER_SEQUENCES: tuple[str, ...] = (
 )
 
 
+def _build_kitty_csi_u_map() -> dict[str, object]:
+    """Build CSI-u mappings for Ctrl+a..z, Ctrl+Alt+a..z, Esc, Tab, Backspace, and punctuation."""
+    mapping: dict[str, object] = {
+        "\x1b[27u": Keys.Escape,
+        "\x1b[27;1u": Keys.Escape,
+        "\x1b[9u": Keys.Tab,
+        "\x1b[9;2u": Keys.BackTab,
+        "\x1b[13u": Keys.ControlM,
+        "\x1b[127u": Keys.Backspace,
+        "\x1b[32;5u": Keys.ControlAt,
+        "\x1b[91;5u": Keys.Escape,
+        "\x1b[92;5u": Keys.ControlBackslash,
+        "\x1b[93;5u": Keys.ControlSquareClose,
+        "\x1b[94;5u": Keys.ControlCircumflex,
+        "\x1b[95;5u": Keys.ControlUnderscore,
+        "\x1b[47;5u": Keys.ControlUnderscore,
+    }
+    for code in range(ord("a"), ord("z") + 1):
+        ch = chr(code)
+        ctrl_key = getattr(Keys, f"Control{ch.upper()}")
+        mapping[f"\x1b[{code};5u"] = ctrl_key
+        mapping[f"\x1b[{code};5:1u"] = ctrl_key
+        mapping[f"\x1b[{code};5;{code}u"] = ctrl_key
+        mapping[f"\x1b[{code};7u"] = (Keys.Escape, ctrl_key)
+    return mapping
+
+
+_KITTY_CSI_U_KEYS: dict[str, object] = _build_kitty_csi_u_map()
+
+
 def install_alt_hjkl_sequences() -> None:
-    """Register CSI-u Alt+H/J/K/L and modified Enter sequences with prompt_toolkit (idempotent)."""
+    """Register CSI-u Alt+H/J/K/L, modified Enter, and Ctrl/Esc sequences (idempotent)."""
     changed = False
     for sequence, char in _CSI_U_ALT_KEYS.items():
         if ANSI_SEQUENCES.get(sequence) != (Keys.Escape, char):
@@ -65,6 +95,11 @@ def install_alt_hjkl_sequences() -> None:
     for sequence in _MODIFIED_ENTER_SEQUENCES:
         if ANSI_SEQUENCES.get(sequence) != Keys.ControlJ:
             ANSI_SEQUENCES[sequence] = Keys.ControlJ
+            changed = True
+
+    for sequence, key_val in _KITTY_CSI_U_KEYS.items():
+        if ANSI_SEQUENCES.get(sequence) != key_val:
+            ANSI_SEQUENCES[sequence] = key_val
             changed = True
 
     if not changed:

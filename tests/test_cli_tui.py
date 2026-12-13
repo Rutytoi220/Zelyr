@@ -4328,6 +4328,106 @@ def test_tui_format_you_turn_hanging_indent_and_ascii_spinner() -> None:
     assert len(lines[0]) - len("hello") == len(lines[1]) - len("world")
 
 
+def test_tui_composer_renders_two_rows_simultaneously_and_csiu_ctrl_c_exits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rendered layout shows both lines of hello\\nworld, and CSI-u Ctrl+C exits PTY."""
+    import pty
+    import select
+    import subprocess
+    import time
+
+    from prompt_toolkit.data_structures import Size
+    from prompt_toolkit.layout.screen import Screen, WritePosition
+
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config" / "zelyr"))
+    monkeypatch.setenv("ZELYR_DISABLE_NOTIFY", "1")
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+
+    from zelyr.config import ZelyrConfig
+
+    monkeypatch.setattr(tui_mod, "get_config", lambda: ZelyrConfig())
+    import asyncio
+
+    app = create_tui_app()
+    app.current_buffer.text = "hello\nworld"
+    screen = Screen(default_char=None)
+
+    async def _render() -> None:
+        app.layout.container.write_to_screen(
+            screen,
+            mouse_handlers=app.renderer.mouse_handlers,
+            write_position=WritePosition(0, 0, 80, 24),
+            parent_style="",
+            erase_bg=False,
+            z_index=None,
+        )
+
+    asyncio.run(_render())
+    rendered_rows = [
+        "".join(screen.data_buffer[r][c].char for c in range(80))
+        for r in range(24)
+    ]
+    hello_rows = [i for i, row in enumerate(rendered_rows) if "❯ hello" in row]
+    world_rows = [i for i, row in enumerate(rendered_rows) if "    world" in row]
+    assert len(hello_rows) == 1
+    assert len(world_rows) == 1
+    assert world_rows[0] == hello_rows[0] + 1
+    assert "│" in rendered_rows[hello_rows[0]]
+    assert "│" in rendered_rows[world_rows[0]]
+    assert Size(24, 80).rows == 24
+
+    # Real PTY: \x1b[99;5u (Ctrl+C under Kitty flag 1) exits cleanly and pops \x1b[<u before \x1b[?1049l
+    env = os.environ.copy()
+    env["TERM"] = "xterm-kitty"
+    env["ZELYR_CONFIG_DIR"] = str(tmp_path / "pty_cfg" / "zelyr")
+    env["ZELYR_MEMORY_DB"] = str(tmp_path / "pty_mem.db")
+    env["ZELYR_DISABLE_NOTIFY"] = "1"
+    master, slave = pty.openpty()
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "zelyr.cli.main"],
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        env=env,
+        close_fds=True,
+        start_new_session=True,
+    )
+    os.close(slave)
+    buf = b""
+    try:
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline:
+            r, _, _ = select.select([master], [], [], 0.2)
+            if r:
+                buf += os.read(master, 4096)
+                if b"\x1b[>1u" in buf:
+                    break
+        time.sleep(0.2)
+        os.write(master, b"\x1b[99;5u")
+        rc = proc.wait(timeout=4)
+        while select.select([master], [], [], 0.1)[0]:
+            try:
+                chunk = os.read(master, 4096)
+                if not chunk:
+                    break
+                buf += chunk
+            except OSError:
+                break
+        assert rc == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        os.close(master)
+
+    idx_pop = buf.find(b"\x1b[<u")
+    idx_1049l = buf.find(b"\x1b[?1049l")
+    assert idx_pop != -1
+    assert idx_1049l != -1
+    assert idx_pop < idx_1049l
+
+
 def test_inline_think_parser_handles_split_tags_without_leaking() -> None:
     """AdaptiveThinkingParser routes split <think>, [THINK], and Gemma 4 tags cleanly."""
     from zelyr.llm.thinking_parser import AdaptiveThinkingParser

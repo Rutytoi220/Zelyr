@@ -4679,7 +4679,7 @@ def create_tui_app() -> Application[None]:
             input_field,
             Window(width=1, char="│", style=_composer_border_style),
         ],
-        height=1,
+        height=lambda: Dimension(min=1, max=6, preferred=_composer_height()),
         align="LEFT",
         style="class:composer",
     )
@@ -4699,7 +4699,7 @@ def create_tui_app() -> Application[None]:
     )
     composer_frame = HSplit(
         [composer_top, composer_row, composer_bottom, composer_subbar],
-        height=4,
+        height=lambda: Dimension(min=4, max=9, preferred=_composer_height() + 3),
         style="class:composer",
     )
 
