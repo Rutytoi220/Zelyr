@@ -38,12 +38,33 @@ _CSI_U_ALT_KEYS: dict[str, str] = {
 }
 
 
+# CSI-u / modifyOtherKeys sequences for Shift+Enter and Ctrl+Enter.
+# Decoded to (Keys.Escape, Keys.Enter) so they route to the newline handler
+# without conflicting with plain Enter (\r) or bare Escape.
+_MODIFIED_ENTER_SEQUENCES: tuple[str, ...] = (
+    "\x1b[13;2u",
+    "\x1b[13;2:1u",
+    "\x1b[13;2;13u",
+    "\x1b[13;2:1;13u",
+    "\x1b[27;2;13~",
+    "\x1b[13;5u",
+    "\x1b[13;5:1u",
+    "\x1b[13;5;13u",
+    "\x1b[27;5;13~",
+)
+
+
 def install_alt_hjkl_sequences() -> None:
-    """Register CSI-u Alt+H/J/K/L sequences with prompt_toolkit (idempotent)."""
+    """Register CSI-u Alt+H/J/K/L and modified Enter sequences with prompt_toolkit (idempotent)."""
     changed = False
     for sequence, char in _CSI_U_ALT_KEYS.items():
         if ANSI_SEQUENCES.get(sequence) != (Keys.Escape, char):
             ANSI_SEQUENCES[sequence] = (Keys.Escape, char)
+            changed = True
+
+    for sequence in _MODIFIED_ENTER_SEQUENCES:
+        if ANSI_SEQUENCES.get(sequence) != (Keys.Escape, Keys.Enter):
+            ANSI_SEQUENCES[sequence] = (Keys.Escape, Keys.Enter)
             changed = True
 
     if not changed:

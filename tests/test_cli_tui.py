@@ -4126,3 +4126,52 @@ def test_tui_flow_templates_and_install(tmp_path, monkeypatch):
     assert stat.S_IMODE(installed.stat().st_mode) == 0o600
     payload = json.loads(installed.read_text(encoding="utf-8"))
     assert payload["trigger"]["type"] == "file_change"
+
+
+def test_tui_shift_enter_and_ctrl_enter_insert_newline_without_submitting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shift+Enter and Ctrl+Enter sequences insert '\\n' while plain Enter submits."""
+    import asyncio
+
+    from prompt_toolkit.application.current import create_app_session
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config" / "zelyr"))
+    monkeypatch.setenv("ZELYR_DISABLE_NOTIFY", "1")
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+
+    from zelyr.config import ZelyrConfig
+
+    cfg = ZelyrConfig()
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+
+    async def _run() -> None:
+        with create_pipe_input() as pipe_input:
+            with create_app_session(input=pipe_input, output=DummyOutput()):
+                app = create_tui_app()
+                input_buf = app.current_buffer
+
+                async def _drive() -> None:
+                    await asyncio.sleep(0.05)
+                    pipe_input.send_text("line1")
+                    pipe_input.send_text("\x1b[13;2u")  # Kitty/CSI-u Shift+Enter
+                    pipe_input.send_text("line2")
+                    pipe_input.send_text("\x1b[27;2;13~")  # modifyOtherKeys Shift+Enter
+                    pipe_input.send_text("line3")
+                    pipe_input.send_text("\x1b[13;5u")  # Kitty/CSI-u Ctrl+Enter
+                    pipe_input.send_text("line4")
+                    await asyncio.sleep(0.05)
+                    assert input_buf.text == "line1\nline2\nline3\nline4"
+                    pipe_input.send_text("\r")  # Plain Enter submits
+                    await asyncio.sleep(0.05)
+                    assert input_buf.text == ""
+                    app.exit()
+
+                app.create_background_task(_drive())
+                await app.run_async()
+
+    asyncio.run(_run())
+    assert tui_mod.PROMPT_HISTORY_STRINGS[-1] == "line1\nline2\nline3\nline4"

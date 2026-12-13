@@ -1836,7 +1836,7 @@ def create_tui_app() -> Application[None]:
         is_loading = True
         def clean_spinner():
             import re
-            new_text = re.sub(r'\n\[⚙️.*?Zelyr is spinning up compute node\.\.\.\]', '', chat_history.text)
+            new_text = re.sub(r'\n\[\* .*?Zelyr is spinning up compute node\.\.\.\]', '', chat_history.text)
             chat_history.text = new_text
             chat_history.buffer.cursor_position = len(chat_history.text)
             
@@ -1845,7 +1845,7 @@ def create_tui_app() -> Application[None]:
             frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
             while is_loading:
                 frame = frames[i % len(frames)]
-                msg = f"\n[⚙️ {frame} Zelyr is spinning up compute node...]"
+                msg = f"\n[* {frame} Zelyr is spinning up compute node...]"
                 
                 clean_spinner()
                 chat_history.text += msg
@@ -5156,10 +5156,11 @@ def create_tui_app() -> Application[None]:
         input_field.buffer.insert_text("\n")
         event.app.invalidate()
 
-    @kb.add("escape", "enter")
+    @kb.add("escape", "enter", eager=True)
     def _alt_enter_key(event: Any) -> None:
-        input_field.buffer.insert_text("\n")
-        event.app.invalidate()
+        if not MODAL_VISIBLE:
+            input_field.buffer.insert_text("\n")
+            event.app.invalidate()
 
     @kb.add("escape", filter=~is_modal_open)
     def _cancel_generation_key(event: Any) -> None:
@@ -5434,7 +5435,27 @@ async def async_run_tui() -> None:
 
     app.create_background_task(_deferred_startup_hydration())
     app.create_background_task(background_animation_loop(app))
-    await app.run_async()
+    use_kitty_keys = (
+        sys.stdin.isatty()
+        and sys.stdout.isatty()
+        and os.environ.get("TERM", "").lower() != "dumb"
+        and os.environ.get("ZELYR_NO_KITTY_KEYS") != "1"
+    )
+    if use_kitty_keys:
+        try:
+            sys.stdout.write("\x1b[>1u")
+            sys.stdout.flush()
+        except Exception:
+            use_kitty_keys = False
+    try:
+        await app.run_async()
+    finally:
+        if use_kitty_keys:
+            try:
+                sys.stdout.write("\x1b[<u")
+                sys.stdout.flush()
+            except Exception:
+                pass
 
 
 def run_tui(session_id: Optional[str] = None) -> None:
