@@ -318,6 +318,55 @@ def render_thinking_block(
     return "".join(lines)
 
 
+class _InlineThinkParser:
+    """Stateful streaming parser that separates <think>...</think> from reply text."""
+
+    _OPEN_TAG = "<think>"
+    _CLOSE_TAG = "</think>"
+
+    def __init__(self) -> None:
+        self.in_think = False
+        self._buf = ""
+
+    def feed(self, chunk: str) -> list[tuple[bool, str]]:
+        """Consume a streamed chunk and return (is_thinking, text) segments."""
+        if not chunk:
+            return []
+        self._buf += chunk
+        out: list[tuple[bool, str]] = []
+        while self._buf:
+            tag = self._CLOSE_TAG if self.in_think else self._OPEN_TAG
+            idx = self._buf.find(tag)
+            if idx != -1:
+                if idx > 0:
+                    out.append((self.in_think, self._buf[:idx]))
+                self._buf = self._buf[idx + len(tag) :]
+                self.in_think = not self.in_think
+                continue
+
+            # Hold back only a trailing prefix that could still complete `tag`.
+            hold = 0
+            max_check = min(len(self._buf), len(tag) - 1)
+            for k in range(max_check, 0, -1):
+                if tag.startswith(self._buf[-k:]):
+                    hold = k
+                    break
+            emit_len = len(self._buf) - hold
+            if emit_len > 0:
+                out.append((self.in_think, self._buf[:emit_len]))
+                self._buf = self._buf[emit_len:]
+            break
+        return out
+
+    def flush(self) -> list[tuple[bool, str]]:
+        """Flush any remaining buffered characters at end of stream."""
+        if not self._buf:
+            return []
+        out = [(self.in_think, self._buf)]
+        self._buf = ""
+        return out
+
+
 def format_tool_strip(
     tool_name: str,
     arguments: Any = None,
@@ -2017,6 +2066,8 @@ def create_tui_app() -> Application[None]:
                 active_thinking_index = None
                 app.invalidate()
 
+            think_parser = _InlineThinkParser()
+
             async for chunk in orchestrator.generate_stream(payload):
                 delta = chunk.get("choices", [{}])[0].get("delta", {}) if isinstance(chunk, dict) and "choices" in chunk else chunk
                 if not isinstance(delta, dict):
@@ -2047,11 +2098,30 @@ def create_tui_app() -> Application[None]:
                             if tc["function"].get("name"):
                                 func_name = tc["function"]["name"]
                                 execution_trace[idx]["name"] = func_name
-                                chat_history.text += format_tool_strip(func_name, {}, status="running")
+                                raw_init_args = tc["function"].get("arguments")
+                                init_args_dict: dict[str, Any] = {}
+                                if isinstance(raw_init_args, dict):
+                                    init_args_dict = raw_init_args
+                                elif isinstance(raw_init_args, str) and raw_init_args.strip():
+                                    try:
+                                        parsed_init = json.loads(raw_init_args)
+                                        if isinstance(parsed_init, dict):
+                                            init_args_dict = parsed_init
+                                    except Exception:
+                                        pass
+                                if chat_history.text and not chat_history.text.endswith("\n"):
+                                    chat_history.text += "\n"
+                                chat_history.text += format_tool_strip(func_name, init_args_dict, status="running") + "\n"
                                 chat_history.buffer.cursor_position = len(chat_history.text)
                                 app.invalidate()
                             if tc["function"].get("arguments"):
-                                execution_trace[idx]["arguments"] += tc["function"]["arguments"]
+                                raw_tc_args = tc["function"]["arguments"]
+                                arg_piece = (
+                                    json.dumps(raw_tc_args)
+                                    if isinstance(raw_tc_args, dict)
+                                    else str(raw_tc_args)
+                                )
+                                execution_trace[idx]["arguments"] += arg_piece
                             
                 usage = chunk.get("usage") if isinstance(chunk, dict) else None
                 if isinstance(usage, dict):
@@ -2110,34 +2180,32 @@ def create_tui_app() -> Application[None]:
 
                     full_response += text_chunk
 
-                    # Handle inline reasoning tags without leaking their first
-                    # word into the rendered header.
-                    open_tag = "<\u200bthink>"
-                    close_tag = "<\u200b/think>"
-                    if open_tag in text_chunk:
-                        before, _, after = text_chunk.partition(open_tag)
-                        if before:
-                            _finish_thinking()
-                            pending_text += before
-                            turn_response_parts.append(before)
-                        _start_thinking_block("tag")
-                        text_chunk = after
-                    if close_tag in text_chunk:
-                        thought_part, _, after = text_chunk.partition(close_tag)
-                        if thought_part:
-                            _append_thinking(thought_part)
-                        _finish_thinking()
-                        text_chunk = after
+                    # Route inline <think>...</think> tags (including split across
+                    # chunks) into the collapsible thinking block.
+                    saw_think_segment = False
+                    for is_think_seg, seg_text in think_parser.feed(text_chunk):
+                        if is_think_seg:
+                            saw_think_segment = True
+                            if (
+                                active_thinking_index is None
+                                or THINKING_BLOCKS[active_thinking_index].get("source") != "tag"
+                            ):
+                                _start_thinking_block("tag")
+                            _append_thinking(seg_text)
+                        else:
+                            if (
+                                active_thinking_index is not None
+                                and THINKING_BLOCKS[active_thinking_index].get("source") == "tag"
+                            ):
+                                _finish_thinking()
+                            if seg_text:
+                                pending_text += seg_text
+                                turn_response_parts.append(seg_text)
 
-                    if (
+                    if saw_think_segment or (
                         active_thinking_index is not None
                         and THINKING_BLOCKS[active_thinking_index].get("source") == "tag"
-                        and close_tag not in raw_chunk
                     ):
-                        # Inline-tag reasoning stays inside the thinking block
-                        # until its close tag arrives.
-                        if text_chunk:
-                            _append_thinking(text_chunk)
                         token_counter += 1
                         await flush_ui(force=False)
                         continue
@@ -2255,6 +2323,7 @@ def create_tui_app() -> Application[None]:
             chat_history.buffer.cursor_position = len(chat_history.text)
             app.invalidate()
         except Exception as exc:
+            logging.getLogger(__name__).exception("Unexpected error in TUI turn")
             await flush_ui(force=True)
             chat_history.text += f"\n⚠️ [Error] Unexpected error: {exc}\n"
             chat_history.buffer.cursor_position = len(chat_history.text)

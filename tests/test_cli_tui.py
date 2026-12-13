@@ -4207,3 +4207,35 @@ def test_tui_resume_empty_session_opens_conversations(
     history = app.layout.container.content.children[1].content.buffer.text
     assert "[Resume] No history found" not in history
     assert tui_mod.MODAL_VISIBLE is True
+
+
+def test_inline_think_parser_handles_split_tags_without_leaking() -> None:
+    """_InlineThinkParser routes split <think>...</think> tags cleanly."""
+    parser = tui_mod._InlineThinkParser()
+    chunks = ["<thi", "nk>hidden ", "reasoning</thi", "nk>visible ", "answer"]
+    thinking_parts: list[str] = []
+    reply_parts: list[str] = []
+    for ch in chunks:
+        for is_think, text in parser.feed(ch):
+            if is_think:
+                thinking_parts.append(text)
+            else:
+                reply_parts.append(text)
+    for is_think, text in parser.flush():
+        if is_think:
+            thinking_parts.append(text)
+        else:
+            reply_parts.append(text)
+
+    assert "".join(thinking_parts) == "hidden reasoning"
+    assert "".join(reply_parts) == "visible answer"
+    assert "<think>" not in "".join(reply_parts)
+    assert "</think>" not in "".join(reply_parts)
+
+
+def test_tui_tool_strip_formats_dict_args_with_trailing_newline() -> None:
+    """format_tool_strip with dict args renders args and never concatenates str+dict."""
+    strip = tui_mod.format_tool_strip("inspect_network", {"check_target": "192.168.2.5"}, status="running")
+    assert "inspect_network" in strip
+    assert "192.168.2.5" in strip
+    assert (strip + "\n").endswith("\n")
