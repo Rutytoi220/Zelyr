@@ -318,55 +318,6 @@ def render_thinking_block(
     return "".join(lines)
 
 
-class _InlineThinkParser:
-    """Stateful streaming parser that separates <think>...</think> from reply text."""
-
-    _OPEN_TAG = "<think>"
-    _CLOSE_TAG = "</think>"
-
-    def __init__(self) -> None:
-        self.in_think = False
-        self._buf = ""
-
-    def feed(self, chunk: str) -> list[tuple[bool, str]]:
-        """Consume a streamed chunk and return (is_thinking, text) segments."""
-        if not chunk:
-            return []
-        self._buf += chunk
-        out: list[tuple[bool, str]] = []
-        while self._buf:
-            tag = self._CLOSE_TAG if self.in_think else self._OPEN_TAG
-            idx = self._buf.find(tag)
-            if idx != -1:
-                if idx > 0:
-                    out.append((self.in_think, self._buf[:idx]))
-                self._buf = self._buf[idx + len(tag) :]
-                self.in_think = not self.in_think
-                continue
-
-            # Hold back only a trailing prefix that could still complete `tag`.
-            hold = 0
-            max_check = min(len(self._buf), len(tag) - 1)
-            for k in range(max_check, 0, -1):
-                if tag.startswith(self._buf[-k:]):
-                    hold = k
-                    break
-            emit_len = len(self._buf) - hold
-            if emit_len > 0:
-                out.append((self.in_think, self._buf[:emit_len]))
-                self._buf = self._buf[emit_len:]
-            break
-        return out
-
-    def flush(self) -> list[tuple[bool, str]]:
-        """Flush any remaining buffered characters at end of stream."""
-        if not self._buf:
-            return []
-        out = [(self.in_think, self._buf)]
-        self._buf = ""
-        return out
-
-
 def format_tool_strip(
     tool_name: str,
     arguments: Any = None,
@@ -2066,7 +2017,11 @@ def create_tui_app() -> Application[None]:
                 active_thinking_index = None
                 app.invalidate()
 
-            think_parser = _InlineThinkParser()
+            from zelyr.llm.thinking_parser import AdaptiveThinkingParser
+
+            think_parser = AdaptiveThinkingParser(
+                custom_tags=getattr(get_config(), "custom_thinking_tags", None)
+            )
 
             async for chunk in orchestrator.generate_stream(payload):
                 delta = chunk.get("choices", [{}])[0].get("delta", {}) if isinstance(chunk, dict) and "choices" in chunk else chunk
@@ -2180,11 +2135,11 @@ def create_tui_app() -> Application[None]:
 
                     full_response += text_chunk
 
-                    # Route inline <think>...</think> tags (including split across
-                    # chunks) into the collapsible thinking block.
+                    # Route inline reasoning tags (XML, [THINK], Gemma 4, Harmony,
+                    # custom) into the collapsible thinking block.
                     saw_think_segment = False
-                    for is_think_seg, seg_text in think_parser.feed(text_chunk):
-                        if is_think_seg:
+                    for seg_kind, seg_text in think_parser.feed(text_chunk):
+                        if seg_kind == "thinking":
                             saw_think_segment = True
                             if (
                                 active_thinking_index is None

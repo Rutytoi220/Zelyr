@@ -4210,27 +4210,37 @@ def test_tui_resume_empty_session_opens_conversations(
 
 
 def test_inline_think_parser_handles_split_tags_without_leaking() -> None:
-    """_InlineThinkParser routes split <think>...</think> tags cleanly."""
-    parser = tui_mod._InlineThinkParser()
-    chunks = ["<thi", "nk>hidden ", "reasoning</thi", "nk>visible ", "answer"]
+    """AdaptiveThinkingParser routes split <think>, [THINK], and Gemma 4 tags cleanly."""
+    from zelyr.llm.thinking_parser import AdaptiveThinkingParser
+
+    parser = AdaptiveThinkingParser()
+    chunks = [
+        "<thi",
+        "nk>hidden ",
+        "reasoning</thi",
+        "nk><|chan",
+        "nel>thought\ngemma ",
+        "plan<chan",
+        "nel|>[TH",
+        "INK]mistral[/TH",
+        "INK]visible answer",
+    ]
     thinking_parts: list[str] = []
     reply_parts: list[str] = []
     for ch in chunks:
-        for is_think, text in parser.feed(ch):
-            if is_think:
+        for kind, text in parser.feed(ch):
+            if kind == "thinking":
                 thinking_parts.append(text)
             else:
                 reply_parts.append(text)
-    for is_think, text in parser.flush():
-        if is_think:
+    for kind, text in parser.flush():
+        if kind == "thinking":
             thinking_parts.append(text)
         else:
             reply_parts.append(text)
 
-    assert "".join(thinking_parts) == "hidden reasoning"
+    assert "".join(thinking_parts) == "hidden reasoninggemma planmistral"
     assert "".join(reply_parts) == "visible answer"
-    assert "<think>" not in "".join(reply_parts)
-    assert "</think>" not in "".join(reply_parts)
 
 
 def test_tui_tool_strip_formats_dict_args_with_trailing_newline() -> None:
