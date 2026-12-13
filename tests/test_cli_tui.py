@@ -4191,22 +4191,41 @@ def test_tui_shift_enter_and_ctrl_enter_insert_newline_without_submitting(
 def test_tui_resume_empty_session_opens_conversations(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """/resume with no history opens the conversations modal instead of printing an error."""
+    """Bare /resume opens /conversations even when the session has saved messages."""
     monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
     monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config" / "zelyr"))
     monkeypatch.setenv("ZELYR_DISABLE_NOTIFY", "1")
-    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "empty-session-id")
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "session_8ab630cc926d")
     monkeypatch.setattr(tui_mod, "MODAL_VISIBLE", False)
 
+    import zelyr.db.memory as mem_mod
     from zelyr.config import ZelyrConfig
+
+    monkeypatch.setattr(
+        mem_mod,
+        "get_session_messages",
+        lambda _sid: [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "<think>plan</think>Hello!"},
+        ],
+    )
 
     monkeypatch.setattr(tui_mod, "get_config", lambda: ZelyrConfig())
     app = create_tui_app()
+    accept = app.current_buffer.accept_handler
     monkeypatch.setattr(tui_mod, "get_app", lambda: SimpleNamespace(layout=app.layout, invalidate=lambda: None))
-    app.current_buffer.accept_handler(SimpleNamespace(text="/resume"))
+    accept(SimpleNamespace(text="/resume"))
     history = app.layout.container.content.children[1].content.buffer.text
     assert "[Resume] No history found" not in history
     assert tui_mod.MODAL_VISIBLE is True
+
+    # /resume <session_id> prints full short session ID and parses <think>...</think>
+    tui_mod.MODAL_VISIBLE = False
+    accept(SimpleNamespace(text="/resume session_8ab630cc926d"))
+    history = app.layout.container.content.children[1].content.buffer.text
+    assert "session_8ab630cc926d" in history
+    assert "<think>" not in history
+    assert "Hello!" in history
 
 
 def test_inline_think_parser_handles_split_tags_without_leaking() -> None:

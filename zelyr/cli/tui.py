@@ -1620,14 +1620,22 @@ def create_tui_app() -> Application[None]:
     historical = get_session_messages(CURRENT_SESSION_ID)
     EMPTY_STATE_TEXT = ""
     if historical:
-        chat_lines = [f"[Resumed session {CURRENT_SESSION_ID[:8]} with {len(historical)} messages]\n"]
+        from zelyr.llm.protocol_tags import strip_control_tokens
+        from zelyr.llm.thinking_parser import split_thinking_text
+
+        chat_lines = [f"[Resumed session {CURRENT_SESSION_ID[:20]} with {len(historical)} messages]\n"]
         for msg in historical:
             role = msg["role"]
             content = msg["content"]
             if role == "user":
                 chat_lines.append(format_you_turn(content))
             elif role == "assistant":
-                chat_lines.append(format_zelyr_turn(content))
+                thought_txt, visible_txt = split_thinking_text(str(content or ""))
+                visible_txt = strip_control_tokens(visible_txt).strip()
+                if thought_txt.strip():
+                    t_tokens = estimate_thinking_tokens(thought_txt)
+                    chat_lines.append(f"\n  ▸ Thought ({t_tokens} tokens)\n")
+                chat_lines.append(format_zelyr_turn(visible_txt))
             elif role == "system":
                 chat_lines.append(f"\n  │ system  {content}\n")
         initial_chat_text = "".join(chat_lines) + "\n"
@@ -2167,38 +2175,51 @@ def create_tui_app() -> Application[None]:
                         await flush_ui(force=False)
                         continue
 
-                    if active_thinking_index is not None:
+                    if active_thinking_index is not None and not (
+                        THINKING_BLOCKS[active_thinking_index].get("source") == "tag"
+                    ):
                         _finish_thinking()
 
-                    if text_chunk:
-                        pending_text += text_chunk
-                        turn_response_parts.append(text_chunk)
-                        token_counter += 1
-                        await flush_ui(force=False)
+                    token_counter += 1
+                    await flush_ui(force=False)
 
             remaining_text = tag_filter.flush()
             if remaining_text:
                 full_response += remaining_text
-                open_tag = "<​think>"
-                close_tag = "<​/think>"
-                if open_tag in remaining_text:
-                    before, _, remaining_text = remaining_text.partition(open_tag)
-                    if before:
-                        _finish_thinking()
-                        pending_text += before
-                        turn_response_parts.append(before)
-                    _start_thinking_block("tag")
-                if close_tag in remaining_text:
-                    thought_part, _, remaining_text = remaining_text.partition(close_tag)
-                    if thought_part:
-                        _append_thinking(thought_part)
-                    _finish_thinking()
-                if remaining_text:
-                    if active_thinking_index is not None:
-                        _append_thinking(remaining_text)
+                for seg_kind, seg_text in think_parser.feed(remaining_text):
+                    if seg_kind == "thinking":
+                        if (
+                            active_thinking_index is None
+                            or THINKING_BLOCKS[active_thinking_index].get("source") != "tag"
+                        ):
+                            _start_thinking_block("tag")
+                        _append_thinking(seg_text)
                     else:
-                        pending_text += remaining_text
-                        turn_response_parts.append(remaining_text)
+                        if (
+                            active_thinking_index is not None
+                            and THINKING_BLOCKS[active_thinking_index].get("source") == "tag"
+                        ):
+                            _finish_thinking()
+                        if seg_text:
+                            pending_text += seg_text
+                            turn_response_parts.append(seg_text)
+            for seg_kind, seg_text in think_parser.flush():
+                if seg_kind == "thinking":
+                    if (
+                        active_thinking_index is None
+                        or THINKING_BLOCKS[active_thinking_index].get("source") != "tag"
+                    ):
+                        _start_thinking_block("tag")
+                    _append_thinking(seg_text)
+                else:
+                    if (
+                        active_thinking_index is not None
+                        and THINKING_BLOCKS[active_thinking_index].get("source") == "tag"
+                    ):
+                        _finish_thinking()
+                    if seg_text:
+                        pending_text += seg_text
+                        turn_response_parts.append(seg_text)
 
             _finish_thinking()
             await flush_ui(force=True)
@@ -3132,17 +3153,36 @@ def create_tui_app() -> Application[None]:
                 get_app().invalidate()
                 return False
             if cmd == "/resume":
+                if len(parts) == 1:
+                    _refresh_conversations()
+                    CONVERSATION_INDEX = 0
+                    active_modal = "conversations"
+                    MODAL_VISIBLE = True
+                    input_field.read_only = True
+                    modal_search_field.text = ""
+                    get_app().layout.focus(modal_search_field)
+                    get_app().invalidate()
+                    return False
                 from zelyr.db.memory import get_session_messages
+                from zelyr.llm.protocol_tags import strip_control_tokens
+                from zelyr.llm.thinking_parser import split_thinking_text
+
                 historical = get_session_messages(CURRENT_SESSION_ID)
                 if historical:
-                    chat_lines = [f"[Resumed session {CURRENT_SESSION_ID[:8]} with {len(historical)} messages]\n"]
+                    short_sid = CURRENT_SESSION_ID[:20]
+                    chat_lines = [f"[Resumed session {short_sid} with {len(historical)} messages]\n"]
                     for msg in historical:
                         role = msg["role"]
                         content = msg.get("content", "")
                         if role == "user":
                             chat_lines.append(format_you_turn(content))
                         elif role == "assistant":
-                            chat_lines.append(format_zelyr_turn(content))
+                            thought_txt, visible_txt = split_thinking_text(str(content or ""))
+                            visible_txt = strip_control_tokens(visible_txt).strip()
+                            if thought_txt.strip():
+                                t_tokens = estimate_thinking_tokens(thought_txt)
+                                chat_lines.append(f"\n  ▸ Thought ({t_tokens} tokens)\n")
+                            chat_lines.append(format_zelyr_turn(visible_txt))
                             if msg.get("tool_calls"):
                                 try:
                                     tc_list = json.loads(msg["tool_calls"]) if isinstance(msg["tool_calls"], str) else msg["tool_calls"]
@@ -5172,6 +5212,9 @@ def create_tui_app() -> Application[None]:
     @kb.add("c-m")
     def _enter_or_model_key(event: Any) -> None:
         global active_modal, MODAL_VISIBLE
+        if os.environ.get("ZELYR_DEBUG_KEYS") == "1":
+            with open("/tmp/zelyr_keys.log", "a", encoding="utf-8") as _kf:
+                _kf.write(f"key=c-m modal={MODAL_VISIBLE} text={input_field.text!r}\n")
         if input_field.text.strip():
             handle_accept(input_field.buffer)
             event.app.invalidate()
@@ -5187,6 +5230,9 @@ def create_tui_app() -> Application[None]:
 
     @kb.add("c-j", eager=True)
     def _newline_key(event: Any) -> None:
+        if os.environ.get("ZELYR_DEBUG_KEYS") == "1":
+            with open("/tmp/zelyr_keys.log", "a", encoding="utf-8") as _kf:
+                _kf.write(f"key=c-j modal={MODAL_VISIBLE} text={input_field.text!r}\n")
         if not MODAL_VISIBLE:
             input_field.buffer.insert_text("\n")
             event.app.invalidate()
