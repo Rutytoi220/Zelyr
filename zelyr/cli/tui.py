@@ -1849,16 +1849,16 @@ def create_tui_app() -> Application[None]:
         is_loading = True
         def clean_spinner():
             import re
-            new_text = re.sub(r'\n\[\* .*?Zelyr is spinning up compute node\.\.\.\]', '', chat_history.text)
+            new_text = re.sub(r"\n  │  [━─]{3}  spinning up compute node\.\.\.", "", chat_history.text)
             chat_history.text = new_text
             chat_history.buffer.cursor_position = len(chat_history.text)
             
         async def spinner_loop():
             i = 0
-            frames = ["-", "\\", "|", "/"]
+            frames = ["━──", "─━─", "──━", "─━─"]
             while is_loading:
                 frame = frames[i % len(frames)]
-                msg = f"\n[* {frame} Zelyr is spinning up compute node...]"
+                msg = f"\n  │  {frame}  spinning up compute node..."
                 
                 clean_spinner()
                 chat_history.text += msg
@@ -4203,8 +4203,12 @@ def create_tui_app() -> Application[None]:
             total_lines += max(1, (len(line) + cols - 1) // cols) if line else 1
         return max(1, min(6, total_lines))
 
+    def _composer_dim(extra: int = 0) -> Dimension:
+        h = _composer_height() + extra
+        return Dimension(min=h, max=h, preferred=h, weight=0)
+
     input_field = TextArea(
-        height=lambda: Dimension(min=1, max=6, preferred=_composer_height()),
+        height=lambda: _composer_dim(),
         multiline=True,
         wrap_lines=True,
         get_line_prefix=lambda lineno, wrap_count: [
@@ -4679,7 +4683,7 @@ def create_tui_app() -> Application[None]:
             input_field,
             Window(width=1, char="│", style=_composer_border_style),
         ],
-        height=lambda: Dimension(min=1, max=6, preferred=_composer_height()),
+        height=lambda: _composer_dim(),
         align="LEFT",
         style="class:composer",
     )
@@ -4699,7 +4703,7 @@ def create_tui_app() -> Application[None]:
     )
     composer_frame = HSplit(
         [composer_top, composer_row, composer_bottom, composer_subbar],
-        height=lambda: Dimension(min=4, max=9, preferred=_composer_height() + 3),
+        height=lambda: _composer_dim(3),
         style="class:composer",
     )
 

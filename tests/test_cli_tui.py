@@ -4428,6 +4428,63 @@ def test_tui_composer_renders_two_rows_simultaneously_and_csiu_ctrl_c_exits(
     assert idx_pop < idx_1049l
 
 
+def test_tui_tall_viewport_composer_exact_height_and_pulse_spinner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tall viewport (80x40, 120x40) keeps empty composer at 1 inner row and cleans pulse."""
+    import asyncio
+    import re
+
+    from prompt_toolkit.layout.screen import Screen, WritePosition
+
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config" / "zelyr"))
+    monkeypatch.setenv("ZELYR_DISABLE_NOTIFY", "1")
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+
+    from zelyr.config import ZelyrConfig
+
+    monkeypatch.setattr(tui_mod, "get_config", lambda: ZelyrConfig())
+    app = create_tui_app()
+
+    def _inner_rows(text_val: str, cols: int, rows: int) -> list[str]:
+        app.current_buffer.text = text_val
+        screen = Screen(default_char=None)
+
+        async def _draw() -> None:
+            app.layout.container.write_to_screen(
+                screen,
+                mouse_handlers=app.renderer.mouse_handlers,
+                write_position=WritePosition(0, 0, cols, rows),
+                parent_style="",
+                erase_bg=False,
+                z_index=None,
+            )
+
+        asyncio.run(_draw())
+        lines = ["".join(screen.data_buffer[r][c].char for c in range(cols)) for r in range(rows)]
+        top = next(i for i, ln in enumerate(lines) if "╭" in ln)
+        bot = next(i for i, ln in enumerate(lines) if "╰" in ln)
+        return lines[top + 1 : bot]
+
+    for cols in (80, 120):
+        assert len(_inner_rows("", cols, 40)) == 1
+        assert len(_inner_rows("hello", cols, 40)) == 1
+        assert len(_inner_rows("hello\n", cols, 40)) == 2
+        two = _inner_rows("hello\nworld", cols, 40)
+        assert len(two) == 2
+        assert "❯ hello" in two[0] and "│" in two[0]
+        assert "    world" in two[1] and "│" in two[1]
+        assert len(_inner_rows("\n".join(f"l{i}" for i in range(10)), cols, 40)) == 6
+
+    frames = ("━──", "─━─", "──━", "─━─")
+    for frame in frames:
+        assert not any("\u2800" <= ch <= "\u28ff" or ch == "\ufe0f" for ch in frame)
+        sample = f"header\n  │  {frame}  spinning up compute node..."
+        cleaned = re.sub(r"\n  │  [━─]{3}  spinning up compute node\.\.\.", "", sample)
+        assert cleaned == "header"
+
+
 def test_inline_think_parser_handles_split_tags_without_leaking() -> None:
     """AdaptiveThinkingParser routes split <think>, [THINK], and Gemma 4 tags cleanly."""
     from zelyr.llm.thinking_parser import AdaptiveThinkingParser
