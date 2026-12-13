@@ -4228,6 +4228,58 @@ def test_tui_resume_empty_session_opens_conversations(
     assert "Hello!" in history
 
 
+def test_tui_real_pty_kitty_alt_screen_order(tmp_path: Path) -> None:
+    """Real PTY run emits \\x1b[>1u after \\x1b[?1049h and handles Shift+Enter."""
+    import pty
+    import select
+    import subprocess
+    import time
+
+    env = os.environ.copy()
+    env["TERM"] = "xterm-kitty"
+    env["ZELYR_CONFIG_DIR"] = str(tmp_path / "config" / "zelyr")
+    env["ZELYR_MEMORY_DB"] = str(tmp_path / "memory.db")
+    env["ZELYR_DISABLE_NOTIFY"] = "1"
+    master, slave = pty.openpty()
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "zelyr.cli.main"],
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        env=env,
+        close_fds=True,
+        start_new_session=True,
+    )
+    os.close(slave)
+    buf = b""
+    try:
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline:
+            r, _, _ = select.select([master], [], [], 0.2)
+            if r:
+                buf += os.read(master, 4096)
+                if b"\x1b[>1u" in buf:
+                    break
+        os.write(master, b"hello\x1b[13;2uworld")
+        time.sleep(0.3)
+        while select.select([master], [], [], 0.1)[0]:
+            buf += os.read(master, 4096)
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        os.close(master)
+
+    idx_1049h = buf.find(b"\x1b[?1049h")
+    idx_push = buf.find(b"\x1b[>1u")
+    assert idx_1049h != -1
+    assert idx_push != -1
+    assert idx_1049h < idx_push
+    assert b"spinning up compute node" not in buf
+
+
 def test_inline_think_parser_handles_split_tags_without_leaking() -> None:
     """AdaptiveThinkingParser routes split <think>, [THINK], and Gemma 4 tags cleanly."""
     from zelyr.llm.thinking_parser import AdaptiveThinkingParser

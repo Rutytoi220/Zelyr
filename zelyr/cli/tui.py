@@ -5522,21 +5522,52 @@ async def async_run_tui() -> None:
         and os.environ.get("TERM", "").lower() != "dumb"
         and os.environ.get("ZELYR_NO_KITTY_KEYS") != "1"
     )
-    if use_kitty_keys:
-        try:
-            sys.stdout.write("\x1b[>1u")
-            sys.stdout.flush()
-        except Exception:
-            use_kitty_keys = False
+    kitty_pushed = False
+    out = getattr(app, "output", None)
+    if (
+        use_kitty_keys
+        and out is not None
+        and callable(getattr(out, "enter_alternate_screen", None))
+        and callable(getattr(out, "quit_alternate_screen", None))
+    ):
+        orig_enter_alt = out.enter_alternate_screen
+        orig_quit_alt = out.quit_alternate_screen
+
+        def _kitty_enter_alt() -> None:
+            nonlocal kitty_pushed
+            orig_enter_alt()
+            try:
+                out.flush()
+                out.write_raw("\x1b[>1u")
+                out.flush()
+                kitty_pushed = True
+            except Exception:
+                pass
+
+        def _kitty_quit_alt() -> None:
+            nonlocal kitty_pushed
+            if kitty_pushed:
+                try:
+                    out.write_raw("\x1b[<u")
+                    out.flush()
+                except Exception:
+                    pass
+                kitty_pushed = False
+            orig_quit_alt()
+
+        out.enter_alternate_screen = _kitty_enter_alt
+        out.quit_alternate_screen = _kitty_quit_alt
+
     try:
         await app.run_async()
     finally:
-        if use_kitty_keys:
+        if kitty_pushed and out is not None:
             try:
-                sys.stdout.write("\x1b[<u")
-                sys.stdout.flush()
+                out.write_raw("\x1b[<u")
+                out.flush()
             except Exception:
                 pass
+            kitty_pushed = False
 
 
 def run_tui(session_id: Optional[str] = None) -> None:
