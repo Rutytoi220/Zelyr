@@ -402,7 +402,7 @@ def parse_protocol_tool_calls(
 
 
 class ProtocolStreamFilter:
-    """Streaming filter combining AdaptiveThinkingParser with control/tool tag guards."""
+    """Streaming filter combining AdaptiveThinkingParser with buffered control-token stripping."""
 
     def __init__(
         self,
@@ -413,14 +413,43 @@ class ProtocolStreamFilter:
             custom_tags=normalize_custom_thinking_tags(list(custom_thinking_tags or []))
         )
         self._custom_tool_tags = list(custom_tool_tags or [])
+        self._content_buf = ""
+        self._max_ctrl_len = max((len(t) for t in DEFAULT_CONTROL_TOKENS), default=1)
+
+    def _drain_content(self, final: bool = False) -> str:
+        if not self._content_buf:
+            return ""
+        cleaned = strip_control_tokens(self._content_buf)
+        if final:
+            self._content_buf = ""
+            return cleaned
+        # Hold back only a trailing prefix that could still complete a control token.
+        hold = 0
+        max_check = min(len(cleaned), self._max_ctrl_len - 1)
+        for k in range(max_check, 0, -1):
+            tail = cleaned[-k:]
+            if any(tok.startswith(tail) for tok in DEFAULT_CONTROL_TOKENS if len(tok) > k):
+                hold = k
+                break
+        if hold:
+            self._content_buf = cleaned[-hold:]
+            return cleaned[:-hold]
+        self._content_buf = ""
+        return cleaned
 
     def feed(self, chunk: str) -> list[tuple[str, str]]:
         """Consume a streamed chunk and return ('thinking'|'content', text) segments."""
         out: list[tuple[str, str]] = []
         for kind, seg in self._think_parser.feed(chunk):
             if kind == "content":
-                seg = strip_control_tokens(seg)
-            if seg:
+                self._content_buf += seg
+                emitted = self._drain_content(final=False)
+                if emitted:
+                    out.append(("content", emitted))
+            else:
+                flushed = self._drain_content(final=True)
+                if flushed:
+                    out.append(("content", flushed))
                 out.append((kind, seg))
         return out
 
@@ -429,7 +458,13 @@ class ProtocolStreamFilter:
         out: list[tuple[str, str]] = []
         for kind, seg in self._think_parser.flush():
             if kind == "content":
-                seg = strip_control_tokens(seg)
-            if seg:
+                self._content_buf += seg
+            else:
+                flushed = self._drain_content(final=True)
+                if flushed:
+                    out.append(("content", flushed))
                 out.append((kind, seg))
+        tail = self._drain_content(final=True)
+        if tail:
+            out.append(("content", tail))
         return out

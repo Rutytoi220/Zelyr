@@ -136,3 +136,33 @@ def test_protocol_stream_filter_routes_thinking_and_strips_control() -> None:
     segs = [*flt.feed("<think>plan</think>hi<|im_end|>"), *flt.flush()]
     assert segs == [("thinking", "plan"), ("content", "hi")]
     assert parse_protocol_tool_calls("") == []
+
+    # 1-char streaming of control tokens must not leak partial prefixes.
+    flt2 = ProtocolStreamFilter()
+    out: list[str] = []
+    for ch in "hello <|im_end|> world<|channel|>final<|message|>!":
+        for kind, seg in flt2.feed(ch):
+            if kind == "content":
+                out.append(seg)
+    for kind, seg in flt2.flush():
+        if kind == "content":
+            out.append(seg)
+    assert "".join(out) == "hello  world!"
+
+
+def test_custom_tool_aliases_wired_into_fallback_parser(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    import zelyr.config as cfg_mod
+
+    monkeypatch.setattr(
+        cfg_mod,
+        "get_config",
+        lambda: SimpleNamespace(custom_tool_aliases={"lookup": "web_search"}),
+    )
+    calls = FallbackToolParser.parse_tool_calls(
+        "<lookup>python 3.14</lookup>", known_tools=KNOWN_TOOLS
+    )
+    assert len(calls) == 1
+    assert calls[0].name == "web_search"
+    assert calls[0].arguments == {"query": "python 3.14"}

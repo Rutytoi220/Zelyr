@@ -34,13 +34,29 @@ class FallbackToolParser:
 
     @classmethod
     def get_alias_map(cls) -> Dict[str, str]:
-        """Retrieve canonical alias mappings."""
+        """Retrieve canonical alias mappings (built-in + NativeOrchestrator + user config)."""
+        merged: Dict[str, str] = {}
+        try:
+            from zelyr.llm.protocol_tags import DEFAULT_TOOL_TAG_ALIASES
+
+            merged.update(DEFAULT_TOOL_TAG_ALIASES)
+        except ImportError:
+            pass
         try:
             from zelyr.agents.native_orchestrator import NativeOrchestrator
 
-            return getattr(NativeOrchestrator, "TOOL_ALIAS_MAP", {})
+            merged.update(getattr(NativeOrchestrator, "TOOL_ALIAS_MAP", {}))
         except (ImportError, AttributeError):
-            return {}
+            pass
+        try:
+            from zelyr.config import get_config
+
+            custom = getattr(get_config(), "custom_tool_aliases", None)
+            if isinstance(custom, dict):
+                merged.update(custom)
+        except Exception:
+            pass
+        return merged
 
     @classmethod
     def get_known_tool_names(cls, active_schemas: Optional[List[Dict[str, Any]]] = None) -> Set[str]:
