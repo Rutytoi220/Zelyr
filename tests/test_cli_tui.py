@@ -4477,11 +4477,10 @@ def test_tui_tall_viewport_composer_exact_height_and_pulse_spinner(
         assert "    world" in two[1] and "│" in two[1]
         assert len(_inner_rows("\n".join(f"l{i}" for i in range(10)), cols, 40)) == 6
 
-    frames = ("━──", "─━─", "──━", "─━─")
+    frames = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
     for frame in frames:
-        assert not any("\u2800" <= ch <= "\u28ff" or ch == "\ufe0f" for ch in frame)
-        sample = f"header\n  │  {frame}  spinning up compute node..."
-        cleaned = re.sub(r"\n  │  [━─]{3}  spinning up compute node\.\.\.", "", sample)
+        sample = f"header\n[⚙️ {frame} Zelyr is spinning up compute node...]"
+        cleaned = re.sub(r"\n\[⚙️.*?Zelyr is spinning up compute node\.\.\.\]", "", sample)
         assert cleaned == "header"
 
 

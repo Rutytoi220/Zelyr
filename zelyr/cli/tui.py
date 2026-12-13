@@ -1849,16 +1849,16 @@ def create_tui_app() -> Application[None]:
         is_loading = True
         def clean_spinner():
             import re
-            new_text = re.sub(r"\n  │  [━─]{3}  spinning up compute node\.\.\.", "", chat_history.text)
+            new_text = re.sub(r'\n\[⚙️.*?Zelyr is spinning up compute node\.\.\.\]', '', chat_history.text)
             chat_history.text = new_text
             chat_history.buffer.cursor_position = len(chat_history.text)
             
         async def spinner_loop():
             i = 0
-            frames = ["━──", "─━─", "──━", "─━─"]
+            frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
             while is_loading:
                 frame = frames[i % len(frames)]
-                msg = f"\n  │  {frame}  spinning up compute node..."
+                msg = f"\n[⚙️ {frame} Zelyr is spinning up compute node...]"
                 
                 clean_spinner()
                 chat_history.text += msg
