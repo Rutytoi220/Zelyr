@@ -2017,10 +2017,12 @@ def create_tui_app() -> Application[None]:
                 active_thinking_index = None
                 app.invalidate()
 
-            from zelyr.llm.thinking_parser import AdaptiveThinkingParser
+            from zelyr.llm.protocol_tags import ProtocolStreamFilter
 
-            think_parser = AdaptiveThinkingParser(
-                custom_tags=getattr(get_config(), "custom_thinking_tags", None)
+            cfg_now = get_config()
+            think_parser = ProtocolStreamFilter(
+                custom_thinking_tags=getattr(cfg_now, "custom_thinking_tags", None),
+                custom_tool_tags=getattr(cfg_now, "custom_tool_tags", None),
             )
 
             async for chunk in orchestrator.generate_stream(payload):

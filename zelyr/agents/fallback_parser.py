@@ -307,6 +307,14 @@ class FallbackToolParser:
         candidates: List[Tuple[Tuple[int, int], Any]] = []
         covered_spans: List[Tuple[int, int]] = []
 
+        # 0. Unified multi-dialect protocol tool calls (Qwen3-Coder, Gemma 4,
+        #    Mistral, DeepSeek/DSML, Harmony, Liquid, direct tool-named tags)
+        from zelyr.llm.protocol_tags import parse_protocol_tool_calls
+
+        for span, payload in parse_protocol_tool_calls(text, alias_map=cls.get_alias_map()):
+            candidates.append((span, payload))
+            covered_spans.append(span)
+
         # 1. XML Pseudo-Tags (<tool_call>, <function_call>, <tool>, <action>)
         from zelyr.engine.normalizer import strict_json_loads
 

@@ -270,10 +270,17 @@ Returns:
         self.active_preset = str(getattr(self, 'active_preset', '') or '').strip().lower()
         if self.active_preset and self.active_preset not in self.model_presets:
             self.active_preset = ''
+        from zelyr.llm.protocol_tags import normalize_custom_tool_aliases
         from zelyr.llm.thinking_parser import normalize_custom_thinking_tags
 
         self.custom_thinking_tags = normalize_custom_thinking_tags(
             getattr(self, 'custom_thinking_tags', None)
+        )
+        self.custom_tool_tags = normalize_custom_thinking_tags(
+            getattr(self, 'custom_tool_tags', None)
+        )
+        self.custom_tool_aliases = normalize_custom_tool_aliases(
+            getattr(self, 'custom_tool_aliases', None)
         )
     ollama_base_url: str = 'http://127.0.0.1:11434'
     provider: str = 'ollama'
@@ -311,6 +318,8 @@ Returns:
     max_vector_memories: int = 5000
     show_thinking: bool = True
     custom_thinking_tags: list[list[str]] = field(default_factory=list)
+    custom_tool_tags: list[list[str]] = field(default_factory=list)
+    custom_tool_aliases: dict[str, str] = field(default_factory=dict)
     
     # UI / GUI Settings
     first_launch: bool = True
