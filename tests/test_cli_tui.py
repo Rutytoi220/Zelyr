@@ -4159,19 +4159,51 @@ def test_tui_shift_enter_and_ctrl_enter_insert_newline_without_submitting(
                     pipe_input.send_text("line1")
                     pipe_input.send_text("\x1b[13;2u")  # Kitty/CSI-u Shift+Enter
                     pipe_input.send_text("line2")
+                    pipe_input.send_text("\x1b[13;2:1u")  # CSI-u press event Shift+Enter
+                    pipe_input.send_text("line2b")
+                    pipe_input.send_text("\x1b[13;2;13u")  # CSI-u shifted-key Shift+Enter
+                    pipe_input.send_text("line2c")
                     pipe_input.send_text("\x1b[27;2;13~")  # modifyOtherKeys Shift+Enter
                     pipe_input.send_text("line3")
                     pipe_input.send_text("\x1b[13;5u")  # Kitty/CSI-u Ctrl+Enter
                     pipe_input.send_text("line4")
                     await asyncio.sleep(0.05)
-                    assert input_buf.text == "line1\nline2\nline3\nline4"
+                    assert input_buf.text == "line1\nline2\nline2b\nline2c\nline3\nline4"
+                    assert not tui_mod.MODAL_VISIBLE
                     pipe_input.send_text("\r")  # Plain Enter submits
                     await asyncio.sleep(0.05)
                     assert input_buf.text == ""
+                    # Also verify Shift+Enter with leading '/' (slash menu open) inserts '\n'
+                    pipe_input.send_text("/res")
+                    pipe_input.send_text("\x1b[13;2u")
+                    await asyncio.sleep(0.05)
+                    assert input_buf.text == "/res\n"
+                    assert not tui_mod.MODAL_VISIBLE
                     app.exit()
 
                 app.create_background_task(_drive())
                 await app.run_async()
 
     asyncio.run(_run())
-    assert tui_mod.PROMPT_HISTORY_STRINGS[-1] == "line1\nline2\nline3\nline4"
+    assert tui_mod.PROMPT_HISTORY_STRINGS[-1] == "line1\nline2\nline2b\nline2c\nline3\nline4"
+
+
+def test_tui_resume_empty_session_opens_conversations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """/resume with no history opens the conversations modal instead of printing an error."""
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config" / "zelyr"))
+    monkeypatch.setenv("ZELYR_DISABLE_NOTIFY", "1")
+    monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "empty-session-id")
+    monkeypatch.setattr(tui_mod, "MODAL_VISIBLE", False)
+
+    from zelyr.config import ZelyrConfig
+
+    monkeypatch.setattr(tui_mod, "get_config", lambda: ZelyrConfig())
+    app = create_tui_app()
+    monkeypatch.setattr(tui_mod, "get_app", lambda: SimpleNamespace(layout=app.layout, invalidate=lambda: None))
+    app.current_buffer.accept_handler(SimpleNamespace(text="/resume"))
+    history = app.layout.container.content.children[1].content.buffer.text
+    assert "[Resume] No history found" not in history
+    assert tui_mod.MODAL_VISIBLE is True

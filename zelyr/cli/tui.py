@@ -3129,7 +3129,15 @@ def create_tui_app() -> Application[None]:
                             chat_lines.append(f"\n  │ system  {content}\n")
                     chat_history.text = "".join(chat_lines) + "\n"
                 else:
-                    chat_history.text += f"\n[Resume] No history found for session '{CURRENT_SESSION_ID}'.\n"
+                    _refresh_conversations()
+                    CONVERSATION_INDEX = 0
+                    active_modal = "conversations"
+                    MODAL_VISIBLE = True
+                    input_field.read_only = True
+                    modal_search_field.text = ""
+                    get_app().layout.focus(modal_search_field)
+                    get_app().invalidate()
+                    return False
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 get_app().invalidate()
                 return False
@@ -5151,10 +5159,11 @@ def create_tui_app() -> Application[None]:
         event.app.create_background_task(fetch_local_models())
         event.app.invalidate()
 
-    @kb.add("c-j")
+    @kb.add("c-j", eager=True)
     def _newline_key(event: Any) -> None:
-        input_field.buffer.insert_text("\n")
-        event.app.invalidate()
+        if not MODAL_VISIBLE:
+            input_field.buffer.insert_text("\n")
+            event.app.invalidate()
 
     @kb.add("escape", "enter", eager=True)
     def _alt_enter_key(event: Any) -> None:
