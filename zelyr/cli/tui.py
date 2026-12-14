@@ -1879,7 +1879,7 @@ def create_tui_app() -> Application[None]:
             
         async def spinner_loop():
             i = 0
-            frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+            frames = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"]
             while is_loading:
                 frame = frames[i % len(frames)]
                 msg = f"\n[⚙ {frame} Zelyr is spinning up compute node...]"

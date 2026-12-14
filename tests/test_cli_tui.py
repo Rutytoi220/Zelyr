@@ -4477,20 +4477,21 @@ def test_tui_tall_viewport_composer_exact_height_and_pulse_spinner(
         assert "    world" in two[1] and "│" in two[1]
         assert len(_inner_rows("\n".join(f"l{i}" for i in range(10)), cols, 40)) == 6
 
+    import wcwidth
     from prompt_toolkit.utils import get_cwidth
 
-    assert get_cwidth("⚙") == 1
-    frames = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+    assert get_cwidth("⚙") == wcwidth.wcswidth("⚙") == 1
+    frames = ("⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷")
+    lexer = tui_mod.ZelyrChatLexer()
     for frame in frames:
+        assert get_cwidth(frame) == wcwidth.wcswidth(frame) == 1
         for gear in ("⚙", "⚙️"):
             sample = f"header\n[{gear} {frame} Zelyr is spinning up compute node...]"
             cleaned = re.sub(r"\n\[⚙\ufe0f?.*?Zelyr is spinning up compute node\.\.\.\]", "", sample)
             assert cleaned == "header"
-
-    lexer = tui_mod.ZelyrChatLexer()
-    doc = SimpleNamespace(lines=["[⚙ ⠋ Zelyr is spinning up compute node...]"])
-    frags = lexer.lex_document(doc)(0)
-    assert frags == [("class:pipeline-step", "[⚙ ⠋ Zelyr is spinning up compute node...]")]
+        line = f"[⚙ {frame} Zelyr is spinning up compute node...]"
+        doc = SimpleNamespace(lines=[line])
+        assert lexer.lex_document(doc)(0) == [("class:pipeline-step", line)]
 
 
 def test_tui_format_thought_body_word_wraps_with_rail() -> None:
