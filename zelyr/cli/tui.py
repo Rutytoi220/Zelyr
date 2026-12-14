@@ -297,6 +297,31 @@ def estimate_thinking_tokens(text: str) -> int:
     return max(1, round(len(str(text or "")) / 4))
 
 
+def _format_thought_body(
+    text: str,
+    width: int = 80,
+    gutter: str = "  │ ",
+) -> str:
+    """Word-wrap thinking body paragraphs with a persistent ``│ `` gutter."""
+    import textwrap
+
+    wrap_width = max(20, int(width) - len(gutter) - 2)
+    out_lines: list[str] = []
+    for raw_line in str(text or "").rstrip().splitlines() or [""]:
+        if not raw_line.strip():
+            out_lines.append(gutter.rstrip())
+            continue
+        wrapped = textwrap.wrap(
+            raw_line,
+            width=wrap_width,
+            break_long_words=True,
+            break_on_hyphens=False,
+        )
+        for wline in wrapped or [""]:
+            out_lines.append(f"{gutter}{wline}")
+    return "\n".join(out_lines) + "\n"
+
+
 def render_thinking_block(
     thinking_text: str,
     duration_seconds: float,
@@ -304,22 +329,21 @@ def render_thinking_block(
     *,
     expanded: bool,
     streaming: bool = False,
+    width: int = 80,
 ) -> str:
-    """Render a thinking block with no marker/text bleed and no horizontal rules."""
+    """Render a thinking block with word-wrapped gutter and no marker/text bleed."""
     token_count = int(tokens) if tokens and int(tokens) > 0 else estimate_thinking_tokens(thinking_text)
     duration = format_thought_duration(duration_seconds)
     if streaming:
         lines = [f"\n  │ Thinking... {duration}\n"]
         if expanded and str(thinking_text or "").strip():
-            for line in str(thinking_text).rstrip().splitlines() or [""]:
-                lines.append(f"  │ {line}\n")
+            lines.append(_format_thought_body(thinking_text, width=width))
         return "".join(lines)
 
     marker = "▾" if expanded else "▸"
     lines = [f"\n  {marker} Thought for {duration}, {token_count} tokens\n"]
     if expanded and str(thinking_text or "").strip():
-        for line in str(thinking_text).rstrip().splitlines() or [""]:
-            lines.append(f"  │ {line}\n")
+        lines.append(_format_thought_body(thinking_text, width=width))
     return "".join(lines)
 
 
@@ -1849,7 +1873,7 @@ def create_tui_app() -> Application[None]:
         is_loading = True
         def clean_spinner():
             import re
-            new_text = re.sub(r'\n\[⚙️.*?Zelyr is spinning up compute node\.\.\.\]', '', chat_history.text)
+            new_text = re.sub(r'\n\[⚙\ufe0f?.*?Zelyr is spinning up compute node\.\.\.\]', '', chat_history.text)
             chat_history.text = new_text
             chat_history.buffer.cursor_position = len(chat_history.text)
             
@@ -1858,7 +1882,7 @@ def create_tui_app() -> Application[None]:
             frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
             while is_loading:
                 frame = frames[i % len(frames)]
-                msg = f"\n[⚙️ {frame} Zelyr is spinning up compute node...]"
+                msg = f"\n[⚙ {frame} Zelyr is spinning up compute node...]"
                 
                 clean_spinner()
                 chat_history.text += msg

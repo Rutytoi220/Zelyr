@@ -4477,11 +4477,30 @@ def test_tui_tall_viewport_composer_exact_height_and_pulse_spinner(
         assert "    world" in two[1] and "│" in two[1]
         assert len(_inner_rows("\n".join(f"l{i}" for i in range(10)), cols, 40)) == 6
 
+    from prompt_toolkit.utils import get_cwidth
+
+    assert get_cwidth("⚙") == 1
     frames = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
     for frame in frames:
-        sample = f"header\n[⚙️ {frame} Zelyr is spinning up compute node...]"
-        cleaned = re.sub(r"\n\[⚙️.*?Zelyr is spinning up compute node\.\.\.\]", "", sample)
-        assert cleaned == "header"
+        for gear in ("⚙", "⚙️"):
+            sample = f"header\n[{gear} {frame} Zelyr is spinning up compute node...]"
+            cleaned = re.sub(r"\n\[⚙\ufe0f?.*?Zelyr is spinning up compute node\.\.\.\]", "", sample)
+            assert cleaned == "header"
+
+
+def test_tui_format_thought_body_word_wraps_with_rail() -> None:
+    """_format_thought_body wraps on word boundaries with '  │ ' gutter and fits cols."""
+    prose = (
+        "This is a long reasoning paragraph that should wrap naturally without "
+        "splitting words in half across lines.\n\nSecond paragraph here."
+    )
+    for cols in (80, 100):
+        out = tui_mod._format_thought_body(prose, width=cols)
+        lines = out.rstrip("\n").splitlines()
+        assert all(ln.startswith("  │") for ln in lines)
+        assert all(len(ln) <= cols for ln in lines)
+        assert "naturally" in out
+        assert "  │" in lines  # blank line preserved
 
 
 def test_inline_think_parser_handles_split_tags_without_leaking() -> None:
