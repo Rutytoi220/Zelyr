@@ -536,7 +536,7 @@ class CognitiveLexer(Lexer):
                 if rest.startswith("[Webhook:") or rest.startswith("[Watcher:"):
                     fragments.append(("class:cron-alert", rest))
                     break
-                if "[⚙️" in rest:
+                if "[⚙" in rest:
                     fragments.append(("class:pipeline-step", rest))
                     break
                 if rest.startswith("[Cron]"):

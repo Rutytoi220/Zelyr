@@ -4487,6 +4487,11 @@ def test_tui_tall_viewport_composer_exact_height_and_pulse_spinner(
             cleaned = re.sub(r"\n\[⚙\ufe0f?.*?Zelyr is spinning up compute node\.\.\.\]", "", sample)
             assert cleaned == "header"
 
+    lexer = tui_mod.ZelyrChatLexer()
+    doc = SimpleNamespace(lines=["[⚙ ⠋ Zelyr is spinning up compute node...]"])
+    frags = lexer.lex_document(doc)(0)
+    assert frags == [("class:pipeline-step", "[⚙ ⠋ Zelyr is spinning up compute node...]")]
+
 
 def test_tui_format_thought_body_word_wraps_with_rail() -> None:
     """_format_thought_body wraps on word boundaries with '  │ ' gutter and fits cols."""
