@@ -1611,7 +1611,23 @@ class NativeOrchestrator:
         """Format tool execution observations with deterministic semantic anchors and status metadata."""
         from zelyr.engine.observation_framing import ObservationFramingEngine
 
-        return ObservationFramingEngine.frame_observation(tool_name, tool_result, as_json=as_json)
+        framed = ObservationFramingEngine.frame_observation(tool_name, tool_result, as_json=as_json)
+        try:
+            from zelyr.config import get_config
+            from zelyr.engine.edge_profile import compact_edge_observation, resolve_edge_profile
+
+            cfg = get_config()
+            prof = resolve_edge_profile(getattr(cfg, "ollama_model", ""), config=cfg)
+            if prof.is_edge:
+                is_err = (
+                    isinstance(tool_result, dict) and tool_result.get("success") is False
+                ) or (isinstance(framed, str) and framed.lstrip().startswith("[error]"))
+                return compact_edge_observation(
+                    tool_name, framed, is_error=is_err, max_chars=prof.max_observation_chars
+                )
+        except Exception:
+            pass
+        return framed
 
     def _select_cloud_provider(self, provider: str, model_name: str) -> tuple[str, str, str]:
         """Resolve provider/model/base URL for OpenAI-compatible or Anthropic APIs."""
@@ -3322,10 +3338,15 @@ class NativeOrchestrator:
             )
             msgs = list(payload.get("messages") or [])
             if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system":
-                msgs[0] = {"role": "system", "content": micro_sys}
+                sys_msg = {"role": "system", "content": micro_sys}
+                tail = msgs[1:]
             else:
-                msgs.insert(0, {"role": "system", "content": micro_sys})
-            payload["messages"] = msgs
+                sys_msg = {"role": "system", "content": micro_sys}
+                tail = msgs
+            max_msgs = max(2, edge_profile.max_history_turns * 2)
+            if len(tail) > max_msgs:
+                tail = tail[-max_msgs:]
+            payload["messages"] = [sys_msg, *tail]
             if not edge_profile.use_native_tools:
                 payload.pop("tools", None)
 

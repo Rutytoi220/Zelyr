@@ -2829,6 +2829,16 @@ class InlineRepl:
             return True
 
         elif cmd == "/status":
+            try:
+                from zelyr.engine.edge_profile import resolve_edge_profile
+
+                _ep = resolve_edge_profile(self.model, config=get_config())
+                if _ep.is_edge:
+                    console.print(
+                        f"[dim]edge: active (ctx={_ep.num_ctx}, tools={_ep.max_tools}, native_tools={_ep.use_native_tools})[/dim]"
+                    )
+            except Exception:
+                pass
             import shutil
             import subprocess
             from zelyr.tools.browser_extension import get_bridge
