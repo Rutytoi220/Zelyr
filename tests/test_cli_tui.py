@@ -4155,34 +4155,36 @@ def test_tui_shift_enter_and_ctrl_enter_insert_newline_without_submitting(
                 input_buf = app.current_buffer
 
                 async def _drive() -> None:
-                    await asyncio.sleep(0.05)
-                    pipe_input.send_text("line1")
-                    pipe_input.send_text("\x1b[13;2u")  # Kitty/CSI-u Shift+Enter
-                    pipe_input.send_text("line2")
-                    pipe_input.send_text("\x1b[13;2:1u")  # CSI-u press event Shift+Enter
-                    pipe_input.send_text("line2b")
-                    pipe_input.send_text("\x1b[13;2;13u")  # CSI-u shifted-key Shift+Enter
-                    pipe_input.send_text("line2c")
-                    pipe_input.send_text("\x1b[27;2;13~")  # modifyOtherKeys Shift+Enter
-                    pipe_input.send_text("line3")
-                    pipe_input.send_text("\x1b[13;5u")  # Kitty/CSI-u Ctrl+Enter
-                    pipe_input.send_text("line4")
-                    await asyncio.sleep(0.05)
-                    assert input_buf.text == "line1\nline2\nline2b\nline2c\nline3\nline4"
-                    assert not tui_mod.MODAL_VISIBLE
-                    pipe_input.send_text("\r")  # Plain Enter submits
-                    await asyncio.sleep(0.05)
-                    assert input_buf.text == ""
-                    # Also verify Shift+Enter with leading '/' (slash menu open) inserts '\n'
-                    pipe_input.send_text("/res")
-                    pipe_input.send_text("\x1b[13;2u")
-                    await asyncio.sleep(0.05)
-                    assert input_buf.text == "/res\n"
-                    assert not tui_mod.MODAL_VISIBLE
-                    app.exit()
+                    try:
+                        await asyncio.sleep(0.05)
+                        pipe_input.send_text("line1")
+                        pipe_input.send_text("\x1b[13;2u")  # Kitty/CSI-u Shift+Enter
+                        pipe_input.send_text("line2")
+                        pipe_input.send_text("\x1b[13;2:1u")  # CSI-u press event Shift+Enter
+                        pipe_input.send_text("line2b")
+                        pipe_input.send_text("\x1b[13;2;13u")  # CSI-u shifted-key Shift+Enter
+                        pipe_input.send_text("line2c")
+                        pipe_input.send_text("\x1b[27;2;13~")  # modifyOtherKeys Shift+Enter
+                        pipe_input.send_text("line3")
+                        pipe_input.send_text("\x1b[13;5u")  # Kitty/CSI-u Ctrl+Enter
+                        pipe_input.send_text("line4")
+                        await asyncio.sleep(0.05)
+                        assert input_buf.text == "line1\nline2\nline2b\nline2c\nline3\nline4"
+                        assert not tui_mod.MODAL_VISIBLE
+                        pipe_input.send_text("\r")  # Plain Enter submits
+                        await asyncio.sleep(0.05)
+                        assert input_buf.text == ""
+                        # Also verify Shift+Enter with leading '/' (slash menu open) inserts '\n'
+                        pipe_input.send_text("/res")
+                        pipe_input.send_text("\x1b[13;2u")
+                        await asyncio.sleep(0.05)
+                        assert input_buf.text == "/res\n"
+                        assert not tui_mod.MODAL_VISIBLE
+                    finally:
+                        app.exit()
 
                 app.create_background_task(_drive())
-                await app.run_async()
+                await asyncio.wait_for(app.run_async(), timeout=10.0)
 
     asyncio.run(_run())
     assert tui_mod.PROMPT_HISTORY_STRINGS[-1] == "line1\nline2\nline2b\nline2c\nline3\nline4"
