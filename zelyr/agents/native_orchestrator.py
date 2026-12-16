@@ -3293,6 +3293,42 @@ class NativeOrchestrator:
 
         payload["model"] = payload.get("model") or config.ollama_model
 
+        from zelyr.engine.edge_profile import (
+            build_micro_system_prompt,
+            resolve_edge_profile,
+            select_edge_tools,
+        )
+
+        edge_meta = getattr(self, "_edge_metadata_cache", {}).get(str(payload["model"]))
+        edge_profile = resolve_edge_profile(str(payload["model"]), metadata=edge_meta, config=config)
+        if edge_profile.is_edge:
+            eff_ctx = min(eff_ctx, edge_profile.num_ctx)
+            payload.setdefault("options", {})["num_ctx"] = eff_ctx
+            raw_tools = payload.get("tools") or []
+            if raw_tools:
+                from zelyr.engine.schema_compact import CompactSchemaGenerator
+
+                selected = select_edge_tools(
+                    self._extract_current_user_prompt(payload.get("messages")),
+                    raw_tools,
+                    max_tools=edge_profile.max_tools,
+                )
+                selected = CompactSchemaGenerator.compact_schemas(selected)
+                payload["tools"] = selected
+            else:
+                selected = []
+            micro_sys = build_micro_system_prompt(
+                selected, use_native_tools=edge_profile.use_native_tools
+            )
+            msgs = list(payload.get("messages") or [])
+            if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system":
+                msgs[0] = {"role": "system", "content": micro_sys}
+            else:
+                msgs.insert(0, {"role": "system", "content": micro_sys})
+            payload["messages"] = msgs
+            if not edge_profile.use_native_tools:
+                payload.pop("tools", None)
+
         # Apply adaptive context window budgeting using final scoped/compacted schemas and safe reserve
         if 4096 <= eff_ctx <= 8192:
             eff_reserve: Optional[int] = max(1638, int(eff_ctx * 0.25))

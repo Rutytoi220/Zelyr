@@ -411,6 +411,12 @@ Returns:
     custom_tool_tags: list[list[str]] = field(default_factory=list)
     custom_tool_aliases: dict[str, str] = field(default_factory=dict)
     tui: TuiConfig = field(default_factory=TuiConfig)
+    edge_mode: str = "auto"
+    edge_num_ctx: int = 3072
+    edge_max_tools: int = 3
+    edge_max_observation_chars: int = 600
+    edge_max_history_turns: int = 4
+    edge_native_tools: Optional[bool] = None
     
     # UI / GUI Settings
     first_launch: bool = True
@@ -781,9 +787,19 @@ Returns:
             return validate_and_clamp_num_ctx(env_val)
 
         if hasattr(self, "ollama_num_ctx") and self.ollama_num_ctx is not None:
-            return validate_and_clamp_num_ctx(self.ollama_num_ctx)
+            base_ctx = validate_and_clamp_num_ctx(self.ollama_num_ctx)
+        else:
+            base_ctx = DEFAULT_NUM_CTX
 
-        return DEFAULT_NUM_CTX
+        try:
+            from zelyr.engine.edge_profile import resolve_edge_profile
+
+            prof = resolve_edge_profile(getattr(self, "ollama_model", ""), config=self)
+            if prof.is_edge:
+                return min(base_ctx, prof.num_ctx)
+        except Exception:
+            pass
+        return base_ctx
 
     def resolve_local_model(self, tier: Any) -> str:
         """Resolve an opt-in local model for a routing tier.
