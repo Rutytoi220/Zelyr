@@ -64,10 +64,16 @@ def test_edge_profile_num_ctx_and_token_budget_ceiling() -> None:
     selected = select_edge_tools("check disk usage", all_schemas, max_tools=3)
     assert len(selected) == 3
 
-    micro_prompt = build_micro_system_prompt(selected, use_native_tools=False)
+    micro_prompt = build_micro_system_prompt(selected, use_native_tools=False, no_think=True)
+    assert micro_prompt.startswith("/no_think\n")
     total_chars = len(micro_prompt) + len(json.dumps(selected))
     assert len(micro_prompt) < 1100
     assert total_chars < 3000  # < 750 estimated tokens
+
+    meta_tools = {"details": {"parameter_size": "751.63M"}, "capabilities": ["completion", "tools"]}
+    prof_tools = resolve_edge_profile("qwen3:0.6b", metadata=meta_tools, config=cfg)
+    assert prof_tools.is_edge is True
+    assert prof_tools.use_native_tools is True
 
 
 def test_completion_only_1b_tag_extraction_and_observation_compaction() -> None:

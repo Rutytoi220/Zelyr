@@ -3323,7 +3323,7 @@ class NativeOrchestrator:
             opts["num_ctx"] = eff_ctx
             opts.setdefault("repeat_penalty", 1.18)
             opts.setdefault("repeat_last_n", 128)
-            opts.setdefault("num_predict", 512)
+            opts.setdefault("num_predict", 768)
             opts.setdefault("temperature", 0.2)
             payload.setdefault("think", edge_profile.think)
             raw_tools = payload.get("tools") or []
@@ -3340,7 +3340,9 @@ class NativeOrchestrator:
             else:
                 selected = []
             micro_sys = build_micro_system_prompt(
-                selected, use_native_tools=edge_profile.use_native_tools
+                selected,
+                use_native_tools=edge_profile.use_native_tools,
+                no_think=not edge_profile.think,
             )
             msgs = list(payload.get("messages") or [])
             if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system":

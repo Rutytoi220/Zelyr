@@ -106,7 +106,7 @@ def resolve_edge_profile(
 
     if native_override is not None:
         use_native = bool(native_override)
-    elif missing_tools_cap or (param_b is not None and param_b <= 1.3):
+    elif missing_tools_cap:
         use_native = False
     else:
         use_native = True
@@ -163,9 +163,13 @@ def build_micro_system_prompt(
     tools: Sequence[Dict[str, Any]],
     use_native_tools: bool,
     memory_snippet: str = "",
+    no_think: bool = False,
 ) -> str:
     """Build a compact (<280 tokens) system prompt for 1B / edge models."""
-    lines = ["Local Linux assistant. Use tools only when needed; be concise."]
+    lines = []
+    if no_think:
+        lines.append("/no_think")
+    lines.append("Local Linux assistant. Use tools only when needed; be concise.")
     tool_names: list[str] = []
     for schema in tools:
         fn = schema.get("function") if isinstance(schema.get("function"), dict) else {}

@@ -132,7 +132,7 @@ def test_e2e_zelyr_run_1b_direct_answer(tmp_path: Path) -> None:
     assert srv.requests
     req = srv.requests[0]
     assert req.get("options", {}).get("num_ctx") == 3072
-    assert "tools" not in req
+    assert len(req.get("tools", [])) <= 3
     sys_msg = next(m["content"] for m in req["messages"] if m["role"] == "system")
     assert len(sys_msg) < 1100
 
