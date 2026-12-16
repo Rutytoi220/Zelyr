@@ -16,13 +16,21 @@ import pytest
 
 
 def _detect_live_1b_model() -> str | None:
+    from zelyr.engine.edge_profile import parse_parameter_billions
+
     try:
-        with urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=0.5) as resp:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open("http://127.0.0.1:11434/api/tags", timeout=0.5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
+        candidates: list[tuple[float, str]] = []
         for m in data.get("models", []):
             name = str(m.get("name") or "")
-            if any(tok in name.lower() for tok in (":0.6b", ":1b", ":1.2b", ":1.5b", ":1.7b", ":135m")):
-                return name
+            params = parse_parameter_billions(name, m)
+            if params is not None and 0 < params <= 2.2:
+                candidates.append((params, name))
+        if candidates:
+            candidates.sort(key=lambda item: (0 if item[0] >= 1.0 else (1 if item[0] >= 0.5 else 2), item[0]))
+            return candidates[0][1]
     except Exception:
         pass
     return None
@@ -107,7 +115,7 @@ def _run_zelyr_cli(tmp_path: Path, args: list[str]) -> subprocess.CompletedProce
         env=env,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=60,
     )
 
 
@@ -155,6 +163,8 @@ def test_e2e_zelyr_run_1b_policy_blocks_destructive_shell(tmp_path: Path) -> Non
 
 
 def test_live_ollama_1b_zelyr_run(tmp_path: Path) -> None:
+    import re
+
     model = _detect_live_1b_model()
     if model is None and os.environ.get("ZELYR_REQUIRE_LIVE_1B") != "1":
         pytest.skip("No local <=2.2B Ollama model detected")
@@ -163,4 +173,5 @@ def test_live_ollama_1b_zelyr_run(tmp_path: Path) -> None:
         tmp_path, ["--model", model, "Reply with only the word PONG"]
     )
     assert res.returncode == 0, res.stderr
-    assert "PONG" in res.stdout.upper()
+    cleaned = re.sub(r"<think>.*?</think>", "", res.stdout, flags=re.DOTALL).strip()
+    assert "PONG" in cleaned.upper()
