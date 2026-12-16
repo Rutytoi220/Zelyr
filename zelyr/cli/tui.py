@@ -536,7 +536,10 @@ class CognitiveLexer(Lexer):
                 if rest.startswith("[Webhook:") or rest.startswith("[Watcher:"):
                     fragments.append(("class:cron-alert", rest))
                     break
-                if "[⚙" in rest:
+                from zelyr.config import resolve_tui_spinner
+
+                sp_icon, _, _ = resolve_tui_spinner(get_config())
+                if f"[{sp_icon}" in rest or "[⚙" in rest:
                     fragments.append(("class:pipeline-step", rest))
                     break
                 if rest.startswith("[Cron]"):
@@ -1327,6 +1330,8 @@ def _settings_rows() -> list[tuple[str, str]]:
         ("Mouse Capture", "on" if MOUSE_CAPTURE else "off"),
         ("Copy Mode", copy_mode_label(getattr(cfg, "copy_mode", COPY_MODE_RESPONSE))),
         ("Active Preset", preset_label),
+        ("Spinner Preset", str(getattr(getattr(cfg, "tui", None), "spinner", "braille") or "braille")),
+        ("Accent", str(getattr(getattr(cfg, "tui", None), "accent", "#a78bfa") or "#a78bfa")),
     ]
 
 
@@ -1389,6 +1394,18 @@ def _apply_settings_toggle(direction: int = 1, orchestrator: Any = None) -> None
             applied = cfg.apply_model_preset(target, persist=False)
             CURRENT_NUM_CTX = int(applied["ollama_num_ctx"])
             sync_orchestrator_to_config(orchestrator, cfg)
+    elif row == 11:
+        from zelyr.config import TUI_SPINNER_PRESETS
+
+        presets_list = list(TUI_SPINNER_PRESETS.keys())
+        cur = str(getattr(cfg.tui, "spinner", "braille") or "braille")
+        idx = presets_list.index(cur) if cur in presets_list else 0
+        cfg.tui.spinner = presets_list[(idx + direction) % len(presets_list)]
+    elif row == 12:
+        accents = ["#a78bfa", "#7aa2f7", "#34d399", "#fbbf24", "#f43f5e"]
+        cur = str(getattr(cfg.tui, "accent", "#a78bfa") or "#a78bfa").lower()
+        idx = accents.index(cur) if cur in accents else 0
+        cfg.tui.accent = accents[(idx + direction) % len(accents)]
     try:
         cfg.save()
     except Exception:
@@ -1873,16 +1890,22 @@ def create_tui_app() -> Application[None]:
         is_loading = True
         def clean_spinner():
             import re
-            new_text = re.sub(r'\n\[⚙\ufe0f?.*?Zelyr is spinning up compute node\.\.\.\]', '', chat_history.text)
+            from zelyr.config import resolve_tui_spinner
+
+            sp_icon, _, sp_text = resolve_tui_spinner(get_config())
+            pat = rf"\n\[{re.escape(sp_icon)}\ufe0f?.*?{re.escape(sp_text)}\]"
+            new_text = re.sub(pat, "", chat_history.text)
             chat_history.text = new_text
             chat_history.buffer.cursor_position = len(chat_history.text)
             
         async def spinner_loop():
+            from zelyr.config import resolve_tui_spinner
+
             i = 0
-            frames = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"]
             while is_loading:
+                sp_icon, frames, sp_text = resolve_tui_spinner(get_config())
                 frame = frames[i % len(frames)]
-                msg = f"\n[⚙ {frame} Zelyr is spinning up compute node...]"
+                msg = f"\n[{sp_icon} {frame} {sp_text}]"
                 
                 clean_spinner()
                 chat_history.text += msg
@@ -4216,6 +4239,13 @@ def create_tui_app() -> Application[None]:
 
     from prompt_toolkit.layout.dimension import Dimension
 
+    def _composer_max_h() -> int:
+        tui_cfg = getattr(get_config(), "tui", None)
+        try:
+            return max(2, min(12, int(getattr(tui_cfg, "composer_max_height", 6))))
+        except (TypeError, ValueError):
+            return 6
+
     def _composer_height() -> int:
         try:
             cols = max(20, int(get_app().output.get_size().columns) - 8)
@@ -4225,19 +4255,24 @@ def create_tui_app() -> Application[None]:
         total_lines = 0
         for line in text_val.split("\n"):
             total_lines += max(1, (len(line) + cols - 1) // cols) if line else 1
-        return max(1, min(6, total_lines))
+        return max(1, min(_composer_max_h(), total_lines))
 
     def _composer_dim(extra: int = 0) -> Dimension:
         h = _composer_height() + extra
         return Dimension(min=h, max=h, preferred=h, weight=0)
 
+    def _composer_line_prefix(lineno: int, wrap_count: int) -> list[tuple[str, str]]:
+        tui_cfg = getattr(get_config(), "tui", None)
+        p_glyph = str(getattr(tui_cfg, "prompt", "❯") or "❯")
+        if lineno == 0 and wrap_count == 0:
+            return [("class:input-prompt", f"  {p_glyph} ")]
+        return [("class:input-prompt", " " * (len(p_glyph) + 3))]
+
     input_field = TextArea(
         height=lambda: _composer_dim(),
         multiline=True,
         wrap_lines=True,
-        get_line_prefix=lambda lineno, wrap_count: [
-            ("class:input-prompt", "  ❯ " if lineno == 0 and wrap_count == 0 else "    ")
-        ],
+        get_line_prefix=_composer_line_prefix,
         accept_handler=handle_accept,
         completer=SlashCommandCompleter(),
         complete_while_typing=True,

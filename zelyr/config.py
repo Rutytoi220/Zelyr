@@ -241,6 +241,90 @@ class BehaviorConfig:
 """
     profile: str = 'default'
 
+TUI_SPINNER_PRESETS: dict[str, tuple[str, list[str]]] = {
+    "braille": ("⚙", ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"]),
+    "bolt": ("⚡", ["◐", "◓", "◑", "◒"]),
+    "wrench": ("🔧", ["◐", "◓", "◑", "◒"]),
+    "pulse": ("⚙", ["·", "∙", "●", "∙"]),
+    "minimal": ("›", ["·", "··", "···", "··"]),
+}
+
+
+@dataclass
+class TuiConfig:
+    """Declarative [tui] customization settings with zero-config defaults."""
+
+    spinner: str = "braille"
+    spinner_icon: Optional[str] = None
+    spinner_frames: Optional[list[str]] = None
+    spinner_text: str = "Zelyr is spinning up compute node..."
+    prompt: str = "❯"
+    accent: str = "#a78bfa"
+    thinking_default: str = "expanded"
+    composer_max_height: int = 6
+
+    def __post_init__(self) -> None:
+        if self.spinner not in TUI_SPINNER_PRESETS:
+            self.spinner = "braille"
+        if not isinstance(self.spinner_text, str) or not self.spinner_text.strip():
+            self.spinner_text = "Zelyr is spinning up compute node..."
+        if not isinstance(self.prompt, str) or not self.prompt.strip() or "\n" in self.prompt:
+            self.prompt = "❯"
+        if not isinstance(self.accent, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", self.accent.strip()):
+            self.accent = "#a78bfa"
+        else:
+            self.accent = self.accent.strip().lower()
+        if str(self.thinking_default).lower() not in ("expanded", "collapsed"):
+            self.thinking_default = "expanded"
+        else:
+            self.thinking_default = str(self.thinking_default).lower()
+        try:
+            h = int(self.composer_max_height)
+        except (TypeError, ValueError):
+            h = 6
+        self.composer_max_height = max(2, min(12, h))
+
+
+def _is_width_safe_glyph(glyph: str) -> bool:
+    if not glyph or "\n" in glyph:
+        return False
+    try:
+        import wcwidth
+        from prompt_toolkit.utils import get_cwidth
+
+        for ch in glyph:
+            cw = get_cwidth(ch)
+            ww = wcwidth.wcswidth(ch)
+            if cw != ww or cw not in (1, 2):
+                return False
+        return True
+    except Exception:
+        return True
+
+
+def resolve_tui_spinner(cfg: Any) -> tuple[str, list[str], str]:
+    """Return width-safe (icon, frames, text) for the TUI loading spinner."""
+    tui_cfg = getattr(cfg, "tui", None)
+    if not isinstance(tui_cfg, TuiConfig):
+        tui_cfg = TuiConfig()
+    preset_icon, preset_frames = TUI_SPINNER_PRESETS.get(
+        tui_cfg.spinner, TUI_SPINNER_PRESETS["braille"]
+    )
+    icon = preset_icon
+    if isinstance(tui_cfg.spinner_icon, str) and tui_cfg.spinner_icon.strip():
+        cand = tui_cfg.spinner_icon.strip()
+        if _is_width_safe_glyph(cand):
+            icon = cand
+
+    frames = list(preset_frames)
+    if isinstance(tui_cfg.spinner_frames, list) and tui_cfg.spinner_frames:
+        valid = [f for f in tui_cfg.spinner_frames if isinstance(f, str) and _is_width_safe_glyph(f)]
+        if len(valid) == len(tui_cfg.spinner_frames):
+            frames = valid
+
+    return icon, frames, tui_cfg.spinner_text
+
+
 @dataclass
 class ZelyrConfig:
     """Zelyr system configuration."""
@@ -282,6 +366,12 @@ Returns:
         self.custom_tool_aliases = normalize_custom_tool_aliases(
             getattr(self, 'custom_tool_aliases', None)
         )
+        raw_tui = getattr(self, 'tui', None)
+        if isinstance(raw_tui, dict):
+            known = {f.name for f in TuiConfig.__dataclass_fields__.values()}
+            self.tui = TuiConfig(**{k: v for k, v in raw_tui.items() if k in known})
+        elif not isinstance(raw_tui, TuiConfig):
+            self.tui = TuiConfig()
     ollama_base_url: str = 'http://127.0.0.1:11434'
     provider: str = 'ollama'
     # Saved one-command inference profiles and the currently applied profile.
@@ -320,6 +410,7 @@ Returns:
     custom_thinking_tags: list[list[str]] = field(default_factory=list)
     custom_tool_tags: list[list[str]] = field(default_factory=list)
     custom_tool_aliases: dict[str, str] = field(default_factory=dict)
+    tui: TuiConfig = field(default_factory=TuiConfig)
     
     # UI / GUI Settings
     first_launch: bool = True

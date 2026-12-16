@@ -4494,6 +4494,48 @@ def test_tui_tall_viewport_composer_exact_height_and_pulse_spinner(
         assert lexer.lex_document(doc)(0) == [("class:pipeline-step", line)]
 
 
+def test_tui_config_defaults_width_guard_and_settings_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TuiConfig keeps add7db2 defaults, guards VS16 width drift, and cycles in /settings."""
+    from zelyr.config import TuiConfig, ZelyrConfig, resolve_tui_spinner
+
+    cfg = ZelyrConfig()
+    assert cfg.tui.spinner == "braille"
+    assert cfg.tui.prompt == "❯"
+    assert cfg.tui.accent == "#a78bfa"
+    assert cfg.tui.composer_max_height == 6
+    assert cfg.tui.thinking_default == "expanded"
+
+    icon, frames, text = resolve_tui_spinner(cfg)
+    assert icon == "⚙"
+    assert frames == ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"]
+    assert text == "Zelyr is spinning up compute node..."
+
+    # Width-drift VS16 icon "⚙️" is rejected and falls back to preset icon "⚙"
+    cfg_drift = ZelyrConfig(tui=TuiConfig(spinner="braille", spinner_icon="⚙️"))
+    icon_safe, _, _ = resolve_tui_spinner(cfg_drift)
+    assert icon_safe == "⚙"
+
+    monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config" / "zelyr"))
+    monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+    monkeypatch.setattr(cfg, "save", lambda: None)
+
+    rows = tui_mod._settings_rows()
+    labels = [r[0] for r in rows]
+    assert "Spinner Preset" in labels
+    assert "Accent" in labels
+
+    tui_mod.SETTINGS_INDEX = labels.index("Spinner Preset")
+    tui_mod._apply_settings_toggle(1)
+    assert cfg.tui.spinner == "bolt"
+
+    tui_mod.SETTINGS_INDEX = labels.index("Accent")
+    tui_mod._apply_settings_toggle(1)
+    assert cfg.tui.accent == "#7aa2f7"
+
+
 def test_tui_format_thought_body_word_wraps_with_rail() -> None:
     """_format_thought_body wraps on word boundaries with '  │ ' gutter and fits cols."""
     prose = (
