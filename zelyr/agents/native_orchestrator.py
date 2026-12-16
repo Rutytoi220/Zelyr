@@ -3319,7 +3319,13 @@ class NativeOrchestrator:
         edge_profile = resolve_edge_profile(str(payload["model"]), metadata=edge_meta, config=config)
         if edge_profile.is_edge:
             eff_ctx = min(eff_ctx, edge_profile.num_ctx)
-            payload.setdefault("options", {})["num_ctx"] = eff_ctx
+            opts = payload.setdefault("options", {})
+            opts["num_ctx"] = eff_ctx
+            opts.setdefault("repeat_penalty", 1.18)
+            opts.setdefault("repeat_last_n", 128)
+            opts.setdefault("num_predict", 512)
+            opts.setdefault("temperature", 0.2)
+            payload.setdefault("think", edge_profile.think)
             raw_tools = payload.get("tools") or []
             if raw_tools:
                 from zelyr.engine.schema_compact import CompactSchemaGenerator

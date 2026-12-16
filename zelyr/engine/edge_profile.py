@@ -20,6 +20,7 @@ class EdgeProfile:
     max_history_turns: int
     param_billions: Optional[float] = None
     reason: str = "standard"
+    think: bool = False
 
 
 _PARAM_SIZE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([bm])\b", re.IGNORECASE)
@@ -113,6 +114,9 @@ def resolve_edge_profile(
     reason = "edge_mode=on" if edge_mode == "on" else (
         "no_tools_cap" if missing_tools_cap else f"param_b={param_b}"
     )
+    edge_think = bool(getattr(config, "edge_think", False))
+    if param_b is not None and param_b <= 1.5 and getattr(config, "edge_think", None) is None:
+        edge_think = False
     return EdgeProfile(
         is_edge=True,
         use_native_tools=use_native,
@@ -122,6 +126,7 @@ def resolve_edge_profile(
         max_history_turns=max_hist,
         param_billions=param_b,
         reason=reason,
+        think=edge_think,
     )
 
 
@@ -175,13 +180,20 @@ def build_micro_system_prompt(
         lines.append(f"- {name}({arg_list}): {desc}")
 
     if not use_native_tools and tool_names:
-        top = tool_names[0]
-        if top == "execute_command":
-            lines.append("Tool call example: <shell>ls -la</shell>")
-        elif top == "web_search":
-            lines.append("Tool call example: <web_search>python release</web_search>")
-        else:
-            lines.append(f'Tool call example: <{top}>{{"query": "..."}}</{top}>')
+        lines.append(
+            "When a tool is needed, output ONLY the XML tool tag on its own line; never list tools in prose."
+        )
+        examples = []
+        for t in tool_names[:2]:
+            if t == "execute_command":
+                examples.append("<shell>ls -la</shell>")
+            elif t == "read_file":
+                examples.append("<file_read>README.md</file_read>")
+            elif t == "web_search":
+                examples.append("<web_search>python release</web_search>")
+            else:
+                examples.append(f'<{t}>{{"query": "..."}}</{t}>')
+        lines.append("Examples: " + " | ".join(examples))
 
     mem = str(memory_snippet or "").strip()
     if mem:

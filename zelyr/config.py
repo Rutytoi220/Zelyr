@@ -417,6 +417,7 @@ Returns:
     edge_max_observation_chars: int = 600
     edge_max_history_turns: int = 4
     edge_native_tools: Optional[bool] = None
+    edge_think: bool = False
     
     # UI / GUI Settings
     first_launch: bool = True
