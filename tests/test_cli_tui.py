@@ -4146,10 +4146,17 @@ def test_tui_shift_enter_and_ctrl_enter_insert_newline_without_submitting(
     monkeypatch.setattr(tui_mod, "active_modal", None)
     monkeypatch.setattr(tui_mod, "PROMPT_HISTORY_STRINGS", [])
 
+    from zelyr.agents.native_orchestrator import NativeOrchestrator
     from zelyr.config import ZelyrConfig
 
     cfg = ZelyrConfig()
     monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
+
+    async def _noop_stream(self: Any, payload: Any) -> Any:
+        if False:
+            yield {}
+
+    monkeypatch.setattr(NativeOrchestrator, "generate_stream", _noop_stream)
 
     drive_errors: list[BaseException] = []
 
@@ -4201,7 +4208,9 @@ def test_tui_shift_enter_and_ctrl_enter_insert_newline_without_submitting(
                         app.exit()
 
                 app.create_background_task(_drive())
-                await asyncio.wait_for(app.run_async(), timeout=10.0)
+                await asyncio.wait_for(
+                    app.run_async(set_exception_handler=False), timeout=10.0
+                )
 
     asyncio.run(_run())
     if drive_errors:
