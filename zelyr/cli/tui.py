@@ -5490,7 +5490,10 @@ def create_tui_app() -> Application[None]:
     async def listen_to_bus():
         from zelyr.core.ipc import SYSTEM_BUS
         while True:
-            message = await SYSTEM_BUS.get()
+            try:
+                message = await SYSTEM_BUS.get()
+            except RuntimeError:
+                return
             if isinstance(message, dict) and message.get("type") == "human_interrupt":
                 await INTERRUPT_QUEUE.put(message)
             else:

@@ -4142,17 +4142,29 @@ def test_tui_shift_enter_and_ctrl_enter_insert_newline_without_submitting(
     monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config" / "zelyr"))
     monkeypatch.setenv("ZELYR_DISABLE_NOTIFY", "1")
     monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
+    monkeypatch.setattr(tui_mod, "MODAL_VISIBLE", False)
+    monkeypatch.setattr(tui_mod, "active_modal", None)
+    monkeypatch.setattr(tui_mod, "PROMPT_HISTORY_STRINGS", [])
 
     from zelyr.config import ZelyrConfig
 
     cfg = ZelyrConfig()
     monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
 
+    drive_errors: list[BaseException] = []
+
     async def _run() -> None:
         with create_pipe_input() as pipe_input:
             with create_app_session(input=pipe_input, output=DummyOutput()):
                 app = create_tui_app()
                 input_buf = app.current_buffer
+
+                async def _wait_for(predicate: Any, timeout_s: float = 2.0) -> None:
+                    deadline = asyncio.get_running_loop().time() + timeout_s
+                    while not predicate():
+                        if asyncio.get_running_loop().time() >= deadline:
+                            break
+                        await asyncio.sleep(0.02)
 
                 async def _drive() -> None:
                     try:
@@ -4168,18 +4180,23 @@ def test_tui_shift_enter_and_ctrl_enter_insert_newline_without_submitting(
                         pipe_input.send_text("line3")
                         pipe_input.send_text("\x1b[13;5u")  # Kitty/CSI-u Ctrl+Enter
                         pipe_input.send_text("line4")
-                        await asyncio.sleep(0.05)
-                        assert input_buf.text == "line1\nline2\nline2b\nline2c\nline3\nline4"
+                        expected_multi = "line1\nline2\nline2b\nline2c\nline3\nline4"
+                        await _wait_for(lambda: input_buf.text == expected_multi)
+                        assert input_buf.text == expected_multi
                         assert not tui_mod.MODAL_VISIBLE
                         pipe_input.send_text("\r")  # Plain Enter submits
-                        await asyncio.sleep(0.05)
+                        await _wait_for(
+                            lambda: input_buf.text == "" and bool(tui_mod.PROMPT_HISTORY_STRINGS)
+                        )
                         assert input_buf.text == ""
                         # Also verify Shift+Enter with leading '/' (slash menu open) inserts '\n'
                         pipe_input.send_text("/res")
                         pipe_input.send_text("\x1b[13;2u")
-                        await asyncio.sleep(0.05)
+                        await _wait_for(lambda: input_buf.text == "/res\n")
                         assert input_buf.text == "/res\n"
                         assert not tui_mod.MODAL_VISIBLE
+                    except BaseException as exc:
+                        drive_errors.append(exc)
                     finally:
                         app.exit()
 
@@ -4187,6 +4204,8 @@ def test_tui_shift_enter_and_ctrl_enter_insert_newline_without_submitting(
                 await asyncio.wait_for(app.run_async(), timeout=10.0)
 
     asyncio.run(_run())
+    if drive_errors:
+        raise drive_errors[0]
     assert tui_mod.PROMPT_HISTORY_STRINGS[-1] == "line1\nline2\nline2b\nline2c\nline3\nline4"
 
 
@@ -4484,7 +4503,7 @@ def test_tui_tall_viewport_composer_exact_height_and_pulse_spinner(
 
     assert get_cwidth("⚙") == wcwidth.wcswidth("⚙") == 1
     frames = ("⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷")
-    lexer = tui_mod.ZelyrChatLexer()
+    lexer = tui_mod.CognitiveLexer()
     for frame in frames:
         assert get_cwidth(frame) == wcwidth.wcswidth(frame) == 1
         for gear in ("⚙", "⚙️"):
