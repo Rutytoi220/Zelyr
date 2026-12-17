@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-17
+
+### Added
+- **1B / Edge Runtime Profile (`zelyr.engine.edge_profile`, `[edge]` config)**: Automatic detection for `<= 2.2B` and completion-only models (`3072` `num_ctx`, Top-3 intent-routed tools, `< 1,100`-char micro system prompt with `/no_think`, `600`-char observation compaction, history turn capping, edge-safe decoding options, `/status` edge telemetry, and loopback/live `zelyr run` E2E coverage).
+- **Multi-Dialect Protocol & Tag Adapter (`zelyr.llm.protocol_tags`, `zelyr.llm.thinking_parser`)**: Unified streaming-safe thinking, control-token, and multi-dialect tool-call extraction across Qwen3/Coder XML, Gemma 4, Mistral `[TOOL_CALLS]`, DeepSeek V3/DSML, OpenAI Harmony, Liquid Pythonic calls, and direct `<shell>` / `<web_search>` tags with code-fence isolation and custom tag/alias config support.
+- **Declarative `[tui]` Customization & Kitty TUI Polish (`TuiConfig`, `/settings`)**: Zero-config defaults with `config.toml` and live `/settings` overrides (`spinner`, `accent`, `prompt`, `thinking_default`, `composer_max_height`), `get_cwidth == wcwidth` glyph drift protection, full-height Braille spinner frames, 1-row auto-growing multi-line composer with `Shift+Enter` / `Ctrl+Enter` / CSI-u `Ctrl+<key>` support inside the alternate screen, word-wrapped thought blocks with persistent `│` rail, hanging indents on multi-line user turns, and `/resume` picker/replay fixes.
+
+### Fixed
+- **CI Reliability Hardening**: Added `concurrency` cancellation, explicit job/step timeouts, and `ZELYR_DISABLE_NOTIFY=1` in `.github/workflows/ci.yml`; fixed `CognitiveLexer` test reference, `SYSTEM_BUS` cross-loop teardown in `zelyr/cli/tui.py`, and deterministic `Shift+Enter` pipe-input test isolation.
+
 ## [1.5.0] - 2026-12-12
 
 ### Added
@@ -292,7 +302,8 @@ This release hardens the build system, wires in OTA capabilities, and eliminates
 - **AppImage Build Resilience:** Fortified `scripts/build_appimage.sh` with correct `usr/share/applications` AppDir directory structure and explicit `set -e` failure trapping.
 - **Circuit Breakers:** `SystemHealthWatchdog` now survives nested permission errors silently rather than stalling the central EventBus.
 
-[Unreleased]: https://github.com/Rutytoi220/Zelyr/compare/v1.5.0...HEAD
+[Unreleased]: https://github.com/Rutytoi220/Zelyr/compare/v1.5.1...HEAD
+[1.5.1]: https://github.com/Rutytoi220/Zelyr/compare/v1.5.0...v1.5.1
 [1.5.0]: https://github.com/Rutytoi220/Zelyr/compare/v1.4.1...v1.5.0
 [1.4.1]: https://github.com/Rutytoi220/Zelyr/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/Rutytoi220/Zelyr/compare/v1.2.0-rc1...v1.4.0
