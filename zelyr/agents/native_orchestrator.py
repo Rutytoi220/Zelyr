@@ -3311,6 +3311,7 @@ class NativeOrchestrator:
 
         from zelyr.engine.edge_profile import (
             build_micro_system_prompt,
+            edge_should_attach_tools,
             resolve_edge_profile,
             select_edge_tools,
         )
@@ -3326,12 +3327,14 @@ class NativeOrchestrator:
             opts.setdefault("num_predict", 768)
             opts.setdefault("temperature", 0.2)
             payload.setdefault("think", edge_profile.think)
+            user_query = self._extract_current_user_prompt(payload.get("messages"))
+            attach_tools = edge_should_attach_tools(user_query)
             raw_tools = payload.get("tools") or []
-            if raw_tools:
+            if attach_tools and raw_tools:
                 from zelyr.engine.schema_compact import CompactSchemaGenerator
 
                 selected = select_edge_tools(
-                    self._extract_current_user_prompt(payload.get("messages")),
+                    user_query,
                     raw_tools,
                     max_tools=edge_profile.max_tools,
                 )
@@ -3339,10 +3342,18 @@ class NativeOrchestrator:
                 payload["tools"] = selected
             else:
                 selected = []
+                payload.pop("tools", None)
+                # Strip [Active Window: ...] header on text-only 1B queries so tiny models don't get distracted by window metadata
+                for _m in payload.get("messages") or []:
+                    if isinstance(_m, dict) and _m.get("role") == "user":
+                        _c = _m.get("content")
+                        if isinstance(_c, str) and _c.startswith("[Active Window:"):
+                            _m["content"] = re.sub(r"^\[Active Window:[^\]]*\]\s*", "", _c)
             micro_sys = build_micro_system_prompt(
                 selected,
-                use_native_tools=edge_profile.use_native_tools,
+                use_native_tools=edge_profile.use_native_tools if attach_tools else False,
                 no_think=not edge_profile.think,
+                include_tools=attach_tools,
             )
             msgs = list(payload.get("messages") or [])
             if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system":

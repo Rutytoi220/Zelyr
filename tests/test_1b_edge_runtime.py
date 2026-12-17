@@ -11,6 +11,7 @@ from zelyr.config import ZelyrConfig
 from zelyr.engine.edge_profile import (
     build_micro_system_prompt,
     compact_edge_observation,
+    edge_should_attach_tools,
     resolve_edge_profile,
     select_edge_tools,
 )
@@ -102,3 +103,32 @@ def test_edge_error_observation_is_single_actionable_line() -> None:
     assert err.startswith("[error] read_file:")
     assert "Fix:" in err
     assert len(err) <= 600
+
+
+@pytest.mark.parametrize(
+    "query,expected",
+    [
+        ("Reply with only the word PONG", False),
+        ('[Active Window: title="agy", class="kitty", workspace=11]\nReply with only the word PONG', False),
+        ("hi", False),
+        ("yo", False),
+        ("What is 2 + 2?", False),
+        ("Explain what a closure is in 2 sentences", False),
+        ("Write hi to hello.txt", True),
+        ("List the files in this directory and summarize README.md in 2 short bullets", True),
+        ("Check network DNS", True),
+        ("Run pytest", True),
+        ("Search the web for Python 3.12", True),
+        ("Read notes.txt", True),
+    ],
+)
+def test_edge_should_attach_tools_gating(query: str, expected: bool) -> None:
+    assert edge_should_attach_tools(query) is expected
+
+
+def test_micro_system_prompt_without_tools_is_minimal() -> None:
+    prompt = build_micro_system_prompt([], use_native_tools=False, no_think=True, include_tools=False)
+    assert prompt.startswith("/no_think\n")
+    assert len(prompt) < 300
+    assert "<shell>" not in prompt
+    assert "execute_command" not in prompt

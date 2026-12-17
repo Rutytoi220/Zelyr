@@ -130,6 +130,45 @@ def resolve_edge_profile(
     )
 
 
+_NON_TOOL_GREETING_RE = re.compile(
+    r"^\s*(?:hi|hello|hey|yo|sup|thanks|thank you|ok|okay|ping|pong)[!?.]*\s*$",
+    re.IGNORECASE,
+)
+_TEXT_ONLY_DIRECTIVE_RE = re.compile(
+    r"^\s*(?:reply|respond|answer|say|output|print)\s+(?:with\s+)?only\b",
+    re.IGNORECASE,
+)
+_TOOL_ACTION_HINT_RE = re.compile(
+    r"(?:"
+    r"\.[a-z0-9]{1,5}\b"  # file extensions like .md, .py, .txt, .json, .toml
+    r"|(?<!\d)/(?!\d)|\./"  # paths (excluding division like 4/2)
+    r"|\b(?:file|files|directory|dir|folder|repo|repository|git|branch|commit"
+    r"|shell|bash|cmd|command|terminal|script|pytest|test|tests|build|install"
+    r"|web|url|http|https|search|browse|fetch|network|dns|ping|port|ip"
+    r"|window|desktop|clipboard|notification|media|memory|process|journal|log"
+    r"|list|read|write|create|edit|delete|remove|run|exec|execute|check|inspect"
+    r"|find|open|close|fix|debug|save|remember)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+_ACTIVE_WINDOW_PREFIX_RE = re.compile(
+    r"^(?:\[(?:Active Window|Clipboard|System)[^\]]*\]\s*\n)+",
+    re.IGNORECASE,
+)
+
+
+def edge_should_attach_tools(query: str) -> bool:
+    """Return True if a 1B edge prompt has tool/workspace/web/system intent."""
+    q = _ACTIVE_WINDOW_PREFIX_RE.sub("", str(query or "")).strip()
+    if not q:
+        return False
+    if _NON_TOOL_GREETING_RE.match(q) or _TEXT_ONLY_DIRECTIVE_RE.match(q):
+        return False
+    return bool(_TOOL_ACTION_HINT_RE.search(q))
+
+
 def select_edge_tools(
     query: str,
     all_schemas: Sequence[Dict[str, Any]],
@@ -164,11 +203,15 @@ def build_micro_system_prompt(
     use_native_tools: bool,
     memory_snippet: str = "",
     no_think: bool = False,
+    include_tools: bool = True,
 ) -> str:
     """Build a compact (<280 tokens) system prompt for 1B / edge models."""
     lines = []
     if no_think:
         lines.append("/no_think")
+    if not include_tools:
+        lines.append("Local assistant. Answer directly and concisely.")
+        return "\n".join(lines)
     lines.append("Local Linux assistant. Use tools only when needed; be concise.")
     tool_names: list[str] = []
     for schema in tools:

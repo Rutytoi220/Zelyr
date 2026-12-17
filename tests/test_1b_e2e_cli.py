@@ -175,3 +175,5 @@ def test_live_ollama_1b_zelyr_run(tmp_path: Path) -> None:
     assert res.returncode == 0, res.stderr
     cleaned = re.sub(r"<think>.*?</think>", "", res.stdout, flags=re.DOTALL).strip()
     assert "PONG" in cleaned.upper()
+    assert "actions=0" in res.stderr
+    assert not Path("/tmp/workspace.txt").exists()
