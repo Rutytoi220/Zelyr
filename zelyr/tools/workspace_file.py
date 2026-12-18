@@ -74,6 +74,51 @@ def _unescape_double_escaped_text(text: str, suffix: str = "") -> str:
     return decoded
 
 
+_PATCH_QUOTE_ESCAPE_RE = re.compile(r'\\(\\|"|\')')
+_PATCH_FULL_ESCAPE_RE = re.compile(r'\\(\\|"|\'|n|t|r)')
+
+
+def _unescape_patch_quotes(text: str) -> str:
+    """Decode double-escaped quotes (\\\" / \\') and escaped backslashes without altering newlines."""
+    if not text or ('\\"' not in text and "\\'" not in text):
+        return text
+    return _PATCH_QUOTE_ESCAPE_RE.sub(lambda m: m.group(1), text)
+
+
+def _unescape_patch_all(text: str) -> str:
+    """Decode double-escaped quotes, newlines, tabs, and backslashes in a single pass."""
+    if not text or "\\" not in text:
+        return text
+    _map = {"\\": "\\", '"': '"', "'": "'", "n": "\n", "t": "\t", "r": "\r"}
+    return _PATCH_FULL_ESCAPE_RE.sub(lambda m: _map[m.group(1)], text)
+
+
+def _build_patch_unescape_candidates(
+    search_text: str,
+    replace_text: str,
+    suffix: str,
+) -> List[tuple[str, str]]:
+    """Build deterministic, deduplicated unescape candidates when exact patch search fails."""
+    candidates: List[tuple[str, str]] = []
+    seen = {(search_text, replace_text)}
+
+    def _add(s: str, r: str) -> None:
+        if s and (s, r) not in seen:
+            seen.add((s, r))
+            candidates.append((s, r))
+
+    if "\n" not in search_text and "\\n" in search_text:
+        _add(
+            _unescape_double_escaped_text(search_text, suffix=suffix),
+            _unescape_double_escaped_text(replace_text, suffix=suffix),
+        )
+    if '\\"' in search_text or "\\'" in search_text:
+        _add(_unescape_patch_quotes(search_text), _unescape_patch_quotes(replace_text))
+    if "\\" in search_text and any(tok in search_text for tok in ('\\"', "\\'", "\\n", "\\t")):
+        _add(_unescape_patch_all(search_text), _unescape_patch_all(replace_text))
+    return candidates
+
+
 def _validate_python_syntax(content: str, target_path: Path, action_label: str) -> Optional[ToolResult]:
     """Return an error ToolResult if a .py file has a SyntaxError, else None."""
     if target_path.suffix.lower() != ".py":
@@ -610,11 +655,6 @@ class ManageWorkspaceFileTool(BaseTool):
 
             try:
                 current_content = target_path.read_text(encoding="utf-8", errors="replace")
-                if "\n" in current_content and "\n" not in search_text and "\\n" in search_text:
-                    unescaped_search = _unescape_double_escaped_text(search_text, suffix=target_path.suffix)
-                    if unescaped_search in current_content:
-                        search_text = unescaped_search
-                        replace_text = _unescape_double_escaped_text(replace_text, suffix=target_path.suffix)
                 count = current_content.count(search_text)
                 tolerant_span: Optional[tuple[int, int, int]] = None
                 tolerant_match_lines: Optional[List[int]] = None
@@ -627,6 +667,29 @@ class ManageWorkspaceFileTool(BaseTool):
                     elif len(tws_spans) > 1:
                         count = len(tws_spans)
                         tolerant_match_lines = [s[2] for s in tws_spans]
+
+                if count == 0:
+                    for cand_search, cand_replace in _build_patch_unescape_candidates(
+                        search_text, replace_text, target_path.suffix
+                    ):
+                        c_count = current_content.count(cand_search)
+                        c_span: Optional[tuple[int, int, int]] = None
+                        c_lines: Optional[List[int]] = None
+                        if c_count == 0 and "\n" in cand_search:
+                            tws_spans = self._find_trailing_ws_tolerant_spans(current_content, cand_search)
+                            if len(tws_spans) == 1:
+                                c_span = tws_spans[0]
+                                c_count = 1
+                            elif len(tws_spans) > 1:
+                                c_count = len(tws_spans)
+                                c_lines = [s[2] for s in tws_spans]
+                        if c_count >= 1:
+                            search_text = cand_search
+                            replace_text = cand_replace
+                            count = c_count
+                            tolerant_span = c_span
+                            tolerant_match_lines = c_lines
+                            break
 
                 if count == 0:
                     nearby = self._find_nearby_context(current_content, search_text)

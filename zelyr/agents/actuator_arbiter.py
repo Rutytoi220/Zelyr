@@ -300,6 +300,7 @@ class ActuatorArbiter:
     CODING_CORE_TOOLS = frozenset({
         "manage_workspace_file",
         "search_code",
+        "git_workspace",
         "execute_command",
         "verify_outcome",
         "manage_dev_server",
@@ -312,6 +313,8 @@ class ActuatorArbiter:
         "manage_media_playback",
         "send_desktop_notification",
         "inspect_network",
+        "manage_routine",
+        "remember_fact",
         "interact_with_browser",
         "web_search",
         "fetch_web_page",
@@ -345,7 +348,7 @@ class ActuatorArbiter:
     @classmethod
     def has_pure_repo_coding_intent(cls, task: str) -> bool:
         """Return True when a prompt targets pure repository coding/testing without desktop/browser/OS-admin intent."""
-        task_clean = re.sub(r"\[Active Window:[^\]]*\]\s*", "", task or "")
+        task_clean = re.sub(r"\[(?:Active Window|Workspace CWD):[^\]]*\]\s*", "", task or "")
         task_lower = task_clean.lower().strip()
         if not task_lower:
             return False
@@ -409,8 +412,10 @@ class ActuatorArbiter:
         "pc-port-debug": ("port", "listen", "process", "pid", "dev", "server", "log", "journal", "conflict", "8000", "3000"),
     }
     _SMALL_MODEL_TOOL_HINTS: Dict[str, Tuple[str, ...]] = {
-        "manage_workspace_file": ("file", "folder", "directory", "read", "write", "patch", "mkdir", "rollback", "tree", "organize", "move"),
-        "execute_command": ("command", "shell", "run", "check", "inspect", "ps", "ss", "df", "free", "uptime", "find", "move", "mv", "mkdir"),
+        "manage_workspace_file": ("file", "folder", "directory", "read", "write", "patch", "mkdir", "rollback", "tree", "organize", "move", "repo", "repository", "code"),
+        "search_code": ("search", "grep", "find", "code", "codebase", "repo", "repository", "function", "class", "symbol", "files", "inspect"),
+        "git_workspace": ("git", "diff", "status", "commit", "branch", "log", "repo", "repository"),
+        "execute_command": ("command", "shell", "run", "pytest", "test", "tests", "check", "inspect", "ps", "ss", "df", "free", "uptime", "find", "move", "mv", "mkdir"),
         "manage_system_process": ("process", "pid", "kill", "ps", "uptime", "cpu"),
         "query_system_journal": ("journal", "journalctl", "systemd", "log", "error", "service"),
         "system_info": ("cpu", "memory", "ram", "disk", "os", "system", "host"),
@@ -522,7 +527,7 @@ class ActuatorArbiter:
             return list(schemas)
 
         limit = max(1, int(max_tools))
-        prompt_lower = re.sub(r"\[Active Window:[^\]]*\]\s*", "", str(prompt or "")).lower()
+        prompt_lower = re.sub(r"\[(?:Active Window|Workspace CWD):[^\]]*\]\s*", "", str(prompt or "")).lower()
         if isinstance(active_window, dict):
             window_text = " ".join(
                 str(active_window.get(k) or "")
@@ -534,9 +539,12 @@ class ActuatorArbiter:
         query_tokens = set(re.findall(r"[a-z0-9][a-z0-9_.-]*", query_text))
 
         desktop_intent = cls.has_explicit_desktop_gui_intent(prompt_lower) or cls.has_explicit_window_control_intent(prompt_lower)
+        pure_coding_intent = cls.has_pure_repo_coding_intent(prompt_lower)
         browser_intent = any(re.search(p, prompt_lower) for p in TIER_2_PATTERNS) or any(
             tok in query_tokens for tok in ("browser", "tab", "web", "url", "chrome", "chromium", "zen")
         ) or is_browser_window(active_window)
+        if pure_coding_intent and not any(re.search(p, prompt_lower) for p in TIER_2_PATTERNS):
+            browser_intent = False
         web_lookup_intent = bool(
             re.search(
                 r"\b(look\s*up|search(?:\s+the)?\s+web|web\s+search|fetch|retrieve|download|local\s+(?:page|url|endpoint)|https?://)\b",
@@ -578,6 +586,8 @@ class ActuatorArbiter:
                 score += 90
             if desktop_intent and norm in {"manage_desktop_window", "desktop_control", "capture_screen", "interact_with_ui"}:
                 score += 50
+            if pure_coding_intent and norm in cls.CODING_CORE_TOOLS:
+                score += 80
             if norm in {"execute_command", "manage_workspace_file"} and any(
                 tok in query_tokens for tok in ("file", "files", "folder", "directory", "organize", "move", "port", "process", "journal", "disk", "cpu")
             ):
@@ -605,10 +615,15 @@ class ActuatorArbiter:
         # Web research turns intentionally prioritize DOM/search tools instead.
         reserve_core = not (browser_intent or web_lookup_intent)
         if reserve_core:
+            reserved_names = (
+                ("manage_workspace_file", "search_code", "execute_command", "git_workspace")
+                if pure_coding_intent
+                else ("execute_command", "manage_workspace_file")
+            )
             for _, _, schema in ranked:
                 fn_obj = schema.get("function") if isinstance(schema.get("function"), dict) else {}
                 name = str(fn_obj.get("name") or schema.get("name") or "")
-                if name in ("execute_command", "manage_workspace_file"):
+                if name in reserved_names:
                     if _append(schema):
                         return result
 
@@ -686,7 +701,7 @@ class ActuatorArbiter:
     @classmethod
     def has_cross_surface_browser_and_desktop_intent(cls, task: str) -> bool:
         """Return True when task explicitly spans both browser automation and desktop GUI surfaces."""
-        task_clean = re.sub(r"\[Active Window:[^\]]*\]\s*", "", task or "")
+        task_clean = re.sub(r"\[(?:Active Window|Workspace CWD):[^\]]*\]\s*", "", task or "")
         task_lower = task_clean.lower().strip()
         if not task_lower:
             return False
@@ -706,7 +721,7 @@ class ActuatorArbiter:
     @classmethod
     def has_explicit_desktop_gui_intent(cls, task: str) -> bool:
         """Return True only when the task explicitly requests desktop GUI observation or input actuation."""
-        task_clean = re.sub(r"\[Active Window:[^\]]*\]\s*", "", task or "")
+        task_clean = re.sub(r"\[(?:Active Window|Workspace CWD):[^\]]*\]\s*", "", task or "")
         task_lower = task_clean.lower().strip()
         if not task_lower:
             return False
@@ -726,7 +741,7 @@ class ActuatorArbiter:
     @classmethod
     def has_explicit_window_control_intent(cls, task: str) -> bool:
         """Return True when task explicitly requests compositor window/workspace control or desktop GUI focus."""
-        task_clean = re.sub(r"\[Active Window:[^\]]*\]\s*", "", task or "")
+        task_clean = re.sub(r"\[(?:Active Window|Workspace CWD):[^\]]*\]\s*", "", task or "")
         task_lower = task_clean.lower().strip()
         if not task_lower:
             return False
@@ -762,7 +777,7 @@ class ActuatorArbiter:
             Tier identifier: 'tier1_ipc', 'tier2_browser', or 'tier3_vision'.
         """
         # Strip injected telemetry header if present so window metadata doesn't pollute task intent
-        task_clean = re.sub(r"\[Active Window:[^\]]*\]\s*", "", task or "")
+        task_clean = re.sub(r"\[(?:Active Window|Workspace CWD):[^\]]*\]\s*", "", task or "")
         task_lower = task_clean.lower().strip()
         browser_active = is_browser_window(active_window)
         has_functioning_dom_bridge = browser_active and bridge_connected

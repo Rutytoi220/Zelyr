@@ -326,6 +326,28 @@ class NativeOrchestrator:
         return (str(func_name or "").strip().lower(), json.dumps(norm, sort_keys=True, separators=(",", ":"), default=str))
 
     @staticmethod
+    def _extract_failure_scope(func_name: str, func_args: Any) -> Tuple[str, str, str]:
+        """Return a normalized (tool, action, path) scope for repeated-failure tracking."""
+        norm_tool = str(func_name or "").strip().lower()
+        args_dict = func_args if isinstance(func_args, dict) else {}
+        raw_action = str(args_dict.get("action") or "").strip().lower()
+        if raw_action == "replace":
+            raw_action = "patch"
+        raw_path = ""
+        for key in ("path", "file_path", "target"):
+            val = args_dict.get(key)
+            if isinstance(val, str) and val.strip():
+                raw_path = val.strip()
+                break
+        norm_path = ""
+        if raw_path:
+            cleaned = raw_path.replace("\\", "/")
+            if cleaned not in (".", "./"):
+                normed = os.path.normpath(cleaned).replace("\\", "/")
+                norm_path = "" if normed == "." else normed.lstrip("./") if normed.startswith("./") else normed
+        return (norm_tool, raw_action, norm_path)
+
+    @staticmethod
     def _normalize_error_signature(func_name: str, error_type: str, error_text: str) -> Tuple[str, str, str]:
         """Normalize an error into a stable signature for repeated-identical-error detection."""
         clean = re.sub(r"\s+", " ", str(error_text or "").strip().lower())
@@ -2800,22 +2822,53 @@ class NativeOrchestrator:
                     except Exception:
                         pass
 
-                active_win_header = await self.get_active_window_context()
-                if active_win_header:
+                raw_user_for_ctx = ""
+                for msg in reversed(payload.get("messages", [])):
+                    if msg.get("role") == "user":
+                        c_val = msg.get("content", "")
+                        if isinstance(c_val, str):
+                            raw_user_for_ctx = c_val
+                        elif isinstance(c_val, list):
+                            raw_user_for_ctx = " ".join(
+                                p.get("text", "") for p in c_val if isinstance(p, dict) and p.get("type") == "text"
+                            )
+                        break
+
+                from zelyr.agents.actuator_arbiter import ActuatorArbiter as _CtxArbiter
+
+                if _CtxArbiter.has_pure_repo_coding_intent(raw_user_for_ctx):
+                    cwd_header = f'[Workspace CWD: "{os.getcwd()}"]'
                     for msg in reversed(payload.get("messages", [])):
                         if msg.get("role") == "user":
                             content = msg.get("content", "")
                             if isinstance(content, str):
-                                if "[Active Window:" not in content:
-                                    msg["content"] = f"{active_win_header}\n{content}"
+                                if "[Workspace CWD:" not in content:
+                                    msg["content"] = f"{cwd_header}\n{content}"
                             elif isinstance(content, list):
                                 for part in content:
                                     if isinstance(part, dict) and part.get("type") == "text":
                                         t = part.get("text", "")
-                                        if "[Active Window:" not in t:
-                                            part["text"] = f"{active_win_header}\n{t}"
+                                        if "[Workspace CWD:" not in t:
+                                            part["text"] = f"{cwd_header}\n{t}"
                                         break
                             break
+                else:
+                    active_win_header = await self.get_active_window_context()
+                    if active_win_header:
+                        for msg in reversed(payload.get("messages", [])):
+                            if msg.get("role") == "user":
+                                content = msg.get("content", "")
+                                if isinstance(content, str):
+                                    if "[Active Window:" not in content:
+                                        msg["content"] = f"{active_win_header}\n{content}"
+                                elif isinstance(content, list):
+                                    for part in content:
+                                        if isinstance(part, dict) and part.get("type") == "text":
+                                            t = part.get("text", "")
+                                            if "[Active Window:" not in t:
+                                                part["text"] = f"{active_win_header}\n{t}"
+                                            break
+                                break
 
             # Query relevance-based persistent memory (Phase 2 token-budgeted hydration)
             user_prompt = ""
@@ -2871,7 +2924,7 @@ class NativeOrchestrator:
             if user_prompt and not is_retry and not is_recovery_turn:
                 try:
                     from zelyr.engine.memory_hydration import MemoryHydrator
-                    clean_search = re.sub(r"\[Active Window:.*?\]\n?", "", user_prompt).strip()
+                    clean_search = re.sub(r"\[(?:Active Window|Workspace CWD):.*?\]\n?", "", user_prompt).strip()
                     hydrator = MemoryHydrator(db_path=eff_db_path, max_tokens=350)
                     recalled_mems = hydrator.get_relevant_memories(clean_search)
                     mem_block = hydrator.format_recalled_memory_block(recalled_mems)
@@ -2953,14 +3006,14 @@ class NativeOrchestrator:
                 elif isinstance(c, list):
                     user_query_for_intent = " ".join(part.get("text", "") for part in c if isinstance(part, dict))
                 break
-        if user_query_for_intent.startswith("[Active Window:"):
+        if user_query_for_intent.startswith(("[Active Window:", "[Workspace CWD:")):
             parts = user_query_for_intent.split("\n", 1)
             if len(parts) > 1:
                 user_query_for_intent = parts[1]
             else:
-                user_query_for_intent = re.sub(r"^\[Active Window:.*?\]\s*", "", user_query_for_intent)
+                user_query_for_intent = re.sub(r"^\[(?:Active Window|Workspace CWD):.*?\]\s*", "", user_query_for_intent)
         else:
-            user_query_for_intent = re.sub(r"^\[Active Window:[^\]]*\]\s*", "", user_query_for_intent)
+            user_query_for_intent = re.sub(r"^\[(?:Active Window|Workspace CWD):[^\]]*\]\s*", "", user_query_for_intent)
         is_interface_action = self.is_interface_action_query(user_query_for_intent)
 
         # Inspect query intent, active window, and bridge connectivity to filter active schemas
@@ -4330,7 +4383,7 @@ class NativeOrchestrator:
                             "[SYSTEM EVALUATION",
                         )):
                             continue
-                        c_clean = re.sub(r"^\[Active Window:[^\]]*\]\s*", "", c_txt).strip()
+                        c_clean = re.sub(r"^\[(?:Active Window|Workspace CWD):[^\]]*\]\s*", "", c_txt).strip()
                         if c_clean:
                             clean_user_prompt = c_clean
                             break
@@ -5141,21 +5194,53 @@ class NativeOrchestrator:
                             eff_ledger.set_stop_reason("repeated_failure_loop")
                     elif (
                         not is_read_tool
-                        and int(recovery_state.get("consecutive_error_count", 0)) >= 2
-                        and isinstance(recovery_state.get("consecutive_error_sig"), tuple)
-                        and recovery_state["consecutive_error_sig"][0] == str(func_name or "").strip().lower()
-                        and last_failed_info is not None
-                        and last_failed_info.get("tool") == str(func_name or "").strip().lower()
-                    ):
-                        # Consecutive identical error signature loop without intervening inspection/correction
-                        rejection_reason = "repeated_failure_loop"
-                        rejection_detail = (
-                            f"Tool '{func_name}' repeatedly returned the same error ({recovery_state['consecutive_error_sig'][1]}). "
-                            "Stopping this recovery path to avoid wasting budget; inspect help/options or report the limitation."
+                        and (
+                            (
+                                int(recovery_state.get("consecutive_error_count", 0)) >= 2
+                                and isinstance(recovery_state.get("consecutive_error_sig"), tuple)
+                                and recovery_state["consecutive_error_sig"][0] == str(func_name or "").strip().lower()
+                                and last_failed_info is not None
+                                and last_failed_info.get("scope") == self._extract_failure_scope(func_name, func_args)
+                            )
+                            or (
+                                self._extract_failure_scope(func_name, func_args)[2] != ""
+                                and int(
+                                    recovery_state.get("file_failure_streaks", {}).get(
+                                        (
+                                            self._extract_failure_scope(func_name, func_args)[0],
+                                            self._extract_failure_scope(func_name, func_args)[2],
+                                        ),
+                                        0,
+                                    )
+                                )
+                                >= 4
+                            )
                         )
+                    ):
+                        # Consecutive identical error signature loop on the same (tool, action, path),
+                        # or persistent same-file failure ping-pong (>= 4 consecutive failures on same file).
+                        _curr_scope = self._extract_failure_scope(func_name, func_args)
+                        _scope_parts = [p for p in (f"action='{_curr_scope[1]}'" if _curr_scope[1] else "", f"path='{_curr_scope[2]}'" if _curr_scope[2] else "") if p]
+                        _scope_desc = f" ({', '.join(_scope_parts)})" if _scope_parts else ""
+                        _err_label = (
+                            recovery_state["consecutive_error_sig"][1]
+                            if isinstance(recovery_state.get("consecutive_error_sig"), tuple)
+                            else "REPEATED_ERROR"
+                        )
+                        rejection_reason = "repeated_failure_loop"
+                        if _curr_scope[1] or _curr_scope[2]:
+                            rejection_detail = (
+                                f"Tool '{func_name}'{_scope_desc} repeatedly failed ({_err_label}). "
+                                "Inspect the exact target lines with 'read', switch to a different action (e.g. 'write'), or edit a different file."
+                            )
+                        else:
+                            rejection_detail = (
+                                f"Tool '{func_name}' repeatedly returned the same error ({_err_label}). "
+                                "Stopping this recovery path to avoid wasting budget; inspect help/options or report the limitation."
+                            )
+                            force_disable_next = True
                         if hasattr(eff_ledger, "set_stop_reason"):
                             eff_ledger.set_stop_reason("repeated_failure_loop")
-                        force_disable_next = True
                     elif (
                         sum(1 for prior_fp, _ in cycle_history if prior_fp == fingerprint) >= 2
                         or sum(1 for prior_fp, _ in curr_tool_history if prior_fp == fingerprint) >= 8
@@ -6363,17 +6448,27 @@ class NativeOrchestrator:
                         error_type_out or "ERROR",
                         str(obs_dict.get("error") or structured_obs.structured_result.get("error") or ""),
                     )
+                    err_scope = self._extract_failure_scope(func_name, func_args)
                     recovery_state.setdefault("failed_effective_keys", {})[eff_args_key] = (
                         int(recovery_state.get("failed_effective_keys", {}).get(eff_args_key, 0)) + 1
                     )
                     recovery_state.setdefault("error_signatures", []).append(err_sig)
-                    if recovery_state.get("consecutive_error_sig") == err_sig:
+                    if (
+                        recovery_state.get("consecutive_error_sig") == err_sig
+                        and recovery_state.get("consecutive_error_scope") == err_scope
+                    ):
                         recovery_state["consecutive_error_count"] = int(recovery_state.get("consecutive_error_count", 0)) + 1
                     else:
                         recovery_state["consecutive_error_sig"] = err_sig
+                        recovery_state["consecutive_error_scope"] = err_scope
                         recovery_state["consecutive_error_count"] = 1
+                    if err_scope[2]:
+                        file_key = (err_scope[0], err_scope[2])
+                        streaks = recovery_state.setdefault("file_failure_streaks", {})
+                        streaks[file_key] = int(streaks.get(file_key, 0)) + 1
                     recovery_state["last_failed_tool"] = {
                         "tool": str(func_name or "").strip().lower(),
+                        "scope": err_scope,
                         "error_type": error_type_out or "ERROR",
                         "call_id": tool_call_id,
                         "effective_args_key": eff_args_key,
@@ -6384,14 +6479,18 @@ class NativeOrchestrator:
                         recovery_state.setdefault("non_retryable_errors", {})[str(func_name or "").strip().lower()] = (
                             error_type_out or "NON_RETRYABLE_ERROR"
                         )
-                    elif int(recovery_state.get("consecutive_error_count", 0)) >= 3:
+                    elif int(recovery_state.get("consecutive_error_count", 0)) >= 3 and not (err_scope[1] or err_scope[2]):
                         if hasattr(eff_ledger, "set_stop_reason"):
                             eff_ledger.set_stop_reason("repeated_failure_loop")
                         force_disable_next = True
                 else:
+                    ok_scope = self._extract_failure_scope(func_name, func_args)
                     recovery_state["consecutive_error_sig"] = None
+                    recovery_state["consecutive_error_scope"] = None
                     recovery_state["consecutive_error_count"] = 0
                     recovery_state["last_failed_tool"] = None
+                    if ok_scope[2] and isinstance(recovery_state.get("file_failure_streaks"), dict):
+                        recovery_state["file_failure_streaks"].pop((ok_scope[0], ok_scope[2]), None)
                 payload["messages"].append(tool_msg)
                 curr_tool_history.append((fingerprint, "error" if is_failed else "success"))
 

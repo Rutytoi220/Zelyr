@@ -49,6 +49,7 @@ class GitWorkspaceTool(BaseTool):
         )
         self.add_parameter(ToolParameter("action", "string", "status | diff | log | branch | commit.", required=True, enum=["status", "diff", "log", "branch", "commit"]))
         self.add_parameter(ToolParameter("path", "string", "Repository path (default '.').", required=False, default="."))
+        self.add_parameter(ToolParameter("cwd", "string", "Optional working directory override.", required=False, default=None))
         self.add_parameter(ToolParameter("files", "array", "Explicit files to stage for commit.", required=False, default=[]))
         self.add_parameter(ToolParameter("message", "string", "Commit message (required for commit).", required=False, default=""))
         self.add_parameter(ToolParameter("staged", "boolean", "Diff staged changes instead of working tree.", required=False, default=False))
@@ -58,9 +59,14 @@ class GitWorkspaceTool(BaseTool):
     def execute(self, params: Optional[Dict[str, Any]] = None, **kwargs: Any) -> ToolResult:
         data: Dict[str, Any] = params if isinstance(params, dict) else {}
         action = str(data.get("action") or kwargs.get("action") or "").strip().lower()
-        repo = Path(str(data.get("path") or kwargs.get("path") or ".")).expanduser()
-        if not repo.is_absolute():
-            repo = Path.cwd() / repo
+        raw_path = str(data.get("path") or kwargs.get("path") or "").strip()
+        raw_cwd = str(data.get("cwd") or kwargs.get("cwd") or "").strip()
+        base_dir = Path(raw_cwd).expanduser().resolve() if raw_cwd else Path.cwd()
+        if not raw_path or raw_path == ".":
+            repo = base_dir
+        else:
+            p = Path(raw_path).expanduser()
+            repo = p if p.is_absolute() else (base_dir / p)
         repo = repo.resolve(strict=False)
         if not repo.is_dir():
             return ToolResult(False, error=f"Repository path not found: {repo}", error_type="not_found")

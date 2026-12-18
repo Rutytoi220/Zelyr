@@ -647,6 +647,29 @@ def load_plugins() -> None:
             ),
         ),
         (
+            TOOLS_DIR / "git_workspace.py",
+            (
+                "import asyncio\n"
+                "import json\n"
+                "from zelyr.tools.git_workspace import GitWorkspaceTool\n\n"
+                "_tool = GitWorkspaceTool()\n\n"
+                "TOOL_SCHEMA = {\n"
+                '    "type": "function",\n'
+                '    "function": {\n'
+                '        "name": _tool.name,\n'
+                '        "description": _tool.description,\n'
+                '        "parameters": _tool.schema,\n'
+                "    }\n"
+                "}\n"
+                'TUI_HINT = "🌿 Inspecting git workspace..."\n'
+                "REQUIRED_RING = 0\n\n"
+                "async def execute(action: str = 'status', path: str = '.', files=None, message: str = '', staged: bool = False, limit: int = 10, confirmed: bool = False, **kwargs) -> str:\n"
+                '    params = {"action": action, "path": path, "files": files or [], "message": message, "staged": staged, "limit": limit, "confirmed": confirmed, **kwargs}\n'
+                "    res = await asyncio.to_thread(_tool.execute, params)\n"
+                "    return json.dumps(res.to_dict(tool=_tool.name, arguments=params))\n"
+            ),
+        ),
+        (
             TOOLS_DIR / "manage_dev_server.py",
             (
                 "import json\n"
@@ -962,6 +985,7 @@ TIER_1_BUILTIN = {
     "manage_media_playback",
     "manage_workspace_file",
     "search_code",
+    "git_workspace",
     "verify_outcome",
     "manage_dev_server",
     "send_desktop_notification",
@@ -1274,6 +1298,7 @@ PROVISIONED_TOOLS = {
     "manage_media_playback",
     "manage_workspace_file",
     "search_code",
+    "git_workspace",
     "manage_dev_server",
     "send_desktop_notification",
     "inspect_network",
@@ -1305,6 +1330,7 @@ TIER_TIMEOUTS: Dict[str, float] = {
     "click_tag": 35.0,
     "interact_with_browser": 10.0,
     "search_code": 10.0,
+    "git_workspace": 10.0,
 }
 
 def get_tier_timeout(tool_name: str) -> float:
