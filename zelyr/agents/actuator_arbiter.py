@@ -841,3 +841,25 @@ def arbitrate(
 ) -> str:
     """Convenience module-level function for ActuatorArbiter.arbitrate."""
     return ActuatorArbiter.arbitrate(task, active_window, bridge_connected)
+
+
+def resolve_grounded_target(
+    query: str,
+    *,
+    a11y_candidates: Optional[list] = None,
+    dom_candidates: Optional[list] = None,
+    vision_candidates: Optional[list] = None,
+    shortcut_candidates: Optional[list] = None,
+    frame_size: tuple[int, int] = (1920, 1080),
+) -> Any:
+    """Resolve a desktop UI target using A11y-first grounding with safe fallback."""
+    from zelyr.core.desktop_grounder import DesktopGrounder
+
+    return DesktopGrounder().resolve(
+        query,
+        a11y_candidates=a11y_candidates,
+        dom_candidates=dom_candidates,
+        vision_candidates=vision_candidates,
+        shortcut_candidates=shortcut_candidates,
+        frame_size=frame_size,
+    )
