@@ -569,11 +569,15 @@ class ActuatorArbiter:
             score = 0
             if norm in cls._PINNED_SMALL_MODEL_TOOLS:
                 score += 1000
+            matched_hint = False
             for hint in cls._SMALL_MODEL_TOOL_HINTS.get(norm, ()):
                 if hint in query_text or hint in query_tokens:
                     score += 18
+                    matched_hint = True
                 if hint in haystack:
                     score += 2
+            if norm == "git_workspace" and not pure_coding_intent and not matched_hint:
+                score -= 20
             for group, hints in cls._SMALL_MODEL_TOOL_KEYWORDS.items():
                 if any(h in query_text or h in query_tokens for h in hints):
                     if any(h in haystack for h in hints):

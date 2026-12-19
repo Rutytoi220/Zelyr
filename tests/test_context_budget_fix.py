@@ -30,13 +30,14 @@ class TestContextBudgetFix(unittest.IsolatedAsyncioTestCase):
         filtered = filter_tool_schemas_by_tier(self.all_schemas, tier)
         filtered_names = {s["function"]["name"] for s in filtered}
 
-        # Should be strictly smaller than the full registry (11 Tier 1 tools under pytest).
+        # Should be strictly smaller than the full registry (12 Tier 1 tools under pytest).
         self.assertLess(len(filtered), len(self.all_schemas))
-        self.assertEqual(len(filtered), 11, f"filtered={sorted(filtered_names)}")
+        self.assertEqual(len(filtered), 12, f"filtered={sorted(filtered_names)}")
 
         # Must include core and Tier 1 tools
         expected_tier1 = {
             "execute_command",
+            "git_workspace",
             "manage_desktop_window",
             "manage_system_process",
             "manage_system_clipboard",
