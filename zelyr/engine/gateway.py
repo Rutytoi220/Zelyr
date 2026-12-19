@@ -14,11 +14,34 @@ import re
 import secrets
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Dict, Mapping, Optional
-from urllib.parse import parse_qs, urlparse
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence
+from urllib.parse import parse_qs, quote, urlparse
+
+from zelyr.engine.remote_files import (
+    DEFAULT_MAX_FILE_BYTES,
+    RemoteFileStore,
+    default_allowed_file_roots,
+    list_shareable_files,
+)
 
 GATEWAY_CONFIG_FILENAME = "gateway.json"
 WHATSAPP_CONFIG_FILENAME = "whatsapp.json"
+
+_PWA_DIR = Path(__file__).resolve().parent / "gateway_pwa"
+_PWA_CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self'; "
+    "img-src 'self' blob: data:; connect-src 'self'; "
+    "object-src 'none'; frame-ancestors 'none'; base-uri 'self'"
+)
+_PWA_ROUTES: Dict[str, tuple[str, str, str]] = {
+    "/": ("index.html", "text/html; charset=utf-8", "no-cache"),
+    "/styles.css": ("styles.css", "text/css; charset=utf-8", "public, max-age=300"),
+    "/app.js": ("app.js", "application/javascript; charset=utf-8", "public, max-age=300"),
+    "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json", "no-cache"),
+    "/sw.js": ("sw.js", "application/javascript; charset=utf-8", "no-cache"),
+    "/icon-192.png": ("icon-192.png", "image/png", "public, max-age=86400"),
+    "/icon-512.png": ("icon-512.png", "image/png", "public, max-age=86400"),
+}
 
 
 def _resolve_root(config_dir: Optional[Any] = None) -> Path:
@@ -73,11 +96,20 @@ class GatewayConfigStore:
         return data
 
     def save(self, data: Mapping[str, Any]) -> Path:
-        payload = {
+        payload: Dict[str, Any] = {
             "bearer_token": str(data.get("bearer_token") or secrets.token_urlsafe(32)),
             "host": str(data.get("host") or "127.0.0.1"),
             "port": int(data.get("port") or 41146),
         }
+        if data.get("allowed_file_roots"):
+            roots = data.get("allowed_file_roots")
+            if isinstance(roots, (list, tuple)):
+                payload["allowed_file_roots"] = [str(r) for r in roots if str(r).strip()]
+        if data.get("max_file_bytes") is not None:
+            try:
+                payload["max_file_bytes"] = max(1, int(data["max_file_bytes"]))
+            except (TypeError, ValueError):
+                pass
         _write_private_json(self.path, payload)
         return self.path
 
@@ -86,7 +118,12 @@ class GatewayConfigStore:
         token = current.get("bearer_token")
         if rotate or not token:
             token = secrets.token_urlsafe(32)
-        payload = {"bearer_token": token, "host": host or "127.0.0.1", "port": int(port or 41146)}
+        payload: Dict[str, Any] = {
+            **current,
+            "bearer_token": token,
+            "host": host or "127.0.0.1",
+            "port": int(port or 41146),
+        }
         self.save(payload)
         return payload
 
@@ -193,15 +230,30 @@ def create_gateway_server(
     config_dir: Optional[Any] = None,
     transport: Optional[Callable[..., Dict[str, Any]]] = None,
     orchestrator_runner: Optional[Callable[[str], Any]] = None,
+    allowed_file_roots: Optional[Sequence[Any]] = None,
+    max_file_bytes: Optional[int] = None,
+    extra_hosts: Optional[Sequence[str]] = None,
 ) -> ThreadingHTTPServer:
     """Create the bearer-authenticated mobile/Tailscale gateway server."""
-    from zelyr.engine.remote_router import dispatch_remote_message
+    from zelyr.engine.remote_router import dispatch_remote_message, dispatch_remote_message_rich, strip_box_drawing
     from zelyr.engine.workflows import WorkflowStore, run_workflow
 
     gateway_store = GatewayConfigStore(config_dir)
     gateway_config = gateway_store.load()
     whatsapp_store = WhatsAppConfigStore(config_dir)
     reply_transport = transport or _default_transport
+    file_store = RemoteFileStore()
+
+    eff_allowed_roots = (
+        list(allowed_file_roots)
+        if allowed_file_roots is not None
+        else gateway_config.get("allowed_file_roots")
+    )
+    eff_max_file_bytes = int(
+        max_file_bytes
+        if max_file_bytes is not None
+        else (gateway_config.get("max_file_bytes") or DEFAULT_MAX_FILE_BYTES)
+    )
 
     class _Handler(BaseHTTPRequestHandler):
         server_version = "ZelyrGateway/1.0"
@@ -209,16 +261,29 @@ def create_gateway_server(
         def log_message(self, _format: str, *_args: Any) -> None:
             return
 
+        def _reply_bytes(
+            self,
+            status: int,
+            body: bytes,
+            *,
+            content_type: str,
+            extra_headers: Optional[Mapping[str, str]] = None,
+        ) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
         def _reply(self, status: int, payload: Any, *, content_type: str = "application/json") -> None:
             if content_type == "application/json":
                 body = json.dumps(payload, default=str).encode("utf-8")
             else:
                 body = str(payload).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self._reply_bytes(status, body, content_type=content_type)
 
         def _authorized(self) -> bool:
             header = str(self.headers.get("Authorization") or "")
@@ -247,6 +312,24 @@ def create_gateway_server(
             path = parsed.path.rstrip("/") or "/"
             query = parse_qs(parsed.query)
 
+            if path in _PWA_ROUTES:
+                filename, mime_type, cache_ctrl = _PWA_ROUTES[path]
+                asset_path = _PWA_DIR / filename
+                if not asset_path.is_file():
+                    self._reply(404, {"ok": False, "error": "WebUI asset not found"})
+                    return
+                self._reply_bytes(
+                    200,
+                    asset_path.read_bytes(),
+                    content_type=mime_type,
+                    extra_headers={
+                        "Content-Security-Policy": _PWA_CSP,
+                        "Cache-Control": cache_ctrl,
+                        "Referrer-Policy": "no-referrer",
+                    },
+                )
+                return
+
             if path == "/v1/health":
                 self._reply(200, {"ok": True, "service": "zelyr-gateway"})
                 return
@@ -274,7 +357,13 @@ def create_gateway_server(
                 try:
                     cfg = get_config()
                     telemetry = collect_subsystem_telemetry(config_dir=config_dir, config=cfg)
-                    self._reply(200, {"ok": True, "status": telemetry})
+                    payload: Dict[str, Any] = {"ok": True, "status": telemetry}
+                    raw_accent = str(getattr(getattr(cfg, "tui", None), "accent", "") or "").strip()
+                    if not raw_accent:
+                        raw_accent = str(gateway_store.load().get("accent") or "").strip()
+                    if re.fullmatch(r"#[0-9a-fA-F]{6}", raw_accent):
+                        payload["accent"] = raw_accent.lower()
+                    self._reply(200, payload)
                 except Exception as exc:
                     self._reply(500, {"ok": False, "error": str(exc)})
                 return
@@ -295,6 +384,52 @@ def create_gateway_server(
                     except Exception:
                         items.append({"name": name, "trigger": "invalid", "nodes": 0})
                 self._reply(200, {"ok": True, "count": len(items), "flows": items})
+                return
+
+            if path == "/v1/files/list":
+                qs = parse_qs(parsed.query)
+                root_arg = (qs.get("root") or [""])[0]
+                dir_arg = (qs.get("dir") or [""])[0]
+                q_arg = (qs.get("q") or [""])[0]
+                res = list_shareable_files(
+                    eff_allowed_roots,
+                    root=root_arg or None,
+                    subpath=dir_arg,
+                    query=q_arg,
+                )
+                if not res.get("ok"):
+                    err_l = str(res.get("error") or "").lower()
+                    code = 403 if ("blocked" in err_l or "outside" in err_l or "traversal" in err_l) else 400
+                    self._reply(code, res)
+                    return
+                self._reply(200, res)
+                return
+
+            if path.startswith("/v1/files/"):
+                token = path[len("/v1/files/") :].strip()
+                if not token or "/" in token:
+                    self._reply(404, {"ok": False, "error": "Invalid download token."})
+                    return
+                att, err = file_store.resolve(token)
+                if att is None:
+                    code = 403 if err and "blocked" in err.lower() else 404
+                    self._reply(code, {"ok": False, "error": err or "Invalid or expired download token."})
+                    return
+                try:
+                    raw_bytes = att.path.read_bytes()
+                except OSError as exc:
+                    self._reply(404, {"ok": False, "error": f"File unavailable: {exc}"})
+                    return
+                safe_name = re.sub(r'[^A-Za-z0-9._-]', "_", att.filename) or "download"
+                self._reply_bytes(
+                    200,
+                    raw_bytes,
+                    content_type=att.mime_type,
+                    extra_headers={
+                        "Content-Disposition": f"attachment; filename=\"{safe_name}\"; filename*=UTF-8''{quote(att.filename)}",
+                        "Cache-Control": "no-store",
+                    },
+                )
                 return
 
             self._reply(404, {"ok": False, "error": "Not found"})
@@ -352,14 +487,74 @@ def create_gateway_server(
                 if not message.strip():
                     self._reply(400, {"ok": False, "error": "message is required"})
                     return
-                reply = dispatch_remote_message(
+                rich = dispatch_remote_message_rich(
                     message,
                     source="gateway",
                     session_id=session_id or None,
                     config_dir=config_dir,
                     orchestrator_runner=orchestrator_runner,
+                    allowed_file_roots=eff_allowed_roots,
+                    max_file_bytes=eff_max_file_bytes,
                 )
-                self._reply(200, {"ok": True, "reply": reply, "session_id": session_id})
+                public_attachments = []
+                reply_text = strip_box_drawing(rich.text) if rich.card is not None else rich.text
+                for att in rich.attachments:
+                    stored, reg_err = file_store.register(
+                        att.path,
+                        allowed_roots=eff_allowed_roots,
+                        max_bytes=eff_max_file_bytes,
+                    )
+                    if stored is not None:
+                        public_attachments.append(stored.to_public_dict())
+                    elif reg_err:
+                        reply_text = f"File download refused: {reg_err}"
+                chat_resp: Dict[str, Any] = {
+                    "ok": True,
+                    "reply": reply_text,
+                    "session_id": session_id,
+                    "attachments": public_attachments,
+                    "choices": list(rich.choices),
+                }
+                if rich.card is not None:
+                    chat_resp["card"] = rich.card
+                if rich.thought:
+                    chat_resp["thought"] = rich.thought
+                self._reply(200, chat_resp)
+                return
+
+            if path == "/v1/files/share":
+                body = self._body()
+                req_root = str(body.get("root") or "").strip()
+                req_path = str(body.get("path") or "").strip()
+                if not req_path or "\x00" in req_path:
+                    self._reply(400, {"ok": False, "error": "path is required"})
+                    return
+                candidate: Any = req_path
+                if req_root:
+                    roots_pool = (
+                        [Path(os.path.realpath(os.path.expanduser(str(r)))) for r in eff_allowed_roots]
+                        if eff_allowed_roots is not None
+                        else default_allowed_file_roots()
+                    )
+                    matched_root = next((r for r in roots_pool if r.name.lower() == req_root.lower()), None)
+                    if matched_root is None:
+                        self._reply(400, {"ok": False, "error": f"Unknown file root '{req_root}'."})
+                        return
+                    if os.path.isabs(req_path):
+                        self._reply(403, {"ok": False, "error": "Relative path required when root is specified."})
+                        return
+                    candidate = matched_root / req_path
+                stored, reg_err = file_store.register(
+                    candidate,
+                    allowed_roots=eff_allowed_roots,
+                    max_bytes=eff_max_file_bytes,
+                )
+                if stored is None:
+                    err_l = str(reg_err or "").lower()
+                    code = 403 if ("blocked" in err_l or "outside" in err_l or "traversal" in err_l) else 404
+                    self._reply(code, {"ok": False, "error": reg_err or "File not shareable."})
+                    return
+                self._reply(200, {"ok": True, "attachment": stored.to_public_dict()})
                 return
 
             flow_prefix = "/v1/flows/"
@@ -376,40 +571,154 @@ def create_gateway_server(
                 self._reply(200, result)
                 return
 
+            if path == "/v1/files/list":
+                qs = parse_qs(parsed.query)
+                root_arg = (qs.get("root") or [""])[0]
+                dir_arg = (qs.get("dir") or [""])[0]
+                q_arg = (qs.get("q") or [""])[0]
+                res = list_shareable_files(
+                    eff_allowed_roots,
+                    root=root_arg or None,
+                    subpath=dir_arg,
+                    query=q_arg,
+                )
+                if not res.get("ok"):
+                    err_l = str(res.get("error") or "").lower()
+                    code = 403 if ("blocked" in err_l or "outside" in err_l or "traversal" in err_l) else 400
+                    self._reply(code, res)
+                    return
+                self._reply(200, res)
+                return
+
+            if path.startswith("/v1/files/"):
+                token = path[len("/v1/files/") :].strip()
+                if not token or "/" in token:
+                    self._reply(404, {"ok": False, "error": "Invalid download token."})
+                    return
+                att, err = file_store.resolve(token)
+                if att is None:
+                    code = 403 if err and "blocked" in err.lower() else 404
+                    self._reply(code, {"ok": False, "error": err or "Invalid or expired download token."})
+                    return
+                try:
+                    raw_bytes = att.path.read_bytes()
+                except OSError as exc:
+                    self._reply(404, {"ok": False, "error": f"File unavailable: {exc}"})
+                    return
+                safe_name = re.sub(r'[^A-Za-z0-9._-]', "_", att.filename) or "download"
+                self._reply_bytes(
+                    200,
+                    raw_bytes,
+                    content_type=att.mime_type,
+                    extra_headers={
+                        "Content-Disposition": f"attachment; filename=\"{safe_name}\"; filename*=UTF-8''{quote(att.filename)}",
+                        "Cache-Control": "no-store",
+                    },
+                )
+                return
+
             self._reply(404, {"ok": False, "error": "Not found"})
 
-    server = ThreadingHTTPServer((str(host), int(port)), _Handler)
+    class _GatewayServer(ThreadingHTTPServer):
+        """Primary listener that also drives optional secondary listeners (same handler/state)."""
+
+        daemon_threads = True
+        extra_servers: list
+        extra_bind_errors: Dict[str, str]
+
+        def serve_forever(self, poll_interval: float = 0.5) -> None:  # type: ignore[override]
+            import threading
+
+            for extra in self.extra_servers:
+                threading.Thread(
+                    target=extra.serve_forever,
+                    kwargs={"poll_interval": poll_interval},
+                    daemon=True,
+                ).start()
+            super().serve_forever(poll_interval)
+
+        def shutdown(self) -> None:
+            for extra in self.extra_servers:
+                try:
+                    extra.shutdown()
+                except Exception:
+                    pass
+            super().shutdown()
+
+        def server_close(self) -> None:
+            for extra in self.extra_servers:
+                try:
+                    extra.server_close()
+                except Exception:
+                    pass
+            super().server_close()
+
+    server = _GatewayServer((str(host), int(port)), _Handler)
+    server.extra_servers = []
+    server.extra_bind_errors = {}
+    bound_hosts = {str(host)}
+    for extra_host in extra_hosts or ():
+        extra_host = str(extra_host or "").strip()
+        # Never bind wildcard addresses via the auto-extra path.
+        if not extra_host or extra_host in bound_hosts or extra_host in ("0.0.0.0", "::"):
+            continue
+        try:
+            extra_server = ThreadingHTTPServer((extra_host, int(server.server_address[1])), _Handler)
+            extra_server.daemon_threads = True
+        except OSError as exc:
+            server.extra_bind_errors[extra_host] = str(exc)
+            continue
+        server.extra_servers.append(extra_server)
+        bound_hosts.add(extra_host)
     server.gateway_config_store = gateway_store  # type: ignore[attr-defined]
     server.whatsapp_config_store = whatsapp_store  # type: ignore[attr-defined]
     server.zelyr_config_dir = config_dir  # type: ignore[attr-defined]
+    server.file_store = file_store  # type: ignore[attr-defined]
     return server
 
 
-def detect_tailscale_ipv4() -> Optional[str]:
-    """Return this host's Tailscale IPv4 address, or None when unavailable."""
+def detect_tailscale_ipv4(*, runner: Optional[Callable[[list, float], Any]] = None) -> Optional[str]:
+    """Return this host's Tailscale IPv4 (strictly inside 100.64.0.0/10), or None."""
     import ipaddress
-    import subprocess
+    import shutil
+
+    cgnat = ipaddress.ip_network("100.64.0.0/10")
+    run = runner or _default_tailscale_runner
+    if runner is None and shutil.which("tailscale") is None:
+        return None
+
+    def _pick(candidates: Any) -> Optional[str]:
+        for cand in candidates or ():
+            try:
+                parsed = ipaddress.ip_address(str(cand).strip())
+            except ValueError:
+                continue
+            if parsed.version == 4 and parsed in cgnat:
+                return str(parsed)
+        return None
 
     try:
-        proc = subprocess.run(
-            ["tailscale", "ip", "-4"],
-            capture_output=True,
-            text=True,
-            timeout=2.0,
-        )
+        st = run(["tailscale", "status", "--json"], 3.0)
+        if getattr(st, "returncode", 1) == 0:
+            data = json.loads(getattr(st, "stdout", "") or "{}")
+            if str(data.get("BackendState") or "") != "Running":
+                return None
+            self_info = data.get("Self") if isinstance(data.get("Self"), Mapping) else {}
+            picked = _pick(self_info.get("TailscaleIPs"))
+            if picked:
+                return picked
+        else:
+            return None
     except Exception:
         return None
-    if proc.returncode != 0:
+
+    try:
+        proc = run(["tailscale", "ip", "-4"], 3.0)
+    except Exception:
         return None
-    for line in (proc.stdout or "").splitlines():
-        candidate = line.strip()
-        try:
-            parsed = ipaddress.ip_address(candidate)
-        except ValueError:
-            continue
-        if parsed.version == 4:
-            return str(parsed)
-    return None
+    if getattr(proc, "returncode", 1) != 0:
+        return None
+    return _pick((getattr(proc, "stdout", "") or "").splitlines())
 
 
 def build_pair_bundle(
@@ -433,12 +742,16 @@ def build_pair_bundle(
         "host": config["host"],
         "port": config["port"],
         "base_url": base_url,
+        "pwa_url": f"{base_url}/",
+        "tailscale_serve_cmd": f"tailscale serve --bg {config['port']}",
         "bearer_token": token,
         "endpoints": {
+            "webui": f"{base_url}/",
             "health": f"{base_url}/v1/health",
             "status": f"{base_url}/v1/status",
             "chat": f"{base_url}/v1/chat",
             "flows": f"{base_url}/v1/flows",
+            "files": f"{base_url}/v1/files/<token>",
         },
         "curl_health": f"curl -sS {base_url}/v1/health",
         "curl_status": (
@@ -553,11 +866,285 @@ def write_bridge_unit(
     }
 
 
+def _default_tailscale_runner(cmd: list[str], timeout: float) -> Any:
+    import subprocess
+
+    return subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        stdin=subprocess.DEVNULL,
+    )
+
+
+def _parse_serve_https_targets(serve_data: Mapping[str, Any]) -> Dict[int, str]:
+    """Extract ``{https_port: proxy_target}`` from ``tailscale serve status --json``."""
+    targets: Dict[int, str] = {}
+    web = serve_data.get("Web")
+    if not isinstance(web, Mapping):
+        return targets
+    for host_port, entry in web.items():
+        if not isinstance(entry, Mapping):
+            continue
+        hp_str = str(host_port or "")
+        if ":" in hp_str:
+            port_part = hp_str.rsplit(":", 1)[-1].strip()
+        else:
+            port_part = "443"
+        try:
+            port_num = int(port_part)
+        except ValueError:
+            continue
+        handlers = entry.get("Handlers")
+        if not isinstance(handlers, Mapping):
+            continue
+        root_handler = handlers.get("/")
+        if isinstance(root_handler, Mapping) and root_handler.get("Proxy"):
+            targets[port_num] = str(root_handler["Proxy"]).strip()
+        elif handlers:
+            first = next(iter(handlers.values()), None)
+            if isinstance(first, Mapping) and first.get("Proxy"):
+                targets[port_num] = str(first["Proxy"]).strip()
+    return targets
+
+
+def _matches_local_target(proxy_url: str, local_port: int) -> bool:
+    norm = str(proxy_url or "").strip().rstrip("/").lower()
+    return norm in (
+        f"http://127.0.0.1:{int(local_port)}",
+        f"http://localhost:{int(local_port)}",
+    )
+
+
+def _public_ts_url(dns_name: str, https_port: int) -> str:
+    clean_dns = dns_name.strip().rstrip(".")
+    if https_port == 443:
+        return f"https://{clean_dns}/"
+    return f"https://{clean_dns}:{https_port}/"
+
+
+def ensure_tailscale_serve(
+    local_port: int,
+    *,
+    https_port: Optional[int] = None,
+    runner: Optional[Callable[[list[str], float], Any]] = None,
+) -> Dict[str, Any]:
+    """Ensure Tailscale Serve proxies an HTTPS port to ``http://127.0.0.1:<local_port>``.
+
+    Safe and idempotent: never overwrites an HTTPS port already mapped to a
+    different service, never hangs (bounded timeouts + DEVNULL stdin), and
+    supports an injectable ``runner`` for deterministic offline tests.
+    """
+    import shutil
+
+    run = runner or _default_tailscale_runner
+    if runner is None and shutil.which("tailscale") is None:
+        return {
+            "status": "unavailable",
+            "public_url": None,
+            "https_port": None,
+            "message": "Tailscale CLI not found; serving locally only.",
+            "action_cmd": None,
+            "disable_cmd": None,
+        }
+
+    try:
+        st_proc = run(["tailscale", "status", "--json"], 5.0)
+    except Exception as exc:
+        return {
+            "status": "not_running",
+            "public_url": None,
+            "https_port": None,
+            "message": f"Tailscale status check failed: {type(exc).__name__}",
+            "action_cmd": None,
+            "disable_cmd": None,
+        }
+
+    if getattr(st_proc, "returncode", 1) != 0:
+        return {
+            "status": "not_running",
+            "public_url": None,
+            "https_port": None,
+            "message": "Tailscale is not running; serving locally only.",
+            "action_cmd": None,
+            "disable_cmd": None,
+        }
+
+    try:
+        st_data = json.loads(getattr(st_proc, "stdout", "") or "{}")
+    except json.JSONDecodeError:
+        st_data = {}
+
+    if str(st_data.get("BackendState") or "") != "Running":
+        return {
+            "status": "not_running",
+            "public_url": None,
+            "https_port": None,
+            "message": f"Tailscale BackendState is {st_data.get('BackendState') or 'unknown'}; serving locally only.",
+            "action_cmd": None,
+            "disable_cmd": None,
+        }
+
+    self_info = st_data.get("Self") if isinstance(st_data.get("Self"), Mapping) else {}
+    dns_name = str(self_info.get("DNSName") or "").strip().rstrip(".")
+    if not dns_name:
+        return {
+            "status": "error",
+            "public_url": None,
+            "https_port": None,
+            "message": "Tailscale DNSName is unavailable (MagicDNS may be disabled).",
+            "action_cmd": None,
+            "disable_cmd": None,
+        }
+
+    occupied: Dict[int, str] = {}
+    try:
+        srv_proc = run(["tailscale", "serve", "status", "--json"], 5.0)
+        if getattr(srv_proc, "returncode", 1) == 0:
+            raw_srv = (getattr(srv_proc, "stdout", "") or "").strip()
+            if raw_srv:
+                parsed_srv = json.loads(raw_srv)
+                if isinstance(parsed_srv, Mapping):
+                    occupied = _parse_serve_https_targets(parsed_srv)
+    except Exception:
+        occupied = {}
+
+    if https_port is not None:
+        req_port = int(https_port)
+        if req_port in occupied:
+            if _matches_local_target(occupied[req_port], local_port):
+                return {
+                    "status": "reused",
+                    "public_url": _public_ts_url(dns_name, req_port),
+                    "https_port": req_port,
+                    "message": f"Reusing existing Tailscale Serve on HTTPS port {req_port}.",
+                    "action_cmd": None,
+                    "disable_cmd": f"tailscale serve --https={req_port} off",
+                }
+            return {
+                "status": "port_conflict",
+                "public_url": None,
+                "https_port": req_port,
+                "message": (
+                    f"Tailscale HTTPS port {req_port} is already serving {occupied[req_port]}; "
+                    "refusing to overwrite it."
+                ),
+                "action_cmd": None,
+                "disable_cmd": None,
+            }
+        target_port = req_port
+    else:
+        for occ_port, occ_target in sorted(occupied.items()):
+            if _matches_local_target(occ_target, local_port):
+                return {
+                    "status": "reused",
+                    "public_url": _public_ts_url(dns_name, occ_port),
+                    "https_port": occ_port,
+                    "message": f"Reusing existing Tailscale Serve on HTTPS port {occ_port}.",
+                    "action_cmd": None,
+                    "disable_cmd": f"tailscale serve --https={occ_port} off",
+                }
+        if 443 not in occupied:
+            target_port = 443
+        elif 8443 not in occupied:
+            target_port = 8443
+        else:
+            return {
+                "status": "port_conflict",
+                "public_url": None,
+                "https_port": None,
+                "message": (
+                    f"Tailscale HTTPS ports 443 ({occupied.get(443)}) and 8443 ({occupied.get(8443)}) "
+                    "are already in use; pass --https-port <port>."
+                ),
+                "action_cmd": None,
+                "disable_cmd": None,
+            }
+
+    cmd = [
+        "tailscale",
+        "serve",
+        "--bg",
+        "--yes",
+        f"--https={target_port}",
+        f"http://127.0.0.1:{int(local_port)}",
+    ]
+    try:
+        proc = run(cmd, 10.0)
+    except Exception as exc:
+        return {
+            "status": "error",
+            "public_url": None,
+            "https_port": target_port,
+            "message": f"Failed to run tailscale serve: {type(exc).__name__}",
+            "action_cmd": None,
+            "disable_cmd": None,
+        }
+
+    combined = f"{getattr(proc, 'stdout', '') or ''}\n{getattr(proc, 'stderr', '') or ''}"
+    if getattr(proc, "returncode", 1) != 0 and "flag provided but not defined: -yes" in combined:
+        retry_cmd = [c for c in cmd if c != "--yes"]
+        try:
+            proc = run(retry_cmd, 10.0)
+            combined = f"{getattr(proc, 'stdout', '') or ''}\n{getattr(proc, 'stderr', '') or ''}"
+        except Exception as exc:
+            return {
+                "status": "error",
+                "public_url": None,
+                "https_port": target_port,
+                "message": f"Failed to run tailscale serve: {type(exc).__name__}",
+                "action_cmd": None,
+                "disable_cmd": None,
+            }
+
+    if getattr(proc, "returncode", 1) != 0:
+        url_match = re.search(r"https://login\.tailscale\.com/\S+", combined)
+        if url_match:
+            consent_url = url_match.group(0).rstrip(").,;\"'")
+            return {
+                "status": "needs_https_enable",
+                "public_url": None,
+                "https_port": target_port,
+                "message": "Enable Tailscale Serve/HTTPS once in your tailnet to expose the phone URL.",
+                "action_cmd": consent_url,
+                "disable_cmd": None,
+            }
+        lowered = combined.lower()
+        if any(tok in lowered for tok in ("access denied", "serve config denied", "must be root", "permission denied")):
+            return {
+                "status": "access_denied",
+                "public_url": None,
+                "https_port": target_port,
+                "message": "Tailscale Serve permission denied. Run the one-time operator command below.",
+                "action_cmd": "sudo tailscale set --operator=$USER",
+                "disable_cmd": None,
+            }
+        return {
+            "status": "error",
+            "public_url": None,
+            "https_port": target_port,
+            "message": combined.strip()[:300] or f"tailscale serve exited with code {getattr(proc, 'returncode', 1)}",
+            "action_cmd": None,
+            "disable_cmd": None,
+        }
+
+    return {
+        "status": "configured",
+        "public_url": _public_ts_url(dns_name, target_port),
+        "https_port": target_port,
+        "message": f"Tailscale Serve configured on HTTPS port {target_port}.",
+        "action_cmd": None,
+        "disable_cmd": f"tailscale serve --https={target_port} off",
+    }
+
+
 __all__ = [
     "GatewayConfigStore",
     "WhatsAppConfigStore",
     "create_gateway_server",
     "detect_tailscale_ipv4",
+    "ensure_tailscale_serve",
     "build_pair_bundle",
     "bridge_status",
     "render_bridge_service_unit",

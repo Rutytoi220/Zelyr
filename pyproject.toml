@@ -104,7 +104,7 @@ axiom-gui = "zelyr.gui.app:main"
 include = ["zelyr*", "axiom*"]
 
 [tool.setuptools.package-data]
-"*" = ["*.sql", "*.qss", "*.json", "*.tcss", "*.png", "*.svg", "*.ttf", "*.js", "*.template", "*.txt", "*.desktop", "*.service", "*.sh"]
+"*" = ["*.sql", "*.qss", "*.json", "*.tcss", "*.png", "*.svg", "*.ttf", "*.js", "*.html", "*.css", "*.webmanifest", "*.template", "*.txt", "*.desktop", "*.service", "*.sh"]
 
 [dependency-groups]
 dev = [

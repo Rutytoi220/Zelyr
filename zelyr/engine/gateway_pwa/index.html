@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="en" data-theme="obsidian" data-bg="grid" data-glow="on" data-corners="balanced" data-density="default" data-width="focused">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b0d12">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>Zelyr.</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
+  <link rel="apple-touch-icon" href="/icon-192.png">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="bg-aura" aria-hidden="true"></div>
+  <div class="bg-grid" aria-hidden="true"></div>
+
+  <!-- ── Pairing View ─────────────────────────────────────────────────── -->
+  <main id="pair-view" class="pair-view">
+    <header class="pair-topbar">
+      <div class="brand" aria-label="Zelyr">
+        <span class="brand-word"><span class="brand-title-text">Zelyr</span><span class="brand-dot">.</span></span>
+      </div>
+      <span class="availability">
+        <span class="availability-dot" aria-hidden="true"></span>
+        <span>LOCAL GATEWAY</span>
+      </span>
+    </header>
+
+    <section class="pair-hero">
+      <div class="pair-left">
+        <p class="eyebrow"><span class="eyebrow-slash">/</span> PRIVATE REMOTE OPERATOR</p>
+        <h1 class="pair-title">
+          Your AI. Your machine.<br>
+          <span class="pair-title-soft">Your rules.</span>
+        </h1>
+        <p class="pair-desc">
+          Connect directly to your local Zelyr runtime over Tailscale. Zero cloud relay, bearer-gated access, and instant file delivery.
+        </p>
+
+        <section class="stack-card pair-card" aria-label="Pair with gateway">
+          <div class="stack-card-head">
+            <span>GATEWAY AUTHENTICATION</span>
+            <span class="stack-status"><i aria-hidden="true"></i>READY</span>
+          </div>
+
+          <form id="pair-form" class="pair-form" autocomplete="off">
+            <label class="field-label" for="token-input">Bearer Token</label>
+            <div class="token-row">
+              <input
+                id="token-input"
+                class="token-input"
+                type="password"
+                placeholder="Paste bearer token"
+                autocomplete="off"
+                autocapitalize="off"
+                spellcheck="false"
+                required
+              >
+              <button id="toggle-token-btn" class="icon-btn" type="button" aria-label="Show token" title="Show token">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/>
+                  <circle cx="12" cy="12" r="3"/>
+                </svg>
+              </button>
+              <button id="paste-token-btn" class="icon-btn" type="button" aria-label="Paste token" title="Paste token">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="9" y="9" width="13" height="13" rx="2"/>
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+                </svg>
+              </button>
+            </div>
+
+            <p id="pair-error" class="pair-error hidden" role="alert"></p>
+
+            <button id="connect-btn" class="button button-primary pair-submit" type="submit">
+              Connect to Zelyr
+            </button>
+          </form>
+
+          <div class="pair-cmd-bar">
+            <code class="pair-cmd-text">$ zelyr gateway</code>
+            <button id="copy-cmd-btn" class="copy-mini-btn" type="button">Copy</button>
+          </div>
+        </section>
+      </div>
+
+      <aside class="stack-card pair-features-card" aria-label="Gateway capabilities">
+        <div class="stack-card-head">
+          <span>RUNTIME CAPABILITIES</span>
+          <span class="stack-status"><i aria-hidden="true"></i>ZERO-CONFIG</span>
+        </div>
+        <div class="cap-list">
+          <div class="cap-row">
+            <span class="cap-k">LOCAL-FIRST</span>
+            <strong class="cap-v">Runs on your own hardware</strong>
+          </div>
+          <div class="cap-row">
+            <span class="cap-k">TAILNET PRIVATE</span>
+            <strong class="cap-v">Bearer-gated over Tailscale</strong>
+          </div>
+          <div class="cap-row">
+            <span class="cap-k">FILES DRAWER</span>
+            <strong class="cap-v">Browse &amp; fetch safe local files</strong>
+          </div>
+          <div class="cap-row">
+            <span class="cap-k">CUSTOM THEMES</span>
+            <strong class="cap-v">8 presets, accents &amp; layout</strong>
+          </div>
+        </div>
+      </aside>
+    </section>
+  </main>
+
+  <!-- ── Chat Workspace ───────────────────────────────────────────────── -->
+  <div id="chat-view" class="chat-view hidden">
+    <header class="chat-header">
+      <div class="header-left">
+        <div class="brand brand-compact" aria-label="Zelyr">
+          <span id="header-brand-text" class="brand-word">Zelyr<span class="brand-dot">.</span></span>
+        </div>
+        <button id="conn-pill" class="status-badge" type="button" aria-expanded="false" title="Connection details">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="conn-label">Live</span>
+        </button>
+        <span id="telemetry-pill" class="telemetry-pill hidden"></span>
+      </div>
+
+      <div class="header-actions">
+        <button id="customize-btn" class="icon-btn header-icon-btn" type="button" aria-label="Customize UI" title="Customize UI">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="4" y1="21" x2="4" y2="14"/>
+            <line x1="4" y1="10" x2="4" y2="3"/>
+            <line x1="12" y1="21" x2="12" y2="12"/>
+            <line x1="12" y1="8" x2="12" y2="3"/>
+            <line x1="20" y1="21" x2="20" y2="16"/>
+            <line x1="20" y1="12" x2="20" y2="3"/>
+            <line x1="1" y1="14" x2="7" y2="14"/>
+            <line x1="9" y1="8" x2="15" y2="8"/>
+            <line x1="17" y1="16" x2="23" y2="16"/>
+          </svg>
+        </button>
+        <button id="refresh-btn" class="icon-btn header-icon-btn" type="button" aria-label="Refresh status" title="Refresh status">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+            <path d="M21 3v6h-6"/>
+          </svg>
+        </button>
+        <button id="disconnect-btn" class="icon-btn header-icon-btn" type="button" aria-label="Disconnect" title="Disconnect">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
+            <polyline points="16 17 21 12 16 7"/>
+            <line x1="21" y1="12" x2="9" y2="12"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <section id="messages" class="messages" aria-live="polite">
+      <div id="empty-state" class="empty-state">
+        <h2 id="empty-title" class="empty-wordmark">Zelyr<span>.</span></h2>
+        <p id="empty-tagline" class="empty-sub">Your AI. Your machine. Your rules.</p>
+        <p id="empty-telemetry" class="empty-telemetry hidden"></p>
+        <div id="starter-grid" class="starter-grid"></div>
+      </div>
+    </section>
+
+    <form id="composer" class="composer" autocomplete="off">
+      <button id="files-btn" class="files-btn" type="button" aria-label="Browse files" title="Browse files">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+        </svg>
+      </button>
+      <textarea
+        id="message-input"
+        class="message-input"
+        rows="1"
+        placeholder="Message Zelyr..."
+        aria-label="Message Zelyr"
+      ></textarea>
+      <button id="send-btn" class="send-btn" type="submit" aria-label="Send message" title="Send">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="12" y1="19" x2="12" y2="5"/>
+          <polyline points="5 12 12 5 19 12"/>
+        </svg>
+      </button>
+    </form>
+  </div>
+
+  <!-- ── Files Browser Drawer / Sheet ─────────────────────────────────── -->
+  <div id="files-backdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
+  <aside id="files-drawer" class="files-drawer hidden" role="dialog" aria-modal="true" aria-label="Browse machine files">
+    <div class="drawer-handle" aria-hidden="true"></div>
+    <div class="drawer-head">
+      <div>
+        <h3 class="drawer-title">Machine Files</h3>
+        <p id="drawer-path" class="drawer-path">Documents</p>
+      </div>
+      <button id="drawer-close-btn" class="icon-btn" type="button" aria-label="Close files" title="Close">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18"/>
+          <line x1="6" y1="6" x2="18" y2="18"/>
+        </svg>
+      </button>
+    </div>
+
+    <div id="drawer-roots" class="drawer-roots"></div>
+
+    <div class="drawer-search-row">
+      <input
+        id="drawer-search"
+        class="drawer-search"
+        type="search"
+        placeholder="Search files..."
+        autocomplete="off"
+        spellcheck="false"
+      >
+      <button id="drawer-up-btn" class="drawer-up-btn hidden" type="button">Up</button>
+    </div>
+
+    <div id="drawer-status" class="drawer-status hidden"></div>
+    <div id="drawer-list" class="drawer-list"></div>
+  </aside>
+
+  <!-- ── Customize Drawer / Sheet ─────────────────────────────────────── -->
+  <div id="custom-backdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
+  <aside id="custom-drawer" class="files-drawer custom-drawer hidden" role="dialog" aria-modal="true" aria-label="Customize Zelyr UI">
+    <div class="drawer-handle" aria-hidden="true"></div>
+    <div class="drawer-head">
+      <div>
+        <h3 class="drawer-title">Customize</h3>
+        <p class="drawer-path">Saved locally in browser</p>
+      </div>
+      <button id="custom-close-btn" class="icon-btn" type="button" aria-label="Close customize" title="Close">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18"/>
+          <line x1="6" y1="6" x2="18" y2="18"/>
+        </svg>
+      </button>
+    </div>
+
+    <div class="custom-scroll">
+      <section class="custom-section">
+        <h4 class="custom-sec-title">Theme Preset</h4>
+        <div id="preset-grid" class="preset-grid"></div>
+      </section>
+
+      <section class="custom-section">
+        <h4 class="custom-sec-title">Accent Color</h4>
+        <div class="accent-row">
+          <input id="accent-picker" class="accent-picker" type="color" value="#a998ff" aria-label="Pick accent color">
+          <input id="accent-hex" class="custom-input custom-hex" type="text" maxlength="7" value="#a998ff" spellcheck="false" aria-label="Accent hex code">
+          <button id="pc-accent-btn" class="copy-mini-btn hidden" type="button">Use PC Accent</button>
+        </div>
+      </section>
+
+      <section class="custom-section">
+        <h4 class="custom-sec-title">Visuals &amp; Layout</h4>
+        <div class="seg-group">
+          <span class="seg-label">Background</span>
+          <div id="seg-bg" class="seg-row"></div>
+        </div>
+        <div class="seg-group">
+          <span class="seg-label">Corners</span>
+          <div id="seg-corners" class="seg-row"></div>
+        </div>
+        <div class="seg-group">
+          <span class="seg-label">Density</span>
+          <div id="seg-density" class="seg-row"></div>
+        </div>
+        <div class="seg-group">
+          <span class="seg-label">Desktop Width</span>
+          <div id="seg-width" class="seg-row"></div>
+        </div>
+        <label class="toggle-row">
+          <span>Ambient glow</span>
+          <input id="toggle-glow" type="checkbox" checked>
+        </label>
+      </section>
+
+      <section class="custom-section">
+        <h4 class="custom-sec-title">Personalization</h4>
+        <label class="field-stack">
+          <span>App Title</span>
+          <input id="custom-title-input" class="custom-input" type="text" maxlength="32" placeholder="Zelyr.">
+        </label>
+        <label class="field-stack">
+          <span>Tagline</span>
+          <input id="custom-tagline-input" class="custom-input" type="text" maxlength="90" placeholder="Your AI. Your machine. Your rules.">
+        </label>
+        <label class="toggle-row">
+          <span>Show starter cards</span>
+          <input id="toggle-starters" type="checkbox" checked>
+        </label>
+        <label class="toggle-row">
+          <span>Show status badge in header</span>
+          <input id="toggle-status-badge" type="checkbox" checked>
+        </label>
+        <label class="toggle-row">
+          <span>Show timestamps</span>
+          <input id="toggle-timestamps" type="checkbox">
+        </label>
+      </section>
+
+      <section class="custom-section">
+        <div class="custom-sec-head">
+          <h4 class="custom-sec-title">Starter Cards</h4>
+          <button id="add-card-btn" class="copy-mini-btn" type="button">+ Add</button>
+        </div>
+        <div id="cards-editor" class="cards-editor"></div>
+      </section>
+
+      <section class="custom-section">
+        <h4 class="custom-sec-title">Dotfiles &amp; Reset</h4>
+        <div class="port-row">
+          <button id="export-cfg-btn" class="copy-mini-btn" type="button">Export JSON</button>
+          <button id="import-cfg-btn" class="copy-mini-btn" type="button">Import JSON</button>
+          <button id="reset-cfg-btn" class="copy-mini-btn danger-btn" type="button">Reset</button>
+          <input id="import-cfg-file" class="hidden" type="file" accept="application/json,.json">
+        </div>
+        <p id="custom-msg" class="custom-msg hidden"></p>
+      </section>
+    </div>
+  </aside>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>
