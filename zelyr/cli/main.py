@@ -5430,11 +5430,18 @@ def cmd_bridge(args: argparse.Namespace) -> None:
 
 
 def cmd_gateway(args: argparse.Namespace) -> None:
-    """Run the bearer-authenticated mobile/Tailscale HTTP gateway."""
+    """Run and manage the bearer-authenticated mobile/Tailscale HTTP gateway."""
     from zelyr.engine.gateway import GatewayConfigStore, create_gateway_server
 
     want_json = bool(getattr(args, "json", False))
-    action = getattr(args, "gateway_cmd", None) or "serve"
+    foreground_flag = bool(getattr(args, "foreground", False))
+    raw_action = getattr(args, "gateway_cmd", None)
+    if raw_action is None:
+        action = "serve" if foreground_flag else "start"
+    elif raw_action == "foreground":
+        action = "serve"
+    else:
+        action = raw_action
     store = GatewayConfigStore()
 
     if action == "setup":
@@ -5476,6 +5483,107 @@ def cmd_gateway(args: argparse.Namespace) -> None:
         _print(f"  health:       {bundle['endpoints']['health']}")
         _print(f"  chat:         POST {bundle['endpoints']['chat']}")
         _print(f"  test:         {bundle['curl_status']}")
+        return
+
+    if action in ("start", "restart"):
+        from zelyr.engine.gateway import ensure_tailscale_serve
+        from zelyr.engine.gateway_daemon import restart_gateway_daemon, start_gateway_daemon
+
+        explicit_host = getattr(args, "host", None)
+        port_arg = getattr(args, "port", None)
+        no_tailscale = bool(getattr(args, "no_tailscale", False))
+        no_token = bool(getattr(args, "no_token", False))
+        https_port = getattr(args, "https_port", None)
+
+        fn = restart_gateway_daemon if action == "restart" else start_gateway_daemon
+        res = fn(
+            host=explicit_host,
+            port=port_arg,
+            no_tailscale=no_tailscale,
+            https_port=https_port,
+        )
+        if not res.get("ok"):
+            if want_json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                _routine_error(args, f"{res.get('error')} (log: {res.get('log_path')})")
+            return
+
+        eff_host = str(res.get("host") or "127.0.0.1")
+        eff_port = int(res.get("port") or 41146)
+        ts_info: Optional[Dict[str, Any]] = None
+        if eff_host in ("127.0.0.1", "localhost") and not no_tailscale:
+            ts_info = ensure_tailscale_serve(eff_port, https_port=https_port)
+        phone_url = (ts_info or {}).get("public_url")
+        res["phone_https_url"] = phone_url
+
+        if want_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return
+
+        state_lbl = "already running" if res.get("status") == "already_running" else res.get("status", "started")
+        _print(f"[bold]Zelyr gateway[/bold] {state_lbl} in background (pid={res.get('pid')})")
+        _print(f"  Local URL:     {res.get('local_url')}")
+        if res.get("phone_ip_url"):
+            _print(f"  Phone (IP):    {res['phone_ip_url']}")
+        if phone_url:
+            _print(f"  Phone (HTTPS): {phone_url}")
+        _print(f"  Logs:          {res.get('log_path')}")
+        _print(f"  Config:        {res.get('config_path')}")
+        if sys.stdout.isatty() and not no_token:
+            token = str(store.load().get("bearer_token") or "")
+            if token:
+                _print(f"  Token:         {token}")
+                if res.get("phone_ip_url"):
+                    _print(f"  One-tap (IP):  {res['phone_ip_url']}#token={token}")
+                if phone_url:
+                    _print(f"  One-tap (TLS): {phone_url}#token={token}")
+        return
+
+    if action == "stop":
+        from zelyr.engine.gateway_daemon import stop_gateway_daemon
+
+        res = stop_gateway_daemon()
+        if want_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return
+        if res.get("status") == "stopped":
+            _print(f"[green]✓[/green] Gateway stopped (pid={res.get('pid')})")
+        else:
+            _print("Gateway is not running.")
+        return
+
+    if action == "logs":
+        from zelyr.engine.gateway_daemon import read_gateway_logs
+
+        lines_n = int(getattr(args, "lines", 50) or 50)
+        text = read_gateway_logs(lines=lines_n)
+        if want_json:
+            print(json.dumps({"ok": True, "logs": text}, ensure_ascii=False, indent=2))
+            return
+        _print(text or "(no gateway logs yet)")
+        return
+
+    if action == "autostart":
+        from zelyr.engine.gateway_daemon import get_gateway_autostart_status, set_gateway_autostart
+
+        sub_act = getattr(args, "autostart_cmd", None) or "status"
+        if sub_act == "on":
+            res = set_gateway_autostart(True)
+        elif sub_act == "off":
+            res = set_gateway_autostart(False)
+        else:
+            res = get_gateway_autostart_status()
+        if want_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return
+        if res.get("error"):
+            _routine_error(args, str(res["error"]))
+            return
+        _print(
+            f"[bold]Gateway autostart:[/bold] {'enabled' if res.get('enabled') else 'disabled'} "
+            f"({res.get('unit_path') or res.get('detail') or 'ok'})"
+        )
         return
 
     if action == "serve":
@@ -5548,20 +5656,30 @@ def cmd_gateway(args: argparse.Namespace) -> None:
             server.server_close()
         return
 
+    from zelyr.engine.gateway_daemon import get_gateway_daemon_status
+
     config = store.load()
+    daemon = get_gateway_daemon_status()
     payload = {
         "ok": True,
         "configured": bool(config.get("bearer_token")),
+        "running": daemon.get("running", False),
+        "pid": daemon.get("pid"),
         "path": str(store.path),
-        "host": config.get("host") or "127.0.0.1",
-        "port": int(config.get("port") or 41146),
+        "host": daemon.get("host") or config.get("host") or "127.0.0.1",
+        "port": int(daemon.get("port") or config.get("port") or 41146),
+        "local_url": daemon.get("local_url"),
+        "phone_ip_url": daemon.get("phone_ip_url"),
+        "log_path": daemon.get("log_path"),
+        "autostart": daemon.get("autostart"),
         "token_suffix": _mask_secret(config.get("bearer_token")),
     }
     if want_json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return
+    state_str = f"running (pid={payload['pid']})" if payload["running"] else "stopped"
     _print(
-        f"[bold]Gateway:[/bold] http://{payload['host']}:{payload['port']} "
+        f"[bold]Gateway:[/bold] {state_str} · {payload['local_url']} "
         f"(token={payload['token_suffix'] or 'unset'}, config={payload['path']})"
     )
 
@@ -6717,27 +6835,57 @@ def _build_parser() -> argparse.ArgumentParser:
     p_hb_run.add_argument("--dry-run", action="store_true", default=False, help="Evaluate without logging or notifying")
     p_hb_run.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
 
-    p_gateway = sub.add_parser("gateway", help="Run the bearer-authenticated mobile/Tailscale HTTP gateway")
+    p_gateway = sub.add_parser("gateway", help="Run and manage the bearer-authenticated mobile/Tailscale HTTP gateway")
     p_gateway.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
     p_gateway.add_argument("--host", default=None, help="Override bind host (default 127.0.0.1)")
     p_gateway.add_argument("--port", type=int, default=None, help="Override bind port (default 41146)")
     p_gateway.add_argument("--no-tailscale", action="store_true", default=False, help="Skip automatic Tailscale Serve setup")
     p_gateway.add_argument("--https-port", type=int, default=None, help="Override Tailscale HTTPS port (default auto 443 / 8443)")
     p_gateway.add_argument("--no-token", action="store_true", default=False, help="Suppress bearer token output on TTY startup")
+    p_gateway.add_argument("--foreground", action="store_true", default=False, help="Run in foreground instead of detaching")
     gateway_sub = p_gateway.add_subparsers(dest="gateway_cmd")
-    p_gw_status = gateway_sub.add_parser("status", help="Show gateway config and bearer token suffix")
+    p_gw_status = gateway_sub.add_parser("status", help="Show gateway daemon status, URLs, and autostart state")
     p_gw_status.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+    p_gw_start = gateway_sub.add_parser("start", help="Start the gateway detached in the background (default)")
+    p_gw_start.add_argument("--host", default=argparse.SUPPRESS, help="Override bind host")
+    p_gw_start.add_argument("--port", type=int, default=argparse.SUPPRESS, help="Override bind port")
+    p_gw_start.add_argument("--no-tailscale", action="store_true", default=argparse.SUPPRESS, help="Skip automatic Tailscale Serve setup")
+    p_gw_start.add_argument("--https-port", type=int, default=argparse.SUPPRESS, help="Override Tailscale HTTPS port")
+    p_gw_start.add_argument("--no-token", action="store_true", default=argparse.SUPPRESS, help="Suppress bearer token output on TTY startup")
+    p_gw_start.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+    p_gw_stop = gateway_sub.add_parser("stop", help="Stop the background gateway daemon")
+    p_gw_stop.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+    p_gw_restart = gateway_sub.add_parser("restart", help="Restart the background gateway daemon")
+    p_gw_restart.add_argument("--host", default=argparse.SUPPRESS, help="Override bind host")
+    p_gw_restart.add_argument("--port", type=int, default=argparse.SUPPRESS, help="Override bind port")
+    p_gw_restart.add_argument("--no-tailscale", action="store_true", default=argparse.SUPPRESS, help="Skip automatic Tailscale Serve setup")
+    p_gw_restart.add_argument("--https-port", type=int, default=argparse.SUPPRESS, help="Override Tailscale HTTPS port")
+    p_gw_restart.add_argument("--no-token", action="store_true", default=argparse.SUPPRESS, help="Suppress bearer token output on TTY startup")
+    p_gw_restart.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+    p_gw_logs = gateway_sub.add_parser("logs", help="Show recent gateway background logs")
+    p_gw_logs.add_argument("-n", "--lines", type=int, default=50, help="Number of trailing lines (default 50)")
+    p_gw_logs.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+    p_gw_auto = gateway_sub.add_parser("autostart", help="Manage launch-on-login for the gateway")
+    p_gw_auto.add_argument("autostart_cmd", nargs="?", choices=["on", "off", "status"], default="status")
+    p_gw_auto.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+    p_gw_fg = gateway_sub.add_parser("foreground", help="Run the gateway in the foreground")
+    p_gw_fg.add_argument("--host", default=argparse.SUPPRESS, help="Override bind host")
+    p_gw_fg.add_argument("--port", type=int, default=argparse.SUPPRESS, help="Override bind port")
+    p_gw_fg.add_argument("--no-tailscale", action="store_true", default=argparse.SUPPRESS, help="Skip automatic Tailscale Serve setup")
+    p_gw_fg.add_argument("--https-port", type=int, default=argparse.SUPPRESS, help="Override Tailscale HTTPS port")
+    p_gw_fg.add_argument("--no-token", action="store_true", default=argparse.SUPPRESS, help="Suppress bearer token output on TTY startup")
     p_gw_setup = gateway_sub.add_parser("setup", help="Configure the gateway (generates a bearer token)")
     p_gw_setup.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1)")
     p_gw_setup.add_argument("--port", type=int, default=41146, help="Bind port (default 41146)")
     p_gw_setup.add_argument("--rotate", action="store_true", default=False, help="Rotate the bearer token")
     p_gw_setup.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
-    p_gw_serve = gateway_sub.add_parser("serve", help="Serve the gateway API and WebUI (default)")
+    p_gw_serve = gateway_sub.add_parser("serve", help="Serve the gateway API and WebUI in foreground")
     p_gw_serve.add_argument("--host", default=argparse.SUPPRESS, help="Override bind host")
     p_gw_serve.add_argument("--port", type=int, default=argparse.SUPPRESS, help="Override bind port")
     p_gw_serve.add_argument("--no-tailscale", action="store_true", default=argparse.SUPPRESS, help="Skip automatic Tailscale Serve setup")
     p_gw_serve.add_argument("--https-port", type=int, default=argparse.SUPPRESS, help="Override Tailscale HTTPS port (default auto 443 / 8443)")
     p_gw_serve.add_argument("--no-token", action="store_true", default=argparse.SUPPRESS, help="Suppress bearer token output on TTY startup")
+    p_gw_serve.add_argument("--foreground", action="store_true", default=True, help="Run in foreground")
     p_gw_pair = gateway_sub.add_parser("pair", help="Initialize credentials and print the mobile pairing bundle")
     p_gw_pair.add_argument("--host", default="AUTO", help="AUTO (Tailscale IPv4) or explicit bind host")
     p_gw_pair.add_argument("--port", type=int, default=41146, help="Bind port (default 41146)")

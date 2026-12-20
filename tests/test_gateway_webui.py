@@ -415,25 +415,25 @@ def test_bare_gateway_defaults_to_serve_and_respects_tty_token_policy(tmp_path: 
         cli_main.cmd_gateway(args)
         return "\n".join(printed)
 
-    # Non-TTY bare `zelyr gateway` -> calls Tailscale helper, hides token
-    out_nontty = _run_cli(["gateway"], isatty=False)
+    # Non-TTY `zelyr gateway --foreground` -> calls Tailscale helper, hides token
+    out_nontty = _run_cli(["gateway", "--foreground"], isatty=False)
     assert ts_calls == [41146]
     assert "https://box.tail.ts.net/" in out_nontty
     assert token not in out_nontty
     assert "#token=" not in out_nontty
 
-    # TTY bare `zelyr gateway` -> prints token & #token= link
-    out_tty = _run_cli(["gateway"], isatty=True)
+    # TTY `zelyr gateway --foreground` -> prints token & #token= link
+    out_tty = _run_cli(["gateway", "--foreground"], isatty=True)
     assert token in out_tty
     assert f"https://box.tail.ts.net/#token={token}" in out_tty
 
     # --no-token suppresses token even on TTY
-    out_notok = _run_cli(["gateway", "--no-token"], isatty=True)
+    out_notok = _run_cli(["gateway", "--foreground", "--no-token"], isatty=True)
     assert token not in out_notok
 
     # --no-tailscale skips ensure_tailscale_serve
     ts_calls.clear()
-    out_nots = _run_cli(["gateway", "--no-tailscale"], isatty=False)
+    out_nots = _run_cli(["gateway", "--foreground", "--no-tailscale"], isatty=False)
     assert ts_calls == []
     assert "Local URL:" in out_nots
 
@@ -575,9 +575,9 @@ def test_cli_gateway_tailscale_ip_autobind_and_flags(tmp_path: Path, monkeypatch
         cli_main.cmd_gateway(args)
         return "\n".join(out)
 
-    # 1. Bare `zelyr gateway` on TTY auto-binds 100.100.33.1 and prints Phone (IP) + One-tap (IP)
+    # 1. `zelyr gateway --foreground` on TTY auto-binds 100.100.33.1 and prints Phone (IP) + One-tap (IP)
     recorded_extra.clear()
-    out_tty = _run(["gateway"], isatty=True)
+    out_tty = _run(["gateway", "--foreground"], isatty=True)
     assert recorded_extra == [("127.0.0.1", 41146, ["100.100.33.1"])]
     assert "http://100.100.33.1:41146/" in out_tty
     assert "Phone (IP):" in out_tty
@@ -588,24 +588,24 @@ def test_cli_gateway_tailscale_ip_autobind_and_flags(tmp_path: Path, monkeypatch
 
     # 1b. When extra_bind_errors is populated, prints concise warning and omits Phone (IP)
     bind_errors_to_inject["100.100.33.1"] = "Cannot assign requested address"
-    out_warn = _run(["gateway"], isatty=False)
+    out_warn = _run(["gateway", "--foreground"], isatty=False)
     assert "Cannot assign requested address" in out_warn
     assert "Phone (IP):" not in out_warn
     bind_errors_to_inject.clear()
 
     # 2. Non-TTY omits Token and One-tap links
-    out_nontty = _run(["gateway"], isatty=False)
+    out_nontty = _run(["gateway", "--foreground"], isatty=False)
     assert token not in out_nontty
     assert "#token=" not in out_nontty
 
     # 3. Explicit --host disables Tailscale IP auto-bind
     recorded_extra.clear()
-    _run(["gateway", "--host", "127.0.0.1"], isatty=False)
+    _run(["gateway", "--foreground", "--host", "127.0.0.1"], isatty=False)
     assert recorded_extra == [("127.0.0.1", 41146, None)]
 
     # 4. --no-tailscale disables Tailscale IP auto-bind
     recorded_extra.clear()
-    _run(["gateway", "--no-tailscale"], isatty=False)
+    _run(["gateway", "--foreground", "--no-tailscale"], isatty=False)
     assert recorded_extra == [("127.0.0.1", 41146, None)]
 
 
@@ -634,7 +634,7 @@ def test_pwa_static_csp_security_and_png_icons() -> None:
     assert "isSecureContext" in js
     assert "execCommand" in js
     assert "/v1/" in sw
-    assert "zelyr-pwa-v6" in sw
+    assert "zelyr-pwa-v11" in sw
     assert "/send" not in html
     assert 'placeholder="Message Zelyr..."' in html
     assert manifest["background_color"] == "#0b0d12"
@@ -727,45 +727,25 @@ def test_gateway_files_list_and_share_endpoints(tmp_path: Path) -> None:
         thread.join(timeout=2)
 
 
-def test_natural_language_file_intent_and_router_choices(tmp_path: Path) -> None:
-    from zelyr.engine.remote_files import extract_natural_file_intent
-    from zelyr.engine.remote_router import dispatch_remote_message, dispatch_remote_message_rich
+def test_fuzzy_search_shareable_files_and_explicit_send_command(tmp_path: Path) -> None:
+    from zelyr.engine.remote_files import search_shareable_files
+    from zelyr.engine.remote_router import dispatch_remote_message
 
     docs = tmp_path / "Documents"
     dl = tmp_path / "Downloads"
     docs.mkdir()
     dl.mkdir()
+    (dl / "CANDBRIDGE.pdf").write_bytes(b"candbridge")
+    (dl / "CANDBRIDGE-1.pdf").write_bytes(b"candbridge-1")
     (docs / "notes.pdf").write_bytes(b"notes")
-    (docs / "report_2025.pdf").write_bytes(b"r25")
-    (dl / "report_2026.pdf").write_bytes(b"r26")
 
-    # Ordinary chat must not trigger file intent
-    assert extract_natural_file_intent("send me a joke") is None
-    assert extract_natural_file_intent("send a notification") is None
-    assert extract_natural_file_intent("send an email to bob") is None
+    # Fuzzy search handles typo "CAMBDRIGE.pdf" -> CANDBRIDGE.pdf & CANDBRIDGE-1.pdf
+    fuzzy = search_shareable_files("CAMBDRIGE.pdf", allowed_roots=[docs, dl], max_results=5)
+    fuzzy_names = [p.name for p in fuzzy]
+    assert "CANDBRIDGE.pdf" in fuzzy_names
+    assert "CANDBRIDGE-1.pdf" in fuzzy_names
 
-    # Valid natural-language file request -> single match attaches directly
-    r1 = dispatch_remote_message_rich("send me notes.pdf", allowed_file_roots=[docs, dl])
-    assert len(r1.attachments) == 1
-    assert r1.attachments[0].filename == "notes.pdf"
-
-    # Multi-match returns choices with zero attachments
-    r2 = dispatch_remote_message_rich("can you grab report from me", allowed_file_roots=[docs, dl])
-    if not r2.choices:
-        r2 = dispatch_remote_message_rich("send me report", allowed_file_roots=[docs, dl])
-    assert len(r2.attachments) == 0
-    assert len(r2.choices) == 2
-
-    # Sensitive file requests refused
-    r_env = dispatch_remote_message_rich("send me .env", allowed_file_roots=[docs, dl])
-    assert len(r_env.attachments) == 0
-    assert "refused" in r_env.text.lower() or "blocked" in r_env.text.lower()
-
-    r_key = dispatch_remote_message_rich("send me id_ed25519", allowed_file_roots=[docs, dl])
-    assert len(r_key.attachments) == 0
-    assert "refused" in r_key.text.lower() or "blocked" in r_key.text.lower()
-
-    # Silent /send fallback + str backward compatibility
+    # Explicit /send command continues to work as before
     s_legacy = dispatch_remote_message("/send notes.pdf", allowed_file_roots=[docs, dl])
     assert isinstance(s_legacy, str)
     assert "notes.pdf" in s_legacy
@@ -848,3 +828,329 @@ def test_webui_think_scrubber_strips_closed_and_unclosed_tags(tmp_path: Path) ->
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_gateway_sessions_crud_and_think_scrub_history(tmp_path: Path) -> None:
+    from zelyr.engine.gateway import GatewayConfigStore, create_gateway_server
+
+    cfg_dir = tmp_path / "cfg_sess"
+    docs = tmp_path / "Documents"
+    docs.mkdir()
+    token = GatewayConfigStore(cfg_dir).setup(host="127.0.0.1", port=41146)["bearer_token"]
+    server = create_gateway_server(
+        "127.0.0.1",
+        0,
+        config_dir=cfg_dir,
+        allowed_file_roots=[docs],
+        orchestrator_runner=lambda p: f"<think>pondering {p}</think>Reply to {p}",
+    )
+    port = server.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def _req(method: str, path: str, body: dict | None = None, *, auth: bool = True):
+        st, _, raw = _http_raw(method, f"{base}{path}", body, token=token if auth else None)
+        return st, json.loads(raw.decode("utf-8"))
+
+    try:
+        # Unauthenticated session routes fail closed with 401
+        assert _req("GET", "/v1/sessions", auth=False)[0] == 401
+        assert _req("POST", "/v1/sessions", {"title": "Test"}, auth=False)[0] == 401
+
+        # Create session
+        st_c, body_c = _req("POST", "/v1/sessions", {"title": "Work Notes"})
+        assert st_c == 200
+        sid = body_c["session"]["id"]
+
+        # Chat inside session persists user + assistant turns
+        st_chat, body_chat = _req("POST", "/v1/chat", {"message": "hello", "session_id": sid})
+        assert st_chat == 200
+        assert body_chat["session_id"] == sid
+        assert body_chat["reply"] == "Reply to hello"
+
+        # List sessions returns Work Notes with 2 messages
+        st_l, body_l = _req("GET", "/v1/sessions")
+        assert st_l == 200
+        assert any(s["id"] == sid and s["message_count"] == 2 for s in body_l["sessions"])
+
+        # Get session scrubs <think> into thought
+        st_g, body_g = _req("GET", f"/v1/sessions/{sid}")
+        assert st_g == 200
+        assert len(body_g["messages"]) == 2
+        assert body_g["messages"][1]["content"] == "Reply to hello"
+        assert body_g["messages"][1]["thought"] == "pondering hello"
+
+        # PATCH rename
+        st_p, body_p = _req("PATCH", f"/v1/sessions/{sid}", {"title": "Renamed Chat"})
+        assert st_p == 200
+        assert body_p["session"]["title"] == "Renamed Chat"
+
+        # DELETE session
+        st_d, body_d = _req("DELETE", f"/v1/sessions/{sid}")
+        assert st_d == 200
+        assert body_d["deleted"] == sid
+        assert _req("GET", f"/v1/sessions/{sid}")[0] == 404
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_nl_messages_reach_orchestrator_and_send_file_tool_attaches(tmp_path: Path) -> None:
+    from zelyr.engine.gateway import GatewayConfigStore, create_gateway_server
+    from zelyr.engine.remote_files import run_find_shareable_files_tool, run_send_file_tool
+
+    docs = tmp_path / "Documents"
+    dl = tmp_path / "Downloads"
+    docs.mkdir()
+    dl.mkdir()
+    (dl / "CANDBRIDGE.pdf").write_bytes(b"%PDF-1.4 candbridge")
+    (dl / "CANDBRIDGE-1.pdf").write_bytes(b"%PDF-1.4 candbridge-1")
+    (docs / ".env").write_text("SECRET=1", encoding="utf-8")
+
+    seen_prompts: list[str] = []
+
+    def tool_using_runner(prompt: str):
+        seen_prompts.append(prompt)
+        found = run_find_shareable_files_tool("CAMBDRIGE.pdf")
+        assert found["ok"] is True
+        # Secret & traversal must be rejected by send_file tool
+        assert run_send_file_tool(".env", root="Documents")["ok"] is False
+        assert run_send_file_tool("../outside.txt", root="Documents")["ok"] is False
+        # Valid send_file attaches the file directly to this turn's response
+        sent = run_send_file_tool("CANDBRIDGE.pdf", root="Downloads")
+        assert sent["ok"] is True
+        return {
+            "reply": "Found and attached CANDBRIDGE.pdf.",
+            "tool_calls": [
+                {"name": "find_shareable_files", "args": {"query": "CAMBDRIGE.pdf"}, "ok": True},
+                {"name": "send_file", "args": {"path": "CANDBRIDGE.pdf", "root": "Downloads", "api_key": "secret123"}, "ok": True},
+            ],
+        }
+
+    cfg_dir = tmp_path / "cfg_tools"
+    token = GatewayConfigStore(cfg_dir).setup(host="127.0.0.1", port=41146)["bearer_token"]
+    server = create_gateway_server(
+        "127.0.0.1",
+        0,
+        config_dir=cfg_dir,
+        allowed_file_roots=[docs, dl],
+        orchestrator_runner=tool_using_runner,
+    )
+    port = server.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        prompt = 'I have a file called "CAMBDRIGE.pdf" on my pc, can you send it to me pls?'
+        st, _, raw = _http_raw("POST", f"{base}/v1/chat", {"message": prompt}, token=token)
+        assert st == 200
+        # Confirm NO regex intercepted the prompt before the orchestrator ran
+        assert seen_prompts == [prompt]
+        data = json.loads(raw.decode("utf-8"))
+        assert data["reply"] == "Found and attached CANDBRIDGE.pdf."
+        assert len(data["attachments"]) == 1
+        assert data["attachments"][0]["filename"] == "CANDBRIDGE.pdf"
+        # Confirm downloadable token works
+        st_dl, _, dl_bytes = _http_raw("GET", f"{base}{data['attachments'][0]['download_url']}", token=token)
+        assert st_dl == 200 and dl_bytes == b"%PDF-1.4 candbridge"
+        # Confirm redacted tool_calls returned
+        assert len(data["tool_calls"]) == 2
+        assert "secret123" not in data["tool_calls"][1]["args"]
+        assert "***" in data["tool_calls"][1]["args"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_gateway_model_list_and_switch(tmp_path: Path) -> None:
+    from zelyr.engine.gateway import GatewayConfigStore, create_gateway_server
+
+    docs = tmp_path / "Documents"
+    docs.mkdir()
+    switched: list[str] = []
+    cfg_dir = tmp_path / "cfg_model"
+    token = GatewayConfigStore(cfg_dir).setup(host="127.0.0.1", port=41146)["bearer_token"]
+    server = create_gateway_server(
+        "127.0.0.1",
+        0,
+        config_dir=cfg_dir,
+        allowed_file_roots=[docs],
+        model_lister=lambda: ["qwen3.5:4b", "llama3.2:1b"],
+        model_switcher=lambda name: (switched.append(name) or True, f"Switched to {name}"),
+    )
+    port = server.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        assert _http_raw("GET", f"{base}/v1/models")[0] == 401
+        st_m, _, raw_m = _http_raw("GET", f"{base}/v1/models", token=token)
+        assert st_m == 200
+        assert json.loads(raw_m.decode("utf-8"))["models"] == ["qwen3.5:4b", "llama3.2:1b"]
+
+        st_l, _, raw_l = _http_raw("POST", f"{base}/v1/chat", {"message": "/model"}, token=token)
+        assert st_l == 200
+        data_l = json.loads(raw_l.decode("utf-8"))
+        assert "Unknown command" not in data_l["reply"]
+        assert data_l["card"]["kind"] == "models"
+        assert {"qwen3.5:4b", "llama3.2:1b"}.issubset(set(data_l["card"]["models"]))
+        assert data_l["card"]["active_model"] in data_l["card"]["models"]
+
+        st_s, _, raw_s = _http_raw("POST", f"{base}/v1/chat", {"message": "/model llama3.2:1b"}, token=token)
+        assert st_s == 200
+        assert json.loads(raw_s.decode("utf-8"))["reply"] == "Switched to llama3.2:1b"
+        assert switched == ["llama3.2:1b"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_raw_json_tool_leak_multistep_loop_and_arg_aliases(tmp_path: Path) -> None:
+    import asyncio
+    from zelyr.engine.remote_files import RemoteFileStore, bind_remote_file_context
+    from zelyr.engine.remote_router import run_remote_turn_loop
+    from zelyr.tools.remote_file_tools import FindShareableFilesTool, SendFileTool
+
+    docs = tmp_path / "Documents"
+    dl = tmp_path / "Downloads"
+    docs.mkdir()
+    dl.mkdir()
+    (dl / "CANDBRIDGE.pdf").write_bytes(b"%PDF-1.4 candbridge")
+    (dl / "CANDBRIDGE-1.pdf").write_bytes(b"%PDF-1.4 candbridge-1")
+
+    store = RemoteFileStore()
+
+    # 1. Alias & wildcard handling on FindShareableFilesTool / SendFileTool
+    with bind_remote_file_context(file_store=store, allowed_roots=[docs, dl]) as ctx:
+        r_alias = asyncio.run(FindShareableFilesTool().execute(file_pattern="Cambridge*.pdf"))
+        assert r_alias.success is True
+        found_names = [f["name"] for f in r_alias.output["files"]]
+        assert "CANDBRIDGE.pdf" in found_names
+
+        r_fn = asyncio.run(FindShareableFilesTool().execute(filename="CAMBDRIGE.pdf"))
+        assert r_fn.success is True
+        assert "CANDBRIDGE.pdf" in [f["name"] for f in r_fn.output["files"]]
+
+        r_send_alias = asyncio.run(SendFileTool().execute(file_name="CANDBRIDGE.pdf", root="Downloads"))
+        assert r_send_alias.success is True
+        assert len(ctx.attachments) == 1
+
+    # 2. Multi-step loop: turn 1 emits raw JSON text -> turn 2 emits send_file -> turn 3 replies cleanly
+    turn_idx = 0
+
+    def fake_step(messages):
+        nonlocal turn_idx
+        turn_idx += 1
+        if turn_idx == 1:
+            return '{"name": "find_shareable_files", "arguments": {"file_pattern": "Cambridge*.pdf"}}'
+        if turn_idx == 2:
+            # Verify turn 1 tool output was fed back into message history
+            assert any(m.get("role") == "tool" and "CANDBRIDGE.pdf" in m.get("content", "") for m in messages)
+            return '{"name": "send_file", "arguments": {"filename": "CANDBRIDGE.pdf", "root": "Downloads"}}'
+        return "Sent CANDBRIDGE.pdf."
+
+    with bind_remote_file_context(file_store=store, allowed_roots=[docs, dl]) as ctx:
+        reply_text, tool_calls = run_remote_turn_loop(
+            [{"role": "user", "content": "Yo can you send my Cambridge pdf?"}],
+            step_runner=fake_step,
+            max_turns=6,
+        )
+        assert turn_idx == 3
+        assert reply_text == "Sent CANDBRIDGE.pdf."
+        assert '{"name":' not in reply_text
+        assert [c["name"] for c in tool_calls] == ["find_shareable_files", "send_file"]
+        assert len(ctx.attachments) == 1
+        assert ctx.attachments[0].filename == "CANDBRIDGE.pdf"
+
+
+def test_find_shareable_files_ranks_candbridge_with_exact_path_hint(tmp_path: Path) -> None:
+    from zelyr.engine.remote_files import (
+        RemoteFileStore,
+        bind_remote_file_context,
+        run_find_shareable_files_tool,
+    )
+
+    docs = tmp_path / "Documents"
+    dl = tmp_path / "Downloads"
+    docs.mkdir()
+    dl.mkdir()
+    (dl / "CANDBRIDGE.pdf").write_bytes(b"%PDF-1.4 candbridge")
+    (dl / "CANDBRIDGE-1.pdf").write_bytes(b"%PDF-1.4 candbridge-1")
+    (docs / "unrelated_notes.txt").write_text("hello world", encoding="utf-8")
+
+    with bind_remote_file_context(file_store=RemoteFileStore(), allowed_roots=[docs, dl]):
+        res = run_find_shareable_files_tool("Cambridge statement of results")
+    assert res["ok"] is True
+    names = [f["name"] for f in res["files"]]
+    assert names[:2] == ["CANDBRIDGE.pdf", "CANDBRIDGE-1.pdf"]
+    assert res["files"][0]["path"] == "Downloads/CANDBRIDGE.pdf"
+    assert res["files"][0]["rel_path"] == "CANDBRIDGE.pdf"
+    assert res["files"][0]["root"] == "Downloads"
+    assert "send_file" in res.get("hint", "")
+
+
+def test_send_file_miss_returns_fuzzy_suggestions_without_auto_sending(tmp_path: Path) -> None:
+    from zelyr.engine.remote_files import (
+        RemoteFileStore,
+        bind_remote_file_context,
+        run_send_file_tool,
+    )
+
+    docs = tmp_path / "Documents"
+    dl = tmp_path / "Downloads"
+    docs.mkdir()
+    dl.mkdir()
+    (dl / "CANDBRIDGE.pdf").write_bytes(b"%PDF-1.4 candbridge")
+    (dl / "CANDBRIDGE-1.pdf").write_bytes(b"%PDF-1.4 candbridge-1")
+
+    with bind_remote_file_context(file_store=RemoteFileStore(), allowed_roots=[docs, dl]) as ctx:
+        res = run_send_file_tool("Cambridge statement of results.pdf")
+        assert res["ok"] is False
+        assert ctx.attachments == []
+        suggestions = res.get("suggestions") or []
+        assert suggestions
+        assert suggestions[0]["path"] == "Downloads/CANDBRIDGE.pdf"
+        assert "Downloads/CANDBRIDGE.pdf" in res.get("hint", "")
+
+        # Combined `root/rel_path` format returned by find_shareable_files also works directly
+        ok_res = run_send_file_tool("Downloads/CANDBRIDGE.pdf")
+        assert ok_res["ok"] is True
+        assert ok_res["attached"] is True
+        assert len(ctx.attachments) == 1
+        assert ctx.attachments[0].filename == "CANDBRIDGE.pdf"
+
+
+def test_duplicate_failure_breaker_stops_remote_turn_loop_early(tmp_path: Path) -> None:
+    from zelyr.engine.remote_files import RemoteFileStore, bind_remote_file_context
+    from zelyr.engine.remote_router import run_remote_turn_loop
+
+    docs = tmp_path / "Documents"
+    dl = tmp_path / "Downloads"
+    docs.mkdir()
+    dl.mkdir()
+    (dl / "CANDBRIDGE.pdf").write_bytes(b"%PDF-1.4 candbridge")
+
+    step_count = 0
+
+    def looping_step(_messages):
+        nonlocal step_count
+        step_count += 1
+        return '{"name": "send_file", "arguments": {"filename": "Cambridge statement of results.pdf"}}'
+
+    with bind_remote_file_context(file_store=RemoteFileStore(), allowed_roots=[docs, dl]) as ctx:
+        reply_text, tool_calls = run_remote_turn_loop(
+            [{"role": "user", "content": "send my Cambridge statement of results pdf"}],
+            step_runner=looping_step,
+            max_turns=8,
+        )
+        assert ctx.attachments == []
+        assert step_count == 2
+        assert len(tool_calls) == 2
+        assert all(c["ok"] is False for c in tool_calls)
+        assert any(c.get("summary") or c.get("error") for c in tool_calls)
+        assert "Stopped retrying" in reply_text
+        assert "Downloads/CANDBRIDGE.pdf" in reply_text

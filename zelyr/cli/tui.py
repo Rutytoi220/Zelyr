@@ -660,6 +660,7 @@ COMMAND_REGISTRY: dict[str, str] = {
     "/routine": "Schedule, run, and inspect SKILL.md playbooks & history",
     "/mcp": "Manage stdio MCP servers (list, add, remove, probe) and presets",
     "/pty": "Inspect, launch, and control active PTY terminal sessions",
+    "/gateway": "Control background mobile gateway (/gateway [status|start|stop|restart|logs|autostart on|off])",
     "/status": "Live runtime status",
     "/progress": "Multi-step plan progress",
     "/policy": "Execution policy status",
@@ -719,6 +720,7 @@ SLASH_PALETTE: tuple[tuple[str, str], ...] = tuple(
         "/routine",
         "/mcp",
         "/pty",
+        "/gateway",
         "/status",
         "/progress",
         "/policy",
@@ -3700,6 +3702,14 @@ def create_tui_app() -> Application[None]:
                             )
                     elif query:
                         chat_history.text += f"\n[Recall] No local matches for \"{query}\".\n"
+                chat_history.buffer.cursor_position = len(chat_history.text)
+                return False
+            if cmd == "/gateway":
+                from zelyr.engine.gateway_daemon import format_gateway_slash_command
+
+                raw_gw_args = text[len("/gateway") :].strip()
+                msg = format_gateway_slash_command(raw_gw_args)
+                chat_history.text += f"\n{msg}\n"
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 return False
             if cmd == "/status":

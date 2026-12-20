@@ -403,6 +403,7 @@ def test_tui_command_palette_order_and_obsidian_style(monkeypatch: pytest.Monkey
         "/routine",
         "/mcp",
         "/pty",
+        "/gateway",
         "/status",
         "/progress",
         "/policy",

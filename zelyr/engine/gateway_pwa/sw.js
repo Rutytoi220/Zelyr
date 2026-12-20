@@ -1,4 +1,4 @@
-const CACHE_NAME = "zelyr-pwa-v6";
+const CACHE_NAME = "zelyr-pwa-v11";
 const STATIC_ASSETS = [
   "/",
   "/styles.css",

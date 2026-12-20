@@ -29,9 +29,10 @@ function defaultPrefs() {
     accent: "",
     bg: "grid",
     glow: true,
-    corners: "balanced",
+    corners: "sharp",
     density: "default",
     width: "focused",
+    thinkingStyle: "shimmer",
     title: "Zelyr.",
     tagline: "Your AI. Your machine. Your rules.",
     showStarters: true,
@@ -92,6 +93,7 @@ function validatePrefs(raw) {
   const corners = ["sharp", "balanced", "rounded"].includes(raw.corners) ? raw.corners : def.corners;
   const density = ["compact", "default", "comfortable"].includes(raw.density) ? raw.density : def.density;
   const width = ["focused", "wide", "full"].includes(raw.width) ? raw.width : def.width;
+  const thinkingStyle = ["shimmer", "pulse", "minimal"].includes(raw.thinkingStyle) ? raw.thinkingStyle : def.thinkingStyle;
   const title = String(raw.title || def.title).trim().slice(0, 32) || def.title;
   const tagline = String(raw.tagline || def.tagline).trim().slice(0, 90) || def.tagline;
 
@@ -103,6 +105,7 @@ function validatePrefs(raw) {
     corners: corners,
     density: density,
     width: width,
+    thinkingStyle: thinkingStyle,
     title: title,
     tagline: tagline,
     showStarters: raw.showStarters !== false,
@@ -188,6 +191,7 @@ function applyPrefs() {
   root.setAttribute("data-corners", p.corners);
   root.setAttribute("data-density", p.density);
   root.setAttribute("data-width", p.width);
+  root.setAttribute("data-thinking", p.thinkingStyle || "shimmer");
 
   if (p.accent && HEX_RE.test(p.accent)) {
     const rgb = hexToRgb(p.accent);
@@ -219,16 +223,24 @@ function applyPrefs() {
   renderStarterGrid();
 }
 
-function loadOrCreateSessionId() {
+function saveSessionId(sid) {
+  state.sessionId = sid || "";
   try {
-    let sid = localStorage.getItem(SESSION_STORAGE_KEY);
-    if (!sid) {
-      sid = "pwa_" + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+    if (sid) {
       localStorage.setItem(SESSION_STORAGE_KEY, sid);
+    } else {
+      localStorage.removeItem(SESSION_STORAGE_KEY);
     }
-    return sid;
   } catch (_err) {
-    return "pwa_ephemeral";
+    // Ignore storage errors.
+  }
+}
+
+function loadSavedSessionId() {
+  try {
+    return (localStorage.getItem(SESSION_STORAGE_KEY) || "").trim();
+  } catch (_err) {
+    return "";
   }
 }
 
@@ -518,6 +530,23 @@ function renderStatCard(cardData) {
     card.appendChild(note);
   }
 
+  if (Array.isArray(cardData.models) && cardData.models.length > 0) {
+    const pills = document.createElement("div");
+    pills.className = "model-pills";
+    const activeName = String(cardData.active_model || "");
+    for (let i = 0; i < cardData.models.length; i += 1) {
+      const mName = String(cardData.models[i] || "");
+      if (!mName) continue;
+      const pBtn = document.createElement("button");
+      pBtn.type = "button";
+      pBtn.className = "model-pill" + (mName === activeName ? " is-active" : "");
+      pBtn.textContent = mName;
+      pBtn.addEventListener("click", () => sendMessage("/model " + mName));
+      pills.appendChild(pBtn);
+    }
+    card.appendChild(pills);
+  }
+
   return card;
 }
 
@@ -601,6 +630,10 @@ function appendUserTurn(text) {
   hideEmptyState();
   const turn = document.createElement("div");
   turn.className = "turn turn-user";
+  const tag = document.createElement("span");
+  tag.className = "user-tag";
+  tag.textContent = "you \u203a";
+  turn.appendChild(tag);
   const bubble = document.createElement("div");
   bubble.className = "bubble";
   bubble.textContent = text;
@@ -630,11 +663,12 @@ function extractThinkBlocks(text) {
   };
 }
 
-function appendAssistantTurn(text, attachments, choices, cardData, thoughtText) {
+function appendAssistantTurn(text, attachments, choices, cardData, thoughtText, toolCalls) {
   hideEmptyState();
   const scrubbed = extractThinkBlocks(text);
   const visibleText = scrubbed.text;
   const combinedThought = [String(thoughtText || "").trim(), scrubbed.thought].filter(Boolean).join("\n\n");
+  const tools = Array.isArray(toolCalls) ? toolCalls : [];
 
   const turn = document.createElement("div");
   turn.className = "turn turn-assistant";
@@ -653,26 +687,81 @@ function appendAssistantTurn(text, attachments, choices, cardData, thoughtText) 
   }
   turn.appendChild(head);
 
-  if (combinedThought) {
-    const tWrap = document.createElement("div");
-    tWrap.className = "thought-wrap";
-    const tBtn = document.createElement("button");
-    tBtn.type = "button";
-    tBtn.className = "thought-toggle";
-    tBtn.setAttribute("aria-expanded", "false");
-    tBtn.textContent = "\u25b8 Thought";
-    const tBody = document.createElement("div");
-    tBody.className = "thought-body hidden";
-    tBody.textContent = combinedThought;
-    tBtn.addEventListener("click", () => {
-      const open = tBody.classList.toggle("hidden");
-      const expanded = !open;
-      tBtn.setAttribute("aria-expanded", expanded ? "true" : "false");
-      tBtn.textContent = (expanded ? "\u25be" : "\u25b8") + " Thought";
-    });
-    tWrap.appendChild(tBtn);
-    tWrap.appendChild(tBody);
-    turn.appendChild(tWrap);
+  if (combinedThought || tools.length > 0) {
+    const traceWrap = document.createElement("div");
+    traceWrap.className = "trace-wrap";
+    const traceBar = document.createElement("div");
+    traceBar.className = "trace-bar";
+    traceWrap.appendChild(traceBar);
+
+    if (combinedThought) {
+      const tBtn = document.createElement("button");
+      tBtn.type = "button";
+      tBtn.className = "thought-toggle";
+      tBtn.setAttribute("aria-expanded", "false");
+      tBtn.textContent = "\u25b8 Thought";
+      const tBody = document.createElement("div");
+      tBody.className = "thought-body hidden";
+      tBody.textContent = combinedThought;
+      tBtn.addEventListener("click", () => {
+        const closed = tBody.classList.toggle("hidden");
+        const expanded = !closed;
+        tBtn.setAttribute("aria-expanded", expanded ? "true" : "false");
+        tBtn.textContent = (expanded ? "\u25be" : "\u25b8") + " Thought";
+      });
+      traceBar.appendChild(tBtn);
+      traceWrap.appendChild(tBody);
+    }
+
+    if (tools.length > 0) {
+      const toolsBtn = document.createElement("button");
+      toolsBtn.type = "button";
+      toolsBtn.className = "thought-toggle";
+      toolsBtn.setAttribute("aria-expanded", "false");
+      toolsBtn.textContent = "\u25b8 Tools (" + tools.length + ")";
+      const toolsBody = document.createElement("div");
+      toolsBody.className = "tools-body hidden";
+      for (let i = 0; i < tools.length; i += 1) {
+        const tc = tools[i];
+        const row = document.createElement("div");
+        row.className = "tool-trace-row";
+        const branchEl = document.createElement("span");
+        branchEl.className = "tool-branch";
+        branchEl.textContent = i === tools.length - 1 ? "\u2514" : "\u251c";
+        const statusEl = document.createElement("span");
+        statusEl.className = tc.ok !== false ? "tool-ok" : "tool-err";
+        statusEl.textContent = tc.ok !== false ? "\u2713" : "\u2717";
+        const nameEl = document.createElement("span");
+        nameEl.className = "tool-name";
+        nameEl.textContent = String(tc.name || "tool");
+        row.appendChild(branchEl);
+        row.appendChild(statusEl);
+        row.appendChild(nameEl);
+        if (tc.args) {
+          const argsEl = document.createElement("span");
+          argsEl.className = "tool-args";
+          argsEl.textContent = String(tc.args);
+          row.appendChild(argsEl);
+        }
+        toolsBody.appendChild(row);
+        if (tc.ok === false && (tc.summary || tc.error)) {
+          const errEl = document.createElement("div");
+          errEl.className = "tool-trace-error";
+          errEl.textContent = String(tc.summary || tc.error);
+          toolsBody.appendChild(errEl);
+        }
+      }
+      toolsBtn.addEventListener("click", () => {
+        const closed = toolsBody.classList.toggle("hidden");
+        const expanded = !closed;
+        toolsBtn.setAttribute("aria-expanded", expanded ? "true" : "false");
+        toolsBtn.textContent = (expanded ? "\u25be" : "\u25b8") + " Tools (" + tools.length + ")";
+      });
+      traceBar.appendChild(toolsBtn);
+      traceWrap.appendChild(toolsBody);
+    }
+
+    turn.appendChild(traceWrap);
   }
 
   if (cardData && typeof cardData === "object") {
@@ -753,7 +842,84 @@ function appendAssistantTurn(text, attachments, choices, cardData, thoughtText) 
   scrollMessagesBottom();
 }
 
-/* ── Chat Sending ───────────────────────────────────────────────────────── */
+/* ── Chat Sending & Thinking Indicator ──────────────────────────────────── */
+function createThinkingTurn() {
+  hideEmptyState();
+  const turn = document.createElement("div");
+  turn.id = "thinking-turn";
+  turn.className = "turn turn-assistant thinking-turn";
+  turn.setAttribute("role", "status");
+  turn.setAttribute("aria-live", "polite");
+
+  const head = document.createElement("div");
+  head.className = "turn-head";
+
+  const brand = document.createElement("span");
+  brand.className = "thinking-brand";
+  brand.appendChild(document.createTextNode("zelyr"));
+  const bDot = document.createElement("span");
+  bDot.className = "thinking-brand-dot";
+  bDot.textContent = ".";
+  brand.appendChild(bDot);
+  brand.appendChild(document.createTextNode(" \u203a"));
+
+  const timerEl = document.createElement("span");
+  timerEl.className = "thinking-timer";
+  timerEl.textContent = "0s";
+
+  head.appendChild(brand);
+  head.appendChild(timerEl);
+  turn.appendChild(head);
+
+  const row = document.createElement("div");
+  row.className = "thinking-row";
+
+  const ring = document.createElement("span");
+  ring.className = "thinking-pulse-ring";
+  ring.setAttribute("aria-hidden", "true");
+
+  const label = document.createElement("span");
+  label.className = "thinking-label";
+  label.textContent = state.prefs.thinkingStyle === "pulse" ? "Zelyr is thinking" : "Thinking...";
+
+  const dots = document.createElement("span");
+  dots.className = "thinking-dots";
+  dots.setAttribute("aria-hidden", "true");
+  for (let i = 0; i < 3; i += 1) {
+    dots.appendChild(document.createElement("i"));
+  }
+
+  row.appendChild(ring);
+  row.appendChild(label);
+  row.appendChild(dots);
+  turn.appendChild(row);
+
+  $("messages").appendChild(turn);
+  if (typeof turn.scrollIntoView === "function") {
+    turn.scrollIntoView({ behavior: "smooth", block: "end" });
+  } else {
+    scrollMessagesBottom();
+  }
+
+  const startedAt = Date.now();
+  const intervalId = window.setInterval(() => {
+    const secs = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+    timerEl.textContent = secs + "s";
+    if (secs >= 4 && label.textContent !== "Still working...") {
+      label.textContent = "Still working...";
+    }
+  }, 1000);
+
+  return {
+    remove() {
+      window.clearInterval(intervalId);
+      if (turn.parentNode) {
+        turn.parentNode.removeChild(turn);
+      }
+    },
+  };
+}
+
 async function sendMessage(rawText) {
   const text = String(rawText || "").trim();
   if (!text || state.sending) return;
@@ -766,20 +932,32 @@ async function sendMessage(rawText) {
   input.value = "";
   autoSizeInput();
 
+  const thinking = createThinkingTurn();
   try {
     const res = await apiFetch("/v1/chat", {
       method: "POST",
       body: JSON.stringify({ message: text, session_id: state.sessionId }),
     });
     const data = await res.json();
+    thinking.remove();
     if (!res.ok || !data.ok) {
       appendAssistantTurn("Error: " + ((data && data.error) || "Request failed"));
     } else {
-      appendAssistantTurn(data.reply || "", data.attachments || [], data.choices || [], data.card || null, data.thought || "");
+      if (data.session_id) saveSessionId(data.session_id);
+      appendAssistantTurn(
+        data.reply || "",
+        data.attachments || [],
+        data.choices || [],
+        data.card || null,
+        data.thought || "",
+        data.tool_calls || []
+      );
     }
   } catch (err) {
+    thinking.remove();
     appendAssistantTurn("Error: " + (err && err.message ? err.message : "Network error"));
   } finally {
+    thinking.remove();
     state.sending = false;
     $("send-btn").disabled = false;
     input.focus();
@@ -916,6 +1094,7 @@ async function loadDrawerFiles() {
 
 function openFilesDrawer() {
   closeCustomizeDrawer();
+  closeChatsDrawer();
   $("files-backdrop").classList.remove("hidden");
   $("files-drawer").classList.remove("hidden");
   loadDrawerFiles();
@@ -924,6 +1103,202 @@ function openFilesDrawer() {
 function closeFilesDrawer() {
   $("files-backdrop").classList.add("hidden");
   $("files-drawer").classList.add("hidden");
+}
+
+/* ── Chats / History Drawer ─────────────────────────────────────────────── */
+function formatRelativeTime(tsSec) {
+  const ts = Number(tsSec) || 0;
+  if (!ts) return "";
+  const diff = Math.max(0, Math.floor(Date.now() / 1000 - ts));
+  if (diff < 60) return "just now";
+  if (diff < 3600) return Math.floor(diff / 60) + "m ago";
+  if (diff < 86400) return Math.floor(diff / 3600) + "h ago";
+  return Math.floor(diff / 86400) + "d ago";
+}
+
+function clearChatMessages() {
+  const box = $("messages");
+  const turns = box.querySelectorAll(".turn");
+  for (let i = 0; i < turns.length; i += 1) {
+    box.removeChild(turns[i]);
+  }
+  const empty = $("empty-state");
+  if (empty) empty.classList.remove("hidden");
+}
+
+async function loadSession(sid) {
+  if (!sid) return false;
+  try {
+    const res = await apiFetch("/v1/sessions/" + encodeURIComponent(sid));
+    if (!res.ok) return false;
+    const data = await res.json();
+    if (!data.ok || !data.session) return false;
+    saveSessionId(data.session.id);
+    clearChatMessages();
+    const msgs = Array.isArray(data.messages) ? data.messages : [];
+    for (let i = 0; i < msgs.length; i += 1) {
+      const m = msgs[i];
+      if (m.role === "user") {
+        appendUserTurn(m.content || "");
+      } else {
+        appendAssistantTurn(m.content || "", [], [], null, m.thought || "", m.tool_calls || []);
+      }
+    }
+    return true;
+  } catch (_err) {
+    return false;
+  }
+}
+
+async function createNewChat() {
+  try {
+    const res = await apiFetch("/v1/sessions", {
+      method: "POST",
+      body: JSON.stringify({ title: "New Session" }),
+    });
+    const data = await res.json();
+    if (res.ok && data.ok && data.session) {
+      saveSessionId(data.session.id);
+    } else {
+      saveSessionId("");
+    }
+  } catch (_err) {
+    saveSessionId("");
+  }
+  clearChatMessages();
+  closeChatsDrawer();
+}
+
+function setChatsStatus(msg) {
+  const el = $("chats-status");
+  if (!el) return;
+  if (msg) {
+    el.textContent = msg;
+    el.classList.remove("hidden");
+  } else {
+    el.textContent = "";
+    el.classList.add("hidden");
+  }
+}
+
+async function loadSessions() {
+  setChatsStatus("Loading...");
+  const listEl = $("chats-list");
+  clearChildren(listEl);
+  try {
+    const res = await apiFetch("/v1/sessions");
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      setChatsStatus((data && data.error) || "Could not load sessions.");
+      return;
+    }
+    const sessions = Array.isArray(data.sessions) ? data.sessions : [];
+    if (sessions.length === 0) {
+      setChatsStatus("No saved chats yet.");
+      return;
+    }
+    setChatsStatus("");
+    for (let i = 0; i < sessions.length; i += 1) {
+      const s = sessions[i];
+      const item = document.createElement("div");
+      item.className = "chat-sess-item" + (s.id === state.sessionId ? " is-active" : "");
+
+      const top = document.createElement("div");
+      top.className = "chat-sess-top";
+
+      const mainBtn = document.createElement("button");
+      mainBtn.type = "button";
+      mainBtn.className = "chat-sess-main";
+      const titleEl = document.createElement("span");
+      titleEl.className = "chat-sess-title";
+      titleEl.textContent = s.title || "New Session";
+      const metaEl = document.createElement("span");
+      metaEl.className = "chat-sess-meta";
+      const rel = formatRelativeTime(s.updated_at);
+      metaEl.textContent = (s.message_count || 0) + " msg" + (rel ? " · " + rel : "");
+      mainBtn.appendChild(titleEl);
+      mainBtn.appendChild(metaEl);
+      mainBtn.addEventListener("click", async () => {
+        await loadSession(s.id);
+        closeChatsDrawer();
+      });
+
+      const acts = document.createElement("div");
+      acts.className = "chat-sess-actions";
+
+      const renBtn = document.createElement("button");
+      renBtn.type = "button";
+      renBtn.className = "copy-mini-btn";
+      renBtn.textContent = "Rename";
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "copy-mini-btn danger-btn";
+      delBtn.textContent = "Del";
+      delBtn.addEventListener("click", async () => {
+        await apiFetch("/v1/sessions/" + encodeURIComponent(s.id), { method: "DELETE" });
+        if (s.id === state.sessionId) {
+          saveSessionId("");
+          clearChatMessages();
+        }
+        loadSessions();
+      });
+
+      acts.appendChild(renBtn);
+      acts.appendChild(delBtn);
+      top.appendChild(mainBtn);
+      top.appendChild(acts);
+      item.appendChild(top);
+
+      const renRow = document.createElement("div");
+      renRow.className = "chat-rename-row hidden";
+      const renInp = document.createElement("input");
+      renInp.type = "text";
+      renInp.maxLength = 120;
+      renInp.className = "custom-input";
+      renInp.value = s.title || "";
+      const renSave = document.createElement("button");
+      renSave.type = "button";
+      renSave.className = "copy-mini-btn";
+      renSave.textContent = "Save";
+      renSave.addEventListener("click", async () => {
+        const nextTitle = renInp.value.trim();
+        if (!nextTitle) return;
+        const r = await apiFetch("/v1/sessions/" + encodeURIComponent(s.id), {
+          method: "PATCH",
+          body: JSON.stringify({ title: nextTitle }),
+        });
+        if (r.ok) {
+          loadSessions();
+        }
+      });
+      renRow.appendChild(renInp);
+      renRow.appendChild(renSave);
+      item.appendChild(renRow);
+
+      renBtn.addEventListener("click", () => {
+        renRow.classList.toggle("hidden");
+        if (!renRow.classList.contains("hidden")) renInp.focus();
+      });
+
+      listEl.appendChild(item);
+    }
+  } catch (err) {
+    setChatsStatus(err && err.message ? err.message : "Failed to load sessions.");
+  }
+}
+
+function openChatsDrawer() {
+  closeFilesDrawer();
+  closeCustomizeDrawer();
+  $("chats-backdrop").classList.remove("hidden");
+  $("chats-drawer").classList.remove("hidden");
+  loadSessions();
+}
+
+function closeChatsDrawer() {
+  $("chats-backdrop").classList.add("hidden");
+  $("chats-drawer").classList.add("hidden");
 }
 
 /* ── Customize Drawer ───────────────────────────────────────────────────── */
@@ -1093,6 +1468,12 @@ function renderCustomizeDrawer() {
     applyPrefs();
     renderCustomizeDrawer();
   });
+  renderSegButtons("seg-thinking", [{ id: "shimmer", label: "Shimmer" }, { id: "pulse", label: "Pulse" }, { id: "minimal", label: "Minimal" }], p.thinkingStyle || "shimmer", (v) => {
+    state.prefs.thinkingStyle = v;
+    savePrefs();
+    applyPrefs();
+    renderCustomizeDrawer();
+  });
 
   $("toggle-glow").checked = p.glow;
   $("custom-title-input").value = p.title;
@@ -1105,6 +1486,7 @@ function renderCustomizeDrawer() {
 
 function openCustomizeDrawer() {
   closeFilesDrawer();
+  closeChatsDrawer();
   renderCustomizeDrawer();
   $("custom-backdrop").classList.remove("hidden");
   $("custom-drawer").classList.remove("hidden");
@@ -1130,6 +1512,10 @@ async function attemptConnect(tok) {
     if (!res.ok) throw new Error("Connection failed (" + res.status + ")");
     showChatView();
     await refreshStatus();
+    if (state.sessionId) {
+      const loaded = await loadSession(state.sessionId);
+      if (!loaded) saveSessionId("");
+    }
   } catch (err) {
     saveToken("");
     showPairView(err && err.message ? err.message : "Could not connect.");
@@ -1139,7 +1525,7 @@ async function attemptConnect(tok) {
 }
 
 function init() {
-  state.sessionId = loadOrCreateSessionId();
+  state.sessionId = loadSavedSessionId();
   state.prefs = loadPrefs();
   applyPrefs();
 
@@ -1213,6 +1599,11 @@ function init() {
   $("files-btn").addEventListener("click", openFilesDrawer);
   $("drawer-close-btn").addEventListener("click", closeFilesDrawer);
   $("files-backdrop").addEventListener("click", closeFilesDrawer);
+
+  $("chats-btn").addEventListener("click", openChatsDrawer);
+  $("chats-close-btn").addEventListener("click", closeChatsDrawer);
+  $("chats-backdrop").addEventListener("click", closeChatsDrawer);
+  $("new-chat-btn").addEventListener("click", createNewChat);
   $("drawer-up-btn").addEventListener("click", () => {
     if (!state.drawerDir) return;
     const idx = state.drawerDir.lastIndexOf("/");

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-theme="obsidian" data-bg="grid" data-glow="on" data-corners="balanced" data-density="default" data-width="focused">
+<html lang="en" data-theme="obsidian" data-bg="grid" data-glow="on" data-corners="sharp" data-density="default" data-width="focused" data-thinking="shimmer">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -128,6 +128,11 @@
       </div>
 
       <div class="header-actions">
+        <button id="chats-btn" class="icon-btn header-icon-btn" type="button" aria-label="Chat history" title="Chat history">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+          </svg>
+        </button>
         <button id="customize-btn" class="icon-btn header-icon-btn" type="button" aria-label="Customize UI" title="Customize UI">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <line x1="4" y1="21" x2="4" y2="14"/>
@@ -223,6 +228,29 @@
     <div id="drawer-list" class="drawer-list"></div>
   </aside>
 
+  <!-- ── Chats / History Drawer / Sheet ───────────────────────────────── -->
+  <div id="chats-backdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
+  <aside id="chats-drawer" class="files-drawer hidden" role="dialog" aria-modal="true" aria-label="Chat history">
+    <div class="drawer-handle" aria-hidden="true"></div>
+    <div class="drawer-head">
+      <div>
+        <h3 class="drawer-title">Chats</h3>
+        <p class="drawer-path">Saved sessions on this machine</p>
+      </div>
+      <div class="header-actions">
+        <button id="new-chat-btn" class="copy-mini-btn new-chat-btn" type="button">+ New Chat</button>
+        <button id="chats-close-btn" class="icon-btn" type="button" aria-label="Close chats" title="Close">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"/>
+            <line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+    <div id="chats-status" class="drawer-status hidden"></div>
+    <div id="chats-list" class="drawer-list"></div>
+  </aside>
+
   <!-- ── Customize Drawer / Sheet ─────────────────────────────────────── -->
   <div id="custom-backdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
   <aside id="custom-drawer" class="files-drawer custom-drawer hidden" role="dialog" aria-modal="true" aria-label="Customize Zelyr UI">
@@ -272,6 +300,10 @@
         <div class="seg-group">
           <span class="seg-label">Desktop Width</span>
           <div id="seg-width" class="seg-row"></div>
+        </div>
+        <div class="seg-group">
+          <span class="seg-label">Thinking indicator</span>
+          <div id="seg-thinking" class="seg-row"></div>
         </div>
         <label class="toggle-row">
           <span>Ambient glow</span>

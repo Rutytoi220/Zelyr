@@ -2828,6 +2828,13 @@ class InlineRepl:
                 )
             return True
 
+        elif cmd == "/gateway":
+            from zelyr.engine.gateway_daemon import format_gateway_slash_command
+
+            raw_gw_args = cmd_text.strip()[len("/gateway") :].strip()
+            console.print(format_gateway_slash_command(raw_gw_args))
+            return True
+
         elif cmd == "/status":
             try:
                 from zelyr.engine.edge_profile import resolve_edge_profile

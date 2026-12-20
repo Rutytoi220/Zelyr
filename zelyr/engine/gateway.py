@@ -233,16 +233,39 @@ def create_gateway_server(
     allowed_file_roots: Optional[Sequence[Any]] = None,
     max_file_bytes: Optional[int] = None,
     extra_hosts: Optional[Sequence[str]] = None,
+    session_db_path: Optional[Any] = None,
+    model_lister: Optional[Callable[[], list[str]]] = None,
+    model_switcher: Optional[Callable[[str], tuple[bool, str]]] = None,
 ) -> ThreadingHTTPServer:
     """Create the bearer-authenticated mobile/Tailscale gateway server."""
-    from zelyr.engine.remote_router import dispatch_remote_message, dispatch_remote_message_rich, strip_box_drawing
+    from zelyr.engine.remote_router import (
+        dispatch_remote_message,
+        dispatch_remote_message_rich,
+        extract_think_blocks,
+        list_local_ollama_models,
+        strip_box_drawing,
+    )
     from zelyr.engine.workflows import WorkflowStore, run_workflow
+    from zelyr.memory.sessions import SessionManager
 
     gateway_store = GatewayConfigStore(config_dir)
     gateway_config = gateway_store.load()
     whatsapp_store = WhatsAppConfigStore(config_dir)
     reply_transport = transport or _default_transport
     file_store = RemoteFileStore()
+    eff_db = session_db_path or (Path(config_dir) / "sessions.db" if config_dir is not None else None)
+    session_mgr = SessionManager(db_path=eff_db)
+    session_id_re = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+    def _public_session(rec: Mapping[str, Any]) -> Dict[str, Any]:
+        return {
+            "id": str(rec.get("session_id") or ""),
+            "title": str(rec.get("title") or "New Session"),
+            "model": str(rec.get("model_name") or ""),
+            "message_count": int(rec.get("message_count") or 0),
+            "updated_at": float(rec.get("updated_at") or 0.0),
+            "created_at": float(rec.get("created_at") or 0.0),
+        }
 
     eff_allowed_roots = (
         list(allowed_file_roots)
@@ -368,6 +391,59 @@ def create_gateway_server(
                     self._reply(500, {"ok": False, "error": str(exc)})
                 return
 
+            if path == "/v1/models":
+                from zelyr.config import get_config
+
+                cfg = get_config()
+                provider = str(getattr(cfg, "provider", "ollama") or "ollama")
+                active = str(getattr(cfg, "ollama_model", "unknown") or "unknown")
+                base_url = (
+                    cfg.get_effective_ollama_base_url()
+                    if hasattr(cfg, "get_effective_ollama_base_url")
+                    else getattr(cfg, "ollama_base_url", "http://127.0.0.1:11434")
+                )
+                models = model_lister() if model_lister is not None else list_local_ollama_models(base_url)
+                self._reply(
+                    200,
+                    {"ok": True, "provider": provider, "active_model": active, "models": models},
+                )
+                return
+
+            if path == "/v1/sessions":
+                rows = session_mgr.list_sessions(limit=50)
+                self._reply(200, {"ok": True, "sessions": [_public_session(r) for r in rows]})
+                return
+
+            if path.startswith("/v1/sessions/"):
+                sid = path[len("/v1/sessions/") :].strip()
+                if not session_id_re.match(sid):
+                    self._reply(400, {"ok": False, "error": "Invalid session id."})
+                    return
+                rec = session_mgr.get_session(sid)
+                if rec is None:
+                    self._reply(404, {"ok": False, "error": "Session not found."})
+                    return
+                raw_msgs = session_mgr.get_messages(sid)
+                pub_msgs = []
+                for m in raw_msgs:
+                    role = str(m.get("role") or "user")
+                    content = str(m.get("content") or "")
+                    item: Dict[str, Any] = {
+                        "role": role,
+                        "content": content,
+                        "timestamp": m.get("timestamp"),
+                    }
+                    if role == "assistant":
+                        vis, thought = extract_think_blocks(content)
+                        item["content"] = vis
+                        if thought:
+                            item["thought"] = thought
+                        if m.get("tool_calls"):
+                            item["tool_calls"] = list(m["tool_calls"])
+                    pub_msgs.append(item)
+                self._reply(200, {"ok": True, "session": _public_session(rec), "messages": pub_msgs})
+                return
+
             if path == "/v1/flows":
                 store = WorkflowStore(config_dir)
                 items = []
@@ -480,25 +556,50 @@ def create_gateway_server(
                 self._reply(401, {"ok": False, "error": "Unauthorized"})
                 return
 
+            if path == "/v1/sessions":
+                body = self._body()
+                title = " ".join(str(body.get("title") or "New Session").split()).strip()[:120] or "New Session"
+                sid = session_mgr.create_session(title=title)
+                rec = session_mgr.get_session(sid) or {"session_id": sid, "title": title}
+                self._reply(200, {"ok": True, "session": _public_session(rec)})
+                return
+
             if path == "/v1/chat":
                 body = self._body()
                 message = str(body.get("message") or "")
-                session_id = str(body.get("session_id") or "")
+                raw_sid = str(body.get("session_id") or "").strip()
                 if not message.strip():
                     self._reply(400, {"ok": False, "error": "message is required"})
                     return
+                if raw_sid and not session_id_re.match(raw_sid):
+                    self._reply(400, {"ok": False, "error": "Invalid session_id"})
+                    return
+                eff_sid = raw_sid or session_mgr.create_session()
+                sess_rec = session_mgr.get_session(eff_sid)
+                if sess_rec is None:
+                    session_mgr.create_session(session_id=eff_sid)
+                    sess_rec = session_mgr.get_session(eff_sid)
+
+                prior_msgs = session_mgr.get_messages(eff_sid)
                 rich = dispatch_remote_message_rich(
                     message,
                     source="gateway",
-                    session_id=session_id or None,
+                    session_id=eff_sid,
                     config_dir=config_dir,
                     orchestrator_runner=orchestrator_runner,
                     allowed_file_roots=eff_allowed_roots,
                     max_file_bytes=eff_max_file_bytes,
+                    file_store=file_store,
+                    history=prior_msgs,
+                    model_lister=model_lister,
+                    model_switcher=model_switcher,
                 )
                 public_attachments = []
                 reply_text = strip_box_drawing(rich.text) if rich.card is not None else rich.text
                 for att in rich.attachments:
+                    if att.token:
+                        public_attachments.append(att.to_public_dict())
+                        continue
                     stored, reg_err = file_store.register(
                         att.path,
                         allowed_roots=eff_allowed_roots,
@@ -508,10 +609,29 @@ def create_gateway_server(
                         public_attachments.append(stored.to_public_dict())
                     elif reg_err:
                         reply_text = f"File download refused: {reg_err}"
+
+                session_mgr.append_message(eff_sid, "user", message.strip())
+                stored_assistant = (
+                    f"<think>{rich.thought}</think>\n{rich.text}" if rich.thought else rich.text
+                )
+                session_mgr.append_message(
+                    eff_sid,
+                    "assistant",
+                    stored_assistant,
+                    tool_calls=rich.tool_calls or None,
+                )
+                cur_title = str((sess_rec or {}).get("title") or "New Session")
+                if cur_title == "New Session" and not message.strip().startswith("/"):
+                    auto_title = " ".join(message.strip().split())[:48]
+                    if auto_title:
+                        session_mgr.rename_session(eff_sid, auto_title)
+                        cur_title = auto_title
+
                 chat_resp: Dict[str, Any] = {
                     "ok": True,
                     "reply": reply_text,
-                    "session_id": session_id,
+                    "session_id": eff_sid,
+                    "title": cur_title,
                     "attachments": public_attachments,
                     "choices": list(rich.choices),
                 }
@@ -519,6 +639,8 @@ def create_gateway_server(
                     chat_resp["card"] = rich.card
                 if rich.thought:
                     chat_resp["thought"] = rich.thought
+                if rich.tool_calls:
+                    chat_resp["tool_calls"] = list(rich.tool_calls)
                 self._reply(200, chat_resp)
                 return
 
@@ -617,6 +739,47 @@ def create_gateway_server(
                 )
                 return
 
+            self._reply(404, {"ok": False, "error": "Not found"})
+
+        # ── PATCH / DELETE ─────────────────────────────────────────────────
+        def do_PATCH(self) -> None:  # noqa: N802
+            if not self._authorized():
+                self._reply(401, {"ok": False, "error": "Unauthorized"})
+                return
+            path = urlparse(self.path).path.rstrip("/") or "/"
+            if path.startswith("/v1/sessions/"):
+                sid = path[len("/v1/sessions/") :].strip()
+                if not session_id_re.match(sid):
+                    self._reply(400, {"ok": False, "error": "Invalid session id."})
+                    return
+                body = self._body()
+                title = " ".join(str(body.get("title") or "").split()).strip()
+                if not title:
+                    self._reply(400, {"ok": False, "error": "title is required"})
+                    return
+                if not session_mgr.rename_session(sid, title):
+                    self._reply(404, {"ok": False, "error": "Session not found."})
+                    return
+                rec = session_mgr.get_session(sid) or {"session_id": sid, "title": title}
+                self._reply(200, {"ok": True, "session": _public_session(rec)})
+                return
+            self._reply(404, {"ok": False, "error": "Not found"})
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            if not self._authorized():
+                self._reply(401, {"ok": False, "error": "Unauthorized"})
+                return
+            path = urlparse(self.path).path.rstrip("/") or "/"
+            if path.startswith("/v1/sessions/"):
+                sid = path[len("/v1/sessions/") :].strip()
+                if not session_id_re.match(sid):
+                    self._reply(400, {"ok": False, "error": "Invalid session id."})
+                    return
+                if not session_mgr.delete_session(sid):
+                    self._reply(404, {"ok": False, "error": "Session not found."})
+                    return
+                self._reply(200, {"ok": True, "deleted": sid})
+                return
             self._reply(404, {"ok": False, "error": "Not found"})
 
     class _GatewayServer(ThreadingHTTPServer):

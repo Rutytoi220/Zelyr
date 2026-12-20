@@ -8,7 +8,10 @@ directory traversal, symlink escapes, or oversized payloads.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import contextlib
+import contextvars
+from dataclasses import dataclass, field
+import difflib
 import mimetypes
 import os
 from pathlib import Path
@@ -16,7 +19,7 @@ import re
 import secrets
 import threading
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 DEFAULT_MAX_FILE_BYTES = 25 * 1024 * 1024  # 25 MiB
 DEFAULT_FILE_TTL_SECONDS = 900.0  # 15 minutes
@@ -592,6 +595,8 @@ def search_shareable_files(
         return []
 
     q_raw = str(query_text or "").strip().lower()
+    # Strip simple glob wildcards (e.g., "Cambridge*.pdf") before fuzzy matching.
+    q_raw = re.sub(r"\s+", " ", q_raw.replace("*", " ").replace("?", " ")).strip()
     if not q_raw:
         return []
 
@@ -603,7 +608,11 @@ def search_shareable_files(
             search_roots = hinted
 
     tokens = [tok for tok in re.split(r"[\s/_-]+", q_raw) if tok]
-    scored: List[Tuple[int, str, Path]] = []
+    q_stem = Path(q_raw.replace(" ", "")).stem.lower() if "." in q_raw else q_raw
+    # Also derive the first significant word token (e.g. "cambridge" from "cambridge statement of results .pdf")
+    _STOP_WORDS = {"statement", "of", "results", "file", "the", "my", "pdf", "doc", "docx", "txt"}
+    sig_tokens = [re.sub(r"\.[a-z0-9]+$", "", t) for t in tokens if t not in _STOP_WORDS and len(t) >= 4]
+    scored: List[Tuple[int, float, str, Path]] = []
     depth_cap = max(1, min(int(max_depth), 6))
 
     for root in search_roots:
@@ -635,20 +644,38 @@ def search_shareable_files(
                 stem_l = real_f.stem.lower()
                 if name_l == q_raw:
                     score = 0
-                elif stem_l == q_raw:
+                    neg_sim = -1.0
+                elif stem_l == q_stem and q_stem:
                     score = 1
+                    neg_sim = -0.99
                 elif q_raw in name_l:
                     score = 2
+                    neg_sim = -0.95
                 elif tokens and all(tok in name_l for tok in tokens):
                     score = 3
+                    neg_sim = -0.90
                 else:
-                    continue
-                scored.append((score, name_l, real_f))
+                    # Fuzzy filename match (handles typos like CAMBDRIGE.pdf -> CANDBRIDGE.pdf / CANDBRIDGE-1.pdf)
+                    sim_full = difflib.SequenceMatcher(None, q_raw, name_l).ratio()
+                    sim_stem = difflib.SequenceMatcher(None, q_stem, stem_l).ratio() if q_stem else 0.0
+                    # Compare stem against prefix stripped of trailing copy suffixes (-1, _copy, (1))
+                    stem_base = re.sub(r"(?:[-_\s]+\d+|\s*\(\d+\))$", "", stem_l)
+                    sim_base = difflib.SequenceMatcher(None, q_stem, stem_base).ratio() if (q_stem and stem_base) else 0.0
+                    sim_tok = max(
+                        (difflib.SequenceMatcher(None, t, stem_base or stem_l).ratio() for t in sig_tokens),
+                        default=0.0,
+                    )
+                    best_sim = max(sim_full, sim_stem, sim_base, sim_tok)
+                    if best_sim < 0.58:
+                        continue
+                    score = 4
+                    neg_sim = -best_sim
+                scored.append((score, neg_sim, name_l, real_f))
 
-    scored.sort(key=lambda item: (item[0], len(item[1]), item[1]))
+    scored.sort(key=lambda item: (item[0], item[1], len(item[2]), item[2]))
     seen: set[Path] = set()
     results: List[Path] = []
-    for _, _, p in scored:
+    for _, _, _, p in scored:
         if p in seen:
             continue
         seen.add(p)
@@ -658,66 +685,197 @@ def search_shareable_files(
     return results
 
 
-def extract_natural_file_intent(text: str) -> Optional[Dict[str, Any]]:
-    """Detect natural-language file download requests without false positives on chat."""
-    raw = str(text or "").strip()
-    if not raw or raw.startswith("/"):
-        return None
-    m = _FILE_INTENT_RE.match(raw)
-    if not m:
-        return None
+@dataclass
+class RemoteFileTurnContext:
+    """Per-turn context enabling sandboxed `find_shareable_files` & `send_file` AI tools."""
 
-    target = m.group(1).strip()
-    if len(target) >= 2 and target[0] == target[-1] and target[0] in ("'", '"', "`"):
-        target = target[1:-1].strip()
-    if not target:
-        return None
+    file_store: Optional[RemoteFileStore] = None
+    allowed_roots: Optional[List[Path]] = None
+    max_bytes: int = DEFAULT_MAX_FILE_BYTES
+    attachments: List[RemoteAttachment] = field(default_factory=list)
 
-    root_hint: Optional[str] = None
-    from_m = _FROM_ROOT_RE.match(target)
-    if from_m:
-        target = from_m.group(1).strip()
-        root_hint = from_m.group(2).strip()
 
-    lower_target = target.lower()
-    # Reject ordinary conversational phrases ("send a notification", "send me a joke", "send an email to bob").
-    words = [w for w in re.split(r"\s+", lower_target) if w]
-    if not words:
-        return None
-    if len(words) == 1 and words[0] in _NON_FILE_CHAT_NOUNS:
-        return None
-    if words[0] in ("a", "an", "to", "for") or "email to " in lower_target or "message to " in lower_target:
-        return None
-    if all(w in _NON_FILE_CHAT_NOUNS for w in words):
-        return None
+_REMOTE_FILE_CTX: contextvars.ContextVar[Optional[RemoteFileTurnContext]] = contextvars.ContextVar(
+    "zelyr_remote_file_ctx", default=None
+)
 
-    # Check if it looks like an explicit path or sensitive target or file name/keyword.
-    looks_like_path = (
-        "/" in target
-        or "\\" in target
-        or target.startswith("~")
-        or target.startswith(".")
-        or ".." in target
+
+def get_remote_file_context() -> Optional[RemoteFileTurnContext]:
+    return _REMOTE_FILE_CTX.get()
+
+
+@contextlib.contextmanager
+def bind_remote_file_context(
+    *,
+    file_store: Optional[RemoteFileStore] = None,
+    allowed_roots: Optional[Sequence[Any]] = None,
+    max_bytes: int = DEFAULT_MAX_FILE_BYTES,
+) -> Iterator[RemoteFileTurnContext]:
+    """Bind a per-turn remote file context for `find_shareable_files` and `send_file` tools."""
+    norm_roots = (
+        [Path(os.path.realpath(os.path.expanduser(str(r)))) for r in allowed_roots]
+        if allowed_roots is not None
+        else None
     )
-    has_extension = bool(re.search(r"\.[A-Za-z0-9]{1,8}$", target))
-    is_sensitive_name = (
-        lower_target in _BLOCKED_EXACT_FILENAMES
-        or any(lower_target.startswith(p) for p in _BLOCKED_FILENAME_PREFIXES)
-        or any(seg in lower_target for seg in (".ssh", ".gnupg", ".aws", ".kube", ".env", "gateway.json", "config.toml"))
+    ctx = RemoteFileTurnContext(
+        file_store=file_store,
+        allowed_roots=norm_roots,
+        max_bytes=max(1, int(max_bytes)),
     )
+    tok = _REMOTE_FILE_CTX.set(ctx)
+    try:
+        yield ctx
+    finally:
+        _REMOTE_FILE_CTX.reset(tok)
 
-    # Require either a path/extension/sensitive name, or a folder hint ("from Documents"),
-    # or a short 1-3 word file/document query (avoiding long prose sentences).
-    if not (looks_like_path or has_extension or is_sensitive_name or root_hint or (1 <= len(words) <= 3 and " " not in target or root_hint)):
-        # Allow "my notes" / "the report" only if it's 1-2 short words and not in non-file nouns
-        if len(words) > 2:
-            return None
 
+def run_find_shareable_files_tool(
+    query: str,
+    folder: Optional[str] = None,
+    *,
+    max_results: int = 10,
+) -> Dict[str, Any]:
+    """Sandboxed AI tool helper: fuzzy-search `allowed_file_roots` for safe shareable files."""
+    ctx = get_remote_file_context()
+    allowed_roots = ctx.allowed_roots if ctx is not None else None
+    roots, root_err = _normalize_roots(allowed_roots)
+    if root_err is not None:
+        return {"ok": False, "error": root_err, "files": [], "searched_folders": []}
+
+    matches = search_shareable_files(
+        query,
+        allowed_roots=roots,
+        root_hint=folder or None,
+        max_results=max_results,
+    )
+    items: List[Dict[str, Any]] = []
+    for m in matches:
+        root_name = ""
+        rel_path = m.name
+        for r in roots:
+            try:
+                rel_path = m.relative_to(r).as_posix()
+                root_name = r.name
+                break
+            except ValueError:
+                continue
+        try:
+            sz = m.stat().st_size
+        except OSError:
+            sz = 0
+        items.append({
+            "name": m.name,
+            "path": f"{root_name}/{rel_path}" if root_name else rel_path,
+            "rel_path": rel_path,
+            "root": root_name,
+            "size_bytes": sz,
+            "mime_type": guess_mime_type(m),
+        })
+    result: Dict[str, Any] = {
+        "ok": True,
+        "query": str(query or ""),
+        "searched_folders": [folder] if folder else [r.name for r in roots],
+        "files": items,
+    }
+    if items:
+        result["hint"] = "Use this exact path (or rel_path + root) when calling send_file."
+    return result
+
+
+def run_send_file_tool(path: str, root: Optional[str] = None) -> Dict[str, Any]:
+    """Sandboxed AI tool helper: validate, register, and attach a shareable file to the reply."""
+    ctx = get_remote_file_context()
+    allowed_roots = ctx.allowed_roots if ctx is not None else None
+    max_bytes = ctx.max_bytes if ctx is not None else DEFAULT_MAX_FILE_BYTES
+    roots, root_err = _normalize_roots(allowed_roots)
+    if root_err is not None:
+        return {"ok": False, "error": root_err}
+
+    raw_path = str(path or "").strip()
+    if not raw_path or "\x00" in raw_path:
+        return {"ok": False, "error": "File path is required."}
+
+    candidate: Any = raw_path
+    if root and str(root).strip():
+        chosen_root, sel_err = _select_root(roots, root)
+        if chosen_root is None:
+            return {"ok": False, "error": sel_err or f"Unknown root '{root}'."}
+        if os.path.isabs(os.path.expanduser(raw_path)):
+            return {"ok": False, "error": "Relative path required when root is specified."}
+        candidate = chosen_root / raw_path
+    elif not os.path.isabs(os.path.expanduser(raw_path)):
+        norm_rel = raw_path.replace("\\", "/").lstrip("./")
+        if "/" in norm_rel:
+            first, rest = norm_rel.split("/", 1)
+            matched_root = next((r for r in roots if r.name.lower() == first.lower()), None)
+            if matched_root is not None and rest:
+                candidate = matched_root / rest
+
+    real_path, err = validate_shareable_file(candidate, allowed_roots=roots, max_bytes=max_bytes)
+    if real_path is None:
+        err_msg = err or "File is not shareable."
+        resp: Dict[str, Any] = {"ok": False, "error": err_msg}
+        lower_err = err_msg.lower()
+        is_not_found = (
+            "not found" in lower_err
+            or "does not exist" in lower_err
+            or "no such file" in lower_err
+        )
+        if is_not_found:
+            fuzzy = search_shareable_files(
+                raw_path,
+                allowed_roots=roots,
+                root_hint=root or None,
+                max_results=3,
+            )
+            suggestions: List[Dict[str, str]] = []
+            for m in fuzzy:
+                r_name = ""
+                r_rel = m.name
+                for r in roots:
+                    try:
+                        r_rel = m.relative_to(r).as_posix()
+                        r_name = r.name
+                        break
+                    except ValueError:
+                        continue
+                suggestions.append({
+                    "name": m.name,
+                    "path": f"{r_name}/{r_rel}" if r_name else r_rel,
+                    "rel_path": r_rel,
+                    "root": r_name,
+                })
+            if suggestions:
+                resp["suggestions"] = suggestions
+                resp["hint"] = (
+                    f"Did you mean {suggestions[0]['path']}? "
+                    "Call send_file with the exact path (or rel_path and root)."
+                )
+        return resp
+
+    if ctx is not None and ctx.file_store is not None:
+        stored, reg_err = ctx.file_store.register(real_path, allowed_roots=roots, max_bytes=max_bytes)
+        if stored is None:
+            return {"ok": False, "error": reg_err or "Could not register file."}
+        ctx.attachments.append(stored)
+        return {"ok": True, "attached": True, "file": stored.to_public_dict()}
+
+    att = RemoteAttachment(
+        path=real_path,
+        filename=real_path.name,
+        size_bytes=real_path.stat().st_size,
+        mime_type=guess_mime_type(real_path),
+    )
+    if ctx is not None:
+        ctx.attachments.append(att)
     return {
-        "query": target,
-        "explicit_path": target if looks_like_path else None,
-        "root_hint": root_hint,
-        "is_sensitive": is_sensitive_name,
+        "ok": True,
+        "attached": True,
+        "file": {
+            "filename": att.filename,
+            "size_bytes": att.size_bytes,
+            "mime_type": att.mime_type,
+        },
     }
 
 
@@ -726,10 +884,14 @@ __all__ = [
     "DEFAULT_FILE_TTL_SECONDS",
     "RemoteAttachment",
     "RemoteFileStore",
+    "RemoteFileTurnContext",
+    "bind_remote_file_context",
     "default_allowed_file_roots",
-    "extract_natural_file_intent",
+    "get_remote_file_context",
     "guess_mime_type",
     "list_shareable_files",
+    "run_find_shareable_files_tool",
+    "run_send_file_tool",
     "search_shareable_files",
     "validate_shareable_file",
 ]
