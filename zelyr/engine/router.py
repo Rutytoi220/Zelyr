@@ -10,7 +10,6 @@ import asyncio
 import httpx
 from enum import Enum
 from pydantic import BaseModel
-import litellm
 from zelyr.llm.universal_client import UniversalLLMClient
 from zelyr.engine.telemetry import HardwareTelemetryDaemon
 from zelyr.engine.cloud_adapter import CloudAdapter
@@ -213,6 +212,8 @@ Returns:
             
         system_prompt = "You are a semantic intent router. Classify the user's request into one of the following categories:\nCODE: For programming, refactoring, debugging, or execution.\nCHAT: For general conversation, greetings, or short chat.\nSYSTEM: For orchestrating tools, reading files, or complex multi-step OS tasks.\nREASONING: For deep logical puzzles, math, or complex analysis requiring advanced chain-of-thought.\nOutput strictly valid JSON conforming to the requested schema."
         try:
+            import litellm
+
             response = litellm.completion(model='ollama/qwen3:0.6b', api_base='http://127.0.0.1:11434', messages=[{'role': 'system', 'content': system_prompt}, {'role': 'user', 'content': f'User Request: {user_text}'}], temperature=0.0, max_tokens=60, response_format=RouterDecision)
             content = response.choices[0].message.content
             import json

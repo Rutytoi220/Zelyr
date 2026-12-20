@@ -297,6 +297,24 @@ class TestVersionConsistencyAndBuilders(unittest.TestCase):
         self.assertIn("AppVersion=1.5.1", iss)
         self.assertIn("OutputBaseFilename=Zelyr_Setup_v1.5.1", iss)
 
+    def test_repl_tui_agents_and_router_do_not_import_litellm(self):
+        """Importing repl, tui, zelyr.agents, or zelyr.engine.router must keep litellm lazy."""
+        code = (
+            "import sys\n"
+            "import zelyr.cli.repl\n"
+            "import zelyr.cli.tui\n"
+            "import zelyr.agents\n"
+            "import zelyr.engine.router\n"
+            "assert 'litellm' not in sys.modules, 'litellm loaded eagerly!'\n"
+            "assert 'OrchestratorAgent' in dir(zelyr.agents)\n"
+            "assert zelyr.agents.OrchestratorAgent.__name__ == 'OrchestratorAgent'\n"
+            "assert 'litellm' not in sys.modules, 'litellm loaded by OrchestratorAgent import!'\n"
+            "print('LAZY_OK')\n"
+        )
+        res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, f"litellm lazy check failed: {res.stdout} {res.stderr}")
+        self.assertIn("LAZY_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

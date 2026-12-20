@@ -970,10 +970,24 @@ def load_plugins() -> None:
             except Exception as e:
                 print(f"\033[1;31m[Warning] Failed to load plugin {path.name}: {e}\033[0m")
 
-    # Autonomous Capability Indexing into persistent MemoryStore
+    # Autonomous Capability Indexing into persistent MemoryStore (once per schema state)
     try:
-        from zelyr.memory.capability_indexer import index_tool_capabilities
-        index_tool_capabilities()
+        global _LAST_CAPABILITY_INDEX_SIG
+        sig = (
+            tuple(
+                sorted(
+                    (
+                        str((s.get("function") or {}).get("name") or s.get("name") or ""),
+                        str((s.get("function") or {}).get("description") or ""),
+                    )
+                    for s in _schemas
+                )
+            ),
+        )
+        if globals().get("_LAST_CAPABILITY_INDEX_SIG") != sig:
+            _LAST_CAPABILITY_INDEX_SIG = sig
+            from zelyr.memory.capability_indexer import index_tool_capabilities
+            index_tool_capabilities()
     except Exception:
         pass
 

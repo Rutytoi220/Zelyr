@@ -1,12 +1,18 @@
 import logging
 import json
 from typing import Dict, Any, List, Optional, Union
-import litellm
 from zelyr.engine.inference_scheduler import get_scheduler
 from zelyr.llm.federation_client import HybridFederationClient
 
 logger = logging.getLogger(__name__)
-litellm.suppress_debug_info = True
+
+
+def _get_litellm():
+    """Lazily import litellm only when an actual completion or embedding call runs."""
+    import litellm as _litellm
+
+    _litellm.suppress_debug_info = True
+    return _litellm
 
 class UniversalLLMClient:
     """Unified Inference Engine using LiteLLM to route across local and cloud providers."""
@@ -81,6 +87,7 @@ Returns:
         scheduler = get_scheduler()
 
         async def _do_completion():
+            litellm = _get_litellm()
             try:
                 return await litellm.acompletion(model=model, messages=messages, **kwargs)
             except (litellm.exceptions.RateLimitError, litellm.exceptions.APIConnectionError) as e:
@@ -293,6 +300,7 @@ Returns:
     def embed(self, text: Union[str, List[str]], model: str = "ollama/nomic-embed-text") -> Union[List[float], List[List[float]]]:
         """Compute embeddings for a string or list of strings in batch."""
         try:
+            litellm = _get_litellm()
             api_base = 'http://127.0.0.1:11434' if model.startswith('ollama/') else None
             inputs = [text] if isinstance(text, str) else text
             response = litellm.embedding(model=model, input=inputs, api_base=api_base)

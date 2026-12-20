@@ -100,9 +100,21 @@ def get_connection(db_path: Optional[str] = None) -> sqlite3.Connection:
     return get_db_connection(db_path or get_db_path())
 
 
+_INITIALIZED_DBS: Dict[str, tuple[int, int]] = {}
+
+
 def init_db(db_path: Optional[str] = None) -> None:
     """Initialize the SQLite memory tables, FTS5 virtual table, and triggers if they do not exist."""
     path = db_path or get_db_path()
+    try:
+        real_path = os.path.realpath(path)
+        st = os.stat(real_path)
+        sig = (st.st_dev, st.st_ino)
+        if _INITIALIZED_DBS.get(real_path) == sig and st.st_size > 0:
+            return
+    except OSError:
+        real_path = os.path.realpath(path)
+        sig = None
     with get_connection(path) as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS sessions (
@@ -179,6 +191,11 @@ def init_db(db_path: Optional[str] = None) -> None:
             conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild');")
         except sqlite3.OperationalError:
             pass
+    try:
+        st_after = os.stat(real_path)
+        _INITIALIZED_DBS[real_path] = (st_after.st_dev, st_after.st_ino)
+    except OSError:
+        pass
 
 
 class MemoryStore:

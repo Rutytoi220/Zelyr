@@ -1393,7 +1393,14 @@ def test_tui_and_repl_proactive_learn_hint_and_no_arg_default(
     async def _fake_execute(tool_name: str, **kwargs: Any) -> str:
         return f"ok:{tool_name}"
 
+    _RealNativeOrchestrator = nat_mod.NativeOrchestrator
+
     class _MultiToolOrchestrator:
+        normalize_tool_name = staticmethod(_RealNativeOrchestrator.normalize_tool_name)
+        normalize_tool_arguments = staticmethod(_RealNativeOrchestrator.normalize_tool_arguments)
+        check_desktop_intent_guard = staticmethod(_RealNativeOrchestrator.check_desktop_intent_guard)
+        format_tool_observation = staticmethod(_RealNativeOrchestrator.format_tool_observation)
+
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             self.allowed_tools = None
             self.current_ledger = None

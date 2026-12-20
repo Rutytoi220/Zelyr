@@ -34,9 +34,6 @@ from rich.text import Text
 from rich.theme import Theme
 import rich.box
 
-
-import zelyr.agents.native_orchestrator as nat_orch
-from zelyr.agents.native_orchestrator import NativeOrchestrator
 from zelyr.cli import terminal_keys  # noqa: F401  (installs Kitty CSI-u Alt+HJKL)
 from zelyr.cli.copy_mode import (
     COPY_MODE_ALL,
@@ -577,7 +574,7 @@ class InlineRepl:
         self.history_dir.mkdir(parents=True, exist_ok=True)
         self.history_file = self.history_dir / "repl_history"
 
-        self.orchestrator = NativeOrchestrator(config=self.config)
+        self.orchestrator: Any = None
         load_plugins()
 
         self.last_thought: str = ""
@@ -3311,8 +3308,20 @@ class InlineRepl:
             console_obj=console,
         )
 
+    def _ensure_orchestrator(self) -> Any:
+        """Lazily import and construct NativeOrchestrator on first prompt."""
+        if self.orchestrator is None:
+            from zelyr.agents.native_orchestrator import NativeOrchestrator
+
+            self.orchestrator = NativeOrchestrator(config=self.config)
+        return self.orchestrator
+
     async def stream_response(self, user_prompt: str) -> None:
         """Streams LLM tokens and reasoning blocks directly to stdout."""
+        import zelyr.agents.native_orchestrator as nat_orch
+        from zelyr.agents.native_orchestrator import NativeOrchestrator
+
+        self._ensure_orchestrator()
         turn_tool_events: List[Dict[str, Any]] = []
         # 0. Ensure local AI engine is responsive
         ensure_ollama_running(self.config.ollama_base_url)
