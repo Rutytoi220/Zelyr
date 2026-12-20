@@ -574,7 +574,7 @@ class InlineRepl:
         self.history_dir.mkdir(parents=True, exist_ok=True)
         self.history_file = self.history_dir / "repl_history"
 
-        self.orchestrator: Any = None
+        self._orchestrator: Any = None
         load_plugins()
 
         self.last_thought: str = ""
@@ -648,7 +648,7 @@ class InlineRepl:
 
     def get_budget_status(self) -> Dict[str, Any]:
         """Return effective adaptive execution budget and last-turn usage without duplicating budget state."""
-        orch = getattr(self, "orchestrator", None)
+        orch = getattr(self, "_orchestrator", None)
         ledger = getattr(orch, "current_ledger", None) if orch is not None else None
         if ledger is not None and hasattr(ledger, "get_budget_report"):
             report = ledger.get_budget_report()
@@ -736,7 +736,7 @@ class InlineRepl:
         return None
 
     def _save_project_state(self) -> None:
-        ledger_obj = getattr(getattr(self, "orchestrator", None), "current_ledger", None)
+        ledger_obj = getattr(getattr(self, "_orchestrator", None), "current_ledger", None)
         tracker = (
             ledger_obj.get_task_progress()
             if ledger_obj is not None and hasattr(ledger_obj, "get_task_progress")
@@ -816,7 +816,7 @@ class InlineRepl:
                 try:
                     snapshot = build_context_snapshot(
                         config=self.config,
-                        orchestrator=getattr(self, "orchestrator", None),
+                        orchestrator=getattr(self, "_orchestrator", None),
                         session_messages=messages,
                     )
                 except Exception as exc:
@@ -1030,7 +1030,7 @@ class InlineRepl:
                 result = distill_session_to_skill(
                     turns,
                     skill_name=skill_arg,
-                    orchestrator=getattr(self, "orchestrator", None),
+                    orchestrator=getattr(self, "_orchestrator", None),
                 )
                 self.last_suggested_learn_slug = None
                 console.print(
@@ -1500,7 +1500,7 @@ class InlineRepl:
                 return True
 
         elif cmd == "/progress":
-            ledger_obj = getattr(getattr(self, "orchestrator", None), "current_ledger", None)
+            ledger_obj = getattr(getattr(self, "_orchestrator", None), "current_ledger", None)
             tracker_obj = (
                 ledger_obj.get_task_progress()
                 if ledger_obj is not None and hasattr(ledger_obj, "get_task_progress")
@@ -1529,7 +1529,7 @@ class InlineRepl:
                     console.print(f"\n[prompt.glyph]❯[/] [user.input]{content}[/]")
                 elif role == "assistant":
                     console.print(f"\n[#7aa2f7]◈ Zelyr:[/]\n{content}")
-            ledger_obj = getattr(getattr(self, "orchestrator", None), "current_ledger", None)
+            ledger_obj = getattr(getattr(self, "_orchestrator", None), "current_ledger", None)
             if ledger_obj is not None and hasattr(ledger_obj, "get_task_progress"):
                 tracker_obj = ledger_obj.get_task_progress()
                 if tracker_obj is not None and tracker_obj.get_milestones():
@@ -1742,7 +1742,7 @@ class InlineRepl:
                 detail = exc.args[0] if exc.args else str(exc)
                 console.print(f"[error]{detail}[/error]\n")
                 return True
-            sync_orchestrator_to_config(getattr(self, "orchestrator", None), self.config)
+            sync_orchestrator_to_config(getattr(self, "_orchestrator", None), self.config)
             try:
                 self.session_mgr.update_model_name(self.session_id, applied["model"])
             except Exception:
@@ -2004,7 +2004,7 @@ class InlineRepl:
                 if not target_id:
                     console.print("[label]Usage:[/label] /routine run <id_or_skill> [--dry-run]\n")
                 else:
-                    runner = SkillRoutineRunner(orchestrator=getattr(self, "orchestrator", None))
+                    runner = SkillRoutineRunner(orchestrator=getattr(self, "_orchestrator", None))
 
                     def _run_sync(coro: Any) -> Any:
                         import concurrent.futures
@@ -2403,7 +2403,7 @@ class InlineRepl:
             try:
                 snapshot = build_context_snapshot(
                     config=self.config,
-                    orchestrator=getattr(self, "orchestrator", None),
+                    orchestrator=getattr(self, "_orchestrator", None),
                 )
                 report = build_usage_report(
                     self.session_usage,
@@ -2600,7 +2600,7 @@ class InlineRepl:
             from zelyr.engine.environment import RuntimeEnvironmentManifest
             from zelyr.tool_registry import ToolRegistry
 
-            reg = getattr(self.orchestrator, "tool_registry", None) or ToolRegistry()
+            reg = getattr(getattr(self, "_orchestrator", None), "tool_registry", None) or ToolRegistry()
             if callable(getattr(reg, "get_builtin_tools", None)):
                 for b_id in reg.get_builtin_tools():
                     reg.get_tool(b_id)
@@ -2655,7 +2655,7 @@ class InlineRepl:
             rest_toks = sub_toks[1:]
             want_json = "--json" in {t.lower() for t in rest_toks}
 
-            orch = getattr(self, "orchestrator", None)
+            orch = getattr(self, "_orchestrator", None)
             pol_eng = (
                 (getattr(orch, "execution_policy_engine", None) or getattr(orch, "policy_engine", None))
                 if orch is not None
@@ -2791,7 +2791,7 @@ class InlineRepl:
                 return True
 
             exec_query = arg_toks[0]
-            orch = getattr(self, "orchestrator", None)
+            orch = getattr(self, "_orchestrator", None)
             ledger = getattr(orch, "central_ledger", None) if orch is not None else None
             if ledger is None:
                 ledger = get_default_central_ledger()
@@ -2923,7 +2923,7 @@ class InlineRepl:
             except Exception as e:
                 cuda_status = f"Unknown ({e})"
 
-            ledger_obj = getattr(getattr(self, "orchestrator", None), "current_ledger", None)
+            ledger_obj = getattr(getattr(self, "_orchestrator", None), "current_ledger", None)
             tracker_obj = (
                 ledger_obj.get_task_progress()
                 if ledger_obj is not None and hasattr(ledger_obj, "get_task_progress")
@@ -3308,13 +3308,25 @@ class InlineRepl:
             console_obj=console,
         )
 
+    @property
+    def orchestrator(self) -> Any:
+        if getattr(self, "_orchestrator", None) is None:
+            self._orchestrator = self._ensure_orchestrator()
+        return self._orchestrator
+
+    @orchestrator.setter
+    def orchestrator(self, value: Any) -> None:
+        self._orchestrator = value
+
     def _ensure_orchestrator(self) -> Any:
-        """Lazily import and construct NativeOrchestrator on first prompt."""
-        if self.orchestrator is None:
+        """Lazily import and construct NativeOrchestrator on first prompt or access."""
+        orch = getattr(self, "_orchestrator", None)
+        if orch is None:
             from zelyr.agents.native_orchestrator import NativeOrchestrator
 
-            self.orchestrator = NativeOrchestrator(config=self.config)
-        return self.orchestrator
+            orch = NativeOrchestrator(config=self.config)
+            self._orchestrator = orch
+        return orch
 
     async def stream_response(self, user_prompt: str) -> None:
         """Streams LLM tokens and reasoning blocks directly to stdout."""
