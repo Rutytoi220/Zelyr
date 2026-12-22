@@ -1154,3 +1154,96 @@ def test_duplicate_failure_breaker_stops_remote_turn_loop_early(tmp_path: Path) 
         assert any(c.get("summary") or c.get("error") for c in tool_calls)
         assert "Stopped retrying" in reply_text
         assert "Downloads/CANDBRIDGE.pdf" in reply_text
+
+
+def test_pairing_three_number_flow_security_and_single_use_token(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import threading
+    from unittest.mock import patch
+    from zelyr.engine.gateway import PairingManager, create_gateway_server
+
+    monkeypatch.setenv("ZELYR_DISABLE_NOTIFY", "1")
+    server = create_gateway_server(host="127.0.0.1", port=0, config_dir=tmp_path)
+    port = server.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # 1. Request returns pair_id + 2-digit code only (no token, no decoys)
+        status, _, body = _http_raw("POST", f"{base}/v1/pair/request", payload={"device_name": "Pixel 8"})
+        assert status == 200
+        req_data = json.loads(body.decode("utf-8"))
+        pair_id = req_data["pair_id"]
+        code = req_data["code"]
+        assert len(code) == 2 and code.isdigit()
+        assert "token" not in req_data
+        assert "choices" not in req_data
+        assert req_data["expires_in"] == 90
+
+        # Pending poll returns pending
+        s_pend, _, b_pend = _http_raw("GET", f"{base}/v1/pair/status?id={pair_id}")
+        assert s_pend == 200
+        assert json.loads(b_pend.decode("utf-8")) == {"status": "pending"}
+
+        # Localhost pending endpoint lists choices without leaking target_code
+        s_list, _, b_list = _http_raw("GET", f"{base}/v1/pair/pending")
+        assert s_list == 200
+        pending = json.loads(b_list.decode("utf-8"))["pending"]
+        assert len(pending) == 1
+        assert code in pending[0]["choices"]
+        assert len(pending[0]["choices"]) == 3
+        assert "target_code" not in pending[0]
+
+        # 2. Wrong choice immediately denies and never yields a token
+        wrong_choice = next(c for c in pending[0]["choices"] if c != code)
+        s_wrong, _, b_wrong = _http_raw(
+            "POST", f"{base}/v1/pair/respond", payload={"pair_id": pair_id, "choice": wrong_choice}
+        )
+        assert s_wrong == 200
+        assert json.loads(b_wrong.decode("utf-8"))["status"] == "denied"
+        s_after_wrong, _, b_after_wrong = _http_raw("GET", f"{base}/v1/pair/status?id={pair_id}")
+        assert s_after_wrong == 200
+        assert json.loads(b_after_wrong.decode("utf-8")) == {"status": "denied"}
+
+        # 3. Correct choice approves; token returned ONCE and wiped immediately
+        s2, _, b2 = _http_raw("POST", f"{base}/v1/pair/request", payload={"device_name": "Pixel 9"})
+        assert s2 == 200
+        req2 = json.loads(b2.decode("utf-8"))
+        pid2, code2 = req2["pair_id"], req2["code"]
+        s_ok, _, b_ok = _http_raw(
+            "POST", f"{base}/v1/pair/respond", payload={"pair_id": pid2, "choice": code2}
+        )
+        assert s_ok == 200
+        assert json.loads(b_ok.decode("utf-8"))["status"] == "approved"
+
+        s_poll1, _, b_poll1 = _http_raw("GET", f"{base}/v1/pair/status?id={pid2}")
+        assert s_poll1 == 200
+        poll1 = json.loads(b_poll1.decode("utf-8"))
+        assert poll1["status"] == "approved"
+        assert poll1.get("token")
+
+        s_poll2, _, b_poll2 = _http_raw("GET", f"{base}/v1/pair/status?id={pid2}")
+        assert s_poll2 == 200
+        poll2 = json.loads(b_poll2.decode("utf-8"))
+        assert poll2 == {"status": "approved"}
+        assert "token" not in poll2
+
+        # 4. Expired request returns expired
+        pm = PairingManager(ttl_seconds=10)
+        ex = pm.create_request("OldPhone", ttl_seconds=10)
+        pm._requests[ex["pair_id"]]["expires_at"] = 0.0
+        assert pm.get_status(ex["pair_id"]) == {"status": "expired"}
+
+        # 5. Non-localhost callers to /v1/pair/respond and /v1/pair/pending get 403
+        with patch("zelyr.engine.gateway._is_localhost_client", return_value=False):
+            s_forb_post, _, _ = _http_raw(
+                "POST", f"{base}/v1/pair/respond", payload={"pair_id": pid2, "choice": code2}
+            )
+            s_forb_get, _, _ = _http_raw("GET", f"{base}/v1/pair/pending")
+        assert s_forb_post == 403
+        assert s_forb_get == 403
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)

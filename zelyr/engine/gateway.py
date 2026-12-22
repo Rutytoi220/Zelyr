@@ -12,6 +12,10 @@ import json
 import os
 import re
 import secrets
+import shutil
+import subprocess
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence
@@ -223,6 +227,199 @@ def _parse_whatsapp_payload(body: Mapping[str, Any]) -> list[Dict[str, Any]]:
     return events
 
 
+DEFAULT_PAIR_TTL_SECONDS = 90
+MAX_PENDING_PAIRS = 5
+
+
+class PairingManager:
+    """In-memory, TTL-bounded 3-number matching pairing manager (Google-style approval)."""
+
+    def __init__(self, *, ttl_seconds: int = DEFAULT_PAIR_TTL_SECONDS, max_pending: int = MAX_PENDING_PAIRS) -> None:
+        self._ttl_seconds = max(10, int(ttl_seconds))
+        self._max_pending = max(1, int(max_pending))
+        self._lock = threading.Lock()
+        self._requests: Dict[str, Dict[str, Any]] = {}
+
+    def _prune_locked(self, now: float) -> None:
+        for req in list(self._requests.values()):
+            if req["status"] == "pending" and now >= req["expires_at"]:
+                req["status"] = "expired"
+                req["issued_token"] = None
+        # Drop resolved/expired entries older than 5 minutes past expiry to bound memory.
+        stale = [pid for pid, req in self._requests.items() if now >= req["expires_at"] + 300.0]
+        for pid in stale:
+            self._requests.pop(pid, None)
+
+    def create_request(self, device_name: str, *, ttl_seconds: Optional[int] = None) -> Dict[str, Any]:
+        now = time.monotonic()
+        eff_ttl = max(10, int(ttl_seconds)) if ttl_seconds is not None else self._ttl_seconds
+        clean_name = " ".join(str(device_name or "Android Device").split()).strip()[:64] or "Android Device"
+
+        with self._lock:
+            self._prune_locked(now)
+            pending_count = sum(1 for r in self._requests.values() if r["status"] == "pending")
+            if pending_count >= self._max_pending:
+                raise RuntimeError("Too many pending pairing requests. Please wait or respond first.")
+
+            target_code = f"{secrets.randbelow(90) + 10:02d}"
+            choices = [target_code]
+            while len(choices) < 3:
+                decoy = f"{secrets.randbelow(90) + 10:02d}"
+                if decoy not in choices:
+                    choices.append(decoy)
+            secrets.SystemRandom().shuffle(choices)
+
+            pair_id = secrets.token_urlsafe(24)
+            self._requests[pair_id] = {
+                "pair_id": pair_id,
+                "device_name": clean_name,
+                "target_code": target_code,
+                "choices": choices,
+                "status": "pending",
+                "created_at": now,
+                "expires_at": now + eff_ttl,
+                "issued_token": None,
+                "token_consumed": False,
+            }
+            return {
+                "pair_id": pair_id,
+                "device_name": clean_name,
+                "code": target_code,
+                "choices": list(choices),
+                "expires_in": eff_ttl,
+            }
+
+    def list_pending(self) -> list[Dict[str, Any]]:
+        now = time.monotonic()
+        with self._lock:
+            self._prune_locked(now)
+            out: list[Dict[str, Any]] = []
+            for req in self._requests.values():
+                if req["status"] != "pending":
+                    continue
+                out.append({
+                    "pair_id": req["pair_id"],
+                    "device_name": req["device_name"],
+                    "choices": list(req["choices"]),
+                    "expires_in": max(0, int(req["expires_at"] - now)),
+                })
+            return out
+
+    def get_status(self, pair_id: str) -> Dict[str, Any]:
+        pid = str(pair_id or "").strip()
+        if not pid:
+            return {"status": "expired"}
+        now = time.monotonic()
+        with self._lock:
+            self._prune_locked(now)
+            req = self._requests.get(pid)
+            if req is None:
+                return {"status": "expired"}
+            status = req["status"]
+            if status == "approved" and not req["token_consumed"]:
+                token = req["issued_token"]
+                req["issued_token"] = None
+                req["token_consumed"] = True
+                return {"status": "approved", "token": "" if token is None else str(token)}
+            return {"status": status}
+
+    def respond(
+        self,
+        pair_id: str,
+        *,
+        choice: Optional[str] = None,
+        action: Optional[str] = None,
+        token_issuer: Callable[[], str],
+    ) -> Dict[str, Any]:
+        pid = str(pair_id or "").strip()
+        now = time.monotonic()
+        with self._lock:
+            self._prune_locked(now)
+            req = self._requests.get(pid)
+            if req is None or req["status"] == "expired":
+                return {"ok": False, "status": "expired", "error": "Pairing request expired or not found."}
+            if req["status"] != "pending":
+                return {"ok": False, "status": req["status"], "error": f"Pairing request already {req['status']}."}
+            if str(action or "").strip().lower() == "deny":
+                req["status"] = "denied"
+                req["issued_token"] = None
+                return {"ok": True, "status": "denied"}
+
+            provided = str(choice or "").strip()
+            if not provided or not secrets.compare_digest(provided, req["target_code"]):
+                req["status"] = "denied"
+                req["issued_token"] = None
+                return {"ok": True, "status": "denied", "error": "Wrong code; request denied."}
+
+            req["status"] = "approved"
+            req["issued_token"] = token_issuer()
+            return {"ok": True, "status": "approved"}
+
+
+def _dispatch_pair_notification(
+    pair_info: Mapping[str, Any],
+    *,
+    pairing_manager: PairingManager,
+    token_issuer: Callable[[], str],
+) -> None:
+    """Spawn a daemon thread displaying a 3-number notify-send approval dialog (Linux-first)."""
+    if os.environ.get("ZELYR_DISABLE_NOTIFY") == "1":
+        return
+    notify_bin = shutil.which("notify-send")
+    if not notify_bin:
+        return
+
+    choices = list(pair_info.get("choices") or ())
+    if len(choices) != 3:
+        return
+    pair_id = str(pair_info["pair_id"])
+    device_name = str(pair_info.get("device_name") or "Android Device")
+    ttl_sec = max(10, int(pair_info.get("expires_in") or DEFAULT_PAIR_TTL_SECONDS))
+
+    def _run() -> None:
+        cmd = [
+            notify_bin,
+            "--wait",
+            f"--expire-time={ttl_sec * 1000}",
+            "--app-name=Zelyr",
+            f"--action=c0={choices[0]}",
+            f"--action=c1={choices[1]}",
+            f"--action=c2={choices[2]}",
+            "--action=deny=Deny",
+            "Zelyr Pairing Request",
+            f'Allow "{device_name}"? Tap the matching number shown on your phone.',
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=ttl_sec + 5,
+                check=False,
+            )
+        except Exception:
+            return
+        picked = (proc.stdout or "").strip()
+        if picked == "c0":
+            pairing_manager.respond(pair_id, choice=str(choices[0]), token_issuer=token_issuer)
+        elif picked == "c1":
+            pairing_manager.respond(pair_id, choice=str(choices[1]), token_issuer=token_issuer)
+        elif picked == "c2":
+            pairing_manager.respond(pair_id, choice=str(choices[2]), token_issuer=token_issuer)
+        elif picked == "deny":
+            pairing_manager.respond(pair_id, action="deny", token_issuer=token_issuer)
+
+    threading.Thread(target=_run, daemon=True, name="zelyr-pair-notify").start()
+
+
+def _is_localhost_client(client_address: Any) -> bool:
+    if not client_address:
+        return False
+    ip = str(client_address[0] or "").strip().lower()
+    return ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+
+
 def create_gateway_server(
     host: str = "127.0.0.1",
     port: int = 41146,
@@ -253,6 +450,8 @@ def create_gateway_server(
     whatsapp_store = WhatsAppConfigStore(config_dir)
     reply_transport = transport or _default_transport
     file_store = RemoteFileStore()
+    pairing_manager = PairingManager()
+    token_issuer: Callable[[], str] = lambda: str(gateway_config.get("bearer_token") or "")
     eff_db = session_db_path or (Path(config_dir) / "sessions.db" if config_dir is not None else None)
     session_mgr = SessionManager(db_path=eff_db)
     session_id_re = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -355,6 +554,18 @@ def create_gateway_server(
 
             if path == "/v1/health":
                 self._reply(200, {"ok": True, "service": "zelyr-gateway"})
+                return
+
+            if path == "/v1/pair/status":
+                pid = (query.get("id") or [""])[0]
+                self._reply(200, pairing_manager.get_status(pid))
+                return
+
+            if path == "/v1/pair/pending":
+                if not _is_localhost_client(self.client_address):
+                    self._reply(403, {"ok": False, "error": "Localhost only"})
+                    return
+                self._reply(200, {"ok": True, "pending": pairing_manager.list_pending()})
                 return
 
             if path == "/v1/channels/whatsapp":
@@ -514,6 +725,44 @@ def create_gateway_server(
         def do_POST(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
+
+            if path == "/v1/pair/request":
+                body = self._body()
+                device_name = str(body.get("device_name") or "Android Device")
+                try:
+                    info = pairing_manager.create_request(device_name)
+                except RuntimeError as exc:
+                    self._reply(429, {"ok": False, "error": str(exc)})
+                    return
+                _dispatch_pair_notification(
+                    info,
+                    pairing_manager=pairing_manager,
+                    token_issuer=token_issuer,
+                )
+                self._reply(
+                    200,
+                    {
+                        "pair_id": info["pair_id"],
+                        "code": info["code"],
+                        "expires_in": info["expires_in"],
+                    },
+                )
+                return
+
+            if path == "/v1/pair/respond":
+                if not _is_localhost_client(self.client_address):
+                    self._reply(403, {"ok": False, "error": "Localhost only"})
+                    return
+                body = self._body()
+                res = pairing_manager.respond(
+                    str(body.get("pair_id") or ""),
+                    choice=body.get("choice"),
+                    action=body.get("action"),
+                    token_issuer=token_issuer,
+                )
+                code = 200 if res.get("ok") else (404 if res.get("status") == "expired" else 409)
+                self._reply(code, res)
+                return
 
             if path == "/v1/channels/whatsapp":
                 config = whatsapp_store.load()
@@ -837,6 +1086,7 @@ def create_gateway_server(
     server.whatsapp_config_store = whatsapp_store  # type: ignore[attr-defined]
     server.zelyr_config_dir = config_dir  # type: ignore[attr-defined]
     server.file_store = file_store  # type: ignore[attr-defined]
+    server.pairing_manager = pairing_manager  # type: ignore[attr-defined]
     return server
 
 

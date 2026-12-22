@@ -5465,6 +5465,57 @@ def cmd_gateway(args: argparse.Namespace) -> None:
             _print(f"  bind: http://{config['host']}:{config['port']}/v1/health")
         return
 
+    if action == "approve":
+        import urllib.error
+        import urllib.request
+
+        port = int(getattr(args, "port", 41146) or 41146)
+        base = f"http://127.0.0.1:{port}"
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(f"{base}/v1/pair/pending", timeout=5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:
+            _routine_error(args, f"Could not reach local gateway on {base}: {exc}")
+            return
+        pending = list(data.get("pending") or [])
+        if want_json:
+            print(json.dumps({"ok": True, "pending": pending}, ensure_ascii=False, indent=2))
+            return
+        if not pending:
+            _print("[dim]No pending pairing requests.[/dim]")
+            return
+        req = pending[0]
+        choices = list(req.get("choices") or [])
+        _print(f"[bold]Pairing request[/bold] from [cyan]{req.get('device_name')}[/cyan] (expires in {req.get('expires_in')}s)")
+        _print(f"  Choices: {', '.join(str(c) for c in choices)}   (or 'd' to deny)")
+        try:
+            entered = input("Enter matching number from your phone (or d to deny): ").strip()
+        except EOFError:
+            entered = ""
+        if entered.lower() in ("d", "deny"):
+            payload = {"pair_id": req["pair_id"], "action": "deny"}
+        else:
+            payload = {"pair_id": req["pair_id"], "choice": entered}
+        body = json.dumps(payload).encode("utf-8")
+        http_req = urllib.request.Request(
+            f"{base}/v1/pair/respond",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with opener.open(http_req, timeout=5) as resp:
+                res = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            res = json.loads(exc.read().decode("utf-8") or "{}")
+        status = str(res.get("status") or "unknown")
+        if status == "approved":
+            _print("[green]✓[/green] Pairing approved.")
+        else:
+            _print(f"[yellow]Pairing {status}.[/yellow] {res.get('error') or ''}".strip())
+        return
+
     if action == "pair":
         from zelyr.engine.gateway import build_pair_bundle
 
@@ -6890,6 +6941,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_gw_pair.add_argument("--host", default="AUTO", help="AUTO (Tailscale IPv4) or explicit bind host")
     p_gw_pair.add_argument("--port", type=int, default=41146, help="Bind port (default 41146)")
     p_gw_pair.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+    p_gw_approve = gateway_sub.add_parser("approve", help="Approve or deny a pending 3-number mobile pairing request")
+    p_gw_approve.add_argument("--port", type=int, default=41146, help="Local gateway port (default 41146)")
+    p_gw_approve.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
 
     p_bridge = sub.add_parser("bridge", help="Supervise gateway + Telegram/Discord/Stoat bridges together")
     p_bridge.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
