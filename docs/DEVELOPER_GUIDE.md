@@ -34,6 +34,21 @@ Every code modification must be verified using the automated test battery:
 uv run pytest -v
 ```
 
+`pytest-xdist` runs the suite with two workers by default:
+
+```bash
+uv run pytest                         # default: -n 2 --dist loadscope
+uv run pytest -n 0                    # serial fallback for debugging/exclusive resources
+uv run pytest -n 2 --dist loadscope   # explicit default
+```
+
+Use the serial fallback when debugging order-dependent failures or when a test
+needs exclusive access to the repository, a desktop session, a browser, a
+database, or a network service. Do not raise the worker count above two without
+revalidating the full suite; `-n 4`/`-n auto` exposed shared repository-root and
+global-state failures in the workflow/model-matrix/desktop tests on a 16-core
+development machine.
+
 ### B. Test Topology & Ignored Subdirectories
 Zelyr's test configuration is declared in [`pyproject.toml`](../pyproject.toml):
 ```toml
