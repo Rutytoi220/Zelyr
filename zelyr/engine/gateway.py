@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import secrets
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -229,6 +231,7 @@ def _parse_whatsapp_payload(body: Mapping[str, Any]) -> list[Dict[str, Any]]:
 
 DEFAULT_PAIR_TTL_SECONDS = 90
 MAX_PENDING_PAIRS = 5
+logger = logging.getLogger(__name__)
 
 
 class PairingManager:
@@ -356,17 +359,79 @@ class PairingManager:
             return {"ok": True, "status": "approved"}
 
 
+def _parse_notify_action(stdout: str, choices: Sequence[str]) -> tuple[Optional[str], Optional[str]]:
+    """Parse ``notify-send --wait --action=...`` output into ``(choice, action)``.
+
+    Handles both action IDs (``c0``/``c1``/``c2``) and direct numeric labels
+    (e.g. ``"42"``), plus ``"deny"``, ``"default"`` (notification body click), and empty output.
+    """
+    raw = str(stdout or "").strip()
+    if not raw:
+        return None, None
+    picked = raw.splitlines()[-1].strip()
+    low = picked.lower()
+    if low == "deny":
+        return None, "deny"
+    if low == "default":
+        return None, "default"
+    if picked in ("c0", "c1", "c2"):
+        idx = int(picked[1])
+        if idx < len(choices):
+            return str(choices[idx]), None
+        return None, None
+    for c in choices:
+        if picked == str(c):
+            return str(c), None
+    return None, None
+
+
+def _open_approve_terminal(port: int) -> bool:
+    """Launch a small terminal running ``zelyr gateway approve`` when inline actions aren't used."""
+    zelyr_bin = shutil.which("zelyr")
+    approve_cmd = (
+        [zelyr_bin, "gateway", "approve", "--port", str(int(port))]
+        if zelyr_bin
+        else [sys.executable, "-m", "zelyr", "gateway", "approve", "--port", str(int(port))]
+    )
+    for term, flag in (
+        ("kitty", "-e"),
+        ("foot", "-e"),
+        ("alacritty", "-e"),
+        ("wezterm", "start"),
+        ("konsole", "-e"),
+        ("gnome-terminal", "--"),
+        ("xterm", "-e"),
+    ):
+        term_bin = shutil.which(term)
+        if not term_bin:
+            continue
+        try:
+            subprocess.Popen(
+                [term_bin, flag, *approve_cmd],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return True
+        except Exception as exc:
+            logger.debug("Failed launching %s for pairing approval: %s", term, exc)
+    return False
+
+
 def _dispatch_pair_notification(
     pair_info: Mapping[str, Any],
     *,
     pairing_manager: PairingManager,
     token_issuer: Callable[[], str],
+    port: int = 41146,
 ) -> None:
     """Spawn a daemon thread displaying a 3-number notify-send approval dialog (Linux-first)."""
     if os.environ.get("ZELYR_DISABLE_NOTIFY") == "1":
         return
     notify_bin = shutil.which("notify-send")
     if not notify_bin:
+        logger.warning("notify-send not found; run 'zelyr gateway approve --port %d' to approve pairing.", port)
         return
 
     choices = list(pair_info.get("choices") or ())
@@ -382,6 +447,7 @@ def _dispatch_pair_notification(
             "--wait",
             f"--expire-time={ttl_sec * 1000}",
             "--app-name=Zelyr",
+            "--action=default=Open approval prompt",
             f"--action=c0={choices[0]}",
             f"--action=c1={choices[1]}",
             f"--action=c2={choices[2]}",
@@ -398,17 +464,27 @@ def _dispatch_pair_notification(
                 timeout=ttl_sec + 5,
                 check=False,
             )
-        except Exception:
+        except Exception as exc:
+            logger.warning("notify-send failed for pairing request: %s", exc)
             return
-        picked = (proc.stdout or "").strip()
-        if picked == "c0":
-            pairing_manager.respond(pair_id, choice=str(choices[0]), token_issuer=token_issuer)
-        elif picked == "c1":
-            pairing_manager.respond(pair_id, choice=str(choices[1]), token_issuer=token_issuer)
-        elif picked == "c2":
-            pairing_manager.respond(pair_id, choice=str(choices[2]), token_issuer=token_issuer)
-        elif picked == "deny":
+        logger.info(
+            "Pairing notify-send finished: rc=%s stdout=%r stderr=%r",
+            proc.returncode,
+            (proc.stdout or "").strip(),
+            (proc.stderr or "").strip(),
+        )
+        choice, action = _parse_notify_action(proc.stdout or "", choices)
+        if choice is not None:
+            pairing_manager.respond(pair_id, choice=choice, token_issuer=token_issuer)
+        elif action == "deny":
             pairing_manager.respond(pair_id, action="deny", token_issuer=token_issuer)
+        elif action == "default":
+            opened = _open_approve_terminal(port)
+            if not opened:
+                logger.warning(
+                    "Could not open terminal for pairing approval; run 'zelyr gateway approve --port %d'.",
+                    port,
+                )
 
     threading.Thread(target=_run, daemon=True, name="zelyr-pair-notify").start()
 
@@ -738,6 +814,7 @@ def create_gateway_server(
                     info,
                     pairing_manager=pairing_manager,
                     token_issuer=token_issuer,
+                    port=int(self.server.server_address[1]),
                 )
                 self._reply(
                     200,

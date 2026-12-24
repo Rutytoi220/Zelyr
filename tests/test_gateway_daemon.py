@@ -253,3 +253,18 @@ def test_start_gateway_daemon_fails_fast_on_early_exit(tmp_path: Path) -> None:
     assert "code=1" in res["error"]
     assert "boom on startup" in res["log_tail"]
     assert not (cfg_dir / "gateway.pid").exists()
+
+
+def test_daemon_status_resolves_listening_pid_when_pid_file_missing(tmp_path: Path) -> None:
+    cfg_dir = tmp_path / "gw_nopid"
+    GatewayConfigStore(cfg_dir).setup(host="127.0.0.1", port=41146)
+    assert not (cfg_dir / "gateway.pid").exists()
+
+    st = get_gateway_daemon_status(
+        config_dir=cfg_dir,
+        health_probe=lambda _h, _p: True,
+        autostart_status_fn=lambda: {"enabled": False},
+        pid_resolver=lambda port: 2184 if port == 41146 else None,
+    )
+    assert st["running"] is True
+    assert st["pid"] == 2184

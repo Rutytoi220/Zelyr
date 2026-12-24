@@ -282,12 +282,48 @@ def read_gateway_logs(lines: int = 50, *, config_dir: Optional[Any] = None) -> s
     return "\n".join(all_lines[-limit:])
 
 
+def _find_listening_pid(port: int) -> Optional[int]:
+    """Best-effort lookup of the local PID listening on TCP ``port`` via ``ss -tlnp``."""
+    import re
+
+    ss_bin = shutil.which("ss")
+    if not ss_bin:
+        return None
+    try:
+        proc = subprocess.run(
+            [ss_bin, "-tlnp"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except Exception:
+        return None
+    target = f":{int(port)}"
+    for line in (proc.stdout or "").splitlines():
+        cols = line.split()
+        if len(cols) < 4:
+            continue
+        local_addr = cols[3]
+        if not local_addr.endswith(target):
+            continue
+        m = re.search(r"pid=(\d+)", line)
+        if m:
+            try:
+                return int(m.group(1))
+            except ValueError:
+                return None
+    return None
+
+
 def get_gateway_daemon_status(
     *,
     config_dir: Optional[Any] = None,
     is_alive_fn: Optional[Callable[[int], bool]] = None,
     health_probe: Optional[Callable[[str, int], bool]] = None,
     autostart_status_fn: Optional[Callable[[], Dict[str, Any]]] = None,
+    pid_resolver: Optional[Callable[[int], Optional[int]]] = None,
 ) -> Dict[str, Any]:
     """Inspect whether the detached gateway daemon is alive and healthy."""
     store, pid_path, log_path = _gateway_paths(config_dir)
@@ -309,6 +345,12 @@ def get_gateway_daemon_status(
         pid = None
 
     healthy = bool(probe_fn(host, port)) if (pid_alive or not pid) else False
+    if healthy and pid is None:
+        resolver = pid_resolver or _find_listening_pid
+        try:
+            pid = resolver(port)
+        except Exception:
+            pid = None
     running = bool(pid_alive and healthy) or healthy
     ts_ip = detect_tailscale_ipv4() if host in ("127.0.0.1", "localhost") else None
 

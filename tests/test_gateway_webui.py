@@ -1247,3 +1247,21 @@ def test_pairing_three_number_flow_security_and_single_use_token(
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_parse_notify_action_handles_ids_labels_default_deny_and_empty() -> None:
+    from zelyr.engine.gateway import _parse_notify_action
+
+    choices = ["68", "92", "45"]
+    # Action IDs
+    assert _parse_notify_action("c0\n", choices) == ("68", None)
+    assert _parse_notify_action("c1", choices) == ("92", None)
+    assert _parse_notify_action("c2", choices) == ("45", None)
+    # Direct numeric labels (some daemons return label instead of action key)
+    assert _parse_notify_action("92\n", choices) == ("92", None)
+    assert _parse_notify_action("45", choices) == ("45", None)
+    # Deny, body click (default), empty / unknown
+    assert _parse_notify_action("deny\n", choices) == (None, "deny")
+    assert _parse_notify_action("default\n", choices) == (None, "default")
+    assert _parse_notify_action("", choices) == (None, None)
+    assert _parse_notify_action("99", choices) == (None, None)
