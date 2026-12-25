@@ -13,6 +13,56 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 logger = logging.getLogger(__name__)
 
 
+def _strip_trailing_commas(raw: str) -> str:
+    """Remove trailing commas before '}' or ']' outside quoted JSON strings."""
+    out: List[str] = []
+    in_str = False
+    escape = False
+    n = len(raw)
+    i = 0
+    while i < n:
+        ch = raw[i]
+        if in_str:
+            out.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < n and raw[j] in " \t\r\n":
+                j += 1
+            if j < n and raw[j] in "}]":
+                i += 1
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _lenient_json_loads(raw: str) -> Any:
+    """Parse strict RFC-8259 JSON, retrying once after stripping trailing commas."""
+    from zelyr.engine.normalizer import strict_json_loads
+
+    s = raw.strip()
+    try:
+        return strict_json_loads(s)
+    except (json.JSONDecodeError, ValueError):
+        repaired = _strip_trailing_commas(s)
+        if repaired != s:
+            return strict_json_loads(repaired)
+        raise
+
+
 @dataclass(frozen=True)
 class ExtractedToolCall:
     """Represents a validated tool call extracted from degraded model text."""
@@ -332,8 +382,6 @@ class FallbackToolParser:
             covered_spans.append(span)
 
         # 1. XML Pseudo-Tags (<tool_call>, <function_call>, <tool>, <action>)
-        from zelyr.engine.normalizer import strict_json_loads
-
         xml_pattern = re.compile(
             r"<(tool_call|function_call|tool|action)>\s*([\{\[][\s\S]*?[\}\]])\s*</\1>",
             re.IGNORECASE,
@@ -342,7 +390,7 @@ class FallbackToolParser:
             span = match.span()
             raw_content = match.group(2).strip()
             try:
-                parsed_json = strict_json_loads(raw_content)
+                parsed_json = _lenient_json_loads(raw_content)
                 candidates.append((span, parsed_json))
                 covered_spans.append(span)
             except Exception:
@@ -359,7 +407,7 @@ class FallbackToolParser:
                 continue
             raw_content = match.group(1).strip()
             try:
-                parsed_json = strict_json_loads(raw_content)
+                parsed_json = _lenient_json_loads(raw_content)
                 candidates.append((span, parsed_json))
                 covered_spans.append(span)
             except Exception:

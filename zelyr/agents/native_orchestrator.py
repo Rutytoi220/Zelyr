@@ -3396,17 +3396,22 @@ class NativeOrchestrator:
             else:
                 selected = []
                 payload.pop("tools", None)
-                # Strip [Active Window: ...] header on text-only 1B queries so tiny models don't get distracted by window metadata
-                for _m in payload.get("messages") or []:
-                    if isinstance(_m, dict) and _m.get("role") == "user":
-                        _c = _m.get("content")
-                        if isinstance(_c, str) and _c.startswith("[Active Window:"):
-                            _m["content"] = re.sub(r"^\[Active Window:[^\]]*\]\s*", "", _c)
+            # Strip [Active Window: ...] header on edge queries so tiny models don't get distracted or echo window metadata
+            for _m in payload.get("messages") or []:
+                if isinstance(_m, dict) and _m.get("role") == "user":
+                    _c = _m.get("content")
+                    if isinstance(_c, str) and re.search(r"\[active window", _c, re.IGNORECASE):
+                        _m["content"] = re.sub(
+                            r"(?is)^\s*\[active window[^\]]*\](?:\s*(?:title|class|workspace)\s*:[^\n]*)*\s*",
+                            "",
+                            _c,
+                        ).strip() or _c
             micro_sys = build_micro_system_prompt(
                 selected,
                 use_native_tools=edge_profile.use_native_tools if attach_tools else False,
                 no_think=not edge_profile.think,
                 include_tools=attach_tools,
+                cwd=os.getcwd(),
             )
             msgs = list(payload.get("messages") or [])
             if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system":

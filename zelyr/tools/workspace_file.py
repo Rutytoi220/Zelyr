@@ -596,7 +596,13 @@ class ManageWorkspaceFileTool(BaseTool):
 
         elif action == "write":
             if not path_str:
-                return ToolResult(False, error="Target path must be provided for write action.")
+                return ToolResult(
+                    False,
+                    error=(
+                        "Target path must be provided for write action. "
+                        'Example: {"action": "write", "path": "<file>", "content": "<text>"}'
+                    ),
+                )
 
             content = _unescape_double_escaped_text(
                 str(merged.get("content", "")),
@@ -624,7 +630,13 @@ class ManageWorkspaceFileTool(BaseTool):
 
         elif action == "patch":
             if not path_str:
-                return ToolResult(False, error="Missing required parameter 'path' for patch action.")
+                return ToolResult(
+                    False,
+                    error=(
+                        "Missing required parameter 'path' for patch action. "
+                        'Example: {"action": "patch", "path": "<file>", "search_text": "<old>", "replace_text": "<new>"}'
+                    ),
+                )
             if target_path.is_dir():
                 return ToolResult(
                     False,
@@ -780,7 +792,13 @@ class ManageWorkspaceFileTool(BaseTool):
 
         elif action in ("rollback", "undo", "revert"):
             if not path_str:
-                return ToolResult(False, error="Target path must be provided for rollback action.")
+                return ToolResult(
+                    False,
+                    error=(
+                        "Target path must be provided for rollback action. "
+                        'Example: {"action": "rollback", "path": "<file>"}'
+                    ),
+                )
 
             candidate_dirs = [PRIMARY_BACKUP_DIR, LEGACY_BACKUP_DIR]
             matching_backups = []

@@ -176,16 +176,36 @@ def select_edge_tools(
 ) -> List[Dict[str, Any]]:
     """Select the top-K most relevant tool schemas for a 1B edge turn."""
     q = str(query or "").lower()
-    is_web = any(w in q for w in ("search", "web", "http", "url", "online", "news", "latest"))
-    is_file = any(w in q for w in ("file", "read", "write", "edit", "grep", "code", "repo"))
+    is_web = any(w in q for w in ("search web", "web search", "http://", "https://", "url", "browse", "online", "news", "latest"))
+    is_file = any(
+        w in q
+        for w in (
+            "file", "read", "write", "create", "edit", "patch", "fix", "bug",
+            "grep", "code", "repo", "script", ".py", ".txt", ".md", ".json", ".toml",
+        )
+    )
 
     preferred_order: tuple[str, ...]
     if is_web:
-        preferred_order = ("web_search", "fetch_web_page", "execute_command", "read_file")
+        preferred_order = ("web_search", "fetch_web_page", "execute_command", "manage_workspace_file", "read_file")
     elif is_file:
-        preferred_order = ("read_file", "search_codebase", "execute_command", "edit_file")
+        preferred_order = (
+            "manage_workspace_file",
+            "execute_command",
+            "search_code",
+            "read_file",
+            "edit_file",
+            "search_codebase",
+        )
     else:
-        preferred_order = ("execute_command", "read_file", "search_codebase", "web_search")
+        preferred_order = (
+            "execute_command",
+            "manage_workspace_file",
+            "search_code",
+            "read_file",
+            "search_codebase",
+            "web_search",
+        )
 
     def _score(schema: Dict[str, Any]) -> tuple[int, str]:
         fn = schema.get("function") if isinstance(schema.get("function"), dict) else {}
@@ -204,6 +224,7 @@ def build_micro_system_prompt(
     memory_snippet: str = "",
     no_think: bool = False,
     include_tools: bool = True,
+    cwd: Optional[str] = None,
 ) -> str:
     """Build a compact (<280 tokens) system prompt for 1B / edge models."""
     lines = []
@@ -212,7 +233,9 @@ def build_micro_system_prompt(
     if not include_tools:
         lines.append("Local assistant. Answer directly and concisely.")
         return "\n".join(lines)
-    lines.append("Local Linux assistant. Use tools only when needed; be concise.")
+    lines.append("Local Linux assistant. Be concise. One tool call per step.")
+    if cwd:
+        lines.append(f"CWD: {cwd} (use relative paths).")
     tool_names: list[str] = []
     for schema in tools:
         fn = schema.get("function") if isinstance(schema.get("function"), dict) else {}
@@ -222,9 +245,19 @@ def build_micro_system_prompt(
         tool_names.append(name)
         params = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {}
         props = params.get("properties") if isinstance(params.get("properties"), dict) else {}
-        arg_list = ", ".join(list(props.keys())[:3])
+        arg_list = ", ".join(list(props.keys())[:4])
         desc = str(fn.get("description") or "").strip().split(".")[0][:60]
         lines.append(f"- {name}({arg_list}): {desc}")
+
+    if "manage_workspace_file" in tool_names:
+        lines.append(
+            'File ops: manage_workspace_file with {"action": "read"|"write"|"patch", "path": "<file>", "content": "<text>"}.'
+        )
+    if "execute_command" in tool_names:
+        lines.append(
+            "Shell: execute_command with a one-shot command (never start an interactive REPL)."
+        )
+    lines.append("When done, reply with only the final answer.")
 
     if not use_native_tools and tool_names:
         lines.append(
@@ -234,6 +267,8 @@ def build_micro_system_prompt(
         for t in tool_names[:2]:
             if t == "execute_command":
                 examples.append("<shell>ls -la</shell>")
+            elif t == "manage_workspace_file":
+                examples.append('<manage_workspace_file>{"action": "read", "path": "data.txt"}</manage_workspace_file>')
             elif t == "read_file":
                 examples.append("<file_read>README.md</file_read>")
             elif t == "web_search":
