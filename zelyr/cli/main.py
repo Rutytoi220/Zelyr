@@ -1309,6 +1309,26 @@ async def _execute_headless_run(
             f"[verification] {ver_status_str} | [outcome] {outcome_str} "
             f"(steps={exec_step_counter}, actions={total_acts}, recoveries={total_rec})\n"
         )
+        if outcome_str != "completed":
+            try:
+                from zelyr.engine import task_checkpoints as _chk
+
+                saved_cp = _chk.save_checkpoint(
+                    goal=clean_prompt,
+                    status=outcome_str,
+                    step_count=exec_step_counter,
+                    provider="strata" if use_strata else "ollama",
+                    model=str(active_model or ""),
+                    cwd=os.getcwd(),
+                    actions=list(tool_calls_emitted),
+                    last_outcome=outcome_str,
+                )
+                sys.stderr.write(
+                    f"Checkpoint saved: {saved_cp['task_id']} "
+                    f"(resume with: zelyr run --resume {saved_cp['task_id']})\n"
+                )
+            except Exception:
+                pass
         sys.stderr.flush()
         return res_outcome.exit_code
     finally:
@@ -1490,7 +1510,42 @@ async def _execute_planned_headless_run(
 
 def cmd_run(args: argparse.Namespace) -> None:
     """Execute a one-shot prompt headlessly via NativeOrchestrator and exit."""
-    prompt: str = getattr(args, "prompt", "")
+    if getattr(args, "list_checkpoints", False):
+        from zelyr.engine import task_checkpoints as _chk
+
+        items = _chk.list_checkpoints()
+        if getattr(args, "json", False):
+            print(json.dumps(items, indent=2))
+        elif not items:
+            print("No saved checkpoints.")
+        else:
+            for it in items:
+                print(
+                    f"{it['task_id']}  status={it['status']}  steps={it['step_count']}  "
+                    f"model={it['model']}  goal={it['goal']}"
+                )
+        return
+
+    prompt: str = getattr(args, "prompt", "") or ""
+    resume_ref: Optional[str] = getattr(args, "resume", None)
+    provider_override: Optional[str] = getattr(args, "provider", None)
+    if resume_ref:
+        from zelyr.engine import task_checkpoints as _chk
+
+        try:
+            cp = _chk.load_checkpoint(resume_ref)
+        except (FileNotFoundError, ValueError) as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            sys.stderr.flush()
+            sys.exit(1)
+        cp_cwd = str(cp.get("cwd") or "").strip()
+        if cp_cwd and os.path.isdir(cp_cwd):
+            os.chdir(cp_cwd)
+        prompt = _chk.format_resume_prompt(cp)
+        if not provider_override and cp.get("provider") in ("ollama", "strata"):
+            provider_override = str(cp["provider"])
+        sys.stderr.write(f"[resume] Loaded checkpoint {cp['task_id']} (previous steps={cp.get('step_count', 0)})\n")
+        sys.stderr.flush()
     model_override: Optional[str] = getattr(args, "model", None)
     output_json: bool = bool(getattr(args, "json", False))
     verify_spec: Optional[str] = getattr(args, "verify", None)
@@ -1530,7 +1585,7 @@ def cmd_run(args: argparse.Namespace) -> None:
             authorize_extended_budget=bool(getattr(args, "authorize_extended_budget", False)),
             max_tool_calls=getattr(args, "max_tool_calls", None),
             task_timeout_seconds=getattr(args, "task_timeout", None),
-            provider_override=getattr(args, "provider", None),
+            provider_override=provider_override,
         )
     )
     try:
@@ -6765,7 +6820,9 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("server", help="Print Zelyr Distributed Server panel (stub)")
 
     p_run = sub.add_parser("run", help="Execute a one-shot prompt headlessly via NativeOrchestrator")
-    p_run.add_argument("prompt", type=str, help="Natural-language task prompt")
+    p_run.add_argument("prompt", type=str, nargs="?", default="", help="Natural-language task prompt")
+    p_run.add_argument("--resume", type=str, default=None, help="Resume a saved task checkpoint by ID, 'latest', or file path")
+    p_run.add_argument("--list-checkpoints", action="store_true", default=False, help="List saved task checkpoints and exit")
     p_run.add_argument("--model", "-m", type=str, default=None, help="Override model for this execution (supports strata/<model>)")
     p_run.add_argument(
         "--provider",
