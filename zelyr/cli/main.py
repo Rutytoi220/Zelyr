@@ -446,7 +446,19 @@ async def _execute_headless_run(
     base_cfg = getattr(orchestrator, "config", None) or get_config()
     use_strata = False
     strata_base_url: Optional[str] = None
-    if (provider_override or "").strip().lower() == "strata":
+    router_decision = None
+    norm_provider = (provider_override or "").strip().lower()
+    if norm_provider == "auto":
+        from zelyr.engine.smart_router import route_prompt
+
+        router_decision = route_prompt(clean_prompt, mode="auto")
+        sys.stderr.write(router_decision.format_line() + "\n")
+        sys.stderr.flush()
+        norm_provider = router_decision.provider
+        if model_override is None:
+            model_override = router_decision.model
+
+    if norm_provider == "strata":
         use_strata = True
     else:
         from zelyr.llm.strata import is_strata_model
@@ -1570,8 +1582,44 @@ async def _execute_planned_headless_run(
             ledger.close()
 
 
+def _print_router_status(output_json: bool = False, sample_goal: Optional[str] = None) -> None:
+    """Print SmartRouter settings, discovered local models, profiles, and optional route."""
+    from zelyr.engine.smart_router import get_router_status
+
+    status = get_router_status(sample_goal=sample_goal)
+    if output_json:
+        print(json.dumps(status, indent=2))
+        return
+    cfg = status["settings"]
+    print(f"SmartRouter mode: {cfg['mode']}")
+    if cfg.get("manual_model") or cfg.get("manual_provider"):
+        print(f"Manual override: {cfg.get('manual_provider') or 'ollama'}/{cfg.get('manual_model') or 'auto'}")
+    if cfg.get("catalog_url"):
+        print(f"Catalog URL: {cfg['catalog_url']}")
+    models = status["models"]
+    print(f"Discovered models: {len(models)}")
+    for m in models:
+        size_txt = f"{m['size_gb']}GB" if m.get("size_gb") is not None else "n/a"
+        best_for = ",".join(m.get("best_for") or [])
+        print(f"  - {m['selector']}  tier={m['quality_tier']}  size={size_txt}  best_for={best_for}  src={m['profile_source']}")
+        if m.get("strengths"):
+            print(f"      strengths: {', '.join(m['strengths'])}")
+        if m.get("weaknesses"):
+            print(f"      weaknesses: {', '.join(m['weaknesses'])}")
+    if "sample_route" in status:
+        sr = status["sample_route"]
+        print(
+            f"[router] mode={sr['mode']} bucket={sr['bucket']} -> "
+            f"{sr['provider']}/{sr['model']} ({sr['reason']})"
+        )
+
+
 def cmd_run(args: argparse.Namespace) -> None:
     """Execute a one-shot prompt headlessly via NativeOrchestrator and exit."""
+    if getattr(args, "router_status", False):
+        _print_router_status(output_json=bool(getattr(args, "json", False)))
+        return
+
     if getattr(args, "list_checkpoints", False):
         from zelyr.engine import task_checkpoints as _chk
 
@@ -6891,9 +6939,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument(
         "--provider",
         type=str,
-        choices=["ollama", "strata"],
+        choices=["ollama", "strata", "auto"],
         default=None,
-        help="Select inference backend explicitly (default: auto-detect from --model prefix or Ollama)",
+        help="Select inference backend explicitly (ollama, strata, or auto via SmartRouter)",
+    )
+    p_run.add_argument(
+        "--router-status",
+        action="store_true",
+        default=False,
+        help="Show SmartRouter discovered models, profiles, and active config, then exit",
     )
     p_run.add_argument("--base-url", type=str, default=None, help="Override backend base URL for this execution (Ollama or Strata /v1)")
     p_run.add_argument("--json", action="store_true", default=False, help="Output structured JSON response")
@@ -7950,6 +8004,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_br_tabs = browser_sub.add_parser("tabs", help="List open tabs from the connected browser extension")
     p_br_tabs.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
 
+    # ── SmartRouter inspection ───────────────────────────────────────────────
+    p_router = sub.add_parser(
+        "router",
+        help="Inspect SmartRouter discovered local models, profiles, and routing decisions",
+    )
+    router_sub = p_router.add_subparsers(dest="router_cmd")
+    p_router_status = router_sub.add_parser("status", help="Show discovered models, profiles, and active config")
+    p_router_status.add_argument("--prompt", type=str, default=None, help="Optionally show how a sample prompt would route")
+    p_router_status.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+
     return parser
 
 
@@ -8200,6 +8264,14 @@ def main(argv: Optional[List[str]] = None) -> None:
             cmd_browser(args)
         else:
             parser.parse_args(["browser", "--help"])
+    elif args.command == "router":
+        if getattr(args, "router_cmd", None) == "status":
+            _print_router_status(
+                output_json=bool(getattr(args, "json", False)),
+                sample_goal=getattr(args, "prompt", None),
+            )
+        else:
+            parser.parse_args(["router", "--help"])
     elif args.command == "model":
         if getattr(args, "model_cmd", None) == "check":
             cmd_model(args)
