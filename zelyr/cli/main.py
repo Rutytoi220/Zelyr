@@ -1393,9 +1393,12 @@ async def _execute_headless_run(
             completed_ok = True
         sys.stderr.flush()
         return 2 if timed_out and res_outcome.exit_code == 0 else res_outcome.exit_code
-    except (KeyboardInterrupt, asyncio.CancelledError):
+    except KeyboardInterrupt:
         _save_run_checkpoint("interrupted")
         return 143 if interrupted_sig else 130
+    except asyncio.CancelledError:
+        _save_run_checkpoint("interrupted")
+        raise
     finally:
         if prev_sigterm is not None:
             try:
