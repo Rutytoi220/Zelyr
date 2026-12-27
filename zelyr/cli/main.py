@@ -1530,8 +1530,18 @@ def cmd_run(args: argparse.Namespace) -> None:
             authorize_extended_budget=bool(getattr(args, "authorize_extended_budget", False)),
             max_tool_calls=getattr(args, "max_tool_calls", None),
             task_timeout_seconds=getattr(args, "task_timeout", None),
+            provider_override=getattr(args, "provider", None),
         )
     )
+    try:
+        from zelyr.engine import wiring
+
+        wiring.emit(
+            "task.completed" if exit_code == 0 else "task.failed",
+            {"source": "cli.run", "exit_code": exit_code},
+        )
+    except Exception:
+        pass
     if exit_code != 0:
         sys.exit(exit_code)
 
