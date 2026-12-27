@@ -564,6 +564,36 @@ class DesktopAutomationTool(BaseTool):
 
     # ── Actuation Actions ─────────────────────────────────────────────── #
 
+    async def _verify_and_correct_cursor(
+        self,
+        target_x: int,
+        target_y: int,
+        monitors: Optional[List[Dict[str, Any]]] = None,
+        tolerance_px: int = 2,
+    ) -> tuple[Optional[List[int]], Optional[List[int]]]:
+        """Verify cursor landed within tolerance_px; apply one bounded correction if off."""
+        ipc = self._get_ipc()
+        actual = await ipc.get_cursor_pos()
+        if actual is None:
+            return None, None
+        dx, dy = actual[0] - target_x, actual[1] - target_y
+        if (abs(dx) > tolerance_px or abs(dy) > tolerance_px) and self._wayland_controller is not None:
+            loop = asyncio.get_running_loop()
+            try:
+                corr_x = target_x - dx
+                corr_y = target_y - dy
+                await loop.run_in_executor(
+                    None,
+                    lambda: self._wayland_controller.mouse_move(corr_x, corr_y, monitors=monitors),
+                )
+                actual2 = await ipc.get_cursor_pos()
+                if actual2 is not None:
+                    actual = actual2
+                    dx, dy = actual[0] - target_x, actual[1] - target_y
+            except Exception:
+                pass
+        return [actual[0], actual[1]], [dx, dy]
+
     async def _action_mouse_move(self, x: Any = None, y: Any = None, **_: Any) -> ToolResult:
         if x is None or y is None:
             raise InvalidCoordinatesError("mouse_move requires both 'x' and 'y' parameters.")
@@ -577,10 +607,18 @@ class DesktopAutomationTool(BaseTool):
         else:
             ix, iy = WaylandInputController(auto_check=False).validate_coordinates(x, y, monitors=monitors)
             await loop.run_in_executor(None, partial(self._gui.moveTo, ix, iy, duration=0.2))
-        return ToolResult(
-            success=True,
-            output={"status": "success", "action": "mouse_move", "x": ix, "y": iy, "message": f"Mouse moved to ({ix}, {iy})."},
-        )
+        cursor_actual, error_px = await self._verify_and_correct_cursor(ix, iy, monitors=monitors)
+        out: Dict[str, Any] = {
+            "status": "success",
+            "action": "mouse_move",
+            "x": ix,
+            "y": iy,
+            "message": f"Mouse moved to ({ix}, {iy}).",
+        }
+        if cursor_actual is not None:
+            out["cursor_actual"] = cursor_actual
+            out["error_px"] = error_px
+        return ToolResult(success=True, output=out)
 
     async def _action_mouse_click(
         self,
@@ -588,12 +626,24 @@ class DesktopAutomationTool(BaseTool):
         clicks: int = 1,
         x: Any = None,
         y: Any = None,
+        capture_delta: bool = True,
         **_: Any,
     ) -> ToolResult:
         if (x is None) != (y is None):
             raise InvalidCoordinatesError("Provide both 'x' and 'y' when clicking at explicit coordinates.")
         monitors = await self._get_monitor_list()
         loop = asyncio.get_running_loop()
+        before_bytes = b""
+        do_delta = (
+            bool(capture_delta)
+            and os.environ.get("ZELYR_DISABLE_FRAME_DELTA") != "1"
+            and bool((os.environ.get("WAYLAND_DISPLAY") or "").strip())
+            and self._wayland_controller is not None
+        )
+        if do_delta:
+            from zelyr.tools.screen_perception import capture_grim_region_bytes
+
+            before_bytes = await loop.run_in_executor(None, capture_grim_region_bytes)
         if self._wayland_controller is not None:
             await loop.run_in_executor(
                 None,
@@ -616,6 +666,8 @@ class DesktopAutomationTool(BaseTool):
             coords_msg = f" at ({x}, {y})" if x is not None else ""
         active_win = None
         cursor_pos = None
+        cursor_actual = None
+        error_px = None
         try:
             ipc = self._get_ipc()
             if ipc.can_connect() or (os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") or "").strip():
@@ -627,28 +679,43 @@ class DesktopAutomationTool(BaseTool):
                         "at": act.get("at"),
                         "size": act.get("size"),
                     }
-                cp = await ipc.get_cursor_pos()
-                if cp is not None:
-                    cursor_pos = [cp[0], cp[1]]
+                if x is not None and y is not None:
+                    cursor_actual, error_px = await self._verify_and_correct_cursor(
+                        int(round(float(x))),
+                        int(round(float(y))),
+                        monitors=monitors,
+                    )
+                    cursor_pos = cursor_actual
+                else:
+                    cp = await ipc.get_cursor_pos()
+                    if cp is not None:
+                        cursor_pos = [cp[0], cp[1]]
+                        cursor_actual = cursor_pos
         except Exception:
             pass
-        return ToolResult(
-            success=True,
-            output={
-                "status": "success",
-                "action": "mouse_click",
-                "button": button,
-                "clicks": clicks,
-                "x": x,
-                "y": y,
-                "cursor_pos": cursor_pos,
-                "active_window": active_win,
-                "message": (
-                    f"Clicked {button} button {clicks} time(s){coords_msg}. "
-                    "Call capture_screen to observe updated UI state or confirm coordinates before clicking another control."
-                ),
-            },
-        )
+        out: Dict[str, Any] = {
+            "status": "success",
+            "action": "mouse_click",
+            "button": button,
+            "clicks": clicks,
+            "x": x,
+            "y": y,
+            "cursor_pos": cursor_pos,
+            "active_window": active_win,
+            "message": f"Clicked {button} button {clicks} time(s){coords_msg}.",
+        }
+        if cursor_actual is not None:
+            out["cursor_actual"] = cursor_actual
+        if error_px is not None:
+            out["error_px"] = error_px
+        if do_delta and before_bytes:
+            from zelyr.tools.screen_perception import capture_grim_region_bytes, compute_frame_delta
+
+            after_bytes = await loop.run_in_executor(None, capture_grim_region_bytes)
+            delta = compute_frame_delta(before_bytes, after_bytes)
+            out["screen_changed"] = delta["screen_changed"]
+            out["changed_ratio"] = delta["changed_ratio"]
+        return ToolResult(success=True, output=out)
 
     async def _action_double_click(self, button: str = "left", x: Any = None, y: Any = None, **_: Any) -> ToolResult:
         return await self._action_mouse_click(button=button, clicks=2, x=x, y=y)
