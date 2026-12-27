@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from zelyr.engine import checkpoints
+from zelyr.engine import task_checkpoints as checkpoints
 
 
 @pytest.fixture()
@@ -97,3 +97,26 @@ def test_format_resume_prompt_preserves_goal_and_prior_actions(isolated_checkpoi
     assert "Create a.txt, b.txt, and c.txt" in prompt
     assert "a.txt" in prompt and "b.txt" in prompt
     assert "do NOT repeat" in prompt
+
+
+def test_free_text_secret_redaction_in_goal_and_actions(isolated_checkpoints: Path) -> None:
+    cp = checkpoints.save_checkpoint(
+        goal="Fetch https://example.com/api?token=abc123secret and use Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig",
+        status="timeout",
+        actions=[
+            {
+                "name": "execute_command",
+                "arguments": {"command": "OPENAI_API_KEY=sk-1234567890abcdef curl https://x.test?api_key=xyz999"},
+            }
+        ],
+        task_id="freetext_sec",
+    )
+    raw_text = Path(cp["path"]).read_text(encoding="utf-8")
+    for leaked in ("abc123secret", "eyJhbGciOiJIUzI1NiJ9", "sk-1234567890abcdef", "xyz999"):
+        assert leaked not in raw_text
+    assert "Bearer [REDACTED]" in raw_text
+
+
+def test_by_id_path_traversal_rejected(isolated_checkpoints: Path) -> None:
+    with pytest.raises(ValueError, match="traversal"):
+        checkpoints.load_checkpoint("../../etc/nonexistent_sentinel")

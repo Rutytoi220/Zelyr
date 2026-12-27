@@ -814,6 +814,50 @@ async def _execute_headless_run(
     is_truncated = False
     headless_exc: Optional[BaseException] = None
     was_cancelled = False
+    interrupted_sig: Optional[int] = None
+    prev_sigterm = None
+    completed_ok = False
+    checkpoint_saved = False
+
+    def _save_run_checkpoint(status_label: str) -> None:
+        nonlocal checkpoint_saved
+        if checkpoint_saved:
+            return
+        try:
+            from zelyr.engine import task_checkpoints as _chk
+
+            saved_cp = _chk.save_checkpoint(
+                goal=clean_prompt,
+                status=status_label,
+                step_count=exec_step_counter,
+                provider="strata" if use_strata else "ollama",
+                model=str(active_model or ""),
+                cwd=os.getcwd(),
+                actions=list(tool_calls_emitted),
+                last_outcome=status_label,
+            )
+            checkpoint_saved = True
+            sys.stderr.write(
+                f"Checkpoint saved: {saved_cp['task_id']} "
+                f"(resume with: zelyr run --resume {saved_cp['task_id']})\n"
+            )
+            sys.stderr.flush()
+        except Exception:
+            pass
+
+    def _on_sigterm(signum: int, _frame: Any) -> None:
+        nonlocal interrupted_sig
+        interrupted_sig = signum
+        raise KeyboardInterrupt()
+
+    try:
+        import signal as _signal
+
+        prev_sigterm = _signal.getsignal(_signal.SIGTERM)
+        _signal.signal(_signal.SIGTERM, _on_sigterm)
+    except Exception:
+        prev_sigterm = None
+
     try:
         max_steps = getattr(orch, "max_steps", 5)
         for step_idx in range(max_steps):
@@ -1299,7 +1343,17 @@ async def _execute_headless_run(
             ver_status_str = "VERIFIED"
         else:
             ver_status_str = "NOT_RUN"
-        if reached_step_limit:
+        stop_reason = ""
+        if ledger is not None:
+            stop_reason = str(
+                getattr(ledger, "stop_reason", None)
+                or (getattr(ledger, "_root_meta", None) or {}).get("stop_reason")
+                or ""
+            ).strip().lower()
+        timed_out = stop_reason == "task_timeout" or "reached task timeout" in str(final_answer).lower()
+        if timed_out:
+            outcome_str = "timeout"
+        elif reached_step_limit:
             outcome_str = "step_limit_exceeded"
         elif res_outcome.exit_code != 0 or any_failed or res_outcome.has_unresolved:
             outcome_str = "failed"
@@ -1310,28 +1364,24 @@ async def _execute_headless_run(
             f"(steps={exec_step_counter}, actions={total_acts}, recoveries={total_rec})\n"
         )
         if outcome_str != "completed":
+            _save_run_checkpoint(outcome_str)
+        else:
+            completed_ok = True
+        sys.stderr.flush()
+        return 2 if timed_out and res_outcome.exit_code == 0 else res_outcome.exit_code
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        _save_run_checkpoint("interrupted")
+        return 143 if interrupted_sig else 130
+    finally:
+        if prev_sigterm is not None:
             try:
-                from zelyr.engine import task_checkpoints as _chk
+                import signal as _signal
 
-                saved_cp = _chk.save_checkpoint(
-                    goal=clean_prompt,
-                    status=outcome_str,
-                    step_count=exec_step_counter,
-                    provider="strata" if use_strata else "ollama",
-                    model=str(active_model or ""),
-                    cwd=os.getcwd(),
-                    actions=list(tool_calls_emitted),
-                    last_outcome=outcome_str,
-                )
-                sys.stderr.write(
-                    f"Checkpoint saved: {saved_cp['task_id']} "
-                    f"(resume with: zelyr run --resume {saved_cp['task_id']})\n"
-                )
+                _signal.signal(_signal.SIGTERM, prev_sigterm)
             except Exception:
                 pass
-        sys.stderr.flush()
-        return res_outcome.exit_code
-    finally:
+        if not completed_ok and interrupted_sig is not None and not checkpoint_saved:
+            _save_run_checkpoint("interrupted")
         if owns_cli_ledger and cli_ledger is not None:
             cli_ledger.close()
             cli_ledger = None

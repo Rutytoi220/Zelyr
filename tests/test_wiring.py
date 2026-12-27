@@ -145,3 +145,27 @@ class TestConfigureZelyrTool:
         refused = asyncio.run(tool.execute(op="set_setting", key="security.sandbox", value="off"))
         assert refused.success is False
         assert "protected" in str(refused.error).lower()
+
+
+class TestSubprocessOptionTerminator:
+    def test_notify_and_play_sound_use_option_terminator(
+        self, isolated_wiring_env: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[list[str]] = []
+
+        class _FakeProc:
+            pid = 4242
+
+        monkeypatch.setattr(wiring.subprocess, "Popen", lambda argv, **kw: (calls.append(list(argv)) or _FakeProc()))
+        monkeypatch.setattr(wiring.shutil, "which", lambda name: f"/usr/bin/{name}")
+        monkeypatch.delenv("ZELYR_DISABLE_NOTIFY", raising=False)
+
+        wav = _make_tiny_wav(isolated_wiring_env / "dash.wav")
+        res_snd = wiring._handle_play_sound(str(wav), {})
+        assert res_snd["ok"] is True
+        assert calls[-1][-2] == "--"
+        assert calls[-1][-1] == str(wav)
+
+        res_not = wiring._handle_notify("-u critical test", {})
+        assert res_not["ok"] is True
+        assert calls[-1] == ["notify-send", "--", "Zelyr", "-u critical test"]

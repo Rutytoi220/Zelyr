@@ -23,6 +23,14 @@ _SECRET_KEY_RE = re.compile(
 )
 _BINARY_KEY_RE = re.compile(r"(?:_b64|base64|image_data|screenshot_data)$", re.IGNORECASE)
 _DATA_URI_RE = re.compile(r"data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]{128,}")
+_TEXT_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*"), "Bearer [REDACTED]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_\-]{12,}"), "[REDACTED:api_key]"),
+    (re.compile(r"\bAIza[0-9A-Za-z_\-]{16,}"), "[REDACTED:google_api_key]"),
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{16,}"), "[REDACTED:github_token]"),
+    (re.compile(r"(?i)([?&](?:token|key|api[_-]?key|access_token|secret)=)[^&\s\"']+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)\b((?:api[_-]?key|secret|token|password|passwd)\s*[=:]\s*)(?:'[^']*'|\"[^\"]*\"|[^\s,;'\"\]\}]+)"), r"\1[REDACTED]"),
+)
 _MAX_STR_LEN = 2000
 
 
@@ -50,6 +58,8 @@ def _sanitize_value(val: Any, key_hint: str = "") -> Any:
         return [_sanitize_value(item) for item in val[:40]]
     if isinstance(val, str):
         cleaned = _DATA_URI_RE.sub("[IMAGE_DATA_OMITTED]", val)
+        for pat, repl in _TEXT_SECRET_PATTERNS:
+            cleaned = pat.sub(repl, cleaned)
         if len(cleaned) > _MAX_STR_LEN:
             return cleaned[:_MAX_STR_LEN] + f"...[truncated {len(cleaned) - _MAX_STR_LEN} chars]"
         return cleaned
@@ -134,10 +144,13 @@ def _resolve_checkpoint_path(id_or_path: str) -> Path:
             raise FileNotFoundError(f"No checkpoints found in {get_checkpoints_dir()}.")
         return Path(latest["path"])
     name = raw if raw.endswith(".json") else f"{raw}.json"
-    by_id = get_checkpoints_dir() / name
+    cdir_resolved = get_checkpoints_dir().resolve()
+    by_id = (cdir_resolved / name).resolve()
+    if by_id.parent != cdir_resolved:
+        raise ValueError(f"Invalid checkpoint ID (path traversal rejected): {raw!r}")
     if by_id.is_file():
         return by_id
-    raise FileNotFoundError(f"Checkpoint '{raw}' not found in {get_checkpoints_dir()}.")
+    raise FileNotFoundError(f"Checkpoint '{raw}' not found in {cdir_resolved}.")
 
 
 def load_checkpoint(id_or_path: str) -> Dict[str, Any]:

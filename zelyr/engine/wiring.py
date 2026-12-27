@@ -93,11 +93,11 @@ PROTECTED_SETTING_SUBSTRINGS: tuple[str, ...] = (
 )
 
 _DEFAULT_AUDIO_PLAYERS: tuple[tuple[str, list[str]], ...] = (
-    ("pw-play", ["pw-play"]),
-    ("paplay", ["paplay"]),
-    ("aplay", ["aplay", "-q"]),
-    ("ffplay", ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet"]),
-    ("mpv", ["mpv", "--no-video", "--really-quiet"]),
+    ("pw-play", ["pw-play", "--"]),
+    ("paplay", ["paplay", "--"]),
+    ("aplay", ["aplay", "-q", "--"]),
+    ("ffplay", ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", "-i"]),
+    ("mpv", ["mpv", "--no-video", "--really-quiet", "--"]),
 )
 
 
@@ -259,7 +259,7 @@ def _handle_notify(value: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         return {"ok": False, "error": "notify-send is not installed on PATH."}
     try:
         subprocess.Popen(
-            ["notify-send", "Zelyr", msg],
+            ["notify-send", "--", "Zelyr", msg],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
