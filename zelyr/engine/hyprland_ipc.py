@@ -201,8 +201,10 @@ class HyprlandIPCClient:
                 scale = 1.0
             px_w = int(mon.get("width") or 0)
             px_h = int(mon.get("height") or 0)
-            log_w = max(1, int(round(px_w / scale))) if px_w > 0 else 0
-            log_h = max(1, int(round(px_h / scale))) if px_h > 0 else 0
+            transform = int(mon.get("transform") or 0)
+            eff_w, eff_h = (px_h, px_w) if (transform % 2 == 1) else (px_w, px_h)
+            log_w = max(1, int(round(eff_w / scale))) if eff_w > 0 else 0
+            log_h = max(1, int(round(eff_h / scale))) if eff_h > 0 else 0
             ws = mon.get("activeWorkspace") if isinstance(mon.get("activeWorkspace"), dict) else {}
             monitors.append({
                 "id": mon.get("id"),
@@ -214,6 +216,7 @@ class HyprlandIPCClient:
                 "logical_width": log_w,
                 "logical_height": log_h,
                 "scale": scale,
+                "transform": transform,
                 "focused": bool(mon.get("focused")),
                 "active_workspace": ws.get("name") or ws.get("id"),
             })

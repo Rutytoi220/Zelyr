@@ -109,8 +109,10 @@ def _normalize_monitor_record(mon: Dict[str, Any]) -> Dict[str, Any]:
         scale = 1.0
     px_w = int(mon.get("width") or 0)
     px_h = int(mon.get("height") or 0)
-    log_w = max(1, int(round(px_w / scale))) if px_w > 0 else 0
-    log_h = max(1, int(round(px_h / scale))) if px_h > 0 else 0
+    transform = int(mon.get("transform") or 0)
+    eff_w, eff_h = (px_h, px_w) if (transform % 2 == 1) else (px_w, px_h)
+    log_w = max(1, int(round(eff_w / scale))) if eff_w > 0 else 0
+    log_h = max(1, int(round(eff_h / scale))) if eff_h > 0 else 0
     ws = mon.get("activeWorkspace") if isinstance(mon.get("activeWorkspace"), dict) else {}
     return {
         "id": mon.get("id"),
@@ -122,9 +124,80 @@ def _normalize_monitor_record(mon: Dict[str, Any]) -> Dict[str, Any]:
         "logical_width": log_w,
         "logical_height": log_h,
         "scale": scale,
+        "transform": transform,
         "focused": bool(mon.get("focused")),
         "active_workspace": ws.get("name") or ws.get("id"),
     }
+
+
+def map_screenshot_to_desktop(
+    px: float,
+    py: float,
+    image_width: int,
+    image_height: int,
+    monitor: Dict[str, Any],
+) -> Tuple[int, int]:
+    """Map screenshot-pixel coordinates into Hyprland logical desktop coordinates.
+
+    Handles monitor origin (x, y), HiDPI scale, 90/270-degree transform rotation,
+    and any screenshot downscaling ratio.
+    """
+    norm = _normalize_monitor_record(monitor) if "logical_width" not in monitor else monitor
+    log_w = int(norm.get("logical_width") or norm.get("width") or 0)
+    log_h = int(norm.get("logical_height") or norm.get("height") or 0)
+    mx = int(norm.get("x") or 0)
+    my = int(norm.get("y") or 0)
+    if image_width <= 0 or image_height <= 0 or log_w <= 0 or log_h <= 0:
+        return int(round(mx + px)), int(round(my + py))
+    dx = (float(px) / float(image_width)) * float(log_w)
+    dy = (float(py) / float(image_height)) * float(log_h)
+    lx = max(mx, min(mx + log_w - 1, int(round(mx + dx))))
+    ly = max(my, min(my + log_h - 1, int(round(my + dy))))
+    return lx, ly
+
+
+def compute_frame_delta(
+    before_bytes: bytes,
+    after_bytes: bytes,
+    *,
+    pixel_threshold: int = 12,
+    changed_ratio_threshold: float = 0.0005,
+) -> Dict[str, Any]:
+    """Compute a fast frame delta between two PNG/image byte buffers."""
+    if not before_bytes or not after_bytes:
+        return {"screen_changed": False, "changed_ratio": 0.0}
+    if before_bytes == after_bytes:
+        return {"screen_changed": False, "changed_ratio": 0.0}
+    if Image is None:
+        return {"screen_changed": True, "changed_ratio": 1.0}
+    try:
+        with Image.open(io.BytesIO(before_bytes)) as b_img, Image.open(io.BytesIO(after_bytes)) as a_img:
+            b_small = b_img.convert("L").resize((160, 90))
+            a_small = a_img.convert("L").resize((160, 90))
+            b_px = list(b_small.getdata())
+            a_px = list(a_small.getdata())
+            total = max(1, min(len(b_px), len(a_px)))
+            changed = sum(1 for i in range(total) if abs(b_px[i] - a_px[i]) >= pixel_threshold)
+            ratio = round(changed / total, 6)
+            return {
+                "screen_changed": ratio >= changed_ratio_threshold,
+                "changed_ratio": ratio,
+            }
+    except Exception:
+        return {"screen_changed": before_bytes != after_bytes, "changed_ratio": 0.0}
+
+
+def capture_grim_region_bytes(region: Optional[str] = None, timeout: float = 3.0) -> bytes:
+    """Capture a lightweight PNG frame via grim for closed-loop delta comparison."""
+    grim_bin = shutil.which("grim")
+    if not grim_bin or not (os.environ.get("WAYLAND_DISPLAY") or "").strip():
+        return b""
+    cmd = [grim_bin]
+    if region:
+        cmd.extend(["-g", region])
+    cmd.append("-")
+    rc, stdout, _ = _run_capture_subprocess(cmd, timeout=timeout)
+    return stdout if rc == 0 else b""
 
 
 def _summarize_window(win: Dict[str, Any]) -> Dict[str, Any]:

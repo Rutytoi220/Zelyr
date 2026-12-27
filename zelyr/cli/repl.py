@@ -3988,6 +3988,12 @@ class InlineRepl:
                             continue
 
                     try:
+                        try:
+                            from zelyr.engine import wiring
+
+                            wiring.emit("ui.send.clicked", {"source": "repl"})
+                        except Exception:
+                            pass
                         turn_task = asyncio.create_task(self.stream_response(user_input))
                         self._current_task = turn_task
                         await turn_task

@@ -424,6 +424,8 @@ async def _execute_headless_run(
     authorize_extended_budget: bool = False,
     max_tool_calls: Optional[int] = None,
     task_timeout_seconds: Optional[float] = None,
+    provider_override: Optional[str] = None,
+    compact_override: Optional[bool] = None,
 ) -> int:
     """Execute a one-shot prompt headlessly via NativeOrchestrator."""
     import re
@@ -442,7 +444,40 @@ async def _execute_headless_run(
         return 1
 
     base_cfg = getattr(orchestrator, "config", None) or get_config()
-    if (
+    use_strata = False
+    strata_base_url: Optional[str] = None
+    router_decision = None
+    norm_provider = (provider_override or "").strip().lower()
+    if norm_provider == "auto":
+        from zelyr.engine.smart_router import route_prompt
+
+        router_decision = route_prompt(clean_prompt, mode="auto")
+        sys.stderr.write(router_decision.format_line() + "\n")
+        sys.stderr.flush()
+        norm_provider = router_decision.provider
+        if model_override is None:
+            model_override = router_decision.model
+
+    if norm_provider == "strata":
+        use_strata = True
+    else:
+        from zelyr.llm.strata import is_strata_model
+
+        use_strata = is_strata_model(model_override)
+
+    if use_strata:
+        from zelyr.llm.strata import resolve_strata_model, stream_strata_chat
+
+        try:
+            active_model, strata_base_url = resolve_strata_model(
+                requested_model=model_override,
+                base_url=base_url_override,
+            )
+        except RuntimeError as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            sys.stderr.flush()
+            return 1
+    elif (
         model_override is None
         and bool(getattr(base_cfg, "auto_route_local_models", False))
         and hasattr(base_cfg, "resolve_local_model")
@@ -479,9 +514,29 @@ async def _execute_headless_run(
             run_cfg = ZelyrConfig.from_dict(base_cfg.to_dict()) if hasattr(base_cfg, "to_dict") else ZelyrConfig()
             run_cfg.ollama_base_url = base_cfg.get_effective_ollama_base_url(base_url_override) if hasattr(base_cfg, "get_effective_ollama_base_url") else base_url_override.rstrip("/")
         cli_ledger, owns_cli_ledger = _open_cli_ledger(db_path)
+        strata_provider_fn = None
+        if use_strata and strata_base_url:
+            _eff_strata_url = strata_base_url
+
+            def _strata_stream(p: Dict[str, Any]) -> Any:
+                return stream_strata_chat(p, base_url=_eff_strata_url)
+
+            strata_provider_fn = _strata_stream
+        from zelyr.engine.tool_diet import select_tools_for_goal, should_use_compact_mode
+
+        compact_schemas = None
+        if should_use_compact_mode(active_model, explicit=compact_override):
+            compact_schemas = select_tools_for_goal(
+                clean_prompt,
+                get_tool_schemas(),
+                max_tools=6,
+                compact=True,
+            )
         orch = NativeOrchestrator(
             config=run_cfg,
             central_ledger=cli_ledger,
+            stream_provider=strata_provider_fn,
+            tool_schemas=compact_schemas,
             max_steps=max_steps,
             max_tool_calls=max_tool_calls,
             task_timeout_seconds=task_timeout_seconds,
@@ -783,6 +838,50 @@ async def _execute_headless_run(
     is_truncated = False
     headless_exc: Optional[BaseException] = None
     was_cancelled = False
+    interrupted_sig: Optional[int] = None
+    prev_sigterm = None
+    completed_ok = False
+    checkpoint_saved = False
+
+    def _save_run_checkpoint(status_label: str) -> None:
+        nonlocal checkpoint_saved
+        if checkpoint_saved:
+            return
+        try:
+            from zelyr.engine import task_checkpoints as _chk
+
+            saved_cp = _chk.save_checkpoint(
+                goal=clean_prompt,
+                status=status_label,
+                step_count=exec_step_counter,
+                provider="strata" if use_strata else "ollama",
+                model=str(active_model or ""),
+                cwd=os.getcwd(),
+                actions=list(tool_calls_emitted),
+                last_outcome=status_label,
+            )
+            checkpoint_saved = True
+            sys.stderr.write(
+                f"Checkpoint saved: {saved_cp['task_id']} "
+                f"(resume with: zelyr run --resume {saved_cp['task_id']})\n"
+            )
+            sys.stderr.flush()
+        except Exception:
+            pass
+
+    def _on_sigterm(signum: int, _frame: Any) -> None:
+        nonlocal interrupted_sig
+        interrupted_sig = signum
+        raise KeyboardInterrupt()
+
+    try:
+        import signal as _signal
+
+        prev_sigterm = _signal.getsignal(_signal.SIGTERM)
+        _signal.signal(_signal.SIGTERM, _on_sigterm)
+    except Exception:
+        prev_sigterm = None
+
     try:
         max_steps = getattr(orch, "max_steps", 5)
         for step_idx in range(max_steps):
@@ -1268,7 +1367,17 @@ async def _execute_headless_run(
             ver_status_str = "VERIFIED"
         else:
             ver_status_str = "NOT_RUN"
-        if reached_step_limit:
+        stop_reason = ""
+        if ledger is not None:
+            stop_reason = str(
+                getattr(ledger, "stop_reason", None)
+                or (getattr(ledger, "_root_meta", None) or {}).get("stop_reason")
+                or ""
+            ).strip().lower()
+        timed_out = stop_reason == "task_timeout" or "reached task timeout" in str(final_answer).lower()
+        if timed_out:
+            outcome_str = "timeout"
+        elif reached_step_limit:
             outcome_str = "step_limit_exceeded"
         elif res_outcome.exit_code != 0 or any_failed or res_outcome.has_unresolved:
             outcome_str = "failed"
@@ -1278,9 +1387,28 @@ async def _execute_headless_run(
             f"[verification] {ver_status_str} | [outcome] {outcome_str} "
             f"(steps={exec_step_counter}, actions={total_acts}, recoveries={total_rec})\n"
         )
+        if outcome_str != "completed":
+            _save_run_checkpoint(outcome_str)
+        else:
+            completed_ok = True
         sys.stderr.flush()
-        return res_outcome.exit_code
+        return 2 if timed_out and res_outcome.exit_code == 0 else res_outcome.exit_code
+    except KeyboardInterrupt:
+        _save_run_checkpoint("interrupted")
+        return 143 if interrupted_sig else 130
+    except asyncio.CancelledError:
+        _save_run_checkpoint("interrupted")
+        raise
     finally:
+        if prev_sigterm is not None:
+            try:
+                import signal as _signal
+
+                _signal.signal(_signal.SIGTERM, prev_sigterm)
+            except Exception:
+                pass
+        if not completed_ok and interrupted_sig is not None and not checkpoint_saved:
+            _save_run_checkpoint("interrupted")
         if owns_cli_ledger and cli_ledger is not None:
             cli_ledger.close()
             cli_ledger = None
@@ -1457,9 +1585,80 @@ async def _execute_planned_headless_run(
             ledger.close()
 
 
+def _print_router_status(output_json: bool = False, sample_goal: Optional[str] = None) -> None:
+    """Print SmartRouter settings, discovered local models, profiles, and optional route."""
+    from zelyr.engine.smart_router import get_router_status
+
+    status = get_router_status(sample_goal=sample_goal)
+    if output_json:
+        print(json.dumps(status, indent=2))
+        return
+    cfg = status["settings"]
+    print(f"SmartRouter mode: {cfg['mode']}")
+    if cfg.get("manual_model") or cfg.get("manual_provider"):
+        print(f"Manual override: {cfg.get('manual_provider') or 'ollama'}/{cfg.get('manual_model') or 'auto'}")
+    if cfg.get("catalog_url"):
+        print(f"Catalog URL: {cfg['catalog_url']}")
+    models = status["models"]
+    print(f"Discovered models: {len(models)}")
+    for m in models:
+        size_txt = f"{m['size_gb']}GB" if m.get("size_gb") is not None else "n/a"
+        best_for = ",".join(m.get("best_for") or [])
+        print(f"  - {m['selector']}  tier={m['quality_tier']}  size={size_txt}  best_for={best_for}  src={m['profile_source']}")
+        if m.get("strengths"):
+            print(f"      strengths: {', '.join(m['strengths'])}")
+        if m.get("weaknesses"):
+            print(f"      weaknesses: {', '.join(m['weaknesses'])}")
+    if "sample_route" in status:
+        sr = status["sample_route"]
+        print(
+            f"[router] mode={sr['mode']} bucket={sr['bucket']} -> "
+            f"{sr['provider']}/{sr['model']} ({sr['reason']})"
+        )
+
+
 def cmd_run(args: argparse.Namespace) -> None:
     """Execute a one-shot prompt headlessly via NativeOrchestrator and exit."""
-    prompt: str = getattr(args, "prompt", "")
+    if getattr(args, "router_status", False):
+        _print_router_status(output_json=bool(getattr(args, "json", False)))
+        return
+
+    if getattr(args, "list_checkpoints", False):
+        from zelyr.engine import task_checkpoints as _chk
+
+        items = _chk.list_checkpoints()
+        if getattr(args, "json", False):
+            print(json.dumps(items, indent=2))
+        elif not items:
+            print("No saved checkpoints.")
+        else:
+            for it in items:
+                print(
+                    f"{it['task_id']}  status={it['status']}  steps={it['step_count']}  "
+                    f"model={it['model']}  goal={it['goal']}"
+                )
+        return
+
+    prompt: str = getattr(args, "prompt", "") or ""
+    resume_ref: Optional[str] = getattr(args, "resume", None)
+    provider_override: Optional[str] = getattr(args, "provider", None)
+    if resume_ref:
+        from zelyr.engine import task_checkpoints as _chk
+
+        try:
+            cp = _chk.load_checkpoint(resume_ref)
+        except (FileNotFoundError, ValueError) as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            sys.stderr.flush()
+            sys.exit(1)
+        cp_cwd = str(cp.get("cwd") or "").strip()
+        if cp_cwd and os.path.isdir(cp_cwd):
+            os.chdir(cp_cwd)
+        prompt = _chk.format_resume_prompt(cp)
+        if not provider_override and cp.get("provider") in ("ollama", "strata"):
+            provider_override = str(cp["provider"])
+        sys.stderr.write(f"[resume] Loaded checkpoint {cp['task_id']} (previous steps={cp.get('step_count', 0)})\n")
+        sys.stderr.flush()
     model_override: Optional[str] = getattr(args, "model", None)
     output_json: bool = bool(getattr(args, "json", False))
     verify_spec: Optional[str] = getattr(args, "verify", None)
@@ -1499,8 +1698,19 @@ def cmd_run(args: argparse.Namespace) -> None:
             authorize_extended_budget=bool(getattr(args, "authorize_extended_budget", False)),
             max_tool_calls=getattr(args, "max_tool_calls", None),
             task_timeout_seconds=getattr(args, "task_timeout", None),
+            provider_override=provider_override,
+            compact_override=True if getattr(args, "compact", False) else None,
         )
     )
+    try:
+        from zelyr.engine import wiring
+
+        wiring.emit(
+            "task.completed" if exit_code == 0 else "task.failed",
+            {"source": "cli.run", "exit_code": exit_code},
+        )
+    except Exception:
+        pass
     if exit_code != 0:
         sys.exit(exit_code)
 
@@ -6724,9 +6934,25 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("server", help="Print Zelyr Distributed Server panel (stub)")
 
     p_run = sub.add_parser("run", help="Execute a one-shot prompt headlessly via NativeOrchestrator")
-    p_run.add_argument("prompt", type=str, help="Natural-language task prompt")
-    p_run.add_argument("--model", "-m", type=str, default=None, help="Override model for this execution")
-    p_run.add_argument("--base-url", type=str, default=None, help="Override Ollama base URL for this execution")
+    p_run.add_argument("prompt", type=str, nargs="?", default="", help="Natural-language task prompt")
+    p_run.add_argument("--resume", type=str, default=None, help="Resume a saved task checkpoint by ID, 'latest', or file path")
+    p_run.add_argument("--list-checkpoints", action="store_true", default=False, help="List saved task checkpoints and exit")
+    p_run.add_argument("--compact", action="store_true", default=False, help="Enable compact tool-diet mode (<= 6 concise tool schemas per turn)")
+    p_run.add_argument("--model", "-m", type=str, default=None, help="Override model for this execution (supports strata/<model>)")
+    p_run.add_argument(
+        "--provider",
+        type=str,
+        choices=["ollama", "strata", "auto"],
+        default=None,
+        help="Select inference backend explicitly (ollama, strata, or auto via SmartRouter)",
+    )
+    p_run.add_argument(
+        "--router-status",
+        action="store_true",
+        default=False,
+        help="Show SmartRouter discovered models, profiles, and active config, then exit",
+    )
+    p_run.add_argument("--base-url", type=str, default=None, help="Override backend base URL for this execution (Ollama or Strata /v1)")
     p_run.add_argument("--json", action="store_true", default=False, help="Output structured JSON response")
     p_run.add_argument(
         "--verify",
@@ -7781,6 +8007,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_br_tabs = browser_sub.add_parser("tabs", help="List open tabs from the connected browser extension")
     p_br_tabs.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
 
+    # ── SmartRouter inspection ───────────────────────────────────────────────
+    p_router = sub.add_parser(
+        "router",
+        help="Inspect SmartRouter discovered local models, profiles, and routing decisions",
+    )
+    router_sub = p_router.add_subparsers(dest="router_cmd")
+    p_router_status = router_sub.add_parser("status", help="Show discovered models, profiles, and active config")
+    p_router_status.add_argument("--prompt", type=str, default=None, help="Optionally show how a sample prompt would route")
+    p_router_status.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+
     return parser
 
 
@@ -8031,6 +8267,14 @@ def main(argv: Optional[List[str]] = None) -> None:
             cmd_browser(args)
         else:
             parser.parse_args(["browser", "--help"])
+    elif args.command == "router":
+        if getattr(args, "router_cmd", None) == "status":
+            _print_router_status(
+                output_json=bool(getattr(args, "json", False)),
+                sample_goal=getattr(args, "prompt", None),
+            )
+        else:
+            parser.parse_args(["router", "--help"])
     elif args.command == "model":
         if getattr(args, "model_cmd", None) == "check":
             cmd_model(args)

@@ -1340,12 +1340,24 @@ async function handleCommand(msg) {
                 id: index,
                 tag: tag,
               };
+              const domId = (typeof el.getAttribute === "function" ? (el.getAttribute("id") || "") : (el.id || "")).trim();
+              if (domId && domId.length <= 40) item.dom_id = domId;
+              if (domId && typeof document.querySelector === "function") {
+                try {
+                  const safeId = (typeof CSS !== "undefined" && typeof CSS.escape === "function") ? CSS.escape(domId) : domId.replace(/["\\]/g, "\\$&");
+                  const lbl = document.querySelector(`label[for="${safeId}"]`);
+                  if (lbl) {
+                    const lblText = (lbl.innerText || lbl.textContent || "").trim().replace(/\s+/g, " ");
+                    if (lblText) item.label = lblText.slice(0, 50);
+                  }
+                } catch (_) {}
+              }
 
               if (tag === "input" || tag === "textarea") {
                 if (type) item.type = type;
                 if (el.placeholder) item.placeholder = el.placeholder.slice(0, 100);
                 if (el.value) item.value = el.value.slice(0, 100);
-                if (name) item.name = name;
+                if (name && name !== domId && name.length <= 40) item.name = name;
               }
 
               if (ariaLabel) item.aria_label = ariaLabel.trim().slice(0, 100);
@@ -1368,10 +1380,12 @@ async function handleCommand(msg) {
             const summaryLines = items.map((it) => {
               const parts = [`[${it.id}] <${it.tag}`];
               if (it.type) parts.push(`type="${it.type}"`);
+              if (it.dom_id) parts.push(`id="${it.dom_id}"`);
               if (it.placeholder) parts.push(`placeholder="${it.placeholder}"`);
-              if (it.name) parts.push(`name="${it.name}"`);
+              if (it.name && it.name !== it.dom_id) parts.push(`name="${it.name}"`);
               if (it.role) parts.push(`role="${it.role}"`);
               parts.push(">");
+              if (it.label && !it.text && !it.aria_label) parts.push(`"${it.label}"`);
               if (it.text) parts.push(`"${it.text}"`);
               if (it.value) parts.push(`value="${it.value}"`);
               if (it.aria_label) parts.push(`(aria: "${it.aria_label}")`);
@@ -2444,11 +2458,23 @@ async function handleCommand(msg) {
                 };
 
                 const item = { id: index, tag };
+                const domId = (typeof el.getAttribute === "function" ? (el.getAttribute("id") || "") : (el.id || "")).trim();
+                if (domId && domId.length <= 40) item.dom_id = domId;
+                if (domId && typeof document.querySelector === "function") {
+                  try {
+                    const safeId = (typeof CSS !== "undefined" && typeof CSS.escape === "function") ? CSS.escape(domId) : domId.replace(/["\\]/g, "\\$&");
+                    const lbl = document.querySelector(`label[for="${safeId}"]`);
+                    if (lbl) {
+                      const lblText = (lbl.innerText || lbl.textContent || "").trim().replace(/\s+/g, " ");
+                      if (lblText) item.label = lblText.slice(0, 50);
+                    }
+                  } catch (_) {}
+                }
                 if (tag === "input" || tag === "textarea") {
                   if (type) item.type = type;
                   if (el.placeholder) item.placeholder = el.placeholder.slice(0, 100);
                   if (el.value) item.value = el.value.slice(0, 100);
-                  if (name) item.name = name;
+                  if (name && name !== domId && name.length <= 40) item.name = name;
                 }
                 if (ariaLabel) item.aria_label = ariaLabel.trim().slice(0, 100);
                 const text = (el.innerText || el.textContent || "").trim().replace(/\s+/g, " ");
@@ -2465,10 +2491,12 @@ async function handleCommand(msg) {
               const summaryLines = items.map((it) => {
                 const parts = [`[${it.id}] <${it.tag}`];
                 if (it.type) parts.push(`type="${it.type}"`);
+                if (it.dom_id) parts.push(`id="${it.dom_id}"`);
                 if (it.placeholder) parts.push(`placeholder="${it.placeholder}"`);
-                if (it.name) parts.push(`name="${it.name}"`);
+                if (it.name && it.name !== it.dom_id) parts.push(`name="${it.name}"`);
                 if (it.role) parts.push(`role="${it.role}"`);
                 parts.push(">");
+                if (it.label && !it.text && !it.aria_label) parts.push(`"${it.label}"`);
                 if (it.text) parts.push(`"${it.text}"`);
                 if (it.value) parts.push(`value="${it.value}"`);
                 if (it.aria_label) parts.push(`(aria: "${it.aria_label}")`);
