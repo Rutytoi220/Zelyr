@@ -245,6 +245,18 @@ async def test_cdp_client_snapshot_tree_format():
         await client.close()
 
 
+def test_snapshot_js_includes_selector_and_label_hints():
+    """Verify SNAPSHOT_JS_SCRIPT extracts label[for], id, and distinct name hints safely."""
+    from zelyr.engine.browser_cdp import SNAPSHOT_JS_SCRIPT
+
+    assert "label[for=" in SNAPSHOT_JS_SCRIPT
+    assert "id=\"${domId}\"" in SNAPSHOT_JS_SCRIPT
+    assert "name=\"${elName}\"" in SNAPSHOT_JS_SCRIPT
+    assert "elName !== domId" in SNAPSHOT_JS_SCRIPT
+    # Ensure regex escape survives Python string literal unescaping
+    assert r'/["\\]/g' in SNAPSHOT_JS_SCRIPT
+
+
 @pytest.mark.asyncio
 async def test_cdp_client_deterministic_interaction():
     """Verify click_element and fill_element success vs ELEMENT_NOT_FOUND recovery hint."""

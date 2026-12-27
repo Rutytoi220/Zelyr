@@ -54,8 +54,19 @@ SNAPSHOT_JS_SCRIPT = """
     let tag = el.tagName.toLowerCase();
     let role = el.getAttribute('role');
     let type = el.getAttribute('type') || '';
+    let domId = (el.getAttribute('id') || '').trim();
+    let elName = (el.getAttribute('name') || '').trim();
+    let forLabel = '';
+    if (domId && el.ownerDocument) {
+      const safeId = (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
+        ? CSS.escape(domId)
+        : domId.replace(/["\\\\]/g, '\\\\$&');
+      const lbl = el.ownerDocument.querySelector(`label[for="${safeId}"]`);
+      if (lbl) forLabel = (lbl.innerText || lbl.textContent || '').trim();
+    }
     let label = (
       el.getAttribute('aria-label') ||
+      forLabel ||
       el.getAttribute('placeholder') ||
       el.innerText ||
       el.value ||
@@ -70,6 +81,12 @@ SNAPSHOT_JS_SCRIPT = """
     else if (tag === 'select') roleStr = 'Select';
 
     let itemStr = `- [${count}] [${roleStr}] "${label}"`;
+    if (domId && domId.length <= 40) {
+      itemStr += ` id="${domId}"`;
+    }
+    if (elName && elName.length <= 40 && elName !== domId) {
+      itemStr += ` name="${elName}"`;
+    }
     if (tag === 'a' && el.getAttribute('href')) {
       itemStr += ` -> ${el.getAttribute('href')}`;
     }
