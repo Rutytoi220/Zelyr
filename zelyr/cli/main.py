@@ -424,6 +424,7 @@ async def _execute_headless_run(
     authorize_extended_budget: bool = False,
     max_tool_calls: Optional[int] = None,
     task_timeout_seconds: Optional[float] = None,
+    provider_override: Optional[str] = None,
 ) -> int:
     """Execute a one-shot prompt headlessly via NativeOrchestrator."""
     import re
@@ -442,7 +443,28 @@ async def _execute_headless_run(
         return 1
 
     base_cfg = getattr(orchestrator, "config", None) or get_config()
-    if (
+    use_strata = False
+    strata_base_url: Optional[str] = None
+    if (provider_override or "").strip().lower() == "strata":
+        use_strata = True
+    else:
+        from zelyr.llm.strata import is_strata_model
+
+        use_strata = is_strata_model(model_override)
+
+    if use_strata:
+        from zelyr.llm.strata import resolve_strata_model, stream_strata_chat
+
+        try:
+            active_model, strata_base_url = resolve_strata_model(
+                requested_model=model_override,
+                base_url=base_url_override,
+            )
+        except RuntimeError as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            sys.stderr.flush()
+            return 1
+    elif (
         model_override is None
         and bool(getattr(base_cfg, "auto_route_local_models", False))
         and hasattr(base_cfg, "resolve_local_model")
@@ -479,9 +501,18 @@ async def _execute_headless_run(
             run_cfg = ZelyrConfig.from_dict(base_cfg.to_dict()) if hasattr(base_cfg, "to_dict") else ZelyrConfig()
             run_cfg.ollama_base_url = base_cfg.get_effective_ollama_base_url(base_url_override) if hasattr(base_cfg, "get_effective_ollama_base_url") else base_url_override.rstrip("/")
         cli_ledger, owns_cli_ledger = _open_cli_ledger(db_path)
+        strata_provider_fn = None
+        if use_strata and strata_base_url:
+            _eff_strata_url = strata_base_url
+
+            def _strata_stream(p: Dict[str, Any]) -> Any:
+                return stream_strata_chat(p, base_url=_eff_strata_url)
+
+            strata_provider_fn = _strata_stream
         orch = NativeOrchestrator(
             config=run_cfg,
             central_ledger=cli_ledger,
+            stream_provider=strata_provider_fn,
             max_steps=max_steps,
             max_tool_calls=max_tool_calls,
             task_timeout_seconds=task_timeout_seconds,
@@ -6725,8 +6756,15 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_run = sub.add_parser("run", help="Execute a one-shot prompt headlessly via NativeOrchestrator")
     p_run.add_argument("prompt", type=str, help="Natural-language task prompt")
-    p_run.add_argument("--model", "-m", type=str, default=None, help="Override model for this execution")
-    p_run.add_argument("--base-url", type=str, default=None, help="Override Ollama base URL for this execution")
+    p_run.add_argument("--model", "-m", type=str, default=None, help="Override model for this execution (supports strata/<model>)")
+    p_run.add_argument(
+        "--provider",
+        type=str,
+        choices=["ollama", "strata"],
+        default=None,
+        help="Select inference backend explicitly (default: auto-detect from --model prefix or Ollama)",
+    )
+    p_run.add_argument("--base-url", type=str, default=None, help="Override backend base URL for this execution (Ollama or Strata /v1)")
     p_run.add_argument("--json", action="store_true", default=False, help="Output structured JSON response")
     p_run.add_argument(
         "--verify",
