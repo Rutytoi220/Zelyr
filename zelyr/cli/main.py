@@ -425,6 +425,7 @@ async def _execute_headless_run(
     max_tool_calls: Optional[int] = None,
     task_timeout_seconds: Optional[float] = None,
     provider_override: Optional[str] = None,
+    compact_override: Optional[bool] = None,
 ) -> int:
     """Execute a one-shot prompt headlessly via NativeOrchestrator."""
     import re
@@ -509,10 +510,21 @@ async def _execute_headless_run(
                 return stream_strata_chat(p, base_url=_eff_strata_url)
 
             strata_provider_fn = _strata_stream
+        from zelyr.engine.tool_diet import select_tools_for_goal, should_use_compact_mode
+
+        compact_schemas = None
+        if should_use_compact_mode(active_model, explicit=compact_override):
+            compact_schemas = select_tools_for_goal(
+                clean_prompt,
+                get_tool_schemas(),
+                max_tools=6,
+                compact=True,
+            )
         orch = NativeOrchestrator(
             config=run_cfg,
             central_ledger=cli_ledger,
             stream_provider=strata_provider_fn,
+            tool_schemas=compact_schemas,
             max_steps=max_steps,
             max_tool_calls=max_tool_calls,
             task_timeout_seconds=task_timeout_seconds,
@@ -1636,6 +1648,7 @@ def cmd_run(args: argparse.Namespace) -> None:
             max_tool_calls=getattr(args, "max_tool_calls", None),
             task_timeout_seconds=getattr(args, "task_timeout", None),
             provider_override=provider_override,
+            compact_override=True if getattr(args, "compact", False) else None,
         )
     )
     try:
@@ -6873,6 +6886,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("prompt", type=str, nargs="?", default="", help="Natural-language task prompt")
     p_run.add_argument("--resume", type=str, default=None, help="Resume a saved task checkpoint by ID, 'latest', or file path")
     p_run.add_argument("--list-checkpoints", action="store_true", default=False, help="List saved task checkpoints and exit")
+    p_run.add_argument("--compact", action="store_true", default=False, help="Enable compact tool-diet mode (<= 6 concise tool schemas per turn)")
     p_run.add_argument("--model", "-m", type=str, default=None, help="Override model for this execution (supports strata/<model>)")
     p_run.add_argument(
         "--provider",
