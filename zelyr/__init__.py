@@ -32,7 +32,7 @@ def _resolve_version() -> str:
 
         return version("zelyr-core")
     except Exception:
-        return "1.5.1"
+        return "1.6.0a1"
 
 
 __version__ = _resolve_version()
