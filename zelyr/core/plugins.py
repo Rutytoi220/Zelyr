@@ -692,6 +692,20 @@ def load_plugins() -> None:
             ),
         ),
         (
+            TOOLS_DIR / "configure_zelyr.py",
+            (
+                "import json\n"
+                "from zelyr.tools.configure_zelyr import ConfigureZelyrTool, TOOL_SCHEMA\n\n"
+                "_tool = ConfigureZelyrTool()\n"
+                'TUI_HINT = "Configuring Zelyr wiring & settings..."\n'
+                "REQUIRED_RING = 1\n\n"
+                "async def execute(op: str = '', event: str = '', action: str = '', value: str = '', key: str = '', id: str = '', **kwargs) -> str:\n"
+                '    params = {"op": op, "event": event, "action": action, "value": value, "key": key, "id": id, **kwargs}\n'
+                "    res = await _tool.execute(**params)\n"
+                "    return json.dumps(res.to_dict(tool=_tool.name, arguments=params))\n"
+            ),
+        ),
+        (
             TOOLS_DIR / "send_desktop_notification.py",
             (
                 "import json\n"
@@ -1002,6 +1016,7 @@ TIER_1_BUILTIN = {
     "git_workspace",
     "verify_outcome",
     "manage_dev_server",
+    "configure_zelyr",
     "send_desktop_notification",
     "inspect_network",
     "manage_user_memory",
@@ -1204,6 +1219,7 @@ TIER_1_TOOLS = DynamicCapabilitySet(
         "search_code",
         "verify_outcome",
         "manage_dev_server",
+        "configure_zelyr",
         "send_desktop_notification",
         "inspect_network",
     },
@@ -1314,6 +1330,7 @@ PROVISIONED_TOOLS = {
     "search_code",
     "git_workspace",
     "manage_dev_server",
+    "configure_zelyr",
     "send_desktop_notification",
     "inspect_network",
     "interact_with_browser",

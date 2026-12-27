@@ -1335,6 +1335,12 @@ BUILTIN_TOOLS: Dict[str, BuiltinToolDef] = {
         module_path="zelyr.tools.search_codebase",
         class_name="SearchCodebaseTool",
     ),
+    "configure_zelyr": BuiltinToolDef(
+        tool_id="configure_zelyr",
+        description="Wire any app event to any action (play_sound, notify, log, set_setting) or edit non-security settings. Privacy/permissions/auth/safety settings are immutable.",
+        module_path="zelyr.tools.configure_zelyr",
+        class_name="ConfigureZelyrTool",
+    ),
 }
 
 SWARM_TOOLS: Dict[str, BuiltinToolDef] = {
