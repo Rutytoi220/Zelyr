@@ -86,3 +86,48 @@ class TestCursorErrorCorrection:
         assert fake_ctrl.mouse_move.call_count == 1
         assert actual == [500, 300]
         assert err == [0, 0]
+
+    @pytest.mark.asyncio
+    async def test_mouse_move_message_includes_cursor_telemetry(self) -> None:
+        fake_ipc = MagicMock()
+        fake_ipc.get_monitors = AsyncMock(
+            return_value=[{"name": "DP-1", "x": 1920, "y": 0, "logical_width": 1080, "logical_height": 1920}]
+        )
+        fake_ipc.get_cursor_pos = AsyncMock(return_value=(2400, 1500))
+        fake_ctrl = MagicMock()
+        fake_ctrl.mouse_move = MagicMock(return_value=(2400, 1500))
+
+        tool = DesktopAutomationTool(wayland_controller=fake_ctrl, ipc_client=fake_ipc)
+        res = await tool._action_mouse_move(x=2400, y=1500)
+
+        assert res.success is True
+        assert "cursor_actual=[2400, 1500]" in res.output["message"]
+        assert "error_px=[0, 0]" in res.output["message"]
+
+
+class TestUnifiedObserverNativeMessagingProbe:
+    @pytest.mark.asyncio
+    async def test_default_browser_probe_uses_native_messaging(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from zelyr.perception import unified_observer
+        from zelyr.tools import browser_native_host
+
+        class FakeNM:
+            async def is_available(self, timeout: float = 0.5) -> bool:
+                return True
+
+            async def send_command(self, action: str, timeout: float = 2.0):
+                assert action == "get_page_snapshot"
+                return {
+                    "success": True,
+                    "url": "http://127.0.0.1:9999/",
+                    "title": "Test Page",
+                    "summary": '[1] <button id="go"> "Go"',
+                    "count": 1,
+                }
+
+        monkeypatch.setattr(browser_native_host, "NativeBrowserClient", FakeNM)
+        res = await unified_observer._default_browser_probe(want_dom=True)
+        assert res is not None
+        assert res["backend"] == "native_messaging"
+        assert res["url"] == "http://127.0.0.1:9999/"
+        assert res["element_count"] == 1

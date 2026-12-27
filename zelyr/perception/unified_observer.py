@@ -182,7 +182,29 @@ def _max_age_s() -> float:
 
 
 async def _default_browser_probe(want_dom: bool) -> Optional[Dict[str, Any]]:
-    """Best-effort bounded probe of the active browser tab via extension bridge, then CDP."""
+    """Best-effort bounded probe of the active browser tab via Native Messaging, WS bridge, then CDP."""
+    try:
+        from zelyr.tools.browser_native_host import NativeBrowserClient
+
+        nm = NativeBrowserClient()
+        if await nm.is_available(timeout=0.5):
+            action = "get_page_snapshot" if want_dom else "get_active_tab"
+            res = await nm.send_command(action, timeout=BROWSER_PROBE_TIMEOUT_S)
+            if isinstance(res, dict) and res.get("success", True) is not False:
+                tab = res.get("tab") if isinstance(res.get("tab"), dict) else {}
+                summary = res.get("summary") or res.get("snapshot") or ""
+                if not isinstance(summary, str):
+                    summary = json.dumps(summary, default=str)
+                return {
+                    "url": str(res.get("url") or tab.get("url") or ""),
+                    "title": str(res.get("title") or tab.get("title") or ""),
+                    "dom_summary": summary if want_dom else "",
+                    "element_count": int(res.get("count") or res.get("element_count") or 0),
+                    "backend": "native_messaging",
+                }
+    except Exception:
+        pass
+
     try:
         from zelyr.tools.browser_extension import get_bridge
 

@@ -608,12 +608,15 @@ class DesktopAutomationTool(BaseTool):
             ix, iy = WaylandInputController(auto_check=False).validate_coordinates(x, y, monitors=monitors)
             await loop.run_in_executor(None, partial(self._gui.moveTo, ix, iy, duration=0.2))
         cursor_actual, error_px = await self._verify_and_correct_cursor(ix, iy, monitors=monitors)
+        msg = f"Mouse moved to ({ix}, {iy})."
+        if cursor_actual is not None and error_px is not None:
+            msg = f"Mouse moved to ({ix}, {iy}) cursor_actual={cursor_actual} error_px={error_px}."
         out: Dict[str, Any] = {
             "status": "success",
             "action": "mouse_move",
             "x": ix,
             "y": iy,
-            "message": f"Mouse moved to ({ix}, {iy}).",
+            "message": msg,
         }
         if cursor_actual is not None:
             out["cursor_actual"] = cursor_actual
@@ -704,10 +707,13 @@ class DesktopAutomationTool(BaseTool):
             "active_window": active_win,
             "message": f"Clicked {button} button {clicks} time(s){coords_msg}.",
         }
+        msg_parts = [f"Clicked {button} button {clicks} time(s){coords_msg}"]
         if cursor_actual is not None:
             out["cursor_actual"] = cursor_actual
+            msg_parts.append(f"cursor_actual={cursor_actual}")
         if error_px is not None:
             out["error_px"] = error_px
+            msg_parts.append(f"error_px={error_px}")
         if do_delta and before_bytes:
             from zelyr.tools.screen_perception import capture_grim_region_bytes, compute_frame_delta
 
@@ -715,6 +721,9 @@ class DesktopAutomationTool(BaseTool):
             delta = compute_frame_delta(before_bytes, after_bytes)
             out["screen_changed"] = delta["screen_changed"]
             out["changed_ratio"] = delta["changed_ratio"]
+            msg_parts.append(f"screen_changed={delta['screen_changed']}")
+            msg_parts.append(f"changed_ratio={delta['changed_ratio']}")
+        out["message"] = " ".join(msg_parts) + "."
         return ToolResult(success=True, output=out)
 
     async def _action_double_click(self, button: str = "left", x: Any = None, y: Any = None, **_: Any) -> ToolResult:
