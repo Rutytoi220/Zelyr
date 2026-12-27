@@ -5727,11 +5727,68 @@ def cmd_gateway(args: argparse.Namespace) -> None:
         return
 
     if action == "pair":
-        from zelyr.engine.gateway import build_pair_bundle
+        import time as _time
+        import urllib.error
+        import urllib.request
+        from zelyr.engine.gateway import build_pair_bundle, render_qr_terminal
+
+        port = int(getattr(args, "port", 41146) or 41146)
+        if getattr(args, "qr", False):
+            base = f"http://127.0.0.1:{port}"
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            start_body: Dict[str, Any] = {}
+            host_arg = str(getattr(args, "host", "AUTO") or "AUTO").strip()
+            if host_arg.upper() != "AUTO":
+                start_body["host_url"] = host_arg if "://" in host_arg else f"http://{host_arg}:{port}"
+            http_req = urllib.request.Request(
+                f"{base}/v1/pair/start",
+                data=json.dumps(start_body).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with opener.open(http_req, timeout=5) as resp:
+                    session = json.loads(resp.read().decode("utf-8"))
+            except Exception as exc:
+                _routine_error(args, f"Could not start QR pairing session on {base}: {exc}")
+                return
+            if want_json:
+                print(json.dumps(session, ensure_ascii=False, indent=2))
+                return
+            qr_uri = str(session.get("qr_uri") or "")
+            target = str(session.get("target_number") or session.get("code") or "")
+            expires_in = int(session.get("expires_in") or 180)
+            pair_id = str(session.get("pairing_id") or "")
+            _print("[bold]Zelyr QR + 3-Number Pairing[/bold]")
+            qr_ascii = render_qr_terminal(qr_uri)
+            if qr_ascii:
+                print(qr_ascii)
+            else:
+                _print("[dim](Install optional 'segno' package to render terminal QR art.)[/dim]")
+            _print(f"  Target number on phone: [bold cyan]{target}[/bold cyan]")
+            _print(f"  Expires in: {expires_in}s")
+            _print(f"  Pairing URI: {qr_uri}")
+            deadline = _time.monotonic() + expires_in
+            while _time.monotonic() < deadline:
+                _time.sleep(2.0)
+                try:
+                    with opener.open(f"{base}/v1/pair/status/{pair_id}", timeout=5) as st_resp:
+                        st_data = json.loads(st_resp.read().decode("utf-8"))
+                except Exception:
+                    continue
+                st = str(st_data.get("status") or "pending")
+                if st == "confirmed":
+                    _print("[green]✓[/green] Mobile device paired successfully.")
+                    return
+                if st in ("rejected", "expired", "denied"):
+                    _print(f"[yellow]Pairing {st}.[/yellow] Re-run `zelyr gateway pair --qr` to regenerate.")
+                    return
+            _print("[yellow]Pairing expired.[/yellow] Re-run `zelyr gateway pair --qr` to regenerate.")
+            return
 
         bundle = build_pair_bundle(
             host=str(getattr(args, "host", "AUTO") or "AUTO"),
-            port=int(getattr(args, "port", 41146) or 41146),
+            port=port,
         )
         if want_json:
             print(json.dumps(bundle, ensure_ascii=False, indent=2))
@@ -7163,9 +7220,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_gw_serve.add_argument("--https-port", type=int, default=argparse.SUPPRESS, help="Override Tailscale HTTPS port (default auto 443 / 8443)")
     p_gw_serve.add_argument("--no-token", action="store_true", default=argparse.SUPPRESS, help="Suppress bearer token output on TTY startup")
     p_gw_serve.add_argument("--foreground", action="store_true", default=True, help="Run in foreground")
-    p_gw_pair = gateway_sub.add_parser("pair", help="Initialize credentials and print the mobile pairing bundle")
-    p_gw_pair.add_argument("--host", default="AUTO", help="AUTO (Tailscale IPv4) or explicit bind host")
+    p_gw_pair = gateway_sub.add_parser("pair", help="Initialize credentials and print the mobile pairing bundle (or --qr)")
+    p_gw_pair.add_argument("--host", default="AUTO", help="AUTO (Tailscale IPv4) or explicit bind host/URL")
     p_gw_pair.add_argument("--port", type=int, default=41146, help="Bind port (default 41146)")
+    p_gw_pair.add_argument("--qr", action="store_true", default=False, help="Start a live QR + 3-number confirmation session")
     p_gw_pair.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
     p_gw_approve = gateway_sub.add_parser("approve", help="Approve or deny a pending 3-number mobile pairing request")
     p_gw_approve.add_argument("--port", type=int, default=41146, help="Local gateway port (default 41146)")

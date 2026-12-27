@@ -230,8 +230,56 @@ def _parse_whatsapp_payload(body: Mapping[str, Any]) -> list[Dict[str, Any]]:
 
 
 DEFAULT_PAIR_TTL_SECONDS = 90
+DEFAULT_QR_PAIR_TTL_SECONDS = 180
 MAX_PENDING_PAIRS = 5
+MAX_CONFIRM_ATTEMPTS = 2
 logger = logging.getLogger(__name__)
+
+
+def build_qr_pairing_uri(host_url: str, pairing_id: str, nonce: str) -> str:
+    """Build the canonical ``zelyr://pair`` URI encoded in desktop QR codes."""
+    clean_host = str(host_url or "").strip().rstrip("/")
+    return (
+        f"zelyr://pair?host={quote(clean_host, safe='')}"
+        f"&id={quote(str(pairing_id).strip(), safe='')}"
+        f"&nonce={quote(str(nonce).strip(), safe='')}"
+    )
+
+
+def render_qr_terminal(uri: str) -> str:
+    """Render a compact Unicode QR code for terminal display when ``segno`` is available."""
+    try:
+        import io
+        import segno  # type: ignore[import-not-found]
+
+        qr = segno.make(str(uri or ""), error="m")
+        buf = io.StringIO()
+        qr.terminal(out=buf, compact=True, border=1)
+        return buf.getvalue().rstrip("\n")
+    except Exception:
+        return ""
+
+
+class _SlidingWindowRateLimiter:
+    """Lightweight thread-safe per-key sliding-window rate limiter."""
+
+    def __init__(self, *, max_calls: int = 20, window_seconds: float = 60.0) -> None:
+        self._max_calls = max(1, int(max_calls))
+        self._window = max(1.0, float(window_seconds))
+        self._lock = threading.Lock()
+        self._hits: Dict[str, list[float]] = {}
+
+    def allow(self, key: str) -> bool:
+        now = time.monotonic()
+        cutoff = now - self._window
+        with self._lock:
+            kept = [t for t in self._hits.get(key, ()) if t >= cutoff]
+            if len(kept) >= self._max_calls:
+                self._hits[key] = kept
+                return False
+            kept.append(now)
+            self._hits[key] = kept
+            return True
 
 
 class PairingManager:
@@ -243,11 +291,23 @@ class PairingManager:
         self._lock = threading.Lock()
         self._requests: Dict[str, Dict[str, Any]] = {}
 
+    @staticmethod
+    def _generate_three_choices() -> tuple[str, list[str]]:
+        target_code = f"{secrets.randbelow(90) + 10:02d}"
+        choices = [target_code]
+        while len(choices) < 3:
+            decoy = f"{secrets.randbelow(90) + 10:02d}"
+            if decoy not in choices:
+                choices.append(decoy)
+        secrets.SystemRandom().shuffle(choices)
+        return target_code, choices
+
     def _prune_locked(self, now: float) -> None:
         for req in list(self._requests.values()):
             if req["status"] == "pending" and now >= req["expires_at"]:
                 req["status"] = "expired"
                 req["issued_token"] = None
+                req["nonce"] = ""
         # Drop resolved/expired entries older than 5 minutes past expiry to bound memory.
         stale = [pid for pid, req in self._requests.items() if now >= req["expires_at"] + 300.0]
         for pid in stale:
@@ -264,16 +324,10 @@ class PairingManager:
             if pending_count >= self._max_pending:
                 raise RuntimeError("Too many pending pairing requests. Please wait or respond first.")
 
-            target_code = f"{secrets.randbelow(90) + 10:02d}"
-            choices = [target_code]
-            while len(choices) < 3:
-                decoy = f"{secrets.randbelow(90) + 10:02d}"
-                if decoy not in choices:
-                    choices.append(decoy)
-            secrets.SystemRandom().shuffle(choices)
-
+            target_code, choices = self._generate_three_choices()
             pair_id = secrets.token_urlsafe(24)
             self._requests[pair_id] = {
+                "kind": "request",
                 "pair_id": pair_id,
                 "device_name": clean_name,
                 "target_code": target_code,
@@ -283,6 +337,9 @@ class PairingManager:
                 "expires_at": now + eff_ttl,
                 "issued_token": None,
                 "token_consumed": False,
+                "nonce": "",
+                "attempts": 0,
+                "max_attempts": 1,
             }
             return {
                 "pair_id": pair_id,
@@ -290,6 +347,59 @@ class PairingManager:
                 "code": target_code,
                 "choices": list(choices),
                 "expires_in": eff_ttl,
+            }
+
+    def start_qr_session(
+        self,
+        *,
+        host_url: str,
+        ttl_seconds: Optional[int] = None,
+        max_attempts: int = MAX_CONFIRM_ATTEMPTS,
+    ) -> Dict[str, Any]:
+        """Create a short-lived QR + 3-number confirmation session (desktop-initiated)."""
+        now = time.monotonic()
+        wall_now = int(time.time())
+        eff_ttl = max(10, int(ttl_seconds)) if ttl_seconds is not None else DEFAULT_QR_PAIR_TTL_SECONDS
+        eff_attempts = max(1, min(3, int(max_attempts)))
+        clean_host = str(host_url or "").strip().rstrip("/")
+
+        with self._lock:
+            self._prune_locked(now)
+            pending_count = sum(1 for r in self._requests.values() if r["status"] == "pending")
+            if pending_count >= self._max_pending:
+                raise RuntimeError("Too many pending pairing requests. Please wait or regenerate.")
+
+            target_code, choices = self._generate_three_choices()
+            pairing_id = secrets.token_urlsafe(24)
+            nonce = secrets.token_urlsafe(16)
+            qr_uri = build_qr_pairing_uri(clean_host, pairing_id, nonce)
+            self._requests[pairing_id] = {
+                "kind": "qr",
+                "pair_id": pairing_id,
+                "device_name": "Pending Mobile Device",
+                "target_code": target_code,
+                "choices": choices,
+                "status": "pending",
+                "created_at": now,
+                "expires_at": now + eff_ttl,
+                "issued_token": None,
+                "token_consumed": False,
+                "nonce": nonce,
+                "attempts": 0,
+                "max_attempts": eff_attempts,
+                "host_url": clean_host,
+            }
+            return {
+                "pairing_id": pairing_id,
+                "pair_id": pairing_id,
+                "nonce": nonce,
+                "target_number": target_code,
+                "code": target_code,
+                "choices": list(choices),
+                "expires_in": eff_ttl,
+                "expires_at": wall_now + eff_ttl,
+                "qr_uri": qr_uri,
+                "host_url": clean_host,
             }
 
     def list_pending(self) -> list[Dict[str, Any]]:
@@ -308,7 +418,7 @@ class PairingManager:
                 })
             return out
 
-    def get_status(self, pair_id: str) -> Dict[str, Any]:
+    def get_status(self, pair_id: str, *, nonce: Optional[str] = None) -> Dict[str, Any]:
         pid = str(pair_id or "").strip()
         if not pid:
             return {"status": "expired"}
@@ -319,12 +429,85 @@ class PairingManager:
             if req is None:
                 return {"status": "expired"}
             status = req["status"]
+            if req.get("kind") == "qr":
+                out: Dict[str, Any] = {
+                    "status": status,
+                    "expires_in": max(0, int(req["expires_at"] - now)) if status == "pending" else 0,
+                }
+                if (
+                    status == "pending"
+                    and nonce
+                    and req.get("nonce")
+                    and secrets.compare_digest(str(nonce).strip(), str(req["nonce"]))
+                ):
+                    out["choices"] = list(req["choices"])
+                    out["attempts_remaining"] = max(0, int(req["max_attempts"]) - int(req["attempts"]))
+                return out
             if status == "approved" and not req["token_consumed"]:
                 token = req["issued_token"]
                 req["issued_token"] = None
                 req["token_consumed"] = True
                 return {"status": "approved", "token": "" if token is None else str(token)}
             return {"status": status}
+
+    def confirm_qr_session(
+        self,
+        pairing_id: str,
+        *,
+        nonce: str,
+        selected_number: str,
+        device_name: str,
+        token_issuer: Callable[[], str],
+    ) -> Dict[str, Any]:
+        """Confirm a QR pairing session using the mobile-selected 2-digit number."""
+        pid = str(pairing_id or "").strip()
+        prov_nonce = str(nonce or "").strip()
+        prov_num = str(selected_number or "").strip()
+        clean_name = " ".join(str(device_name or "Android Device").split()).strip()[:64] or "Android Device"
+        now = time.monotonic()
+
+        with self._lock:
+            self._prune_locked(now)
+            req = self._requests.get(pid)
+            if req is None or req.get("kind") != "qr" or req["status"] == "expired":
+                return {"ok": False, "status": "expired", "error": "Pairing session expired or not found."}
+            if req["status"] != "pending":
+                return {"ok": False, "status": req["status"], "error": f"Pairing session already {req['status']}."}
+            expected_nonce = str(req.get("nonce") or "")
+            if not prov_nonce or not expected_nonce or not secrets.compare_digest(prov_nonce, expected_nonce):
+                return {"ok": False, "status": "rejected", "error": "Invalid pairing nonce."}
+
+            if prov_num and secrets.compare_digest(prov_num, str(req["target_code"])):
+                req["status"] = "confirmed"
+                req["device_name"] = clean_name
+                req["nonce"] = ""
+                req["token_consumed"] = True
+                issued = token_issuer()
+                return {
+                    "ok": True,
+                    "status": "confirmed",
+                    "device_name": clean_name,
+                    "token": "" if issued is None else str(issued),
+                }
+
+            req["attempts"] = int(req.get("attempts", 0)) + 1
+            remaining = max(0, int(req.get("max_attempts", MAX_CONFIRM_ATTEMPTS)) - req["attempts"])
+            if remaining <= 0:
+                req["status"] = "rejected"
+                req["nonce"] = ""
+                req["issued_token"] = None
+                return {
+                    "ok": False,
+                    "status": "rejected",
+                    "attempts_remaining": 0,
+                    "error": "Wrong number; pairing session invalidated.",
+                }
+            return {
+                "ok": False,
+                "status": "retry",
+                "attempts_remaining": remaining,
+                "error": f"Number did not match ({remaining} attempt remaining).",
+            }
 
     def respond(
         self,
@@ -527,6 +710,7 @@ def create_gateway_server(
     reply_transport = transport or _default_transport
     file_store = RemoteFileStore()
     pairing_manager = PairingManager()
+    pair_rate_limiter = _SlidingWindowRateLimiter(max_calls=20, window_seconds=60.0)
     token_issuer: Callable[[], str] = lambda: str(gateway_config.get("bearer_token") or "")
     eff_db = session_db_path or (Path(config_dir) / "sessions.db" if config_dir is not None else None)
     session_mgr = SessionManager(db_path=eff_db)
@@ -634,7 +818,15 @@ def create_gateway_server(
 
             if path == "/v1/pair/status":
                 pid = (query.get("id") or [""])[0]
-                self._reply(200, pairing_manager.get_status(pid))
+                nonce_q = (query.get("nonce") or [None])[0]
+                self._reply(200, pairing_manager.get_status(pid, nonce=nonce_q))
+                return
+
+            if path.startswith("/v1/pair/status/") or path.startswith("/pair/status/"):
+                prefix = "/v1/pair/status/" if path.startswith("/v1/pair/status/") else "/pair/status/"
+                pid = path[len(prefix) :].strip()
+                nonce_q = (query.get("nonce") or [None])[0]
+                self._reply(200, pairing_manager.get_status(pid, nonce=nonce_q))
                 return
 
             if path == "/v1/pair/pending":
@@ -801,6 +993,55 @@ def create_gateway_server(
         def do_POST(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
+
+            if path in ("/v1/pair/start", "/pair/start"):
+                client_ip = str(self.client_address[0] or "unknown")
+                if not _is_localhost_client(self.client_address) and not self._authorized():
+                    self._reply(403, {"ok": False, "error": "Localhost or bearer authorization required"})
+                    return
+                if not pair_rate_limiter.allow(f"start:{client_ip}"):
+                    self._reply(429, {"ok": False, "error": "Too many pairing attempts. Please wait and try again."})
+                    return
+                body = self._body()
+                bind_port = int(self.server.server_address[1])
+                raw_host = str(body.get("host_url") or "").strip()
+                if not raw_host:
+                    ts_ip = detect_tailscale_ipv4()
+                    raw_host = f"http://{ts_ip}:{bind_port}" if ts_ip else f"http://127.0.0.1:{bind_port}"
+                ttl_raw = body.get("ttl_seconds")
+                ttl_val = int(ttl_raw) if isinstance(ttl_raw, (int, float)) else None
+                try:
+                    info = pairing_manager.start_qr_session(host_url=raw_host, ttl_seconds=ttl_val)
+                except RuntimeError as exc:
+                    self._reply(429, {"ok": False, "error": str(exc)})
+                    return
+                self._reply(200, {"ok": True, **info})
+                return
+
+            if path in ("/v1/pair/confirm", "/pair/confirm"):
+                client_ip = str(self.client_address[0] or "unknown")
+                if not pair_rate_limiter.allow(f"confirm:{client_ip}"):
+                    self._reply(429, {"ok": False, "error": "Too many pairing attempts. Please wait and try again."})
+                    return
+                body = self._body()
+                res = pairing_manager.confirm_qr_session(
+                    str(body.get("pairing_id") or body.get("pair_id") or ""),
+                    nonce=str(body.get("nonce") or ""),
+                    selected_number=str(body.get("selected_number") or body.get("choice") or ""),
+                    device_name=str(body.get("device_name") or "Android Device"),
+                    token_issuer=token_issuer,
+                )
+                status = str(res.get("status") or "")
+                if res.get("ok"):
+                    code = 200
+                elif status == "expired":
+                    code = 404
+                elif status == "retry":
+                    code = 400
+                else:
+                    code = 409
+                self._reply(code, res)
+                return
 
             if path == "/v1/pair/request":
                 body = self._body()
