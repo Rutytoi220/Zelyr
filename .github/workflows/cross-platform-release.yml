@@ -1,0 +1,115 @@
+name: Cross-Platform Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-packages:
+    name: Build Wheel & Sdist
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v4
+
+      - name: Set up Python 3.11
+        run: uv python install 3.11
+
+      - name: Build wheel and sdist
+        run: uv build
+
+      - name: Upload Python distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: zelyr-python-dist
+          path: dist/*
+          if-no-files-found: error
+
+  smoke-test:
+    name: Smoke Test (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: zelyr-linux-x86_64
+          - os: windows-latest
+            label: zelyr-windows-x86_64
+          - os: macos-latest
+            label: zelyr-macos-arm64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v4
+
+      - name: Set up Python 3.11
+        run: uv python install 3.11
+
+      - name: Install package and run CLI smoke test
+        shell: bash
+        run: |
+          uv venv --python 3.11
+          uv pip install --no-deps .
+          uv run --no-sync python -m zelyr.cli.main --help
+          uv run --no-sync python -m zelyr.cli.main --version
+
+      - name: Archive platform CLI bundle metadata
+        shell: bash
+        run: |
+          mkdir -p out
+          printf "platform=%s\npython=3.11\nnote=CLI-first wheel install; standalone GUI bundling deferred (PySide6 size)\n" "${{ matrix.label }}" > "out/${{ matrix.label }}.txt"
+
+      - name: Upload smoke-test artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.label }}
+          path: out/${{ matrix.label }}.txt
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-packages, smoke-test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Determine prerelease flag
+        id: meta
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "$TAG" =~ -(alpha|beta|rc) ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ steps.meta.outputs.prerelease }}
+          generate_release_notes: true
+          body: |
+            ## Cross-Platform Release Notes
+            - **Linux (`zelyr-linux-x86_64`)**, **macOS (`zelyr-macos-arm64`)**, and **Windows (`zelyr-windows-x86_64`)** smoke tests verified `zelyr --help` and `zelyr --version`.
+            - Install the Python package directly with `uv tool install dist/zelyr_core-*.whl` or `pip install dist/zelyr_core-*.whl`.
+            - **Unsigned-binary caveat:** If standalone binaries are added in future releases, macOS Gatekeeper and Windows SmartScreen may warn until code-signing certificates are configured.
+          files: release-assets/*
