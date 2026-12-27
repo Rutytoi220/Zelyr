@@ -6768,7 +6768,7 @@ wheels = [
 
 [[package]]
 name = "zelyr-core"
-version = "1.5.1"
+version = "1.6.0a1"
 source = { editable = "." }
 dependencies = [
     { name = "aiosqlite" },
