@@ -137,3 +137,27 @@ def run_dual_mode_planner_dry_run(
         "transitions": transitions,
         "dry_run": True,
     }
+
+
+def run_shrinking_button_via_zelyr(
+    vla: Any,
+    predict_fn: Callable[[Any, Any], Any],
+    samples_per_level: int = 16,
+    base_seed: int = 900_000,
+) -> Dict[str, Any]:
+    """Run spotless_arms shrinking-button ladder through Zelyr's dual-mode pointer swap.
+
+    Strictly software hit-test / dry-run only (never emits /dev/uinput events).
+    """
+    from spotless_arms.shrinking_button_bench import run_shrinking_button_ladder
+
+    def _wrapped(scene: Any) -> Any:
+        switch_vla_mode(vla, "reason")
+        switch_vla_mode(vla, "motor")
+        return predict_fn(vla, scene)
+
+    return run_shrinking_button_ladder(
+        _wrapped,
+        samples_per_level=samples_per_level,
+        base_seed=base_seed,
+    )
