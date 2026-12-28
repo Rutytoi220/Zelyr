@@ -14,9 +14,10 @@ import {
   Terminal,
   Trash2,
 } from "lucide-react";
+import { listen } from "@tauri-apps/api/event";
 import { Markdown } from "./components/Markdown";
 import { api } from "./lib/api";
-import type { HealthResponse, SessionMessage, SessionSummary } from "./types";
+import type { ChatStreamEvent, HealthResponse, SessionMessage, SessionSummary } from "./types";
 
 const STARTERS = [
   {
@@ -83,6 +84,7 @@ export default function App() {
 
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const scrollEndRef = useRef<HTMLDivElement>(null);
+  const streamTargetIdxRef = useRef<number | null>(null);
 
   const refreshBackend = useCallback(async () => {
     try {
@@ -127,6 +129,74 @@ export default function App() {
     }, 100);
     return () => window.clearInterval(id);
   }, [sending]);
+
+  // Listen for live SSE events forwarded from Rust (bearer token never leaves Rust).
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void listen<ChatStreamEvent>("zelyr-chat-stream", (ev) => {
+      if (disposed) return;
+      const payload = ev.payload;
+      const targetIdx = streamTargetIdxRef.current;
+
+      if (payload.type === "thought") {
+        setMessages((prev) => {
+          const next = [...prev];
+          const idx = targetIdx !== null && targetIdx < next.length ? targetIdx : next.length - 1;
+          if (idx >= 0 && next[idx].role === "assistant") {
+            next[idx] = {
+              ...next[idx],
+              thought: `${next[idx].thought ?? ""}${payload.delta}`,
+            };
+          }
+          return next;
+        });
+      } else if (payload.type === "tool") {
+        setMessages((prev) => {
+          const next = [...prev];
+          const idx = targetIdx !== null && targetIdx < next.length ? targetIdx : next.length - 1;
+          if (idx >= 0 && next[idx].role === "assistant") {
+            const tools = [...(next[idx].tools ?? [])];
+            const existing = tools.findIndex((t) => t.name === payload.name);
+            if (existing >= 0) {
+              tools[existing] = { name: payload.name, status: payload.status };
+            } else {
+              tools.push({ name: payload.name, status: payload.status });
+            }
+            next[idx] = { ...next[idx], tools };
+          }
+          return next;
+        });
+      } else if (payload.type === "token") {
+        setMessages((prev) => {
+          const next = [...prev];
+          const idx = targetIdx !== null && targetIdx < next.length ? targetIdx : next.length - 1;
+          if (idx >= 0 && next[idx].role === "assistant") {
+            next[idx] = {
+              ...next[idx],
+              content: `${next[idx].content}${payload.delta}`,
+            };
+          }
+          return next;
+        });
+      } else if (payload.type === "done") {
+        if (payload.session_id) setActiveSessionId(payload.session_id);
+        if (payload.title) setActiveTitle(payload.title);
+      } else if (payload.type === "error") {
+        setErrorBanner(payload.message || "Streaming error.");
+      }
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+    };
+  }, []);
 
   const handleNewChat = useCallback(() => {
     setActiveSessionId(null);
@@ -211,36 +281,56 @@ export default function App() {
       setDraft("");
       setErrorBanner(null);
       setSending(true);
-      setMessages((prev) => [...prev, { role: "user", content: text, animate: true }]);
+      const placeholderIdx = messages.length + 1;
+      streamTargetIdxRef.current = placeholderIdx;
+      setMessages((prev) => [
+        ...prev,
+        { role: "user", content: text, animate: true },
+        { role: "assistant", content: "", thought: "", tools: [], animate: true },
+      ]);
 
       try {
-        const resp = await api.chat(text, activeSessionId);
-        setActiveSessionId(resp.session_id);
-        setActiveTitle(resp.title || activeTitle);
-        setMessages((prev) => [
-          ...prev,
-          {
-            role: "assistant",
-            content: resp.reply,
-            thought: resp.thought ?? null,
-            animate: true,
-          },
-        ]);
+        const streamRes = await api.chatStream(text, activeSessionId);
+        if (!streamRes.used_stream) {
+          // Graceful fallback to blocking /v1/chat when /v1/chat/stream returns 404.
+          const resp = await api.chat(text, activeSessionId);
+          setActiveSessionId(resp.session_id);
+          setActiveTitle(resp.title || activeTitle);
+          setMessages((prev) => {
+            const next = [...prev];
+            if (placeholderIdx < next.length && next[placeholderIdx].role === "assistant") {
+              next[placeholderIdx] = {
+                role: "assistant",
+                content: resp.reply,
+                thought: resp.thought ?? null,
+                animate: false,
+              };
+            }
+            return next;
+          });
+        }
         try {
           const sRes = await api.listSessions();
           if (sRes.ok) setSessions(sRes.sessions);
         } catch {
-          // Keep the completed chat reply intact; session list will retry on next refresh.
+          // Keep completed reply intact if session refresh fails.
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         setErrorBanner(msg);
+        // Remove empty placeholder on hard failure so no fake bubble remains.
+        setMessages((prev) =>
+          prev.filter(
+            (m, i) => !(i === placeholderIdx && m.role === "assistant" && !m.content && !m.thought),
+          ),
+        );
       } finally {
+        streamTargetIdxRef.current = null;
         setSending(false);
         composerRef.current?.focus();
       }
     },
-    [activeSessionId, activeTitle, sending],
+    [activeSessionId, activeTitle, messages.length, sending],
   );
 
   const handleStartGateway = useCallback(async () => {
@@ -582,9 +672,28 @@ export default function App() {
                         {m.thought}
                       </p>
                     )}
-                    <div className="max-w-[68ch]">
-                      <Markdown content={m.content} />
-                    </div>
+                    {m.tools && m.tools.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {m.tools.map((t) => (
+                          <span
+                            key={t.name}
+                            className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.08] bg-white/[0.03] px-2.5 py-0.5 font-mono text-[10.5px] text-muted"
+                          >
+                            <span
+                              className={`h-1.5 w-1.5 rounded-full ${
+                                t.status === "running" ? "bg-accent" : "bg-emerald-400"
+                              }`}
+                            />
+                            {t.status === "running" ? `Running ${t.name}…` : `${t.name} done`}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {m.content && (
+                      <div className="max-w-[68ch]">
+                        <Markdown content={m.content} />
+                      </div>
+                    )}
                   </div>
                 );
               })}

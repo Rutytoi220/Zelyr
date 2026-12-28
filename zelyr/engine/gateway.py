@@ -1211,6 +1211,92 @@ def create_gateway_server(
                 self._reply(200, chat_resp)
                 return
 
+            if path == "/v1/chat/stream":
+                body = self._body()
+                message = str(body.get("message") or "")
+                raw_sid = str(body.get("session_id") or "").strip()
+                if not message.strip():
+                    self._reply(400, {"ok": False, "error": "message is required"})
+                    return
+                if raw_sid and not session_id_re.match(raw_sid):
+                    self._reply(400, {"ok": False, "error": "Invalid session_id"})
+                    return
+                eff_sid = raw_sid or session_mgr.create_session()
+                sess_rec = session_mgr.get_session(eff_sid)
+                if sess_rec is None:
+                    session_mgr.create_session(session_id=eff_sid)
+                    sess_rec = session_mgr.get_session(eff_sid)
+
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.send_header("X-Accel-Buffering", "no")
+                self.end_headers()
+
+                def _sse_emit(event: str, payload: Dict[str, Any]) -> None:
+                    chunk = f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                    self.wfile.write(chunk.encode("utf-8"))
+                    self.wfile.flush()
+
+                try:
+                    prior_msgs = session_mgr.get_messages(eff_sid)
+                    rich = dispatch_remote_message_rich(
+                        message,
+                        source="gateway",
+                        session_id=eff_sid,
+                        config_dir=config_dir,
+                        orchestrator_runner=orchestrator_runner,
+                        allowed_file_roots=eff_allowed_roots,
+                        max_file_bytes=eff_max_file_bytes,
+                        file_store=file_store,
+                        history=prior_msgs,
+                        model_lister=model_lister,
+                        model_switcher=model_switcher,
+                    )
+                    reply_text = strip_box_drawing(rich.text) if rich.card is not None else rich.text
+
+                    if rich.thought:
+                        step = 48
+                        for i in range(0, len(rich.thought), step):
+                            _sse_emit("thought", {"delta": rich.thought[i : i + step]})
+
+                    for tc in rich.tool_calls or []:
+                        t_name = str(tc.get("name") or "").strip() if isinstance(tc, dict) else ""
+                        if t_name:
+                            _sse_emit("tool", {"name": t_name, "status": "running"})
+                            _sse_emit("tool", {"name": t_name, "status": "done"})
+
+                    if reply_text:
+                        step = 24
+                        for i in range(0, len(reply_text), step):
+                            _sse_emit("token", {"delta": reply_text[i : i + step]})
+
+                    session_mgr.append_message(eff_sid, "user", message.strip())
+                    stored_assistant = (
+                        f"<think>{rich.thought}</think>\n{rich.text}" if rich.thought else rich.text
+                    )
+                    session_mgr.append_message(
+                        eff_sid,
+                        "assistant",
+                        stored_assistant,
+                        tool_calls=rich.tool_calls or None,
+                    )
+                    cur_title = str((sess_rec or {}).get("title") or "New Session")
+                    if cur_title == "New Session" and not message.strip().startswith("/"):
+                        auto_title = " ".join(message.strip().split())[:48]
+                        if auto_title:
+                            session_mgr.rename_session(eff_sid, auto_title)
+                            cur_title = auto_title
+
+                    _sse_emit("done", {"session_id": eff_sid, "title": cur_title})
+                except Exception as exc:
+                    try:
+                        _sse_emit("error", {"message": str(exc)})
+                    except Exception:
+                        pass
+                return
+
             if path == "/v1/files/share":
                 body = self._body()
                 req_root = str(body.get("root") or "").strip()

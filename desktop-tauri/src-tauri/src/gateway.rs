@@ -4,6 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
+use tauri::Emitter;
 
 const DEFAULT_PORT: u16 = 41146;
 
@@ -125,6 +126,45 @@ pub struct ChatResponse {
 pub struct ActionResult {
     pub ok: bool,
     pub message: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StreamStartResult {
+    pub used_stream: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SseFrame {
+    pub event: String,
+    pub data: serde_json::Value,
+}
+
+fn parse_sse_frames(buffer: &mut String) -> Vec<SseFrame> {
+    let mut frames = Vec::new();
+    while let Some(sep_idx) = buffer.find("\n\n") {
+        let raw_block = buffer[..sep_idx].to_string();
+        buffer.drain(..sep_idx + 2);
+        let mut event_name = String::new();
+        let mut data_lines: Vec<String> = Vec::new();
+        for line in raw_block.lines() {
+            let line = line.trim_end_matches('\r');
+            if let Some(rest) = line.strip_prefix("event:") {
+                event_name = rest.trim().to_string();
+            } else if let Some(rest) = line.strip_prefix("data:") {
+                data_lines.push(rest.trim_start().to_string());
+            }
+        }
+        if !event_name.is_empty() && !data_lines.is_empty() {
+            let raw_data = data_lines.join("\n");
+            let data = serde_json::from_str::<serde_json::Value>(&raw_data)
+                .unwrap_or_else(|_| serde_json::json!({ "raw": raw_data }));
+            frames.push(SseFrame {
+                event: event_name,
+                data,
+            });
+        }
+    }
+    frames
 }
 
 fn config_path() -> PathBuf {
@@ -416,6 +456,93 @@ pub async fn gateway_chat(
 }
 
 #[tauri::command]
+pub async fn gateway_chat_stream(
+    app: tauri::AppHandle,
+    message: String,
+    session_id: Option<String>,
+) -> Result<StreamStartResult, String> {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return Err("Message cannot be empty.".to_string());
+    }
+    if let Some(ref sid) = session_id {
+        if !sid.is_empty() && !is_valid_session_id(sid) {
+            return Err("Invalid session id.".to_string());
+        }
+    }
+    let auth = load_local_auth()?;
+    let client = build_client(300)?;
+    let mut payload = serde_json::json!({ "message": trimmed });
+    if let Some(sid) = session_id {
+        if !sid.is_empty() {
+            payload["session_id"] = serde_json::Value::String(sid);
+        }
+    }
+
+    let mut resp = client
+        .post(format!("{}/v1/chat/stream", auth.base_url))
+        .bearer_auth(&auth.bearer_token)
+        .header("Accept", "text/event-stream")
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|_| "Could not reach Zelyr gateway for streaming chat.".to_string())?;
+
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(StreamStartResult { used_stream: false });
+    }
+    if !resp.status().is_success() {
+        return Err(format!("Gateway returned HTTP {}", resp.status().as_u16()));
+    }
+
+    let mut buffer = String::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|_| "Stream interrupted.".to_string())?
+    {
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        for frame in parse_sse_frames(&mut buffer) {
+            let mut event_payload = match frame.data {
+                serde_json::Value::Object(map) => map,
+                other => {
+                    let mut m = serde_json::Map::new();
+                    m.insert("data".to_string(), other);
+                    m
+                }
+            };
+            event_payload.insert(
+                "type".to_string(),
+                serde_json::Value::String(frame.event),
+            );
+            let _ = app.emit("zelyr-chat-stream", serde_json::Value::Object(event_payload));
+        }
+    }
+
+    // Flush any trailing frame missing a final blank line.
+    if !buffer.trim().is_empty() {
+        buffer.push_str("\n\n");
+        for frame in parse_sse_frames(&mut buffer) {
+            let mut event_payload = match frame.data {
+                serde_json::Value::Object(map) => map,
+                other => {
+                    let mut m = serde_json::Map::new();
+                    m.insert("data".to_string(), other);
+                    m
+                }
+            };
+            event_payload.insert(
+                "type".to_string(),
+                serde_json::Value::String(frame.event),
+            );
+            let _ = app.emit("zelyr-chat-stream", serde_json::Value::Object(event_payload));
+        }
+    }
+
+    Ok(StreamStartResult { used_stream: true })
+}
+
+#[tauri::command]
 pub async fn gateway_start() -> Result<ActionResult, String> {
     let output = Command::new("zelyr")
         .args(["gateway", "start", "--no-token"])
@@ -500,5 +627,26 @@ mod tests {
         assert_eq!(parsed.session.session_id, "session_b892f417a442");
         assert_eq!(parsed.messages.len(), 1);
         assert_eq!(parsed.messages[0].role, "user");
+    }
+
+    #[test]
+    fn parses_incremental_sse_frames() {
+        let mut buf = String::from(
+            "event: thought\ndata: {\"delta\":\"think\"}\n\n\
+             event: tool\ndata: {\"name\":\"journalctl\",\"status\":\"running\"}\n\n\
+             event: token\ndata: {\"delta\":\"hi\"",
+        );
+        let frames = parse_sse_frames(&mut buf);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].event, "thought");
+        assert_eq!(frames[0].data["delta"], "think");
+        assert_eq!(frames[1].event, "tool");
+        assert_eq!(frames[1].data["name"], "journalctl");
+        // Incomplete third frame stays in buffer until completed.
+        buf.push_str("}\n\n");
+        let tail = parse_sse_frames(&mut buf);
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].event, "token");
+        assert_eq!(tail[0].data["delta"], "hi");
     }
 }

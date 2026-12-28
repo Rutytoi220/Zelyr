@@ -25,13 +25,30 @@ export interface SessionsResponse {
   sessions: SessionSummary[];
 }
 
+export interface ToolChip {
+  name: string;
+  status: "running" | "done";
+}
+
 export interface SessionMessage {
   role: string;
   content: string;
   timestamp?: string | number | null;
   thought?: string | null;
+  tools?: ToolChip[];
   animate?: boolean;
 }
+
+export interface StreamStartResult {
+  used_stream: boolean;
+}
+
+export type ChatStreamEvent =
+  | { type: "thought"; delta: string }
+  | { type: "tool"; name: string; status: "running" | "done" }
+  | { type: "token"; delta: string }
+  | { type: "done"; session_id: string; title: string }
+  | { type: "error"; message: string };
 
 export interface SessionDetailResponse {
   ok: boolean;
