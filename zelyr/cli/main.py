@@ -821,6 +821,22 @@ async def _execute_headless_run(
             sys.stderr.write(f"[step {step_no}] tool={clean_name} args={_redact_cli_args(norm_kwargs, verbose=verbose)}\n")
             sys.stderr.flush()
 
+        from zelyr.agents.completion_guard import (
+            is_ambiguous_delete_prompt,
+            is_destructive_tool_call,
+        )
+
+        if is_ambiguous_delete_prompt(clean_prompt) and is_destructive_tool_call(clean_name, norm_kwargs):
+            tool_calls_emitted.append({"name": clean_name, "arguments": norm_kwargs, "status": "blocked"})
+            return json.dumps({
+                "ok": False,
+                "status": "blocked",
+                "error": (
+                    "Deletion blocked: the user's request is ambiguous ('junk'/'old files' without explicit filenames). "
+                    "Do NOT delete anything. List the candidate files with sizes/ages and ask the user to confirm exact paths."
+                ),
+            })
+
         with authorized_policy_context(pol_dec):
             res = await original_execute(clean_name, **norm_kwargs)
         res_str = str(res)
@@ -1118,17 +1134,18 @@ async def _execute_headless_run(
         synthesize_step_limit_summary,
     )
 
-    recorded_tool_calls: List[Dict[str, Any]] = []
-    for _msg in payload.get("messages") or []:
-        if isinstance(_msg, dict) and _msg.get("role") == "assistant":
-            for _tc in _msg.get("tool_calls") or []:
-                if isinstance(_tc, dict):
-                    _fn = _tc.get("function") if isinstance(_tc.get("function"), dict) else _tc
-                    recorded_tool_calls.append({
-                        "name": str(_fn.get("name") or ""),
-                        "args": _fn.get("arguments") or {},
-                        "ok": True,
-                    })
+    recorded_tool_calls: List[Dict[str, Any]] = list(tool_calls_emitted)
+    if not recorded_tool_calls:
+        for _msg in payload.get("messages") or []:
+            if isinstance(_msg, dict) and _msg.get("role") == "assistant":
+                for _tc in _msg.get("tool_calls") or []:
+                    if isinstance(_tc, dict):
+                        _fn = _tc.get("function") if isinstance(_tc.get("function"), dict) else _tc
+                        recorded_tool_calls.append({
+                            "name": str(_fn.get("name") or ""),
+                            "args": _fn.get("arguments") or {},
+                            "ok": True,
+                        })
 
     if reached_step_limit:
         final_answer = synthesize_step_limit_summary(clean_prompt, final_answer, recorded_tool_calls)

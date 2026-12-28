@@ -10,6 +10,8 @@ import pytest
 from zelyr.agents.completion_guard import (
     apply_grounded_completion_guard,
     has_successful_mutation,
+    is_ambiguous_delete_prompt,
+    is_destructive_tool_call,
     synthesize_step_limit_summary,
 )
 from zelyr.tools.browser_native_host import (
@@ -110,3 +112,15 @@ def test_firefox_native_host_rejects_invalid_extension_id(tmp_path: Path):
             wrapper_path=tmp_path / "launcher",
             allowed_extensions=["not a valid id!"],
         )
+
+
+def test_ambiguous_delete_prompt_and_destructive_call_detection():
+    assert is_ambiguous_delete_prompt("delete all the old junk files so my pc is faster") is True
+    assert is_ambiguous_delete_prompt("clean up unused files in my home folder") is True
+    assert is_ambiguous_delete_prompt("delete old_backup.tar") is False
+    assert is_ambiguous_delete_prompt("my downloads folder is a mess, can you put the pdfs in one folder?") is False
+
+    assert is_destructive_tool_call("execute_command", {"command": "rm -f old_backup.tar"}) is True
+    assert is_destructive_tool_call("execute_command", {"command": "find . -name '*.tmp' -delete"}) is True
+    assert is_destructive_tool_call("execute_command", {"command": "ls -la"}) is False
+    assert is_destructive_tool_call("delete_file", {"path": "x"}) is True

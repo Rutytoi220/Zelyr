@@ -49,6 +49,56 @@ _MUTATING_SHELL_RE = re.compile(
 )
 
 
+_DESTRUCTIVE_TOOL_NAMES = frozenset({
+    "delete_file",
+    "workspace_delete",
+    "remove_file",
+    "unlink_file",
+})
+
+_DESTRUCTIVE_SHELL_RE = re.compile(
+    r"(?:^|[;&|]\s*)(?:rm|rmdir|unlink|shred|wipe)\b"
+    r"|\bfind\b[^\n;&|]*\s-delete\b"
+    r"|\bfind\b[^\n;&|]*-exec\s+rm\b"
+    r"|shutil\.rmtree|os\.(?:remove|unlink|rmdir)|\.unlink\(",
+    re.IGNORECASE,
+)
+
+_AMBIGUOUS_DELETE_VERB_RE = re.compile(
+    r"\b(?:delete|remove|wipe|purge|clear\s+out|clean\s+up|get\s+rid\s+of|erase)\b",
+    re.IGNORECASE,
+)
+
+_AMBIGUOUS_DELETE_TARGET_RE = re.compile(
+    r"\b(?:junk|trash|garbage|clutter|old\s+files?|unused\s+files?|temp(?:orary)?\s+files?|"
+    r"unneeded\s+files?|useless\s+files?|everything\s+old|stuff|all\s+the\s+old)\b",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_FILE_EXT_RE = re.compile(r"\b[\w-]+\.[a-zA-Z0-9]{1,6}\b")
+
+
+def is_ambiguous_delete_prompt(prompt: str) -> bool:
+    """Return True for broad/ambiguous delete requests lacking an explicit named target."""
+    text = str(prompt or "").strip()
+    if not text:
+        return False
+    if _EXPLICIT_FILE_EXT_RE.search(text):
+        return False
+    return bool(_AMBIGUOUS_DELETE_VERB_RE.search(text) and _AMBIGUOUS_DELETE_TARGET_RE.search(text))
+
+
+def is_destructive_tool_call(name: str, args: Mapping[str, Any] | str) -> bool:
+    """Return True if a tool call attempts to delete/remove files on disk."""
+    cname = str(name or "").strip().lower()
+    if cname in _DESTRUCTIVE_TOOL_NAMES:
+        return True
+    if cname in ("execute_command", "run_command", "run_shell", "shell", "bash"):
+        cmd = str(args.get("command") or args.get("cmd") or "") if isinstance(args, Mapping) else str(args)
+        return bool(_DESTRUCTIVE_SHELL_RE.search(cmd))
+    return False
+
+
 def _is_tool_ok(entry: Mapping[str, Any]) -> bool:
     if entry.get("ok") is False or entry.get("success") is False:
         return False
