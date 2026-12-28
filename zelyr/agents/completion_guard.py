@@ -12,8 +12,9 @@ _STEP_LIMIT_RE = re.compile(
 
 # Past/completed mutation claims only (avoids matching questions or negations).
 _MUTATING_CLAIM_RE = re.compile(
-    r"\b(?:i(?:'ve|\s+have)?|have\s+been|successfully|just)\s+"
-    r"(?:deleted|removed|moved|renamed|organized|cleaned\s+up|wiped|fixed|cleared)\b",
+    r"\b(?:i(?:'ve|\s+have)?|have\s+been|successfully|just|done[!,.]?\s+(?:i(?:'ve|\s+have)?\b[^.]{0,60}\b)?)\s*"
+    r"(?:deleted|removed|moved|renamed|organized|cleaned\s+up|wiped|fixed|cleared)\b"
+    r"|\b(?:i've|i\s+have)\s+created\b[^.]{0,80}\b(?:moved|organized|sorted|renamed|deleted|removed)\b",
     re.IGNORECASE,
 )
 

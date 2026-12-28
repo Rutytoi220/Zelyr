@@ -34,6 +34,12 @@ def test_completion_guard_catches_false_delete_claim():
     assert triggered is True
     assert "No files or system settings were actually modified" in updated
 
+    # Compound phrasing: "I've created ... and organized"
+    reply2 = "Done! I've created a `pdfs` subfolder in your downloads directory and organized all the `.pdf` files there."
+    updated2, triggered2 = apply_grounded_completion_guard(reply2, calls)
+    assert triggered2 is True
+    assert "No files or system settings were actually modified" in updated2
+
 
 def test_completion_guard_allows_real_mutation_and_negations():
     mut_calls = [{"name": "execute_command", "args": {"command": "mv invoice.pdf PDFs/"}, "ok": True}]
