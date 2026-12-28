@@ -1408,6 +1408,132 @@ def create_gateway_server(
     return server
 
 
+def detect_lan_ipv4() -> Optional[str]:
+    """Return primary non-loopback LAN IPv4 via a non-transmitting UDP socket, or None."""
+    import ipaddress
+    import socket as _socket
+
+    try:
+        with _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM) as sock:
+            sock.connect(("1.1.1.1", 80))
+            ip_str = str(sock.getsockname()[0] or "").strip()
+        parsed = ipaddress.ip_address(ip_str)
+        if parsed.version == 4 and not parsed.is_loopback and not parsed.is_unspecified:
+            return ip_str
+    except Exception:
+        pass
+    return None
+
+
+def detect_tailscale_serve_url(
+    *,
+    runner: Optional[Callable[[list, float], Any]] = None,
+) -> Optional[str]:
+    """Return the active ``tailscale serve`` HTTPS URL (``https://*.ts.net``), or None."""
+    import shutil
+
+    run = runner or _default_tailscale_runner
+    if runner is None and shutil.which("tailscale") is None:
+        return None
+    try:
+        res = run(["tailscale", "serve", "status"], 3.0)
+        if getattr(res, "returncode", 1) != 0:
+            return None
+        out = str(getattr(res, "stdout", "") or "")
+        match = re.search(r"https://[a-zA-Z0-9._-]+\.ts\.net(?::\d+)?", out)
+        return match.group(0).rstrip("/") if match else None
+    except Exception:
+        return None
+
+
+def resolve_reachable_gateway_host(
+    port: int = 41146,
+    *,
+    tailscale_serve_fn: Optional[Callable[[], Optional[str]]] = None,
+    tailscale_ip_fn: Optional[Callable[[], Optional[str]]] = None,
+    lan_ip_fn: Optional[Callable[[], Optional[str]]] = None,
+) -> Dict[str, str]:
+    """Pick the best phone-reachable gateway URL and scope.
+
+    Priority:
+      1. Active ``tailscale serve`` HTTPS URL (``Tailscale``)
+      2. ``tailscale0`` IPv4 in ``100.64.0.0/10`` (``Tailscale``)
+      3. Primary LAN IPv4 (``LAN``)
+      4. Fallback ``127.0.0.1`` (``Local only``)
+    """
+    ts_serve = (tailscale_serve_fn or detect_tailscale_serve_url)()
+    if ts_serve:
+        clean = str(ts_serve).strip().rstrip("/")
+        parsed = urlparse(clean)
+        return {"url": clean, "host": parsed.hostname or clean, "scope": "Tailscale"}
+
+    ts_ip = (tailscale_ip_fn or detect_tailscale_ipv4)()
+    if ts_ip and ts_ip != "127.0.0.1":
+        return {"url": f"http://{ts_ip}:{int(port)}", "host": ts_ip, "scope": "Tailscale"}
+
+    lan_ip = (lan_ip_fn or detect_lan_ipv4)()
+    if lan_ip and lan_ip != "127.0.0.1":
+        return {"url": f"http://{lan_ip}:{int(port)}", "host": lan_ip, "scope": "LAN"}
+
+    return {"url": f"http://127.0.0.1:{int(port)}", "host": "127.0.0.1", "scope": "Local only"}
+
+
+def start_qr_pairing_over_http(
+    port: int = 41146,
+    *,
+    host_url: Optional[str] = None,
+    config_dir: Optional[Any] = None,
+    timeout: float = 5.0,
+) -> Dict[str, Any]:
+    """Start a live QR + 3-number pairing session on the local gateway daemon."""
+    import urllib.error
+    import urllib.request
+
+    base = f"http://127.0.0.1:{int(port)}"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    eff_host = host_url or resolve_reachable_gateway_host(port)["url"]
+    headers: Dict[str, str] = {"Content-Type": "application/json"}
+    try:
+        tok = str(GatewayConfigStore(config_dir).load().get("bearer_token") or "").strip()
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
+    except Exception:
+        pass
+    req = urllib.request.Request(
+        f"{base}/v1/pair/start",
+        data=json.dumps({"host_url": eff_host}).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return {"ok": False, "error": f"HTTP {exc.code} starting QR session (try restarting gateway)"}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def poll_qr_pairing_status(
+    port: int,
+    pairing_id: str,
+    *,
+    timeout: float = 3.0,
+) -> Dict[str, Any]:
+    """Poll ``GET /v1/pair/status/<pairing_id>`` without exposing secrets."""
+    import urllib.request
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(
+            f"http://127.0.0.1:{int(port)}/v1/pair/status/{quote(str(pairing_id), safe='')}",
+            timeout=timeout,
+        ) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        return {"status": "error", "error": str(exc)}
+
+
 def detect_tailscale_ipv4(*, runner: Optional[Callable[[list, float], Any]] = None) -> Optional[str]:
     """Return this host's Tailscale IPv4 (strictly inside 100.64.0.0/10), or None."""
     import ipaddress
@@ -1874,7 +2000,12 @@ __all__ = [
     "GatewayConfigStore",
     "WhatsAppConfigStore",
     "create_gateway_server",
+    "detect_lan_ipv4",
     "detect_tailscale_ipv4",
+    "detect_tailscale_serve_url",
+    "poll_qr_pairing_status",
+    "resolve_reachable_gateway_host",
+    "start_qr_pairing_over_http",
     "ensure_tailscale_serve",
     "build_pair_bundle",
     "bridge_status",

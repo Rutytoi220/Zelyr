@@ -76,6 +76,10 @@ class ThemeManager(QObject):
                 if isinstance(value, str):
                     qss = qss.replace(f"@{key}@", value)
 
+            # Resolve icon directory portably regardless of current working directory.
+            icons_dir = (Path(__file__).resolve().parent.parent / "assets" / "icons").as_posix()
+            qss = qss.replace("@icons_dir@", icons_dir)
+
             app.setStyleSheet(qss)
             logger.info(f"Theme '{theme_name}' applied successfully.")
             self.theme_changed.emit(theme_name)

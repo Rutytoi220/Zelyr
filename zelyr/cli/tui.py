@@ -611,6 +611,10 @@ SETTINGS_EDITING: bool = False
 ACTIVE_SPOTLESS_TIER: Optional[str] = None
 MCP_MENU_INDEX: int = 0
 MCP_MENU_ITEMS: list[dict[str, Any]] = []
+GATEWAY_MENU_INDEX: int = 0
+GATEWAY_QR_SESSION: Optional[dict[str, Any]] = None
+GATEWAY_QR_STATUS: str = ""
+GATEWAY_MENU_MESSAGE: str = ""
 CONVERSATIONS: list[dict[str, Any]] = []
 CONVERSATION_INDEX: int = 0
 CONVERSATION_FILTER: str = ""
@@ -1344,6 +1348,100 @@ def render_mcp_modal_content(modal_width: Optional[int] = None) -> FormattedText
     return FormattedText(lines)
 
 
+def _gateway_menu_actions(running: bool, has_qr: bool) -> list[dict[str, str]]:
+    toggle_label = "Turn Gateway Off" if running else "Turn Gateway On (LAN/Tailscale)"
+    qr_label = "Regenerate Pairing QR" if has_qr else "Show Pairing QR"
+    return [
+        {"action": "toggle", "label": toggle_label},
+        {"action": "qr", "label": qr_label},
+        {"action": "refresh", "label": "Refresh Status"},
+    ]
+
+
+def render_gateway_modal_content(
+    modal_width: Optional[int] = None,
+    modal_height: Optional[int] = None,
+    *,
+    status_snapshot: Optional[dict[str, Any]] = None,
+    host_info: Optional[dict[str, str]] = None,
+    qr_session: Optional[dict[str, Any]] = None,
+    qr_status: Optional[str] = None,
+) -> FormattedText:
+    """Render width-safe interactive /gateway modal with live QR + 3-number match."""
+    import sys as _sys
+    from zelyr.engine.gateway import render_qr_terminal, resolve_reachable_gateway_host
+    from zelyr.engine.gateway_daemon import get_gateway_daemon_status
+
+    if modal_width is None or modal_height is None:
+        try:
+            sz = get_app().output.get_size()
+            cols, rows = sz.columns, sz.rows
+        except Exception:
+            cols, rows = 80, 30
+        if modal_width is None:
+            modal_width = max(30, min(80, cols - 4))
+        if modal_height is None:
+            modal_height = max(12, min(32, rows - 4))
+
+    inner_width = max(24, int(modal_width) - 2)
+    narrow = inner_width < 64
+    snap = status_snapshot if status_snapshot is not None else get_gateway_daemon_status()
+    running = bool(snap.get("running"))
+    port = int(snap.get("port") or 41146)
+    hinfo = host_info if host_info is not None else resolve_reachable_gateway_host(port)
+    bind_host = str(snap.get("host") or "127.0.0.1")
+    scope = hinfo.get("scope", "Local only") if bind_host != "127.0.0.1" else "Local only"
+    adv_url = str(hinfo.get("url") or f"http://127.0.0.1:{port}")
+    eff_qr = qr_session if qr_session is not None else GATEWAY_QR_SESSION
+    eff_qr_status = qr_status if qr_status is not None else (GATEWAY_QR_STATUS or "pending")
+
+    state_txt = f"ON (pid={snap.get('pid')})" if running else "OFF"
+    state_style = "class:status_ok" if running else "class:muted"
+    lines: list[tuple[str, str]] = [
+        (state_style, _fit_modal_line(f"  Gateway: {state_txt}  ·  Scope: {scope}", inner_width)),
+        ("class:modal-text", _fit_modal_line(f"  URL: {adv_url}", inner_width)),
+        ("class:modal-text", _fit_modal_line("", inner_width)),
+    ]
+
+    actions = _gateway_menu_actions(running, eff_qr is not None)
+    cur = max(0, min(GATEWAY_MENU_INDEX, len(actions) - 1))
+    for i, item in enumerate(actions):
+        selected = i == cur
+        prefix = "  ▶ " if selected else "    "
+        style = "class:input-field" if selected else "class:modal-text"
+        lines.append((style, _fit_modal_line(f"{prefix}{item['label']}", inner_width)))
+
+    if running and bind_host != "127.0.0.1" and _sys.platform.startswith("linux"):
+        fw_hint = f"  Tip: if blocked, allow TCP {port} on tailscale0/LAN."
+        lines.append(("class:reasoning", _fit_modal_line(fw_hint, inner_width)))
+
+    if GATEWAY_MENU_MESSAGE:
+        lines.append(("class:system-alert", _fit_modal_line(f"  {GATEWAY_MENU_MESSAGE}", inner_width)))
+
+    if eff_qr and eff_qr.get("qr_uri"):
+        target = str(eff_qr.get("target_number") or eff_qr.get("code") or "")
+        rem = max(0, int(eff_qr.get("expires_at", 0)) - int(time.time())) if eff_qr.get("expires_at") else int(eff_qr.get("expires_in") or 180)
+        lines.append(("class:modal-text", _fit_modal_line("", inner_width)))
+        lines.append(("class:system-alert", _fit_modal_line(f"  Target Number: {target}  ·  {eff_qr_status}  ·  {rem}s", inner_width)))
+        qr_ascii = render_qr_terminal(str(eff_qr["qr_uri"]))
+        qr_lines = qr_ascii.splitlines() if qr_ascii else []
+        qr_w = max((len(ql) for ql in qr_lines), default=0)
+        if qr_lines and qr_w + 2 <= inner_width and int(modal_height) >= len(qr_lines) + 12:
+            for ql in qr_lines:
+                lines.append(("class:modal-text", _fit_modal_line("  " + ql, inner_width)))
+        else:
+            lines.append(("class:reasoning", _fit_modal_line("  (Widen terminal to render QR matrix)", inner_width)))
+            lines.append(("class:modal-text", _fit_modal_line(f"  URI: {eff_qr['qr_uri']}", inner_width)))
+
+    lines.append(("class:modal-text", _fit_modal_line("", inner_width)))
+    if narrow:
+        lines.append(("class:reasoning", _fit_modal_line("  ↑/↓ or j/k Select · Enter Run", inner_width)))
+        lines.append(("class:reasoning", _fit_modal_line("  Esc Close", inner_width)))
+    else:
+        lines.append(("class:reasoning", _fit_modal_line("  ↑/↓ or j/k Select · Enter Run · Esc Close", inner_width)))
+    return FormattedText(lines)
+
+
 def _fit_modal_line(text: str, inner_width: int) -> str:
     """Truncate/pad one modal line so it never overflows borders or bleeds background text."""
     w = max(16, int(inner_width))
@@ -1689,6 +1787,8 @@ def get_modal_title() -> str:
         return "Settings"
     if active_modal == "mcp":
         return "MCP Servers & Presets"
+    if active_modal == "gateway":
+        return "Mobile Gateway & QR Pairing"
     if active_modal == "effort":
         return "Effort & Cognitive Mode"
     if active_modal == "agents":
@@ -1719,6 +1819,8 @@ def get_modal_content() -> Any:
         return render_effort_modal_content()
     elif active_modal == "mcp":
         return render_mcp_modal_content()
+    elif active_modal == "gateway":
+        return render_gateway_modal_content()
     elif active_modal == "agents":
         lines = ["\n ⬡ Available Agents:\n\n"]
         for agent, desc in AGENT_REGISTRY.items():
@@ -2658,7 +2760,7 @@ def create_tui_app() -> Application[None]:
 
     # 3. TextArea (Input field for user prompt)
     def handle_accept(buff: Any) -> bool:
-        global CURRENT_SESSION_ID, CURRENT_SESSION_TITLE, CURRENT_NUM_CTX, last_ai_response, CURRENT_EFFORT, CURRENT_COGNITIVE_MODE, active_modal, effort_index, MODAL_VISIBLE, CONVERSATION_INDEX, CONVERSATION_FILTER, SETTINGS_INDEX, SETTINGS_EDITING, PROMPT_HISTORY_STRINGS, PROMPT_HISTORY_INDEX, PROMPT_HISTORY_DRAFT, LAST_SUGGESTED_LEARN_SLUG, MCP_MENU_ITEMS, MCP_MENU_INDEX, ACTIVE_SPOTLESS_TIER
+        global CURRENT_SESSION_ID, CURRENT_SESSION_TITLE, CURRENT_NUM_CTX, last_ai_response, CURRENT_EFFORT, CURRENT_COGNITIVE_MODE, active_modal, effort_index, MODAL_VISIBLE, CONVERSATION_INDEX, CONVERSATION_FILTER, SETTINGS_INDEX, SETTINGS_EDITING, PROMPT_HISTORY_STRINGS, PROMPT_HISTORY_INDEX, PROMPT_HISTORY_DRAFT, LAST_SUGGESTED_LEARN_SLUG, MCP_MENU_ITEMS, MCP_MENU_INDEX, ACTIVE_SPOTLESS_TIER, GATEWAY_MENU_INDEX, GATEWAY_MENU_MESSAGE
         text = buff.text.strip()
         if not text:
             return False
@@ -3990,6 +4092,17 @@ def create_tui_app() -> Application[None]:
                 from zelyr.engine.gateway_daemon import format_gateway_slash_command
 
                 raw_gw_args = text[len("/gateway") :].strip()
+                if not raw_gw_args:
+                    GATEWAY_MENU_INDEX = 0
+                    GATEWAY_MENU_MESSAGE = ""
+                    active_modal = "gateway"
+                    MODAL_VISIBLE = True
+                    modal_search_field.read_only = True
+                    modal_search_field.text = ""
+                    modal_search_field.prompt = "  Navigate: "
+                    get_app().layout.focus(modal_search_field)
+                    get_app().invalidate()
+                    return False
                 msg = format_gateway_slash_command(raw_gw_args)
                 chat_history.text += f"\n{msg}\n"
                 chat_history.buffer.cursor_position = len(chat_history.text)
@@ -4650,7 +4763,7 @@ def create_tui_app() -> Application[None]:
     modal_kb = KeyBindings()
     @modal_kb.add("up")
     def _model_up(event: Any) -> None:
-        global model_index, CONVERSATION_INDEX, MCP_MENU_INDEX
+        global model_index, CONVERSATION_INDEX, MCP_MENU_INDEX, GATEWAY_MENU_INDEX
         if active_modal == "conversations":
             CONVERSATION_INDEX = max(0, CONVERSATION_INDEX - 1)
         elif active_modal == "settings":
@@ -4658,13 +4771,15 @@ def create_tui_app() -> Application[None]:
             SETTINGS_INDEX = max(0, SETTINGS_INDEX - 1)
         elif active_modal == "mcp":
             MCP_MENU_INDEX = max(0, MCP_MENU_INDEX - 1)
+        elif active_modal == "gateway":
+            GATEWAY_MENU_INDEX = max(0, GATEWAY_MENU_INDEX - 1)
         else:
             model_index = max(0, model_index - 1)
         event.app.invalidate()
         
     @modal_kb.add("down")
     def _model_down(event: Any) -> None:
-        global model_index, CONVERSATION_INDEX, MCP_MENU_INDEX
+        global model_index, CONVERSATION_INDEX, MCP_MENU_INDEX, GATEWAY_MENU_INDEX
         if active_modal == "conversations":
             query = CONVERSATION_FILTER.strip().lower()
             visible = [
@@ -4679,6 +4794,8 @@ def create_tui_app() -> Application[None]:
             SETTINGS_INDEX = min(len(_settings_rows()) - 1, SETTINGS_INDEX + 1)
         elif active_modal == "mcp":
             MCP_MENU_INDEX = min(max(0, len(MCP_MENU_ITEMS) - 1), MCP_MENU_INDEX + 1)
+        elif active_modal == "gateway":
+            GATEWAY_MENU_INDEX = min(2, GATEWAY_MENU_INDEX + 1)
         else:
             model_index = min(len(filtered_model_list) - 1, model_index + 1)
         event.app.invalidate()
@@ -4716,7 +4833,7 @@ def create_tui_app() -> Application[None]:
         event.app.invalidate()
 
     _hjkl_direct_filter = Condition(
-        lambda: active_modal == "mcp" or (active_modal == "settings" and not SETTINGS_EDITING)
+        lambda: active_modal in ("mcp", "gateway") or (active_modal == "settings" and not SETTINGS_EDITING)
     )
 
     @modal_kb.add("j", filter=_hjkl_direct_filter)
@@ -4768,6 +4885,58 @@ def create_tui_app() -> Application[None]:
     @modal_kb.add("enter")
     def _model_confirm(event: Any) -> None:
         global CURRENT_EFFORT, CURRENT_COGNITIVE_MODE, MODAL_VISIBLE, active_modal, CONVERSATION_INDEX, CONVERSATION_RENAMING, CURRENT_SESSION_TITLE, SETTINGS_EDITING
+        if active_modal == "gateway":
+            global GATEWAY_MENU_INDEX, GATEWAY_QR_SESSION, GATEWAY_QR_STATUS, GATEWAY_MENU_MESSAGE
+            from zelyr.engine.gateway import poll_qr_pairing_status, resolve_reachable_gateway_host, start_qr_pairing_over_http
+            from zelyr.engine.gateway_daemon import get_gateway_daemon_status, start_gateway_daemon, stop_gateway_daemon
+
+            snap = get_gateway_daemon_status()
+            running = bool(snap.get("running"))
+            port = int(snap.get("port") or 41146)
+            actions = _gateway_menu_actions(running, GATEWAY_QR_SESSION is not None)
+            if 0 <= GATEWAY_MENU_INDEX < len(actions):
+                chosen = actions[GATEWAY_MENU_INDEX]["action"]
+                if chosen == "toggle":
+                    if running:
+                        stop_gateway_daemon()
+                        GATEWAY_QR_SESSION = None
+                        GATEWAY_QR_STATUS = ""
+                        GATEWAY_MENU_MESSAGE = "Gateway stopped."
+                    else:
+                        # Always bind non-loopback with bearer auth strictly enabled (never --no-token).
+                        res = start_gateway_daemon(host="0.0.0.0", port=port)
+                        GATEWAY_MENU_MESSAGE = (
+                            f"Gateway started (pid={res.get('pid')}, auth enabled)."
+                            if res.get("ok")
+                            else f"Start failed: {res.get('error')}"
+                        )
+                elif chosen == "qr":
+                    if not running:
+                        start_res = start_gateway_daemon(host="0.0.0.0", port=port)
+                        if not start_res.get("ok"):
+                            GATEWAY_MENU_MESSAGE = f"Start failed: {start_res.get('error')}"
+                            event.app.invalidate()
+                            return
+                    hinfo = resolve_reachable_gateway_host(port)
+                    sess = start_qr_pairing_over_http(port=port, host_url=hinfo["url"])
+                    if sess.get("ok"):
+                        GATEWAY_QR_SESSION = sess
+                        GATEWAY_QR_STATUS = "pending"
+                        GATEWAY_MENU_MESSAGE = "Scan QR and tap matching number on phone."
+                    else:
+                        GATEWAY_MENU_MESSAGE = f"QR failed: {sess.get('error')}"
+                elif chosen == "refresh":
+                    if GATEWAY_QR_SESSION and GATEWAY_QR_SESSION.get("pairing_id"):
+                        poll = poll_qr_pairing_status(port, str(GATEWAY_QR_SESSION["pairing_id"]))
+                        GATEWAY_QR_STATUS = str(poll.get("status") or "pending")
+                        if GATEWAY_QR_STATUS == "confirmed":
+                            GATEWAY_MENU_MESSAGE = "Mobile device paired!"
+                        else:
+                            GATEWAY_MENU_MESSAGE = f"Status: {GATEWAY_QR_STATUS}"
+                    else:
+                        GATEWAY_MENU_MESSAGE = "Status refreshed."
+            event.app.invalidate()
+            return
         if active_modal == "mcp":
             global MCP_MENU_ITEMS, MCP_MENU_INDEX, ACTIVE_SPOTLESS_TIER
             if MCP_MENU_ITEMS and 0 <= MCP_MENU_INDEX < len(MCP_MENU_ITEMS):
@@ -5007,6 +5176,8 @@ def create_tui_app() -> Application[None]:
             rows = get_app().output.get_size().rows
             if active_modal == "settings":
                 preferred = len(_settings_rows()) + 8
+            elif active_modal == "gateway":
+                preferred = 32 if GATEWAY_QR_SESSION else 14
             elif active_modal in ["model", "trace"]:
                 preferred = 22
             else:
@@ -5308,20 +5479,22 @@ def create_tui_app() -> Application[None]:
             chat_history.buffer.cursor_position = len(chat_history.text)
 
     def _modal_nav_up() -> None:
-        global SETTINGS_INDEX, CONVERSATION_INDEX, model_index, effort_index, MCP_MENU_INDEX
+        global SETTINGS_INDEX, CONVERSATION_INDEX, model_index, effort_index, MCP_MENU_INDEX, GATEWAY_MENU_INDEX
         if active_modal == "settings":
             SETTINGS_INDEX = max(0, SETTINGS_INDEX - 1)
         elif active_modal == "conversations":
             CONVERSATION_INDEX = max(0, CONVERSATION_INDEX - 1)
         elif active_modal == "mcp":
             MCP_MENU_INDEX = max(0, MCP_MENU_INDEX - 1)
+        elif active_modal == "gateway":
+            GATEWAY_MENU_INDEX = max(0, GATEWAY_MENU_INDEX - 1)
         elif active_modal == "model":
             model_index = max(0, model_index - 1)
         elif active_modal == "effort":
             effort_index = max(0, effort_index - 1)
 
     def _modal_nav_down() -> None:
-        global SETTINGS_INDEX, CONVERSATION_INDEX, model_index, effort_index, MCP_MENU_INDEX
+        global SETTINGS_INDEX, CONVERSATION_INDEX, model_index, effort_index, MCP_MENU_INDEX, GATEWAY_MENU_INDEX
         if active_modal == "settings":
             SETTINGS_INDEX = min(len(_settings_rows()) - 1, SETTINGS_INDEX + 1)
         elif active_modal == "conversations":
@@ -5335,6 +5508,8 @@ def create_tui_app() -> Application[None]:
             CONVERSATION_INDEX = min(max(0, len(visible) - 1), CONVERSATION_INDEX + 1)
         elif active_modal == "mcp":
             MCP_MENU_INDEX = min(max(0, len(MCP_MENU_ITEMS) - 1), MCP_MENU_INDEX + 1)
+        elif active_modal == "gateway":
+            GATEWAY_MENU_INDEX = min(2, GATEWAY_MENU_INDEX + 1)
         elif active_modal == "model":
             model_index = min(max(0, len(filtered_model_list) - 1), model_index + 1)
         elif active_modal == "effort":

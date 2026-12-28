@@ -162,3 +162,76 @@ def test_qr_expired_session_rejects_cleanly() -> None:
     )
     assert res["ok"] is False
     assert res["status"] == "expired"
+
+
+def test_resolve_reachable_gateway_host_priority() -> None:
+    from zelyr.engine.gateway import resolve_reachable_gateway_host
+
+    # 1. tailscale serve HTTPS wins over everything.
+    r1 = resolve_reachable_gateway_host(
+        41146,
+        tailscale_serve_fn=lambda: "https://my-pc.tailnet.ts.net",
+        tailscale_ip_fn=lambda: "100.100.33.1",
+        lan_ip_fn=lambda: "192.168.1.42",
+    )
+    assert r1 == {"url": "https://my-pc.tailnet.ts.net", "host": "my-pc.tailnet.ts.net", "scope": "Tailscale"}
+
+    # 2. tailscale0 IPv4 wins over LAN IPv4.
+    r2 = resolve_reachable_gateway_host(
+        41146,
+        tailscale_serve_fn=lambda: None,
+        tailscale_ip_fn=lambda: "100.100.33.1",
+        lan_ip_fn=lambda: "192.168.1.42",
+    )
+    assert r2 == {"url": "http://100.100.33.1:41146", "host": "100.100.33.1", "scope": "Tailscale"}
+    assert "127.0.0.1" not in r2["url"]
+
+    # 3. LAN IPv4 wins over loopback fallback.
+    r3 = resolve_reachable_gateway_host(
+        41146,
+        tailscale_serve_fn=lambda: None,
+        tailscale_ip_fn=lambda: None,
+        lan_ip_fn=lambda: "192.168.1.42",
+    )
+    assert r3 == {"url": "http://192.168.1.42:41146", "host": "192.168.1.42", "scope": "LAN"}
+    assert "127.0.0.1" not in r3["url"]
+
+    # 4. Fallback only when no Tailscale/LAN exists.
+    r4 = resolve_reachable_gateway_host(
+        41146,
+        tailscale_serve_fn=lambda: None,
+        tailscale_ip_fn=lambda: None,
+        lan_ip_fn=lambda: None,
+    )
+    assert r4["scope"] == "Local only"
+
+
+def test_gateway_modal_narrow_and_wide_no_overflow() -> None:
+    from zelyr.cli import tui
+
+    fake_snap = {"running": True, "pid": 4242, "host": "0.0.0.0", "port": 41146}
+    fake_host = {"url": "http://100.100.33.1:41146", "host": "100.100.33.1", "scope": "Tailscale"}
+    fake_qr = {
+        "pairing_id": "pid_test",
+        "target_number": "42",
+        "expires_in": 180,
+        "qr_uri": "zelyr://pair?host=http%3A%2F%2F100.100.33.1%3A41146&id=pid_test&nonce=nce_test",
+    }
+    for modal_w, modal_h in ((56, 20), (96, 34)):
+        inner_w = modal_w - 2
+        ft = tui.render_gateway_modal_content(
+            modal_width=modal_w,
+            modal_height=modal_h,
+            status_snapshot=fake_snap,
+            host_info=fake_host,
+            qr_session=fake_qr,
+            qr_status="pending",
+        )
+        assert all(isinstance(x, tuple) and len(x) == 2 for x in ft)
+        text = "".join(t for _, t in ft)
+        for line in text.splitlines():
+            assert len(line) <= inner_w, f"gateway modal overflow ({len(line)} > {inner_w}): {line!r}"
+        assert "Target Number: 42" in text
+        assert "Esc Close" in text
+        if modal_w == 56:
+            assert "Widen terminal" in text

@@ -166,7 +166,9 @@ def test_mainwindow_zelyr_org_layout_and_no_legacy_text(qapp, tmp_path, monkeypa
         assert "Basic" not in joined
         assert "Strict" not in joined
         assert window._chat_display.welcome is not None
-        assert window._chat_display.input_bar.send_btn.text() == "➤"
+        assert not window._chat_display.input_bar.send_btn.icon().isNull()
+        assert window._chat_display.input_bar.send_btn.accessibleName() == "Send message"
+        assert window._chat_display.input_bar.send_btn.property("streaming") == "false"
     finally:
         window.deleteLater()
         bridge.deleteLater()
@@ -240,9 +242,12 @@ def test_thought_card_toggle_and_streaming_stop_button(qapp, tmp_path, monkeypat
         assert card.body.isHidden()
 
         window._chat_display.set_streaming(True)
-        assert window._chat_display.input_bar.send_btn.text() == "■"
+        assert window._chat_display.input_bar.send_btn.property("streaming") == "true"
+        assert window._chat_display.input_bar.send_btn.accessibleName() == "Stop generation"
+        assert not window._chat_display.input_bar.send_btn.icon().isNull()
         window._chat_display.input_bar.stop_requested.emit()
-        assert window._chat_display.input_bar.send_btn.text() == "➤"
+        assert window._chat_display.input_bar.send_btn.property("streaming") == "false"
+        assert window._chat_display.input_bar.send_btn.accessibleName() == "Send message"
     finally:
         window.deleteLater()
         bridge.deleteLater()

@@ -415,7 +415,7 @@ class MainWindow(QMainWindow):
         self.sidebar.delete_requested.connect(self._delete_session)
         self.sidebar.skills_memory_requested.connect(self._show_skills_memory)
         self.sidebar.settings_requested.connect(self._show_settings)
-        self.sidebar.collapse_requested.connect(self._toggle_sidebar)
+        self.sidebar.collapse_requested.connect(lambda: self._toggle_sidebar(animate=True))
         self.sidebar.mode_changed.connect(self._on_mode_changed)
         self.sidebar.set_runtime_status("● Local Mode", True)
         self.splitter.addWidget(self.sidebar)
@@ -425,6 +425,7 @@ class MainWindow(QMainWindow):
         workspace_layout = QVBoxLayout(workspace)
         workspace_layout.setContentsMargins(0, 0, 0, 0)
         workspace_layout.setSpacing(0)
+        self._init_autonomy_panel()
         self.workspace_bar = self._build_workspace_bar()
         workspace_layout.addWidget(self.workspace_bar)
         self._chat_display = ModernChatDisplay(self)
@@ -485,10 +486,12 @@ class MainWindow(QMainWindow):
         self._register_local_shortcuts()
         # (geometry test bubbles removed — watermark shows cleanly on startup)
         
-        # Init startup status
+        # Keep sidebar footer as the single clean "● Local Mode" indicator;
+        # keep hidden attribute for any legacy caller referencing _startup_status.
         self._startup_status = QLabel("● Local Mode")
         self._startup_status.setObjectName("runtimeStatus")
-        self.statusBar().addWidget(self._startup_status)
+        self._startup_status.hide()
+        self.statusBar().hide()
 
         self._apply_theme()
         self._theme_manager.theme_changed.connect(self._apply_theme)
@@ -498,7 +501,9 @@ class MainWindow(QMainWindow):
         self._refresh_routine_telemetry()
         self._refresh_mcp_telemetry()
         self._refresh_accel_telemetry()
-        self._init_autonomy_panel()
+        self.title_edit.deselect()
+        self.title_edit.setCursorPosition(0)
+        self.title_edit.clearFocus()
 
     def _init_autonomy_panel(self) -> None:
         """Create the collapsible Autonomy & Ops dock (workflows, goals, approvals)."""
@@ -570,21 +575,42 @@ class MainWindow(QMainWindow):
             if widget is not None:
                 widget.deleteLater()
 
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        def _clear_title_selection() -> None:
+            te = getattr(self, "title_edit", None)
+            if te is not None:
+                te.deselect()
+                te.setCursorPosition(0)
+                te.clearFocus()
+            chat = getattr(self, "_chat_display", None)
+            if chat is not None and getattr(chat, "input_bar", None) is not None:
+                chat.input_bar.input_area.setFocus()
+        QTimer.singleShot(0, _clear_title_selection)
+
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         w = self.width()
+        prev_w = getattr(self, "_last_responsive_width", w)
+        self._last_responsive_width = w
         dock = getattr(self, "_autonomy_dock", None)
         if w < 1100 and dock is not None and not dock.isHidden():
             dock.hide()
         sidebar = getattr(self, "sidebar", None)
+        expand_btn = getattr(self, "sidebar_expand_btn", None)
         if sidebar is not None:
-            if w < 900 and sidebar.isVisible():
+            # Only auto-collapse when crossing below 900px, not when user
+            # explicitly opened the sidebar in a narrow window.
+            if w < 900 and prev_w >= 900 and sidebar.isVisible() and not getattr(self, "_sidebar_user_opened", False):
                 sidebar.hide()
                 self._sidebar_auto_collapsed = True
             elif w >= 900 and getattr(self, "_sidebar_auto_collapsed", False):
                 sidebar.show()
                 sidebar.setFixedWidth(260)
                 self._sidebar_auto_collapsed = False
+                self._sidebar_user_opened = False
+            if expand_btn is not None:
+                expand_btn.setVisible(not sidebar.isVisible())
 
     def _toggle_autonomy_panel(self) -> None:
         dock = getattr(self, "_autonomy_dock", None)
@@ -725,17 +751,31 @@ class MainWindow(QMainWindow):
     def _build_workspace_bar(self) -> QFrame:
         bar = QFrame()
         bar.setObjectName("workspaceBar")
-        bar.setFixedHeight(52)
+        bar.setFixedHeight(44)
         layout = QHBoxLayout(bar)
-        layout.setContentsMargins(18, 0, 18, 0)
-        layout.setSpacing(10)
+        layout.setContentsMargins(16, 0, 16, 0)
+        layout.setSpacing(6)
+
+        icons_dir = Path(__file__).resolve().parent / "assets" / "icons"
+        self.sidebar_expand_btn = QPushButton()
+        self.sidebar_expand_btn.setObjectName("sidebarCollapseBtn")
+        self.sidebar_expand_btn.setIcon(QIcon(str(icons_dir / "sidebar-open.svg")))
+        self.sidebar_expand_btn.setIconSize(QSize(16, 16))
+        self.sidebar_expand_btn.setFixedSize(30, 30)
+        self.sidebar_expand_btn.setToolTip("Show sidebar")
+        self.sidebar_expand_btn.clicked.connect(lambda: self._toggle_sidebar(animate=True))
+        self.sidebar_expand_btn.hide()
+        layout.addWidget(self.sidebar_expand_btn)
 
         self.title_edit = QLineEdit()
         self.title_edit.setObjectName("conversationTitleEdit")
-        self.title_edit.setMinimumWidth(180)
-        self.title_edit.setMaximumWidth(360)
+        self.title_edit.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.title_edit.setMinimumWidth(120)
+        self.title_edit.setMaximumWidth(210)
         self.title_edit.editingFinished.connect(self._rename_active_from_title)
         layout.addWidget(self.title_edit)
+
+        layout.addStretch(1)
 
         cfg = get_config()
         self.preset_selector = QComboBox()
@@ -820,8 +860,6 @@ class MainWindow(QMainWindow):
         self.autonomy_toggle_btn.setToolTip("Toggle the Autonomy & Ops panel")
         self.autonomy_toggle_btn.clicked.connect(lambda _checked=False: self._toggle_autonomy_panel())
         layout.addWidget(self.autonomy_toggle_btn)
-
-        layout.addStretch()
 
         policy_frame = QFrame()
         policy_frame.setObjectName("policySwitcher")
@@ -1170,9 +1208,44 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
-    def _toggle_sidebar(self) -> None:
-        new_width = 0 if self.sidebar.width() > 0 else 260
-        self.sidebar.setFixedWidth(new_width)
+    def _toggle_sidebar(self, animate: bool = False) -> None:
+        from zelyr.gui.widgets.animations import SIDEBAR_MS, animate_property, animations_enabled
+
+        expanding = (not self.sidebar.isVisible()) or self.sidebar.width() == 0
+        target = 260 if expanding else 0
+        expand_btn = getattr(self, "sidebar_expand_btn", None)
+        self._sidebar_user_opened = expanding
+        self._sidebar_auto_collapsed = not expanding
+
+        if not animate or not animations_enabled():
+            self.sidebar.setVisible(expanding)
+            if expanding:
+                self.sidebar.setFixedWidth(target)
+                self.sidebar.raise_()
+            else:
+                self.sidebar.setFixedWidth(0)
+            if expand_btn is not None:
+                expand_btn.setVisible(not expanding)
+            return
+
+        if expanding:
+            self.sidebar.setMinimumWidth(0)
+            self.sidebar.setMaximumWidth(0)
+            self.sidebar.show()
+            self.sidebar.raise_()
+            if expand_btn is not None:
+                expand_btn.hide()
+
+        start = self.sidebar.width() if self.sidebar.isVisible() else 0
+
+        def _finish() -> None:
+            self.sidebar.setVisible(expanding)
+            self.sidebar.setFixedWidth(target)
+            if expand_btn is not None:
+                expand_btn.setVisible(not expanding)
+
+        self.sidebar.setMinimumWidth(0)
+        animate_property(self.sidebar, "maximumWidth", start, target, duration_ms=SIDEBAR_MS, on_finished=_finish)
 
     def _ensure_skills_memory_drawer(self) -> SkillsMemoryDrawer:
         drawer = getattr(self, "_skills_memory_drawer", None)
@@ -1625,30 +1698,6 @@ class MainWindow(QMainWindow):
         dialog.show()
         search_input.setFocus()
         return dialog
-
-    def _toggle_sidebar(self) -> None:
-        """Collapse or restore the sidebar via the splitter with smooth Notion OutExpo animation."""
-        from PySide6.QtCore import QVariantAnimation, QEasingCurve
-        sizes = self.splitter.sizes()
-        total_width = sum(sizes)
-        current_width = sizes[0]
-        target_width = 0 if current_width > 0 else 280
-
-        if hasattr(self, "_sidebar_anim") and self._sidebar_anim.state() == QVariantAnimation.State.Running:
-            self._sidebar_anim.stop()
-
-        self._sidebar_anim = QVariantAnimation(self)
-        self._sidebar_anim.setDuration(220)
-        self._sidebar_anim.setEasingCurve(QEasingCurve.Type.OutExpo)
-        self._sidebar_anim.setStartValue(current_width)
-        self._sidebar_anim.setEndValue(target_width)
-
-        def _step(val):
-            w = int(val)
-            self.splitter.setSizes([w, max(0, total_width - w)])
-
-        self._sidebar_anim.valueChanged.connect(_step)
-        self._sidebar_anim.start()
 
     def _on_clear_chat(self) -> None:
         """Clear all bubbles from the chat view."""
