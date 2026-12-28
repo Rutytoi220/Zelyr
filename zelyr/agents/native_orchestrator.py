@@ -2836,8 +2836,22 @@ class NativeOrchestrator:
 
                 from zelyr.agents.actuator_arbiter import ActuatorArbiter as _CtxArbiter
 
+                cwd_path = os.getcwd()
+                cwd_entries: List[str] = []
+                try:
+                    with os.scandir(cwd_path) as it:
+                        for entry in it:
+                            if entry.name.startswith("."):
+                                continue
+                            cwd_entries.append(f"{entry.name}/" if entry.is_dir(follow_symlinks=False) else entry.name)
+                            if len(cwd_entries) >= 12:
+                                break
+                except OSError:
+                    cwd_entries = []
+                entries_hint = f" | entries: {', '.join(sorted(cwd_entries))}" if cwd_entries else ""
+                cwd_header = f'[Workspace CWD: "{cwd_path}"{entries_hint}]'
+
                 if _CtxArbiter.has_pure_repo_coding_intent(raw_user_for_ctx):
-                    cwd_header = f'[Workspace CWD: "{os.getcwd()}"]'
                     for msg in reversed(payload.get("messages", [])):
                         if msg.get("role") == "user":
                             content = msg.get("content", "")
@@ -2854,21 +2868,21 @@ class NativeOrchestrator:
                             break
                 else:
                     active_win_header = await self.get_active_window_context()
-                    if active_win_header:
-                        for msg in reversed(payload.get("messages", [])):
-                            if msg.get("role") == "user":
-                                content = msg.get("content", "")
-                                if isinstance(content, str):
-                                    if "[Active Window:" not in content:
-                                        msg["content"] = f"{active_win_header}\n{content}"
-                                elif isinstance(content, list):
-                                    for part in content:
-                                        if isinstance(part, dict) and part.get("type") == "text":
-                                            t = part.get("text", "")
-                                            if "[Active Window:" not in t:
-                                                part["text"] = f"{active_win_header}\n{t}"
-                                            break
-                                break
+                    combined_header = f"{cwd_header}\n{active_win_header}" if active_win_header else cwd_header
+                    for msg in reversed(payload.get("messages", [])):
+                        if msg.get("role") == "user":
+                            content = msg.get("content", "")
+                            if isinstance(content, str):
+                                if "[Workspace CWD:" not in content:
+                                    msg["content"] = f"{combined_header}\n{content}"
+                            elif isinstance(content, list):
+                                for part in content:
+                                    if isinstance(part, dict) and part.get("type") == "text":
+                                        t = part.get("text", "")
+                                        if "[Workspace CWD:" not in t:
+                                            part["text"] = f"{combined_header}\n{t}"
+                                        break
+                            break
 
             # Query relevance-based persistent memory (Phase 2 token-budgeted hydration)
             user_prompt = ""
