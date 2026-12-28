@@ -1499,7 +1499,7 @@ def _build_tui_style(transparent: bool = True) -> Style:
         "ctx.tools": f"{base_bg} #e0af68",
         "ctx.free": f"{base_bg} #414868",
         "scrollbar.background": surface_bg,
-        "scrollbar.button": "#33364d",
+        "scrollbar.button": "bg:#33364d",
     })
 
 
@@ -2767,16 +2767,6 @@ def create_tui_app() -> Application[None]:
                 return False
             if cmd == "/context":
                 cfg = get_config()
-                if len(parts) == 1:
-                    SETTINGS_INDEX = 4  # Context Window row
-                    active_modal = "settings"
-                    MODAL_VISIBLE = True
-                    modal_search_field.read_only = True
-                    modal_search_field.text = ""
-                    modal_search_field.prompt = "  Navigate: "
-                    get_app().layout.focus(modal_search_field)
-                    get_app().invalidate()
-                    return False
                 if len(parts) > 1:
                     parsed = parse_num_ctx_value(parts[1])
                     if parsed is None:
