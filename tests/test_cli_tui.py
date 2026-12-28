@@ -427,16 +427,22 @@ def test_tui_command_palette_order_and_obsidian_style(monkeypatch: pytest.Monkey
     assert "/routine" in {c.text for c in completions}
     assert all(c.display_meta_text for c in completions)
 
-    assert style.get_attrs_for_style_str("class:canvas").bgcolor == "11121a"
-    assert style.get_attrs_for_style_str("class:header").bgcolor == "11121a"
-    assert style.get_attrs_for_style_str("class:composer").bgcolor == "191a26"
+    # Default TUI mode is transparent (bg:default); opaque fallback keeps obsidian fills.
+    assert style.get_attrs_for_style_str("class:canvas").bgcolor == "default"
+    assert style.get_attrs_for_style_str("class:header").bgcolor == "default"
+    assert style.get_attrs_for_style_str("class:composer").bgcolor == "default"
     assert style.get_attrs_for_style_str("class:border").color == "33364d"
     assert style.get_attrs_for_style_str("class:text").color == "e6e6f0"
     assert style.get_attrs_for_style_str("class:muted").color == "9a9ab2"
 
-    menu = style.get_attrs_for_style_str("class:completion-menu.completion")
+    opaque_style = tui_mod._build_tui_style(transparent=False)
+    assert opaque_style.get_attrs_for_style_str("class:canvas").bgcolor == "11121a"
+    assert opaque_style.get_attrs_for_style_str("class:header").bgcolor == "11121a"
+    assert opaque_style.get_attrs_for_style_str("class:composer").bgcolor == "191a26"
+
+    menu = opaque_style.get_attrs_for_style_str("class:completion-menu.completion")
     selected = style.get_attrs_for_style_str("class:completion-menu.completion.current")
-    meta = style.get_attrs_for_style_str("class:completion-menu.meta.completion")
+    meta = opaque_style.get_attrs_for_style_str("class:completion-menu.meta.completion")
     meta_selected = style.get_attrs_for_style_str("class:completion-menu.meta.completion.current")
     assert menu.bgcolor == "191a26"
     assert selected.bgcolor == "26233a"
@@ -445,7 +451,8 @@ def test_tui_command_palette_order_and_obsidian_style(monkeypatch: pytest.Monkey
     assert meta.bgcolor == "191a26"
     assert meta_selected.bgcolor == "26233a"
     assert selected.bgcolor != menu.bgcolor
-    assert style.get_attrs_for_style_str("class:scrollbar.background").bgcolor == "191a26"
+    assert style.get_attrs_for_style_str("class:scrollbar.background").bgcolor == "default"
+    assert opaque_style.get_attrs_for_style_str("class:scrollbar.background").bgcolor == "191a26"
     assert style.get_attrs_for_style_str("class:scrollbar.button").bgcolor == "33364d"
 
 

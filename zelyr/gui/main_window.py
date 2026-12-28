@@ -372,7 +372,8 @@ class MainWindow(QMainWindow):
         self._streaming_bubble = None
         self._streaming_text = ''
         self.setWindowTitle('Zelyr Pro — Sovereign AI')
-        self.setMinimumSize(800, 600)
+        self.setMinimumSize(480, 420)
+        self._sidebar_auto_collapsed = False
         self.resize(1000, 750)
         self._theme_manager = get_theme_manager()
 
@@ -506,10 +507,12 @@ class MainWindow(QMainWindow):
         dock = QDockWidget("Autonomy & Ops", self)
         dock.setObjectName("autonomyDock")
         dock.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea)
+        dock.setMinimumWidth(260)
         container = QWidget()
+        container.setMinimumWidth(240)
         outer = QVBoxLayout(container)
-        outer.setContentsMargins(8, 8, 8, 8)
-        outer.setSpacing(6)
+        outer.setContentsMargins(10, 10, 10, 10)
+        outer.setSpacing(8)
 
         self.autonomy_briefing_label = QLabel("Loading workstation briefing...")
         self.autonomy_briefing_label.setWordWrap(True)
@@ -521,8 +524,15 @@ class MainWindow(QMainWindow):
         refresh_btn.clicked.connect(lambda _checked=False: self.refresh_autonomy_panel())
         outer.addWidget(refresh_btn)
 
+        self._autonomy_ops_host = QVBoxLayout()
+        self._autonomy_ops_host.setContentsMargins(0, 0, 0, 0)
+        self._autonomy_ops_host.setSpacing(6)
+        outer.addLayout(self._autonomy_ops_host)
+
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         inner = QWidget()
         sections = QVBoxLayout(inner)
         sections.setContentsMargins(0, 0, 0, 0)
@@ -543,6 +553,7 @@ class MainWindow(QMainWindow):
 
         dock.setWidget(container)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
+        dock.hide()
         self._autonomy_dock = dock
         self._autonomy_workflow_names = []
         self._autonomy_goal_ids = []
@@ -558,6 +569,22 @@ class MainWindow(QMainWindow):
             widget = item.widget() if item is not None else None
             if widget is not None:
                 widget.deleteLater()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        w = self.width()
+        dock = getattr(self, "_autonomy_dock", None)
+        if w < 1100 and dock is not None and not dock.isHidden():
+            dock.hide()
+        sidebar = getattr(self, "sidebar", None)
+        if sidebar is not None:
+            if w < 900 and sidebar.isVisible():
+                sidebar.hide()
+                self._sidebar_auto_collapsed = True
+            elif w >= 900 and getattr(self, "_sidebar_auto_collapsed", False):
+                sidebar.show()
+                sidebar.setFixedWidth(260)
+                self._sidebar_auto_collapsed = False
 
     def _toggle_autonomy_panel(self) -> None:
         dock = getattr(self, "_autonomy_dock", None)
@@ -822,6 +849,22 @@ class MainWindow(QMainWindow):
         self.thinking_toggle.clicked.connect(self._on_thinking_toggled)
         self._refresh_thinking_toggle()
         layout.addWidget(self.thinking_toggle)
+
+        # Keep secondary telemetry pills and policy switcher inside Autonomy dock
+        # so the top bar stays calm and uncluttered at every window size.
+        ops_host = getattr(self, "_autonomy_ops_host", None)
+        if ops_host is not None:
+            for secondary in (
+                self.preset_selector,
+                self.endpoint_badge,
+                policy_frame,
+                self.context_telemetry_label,
+                self.pty_telemetry_label,
+                self.routine_telemetry_label,
+                self.mcp_telemetry_label,
+                self.accel_telemetry_label,
+            ):
+                ops_host.addWidget(secondary)
 
         self._skills_memory_drawer = SkillsMemoryDrawer(self)
         self._skills_memory_drawer.pty_sessions_changed.connect(self._refresh_pty_telemetry)

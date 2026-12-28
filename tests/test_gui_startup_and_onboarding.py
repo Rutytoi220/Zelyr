@@ -2619,10 +2619,11 @@ def test_mainwindow_autonomy_panel_workflows_goals_and_approvals(qapp, tmp_path,
         window.refresh_autonomy_panel()
         assert "Approvals: 0 pending" in window.autonomy_briefing_label.text()
 
-        window._toggle_autonomy_panel()
         assert window._autonomy_dock.isHidden() is True
         window._toggle_autonomy_panel()
         assert window._autonomy_dock.isHidden() is False
+        window._toggle_autonomy_panel()
+        assert window._autonomy_dock.isHidden() is True
     finally:
         window.deleteLater()
         bridge.deleteLater()

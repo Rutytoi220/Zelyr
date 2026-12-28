@@ -991,11 +991,15 @@ QPushButton#settings_btn:pressed {
     border-right: 1px solid #26283b;
 }
 #sidebarBrandZ, #sidebarBrandName {
+    background: transparent;
+    border: none;
     color: #f4f4f6;
     font-size: 18px;
     font-weight: 800;
 }
 #sidebarBrandDot {
+    background: transparent;
+    border: none;
     color: #a78bfa;
     font-size: 18px;
     font-weight: 800;
@@ -1217,14 +1221,30 @@ QPushButton#settings_btn:pressed {
     padding: 5px 12px;
     font-size: 11px;
 }
+#welcomePage {
+    background: transparent;
+    border: none;
+}
 #welcomeHero {
+    background: transparent;
+    border: none;
     color: #f4f4f6;
     font-size: 32px;
     font-weight: 800;
 }
 #welcomeTagline {
+    background: transparent;
+    border: none;
     color: #9898b0;
     font-size: 14px;
+}
+#autonomyDock {
+    background: #13141f;
+    border-left: 1px solid #26283b;
+}
+#autonomyDock QScrollArea, #autonomyDock QScrollArea > QWidget > QWidget {
+    background: transparent;
+    border: none;
 }
 #starterCard {
     background: #181926;
