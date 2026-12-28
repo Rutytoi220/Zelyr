@@ -21,6 +21,131 @@ from typing import Any, Dict, Optional
 SPOTLESS_SAFE_VRAM_LIMIT_GB = 7.2
 DEFAULT_SPOTLESS_PLUGINS = "arms"
 
+SPOTLESS_MODEL_ENTRIES: tuple[Dict[str, Any], ...] = (
+    {
+        "id": "spotless:4b",
+        "tier": "4b",
+        "label": "spotless:4b  · 4B NF4 (~3.2 GB VRAM · recommended)",
+        "est_vram_gb": 3.2,
+    },
+    {
+        "id": "spotless:2b",
+        "tier": "2b",
+        "label": "spotless:2b  · 2B (~4.5 GB VRAM)",
+        "est_vram_gb": 4.5,
+    },
+    {
+        "id": "spotless:atspi",
+        "tier": "atspi",
+        "label": "spotless:atspi · AT-SPI2 tree (0 GB VRAM)",
+        "est_vram_gb": 0.0,
+    },
+)
+
+SPOTLESS_MODEL_MAP: Dict[str, Dict[str, Any]] = {
+    entry["id"]: entry for entry in SPOTLESS_MODEL_ENTRIES
+}
+
+
+def is_spotless_selector(model_name: Optional[str]) -> bool:
+    """Return True if ``model_name`` is a built-in Spotless vision-action selector."""
+    return str(model_name or "").strip().lower() in SPOTLESS_MODEL_MAP
+
+
+def build_spotless_preset_env(tier: str = "4b", *, dry_run: bool = True) -> Dict[str, str]:
+    """Build safe default environment variables for the ``spotless`` MCP preset."""
+    clean_tier = str(tier or "4b").strip().lower() or "4b"
+    return {
+        "SPOTLESS_PLUGINS": DEFAULT_SPOTLESS_PLUGINS,
+        "SPOTLESS_DRY_RUN": "1" if is_dry_run_enforced(dry_run) else "0",
+        "SPOTLESS_TIER": clean_tier,
+    }
+
+
+def activate_spotless_model(
+    selector: str,
+    *,
+    active_local_model: Optional[str] = None,
+    spotless_dir: Optional[str] = None,
+    socket_path: Optional[Path] = None,
+    used_vram_gb: Optional[float] = None,
+    config: Any = None,
+) -> Dict[str, Any]:
+    """Activate a Spotless vision-action tier without replacing the active chat LLM."""
+    key = str(selector or "").strip().lower()
+    entry = SPOTLESS_MODEL_MAP.get(key)
+    if entry is None:
+        return {
+            "ok": False,
+            "error": f"Unknown Spotless selector '{selector}'. Available: {', '.join(SPOTLESS_MODEL_MAP)}.",
+        }
+
+    tier = str(entry["tier"])
+    est_vram = float(entry["est_vram_gb"])
+    vram_check = check_vram_safety(
+        used_vram_gb=used_vram_gb,
+        estimated_spotless_gb=est_vram,
+        active_local_model=active_local_model,
+    )
+    warning = vram_check.get("warning") if est_vram > 0 else None
+
+    target_dir = Path(spotless_dir) if spotless_dir else Path.home() / "Projects" / "spotless"
+    sock = Path(socket_path) if socket_path is not None else default_spotless_socket_path()
+    daemon_live = sock.exists()
+    installed = target_dir.is_dir() or bool(shutil.which("spotless"))
+
+    if not daemon_live and not installed:
+        return {
+            "ok": False,
+            "selector": key,
+            "tier": tier,
+            "warning": warning,
+            "message": (
+                f"[Spotless] Not installed at {target_dir} (and 'spotless' is not on PATH). "
+                "Install Rutytoi220/spotless to enable desktop vision-action."
+            ),
+        }
+
+    env = build_spotless_preset_env(tier=tier, dry_run=True)
+    mcp_spec = build_spotless_mcp_command(spotless_dir=str(target_dir), dry_run=True)
+    mcp_spec["env"] = env
+
+    if config is not None:
+        try:
+            from zelyr.tools.mcp_client import get_mcp_servers, set_mcp_servers
+
+            servers = get_mcp_servers(config)
+            servers["spotless"] = {
+                "command": mcp_spec["command"][0],
+                "args": mcp_spec["command"][1:],
+                "env": env,
+                "preset": "spotless",
+            }
+            set_mcp_servers(config, servers)
+            if hasattr(config, "save"):
+                config.save()
+        except Exception:
+            pass
+
+    if daemon_live:
+        msg = f"[Spotless] Connected to warm daemon at {sock} (tier={tier}, dry_run=1)."
+    else:
+        msg = (
+            f"[Spotless] Registered MCP preset 'spotless' (tier={tier}, dry_run=1). "
+            "Start warm daemon anytime with `SPOTLESS_PLUGINS=arms SPOTLESS_DRY_RUN=1 spotless daemon`."
+        )
+    if warning:
+        msg += f"\n  ⚠ {warning}"
+    return {
+        "ok": True,
+        "selector": key,
+        "tier": tier,
+        "daemon_live": daemon_live,
+        "warning": warning,
+        "env": env,
+        "message": msg,
+    }
+
 
 def default_spotless_socket_path() -> Path:
     """Resolve the Spotless warm Unix-socket path."""

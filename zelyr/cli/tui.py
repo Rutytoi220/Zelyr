@@ -608,6 +608,9 @@ AUTO_SCROLL: bool = True
 MOUSE_CAPTURE: bool = True
 SETTINGS_INDEX: int = 0
 SETTINGS_EDITING: bool = False
+ACTIVE_SPOTLESS_TIER: Optional[str] = None
+MCP_MENU_INDEX: int = 0
+MCP_MENU_ITEMS: list[dict[str, Any]] = []
 CONVERSATIONS: list[dict[str, Any]] = []
 CONVERSATION_INDEX: int = 0
 CONVERSATION_FILTER: str = ""
@@ -1258,40 +1261,155 @@ def reset_session_usage() -> None:
     SESSION_USAGE["estimated"] = False
 
 
-def render_model_modal_content() -> FormattedText:
-    lines = []
-    lines.append(("class:modal-text", "  Available Models:\n"))
-    
+def _resolve_active_spotless_badge(cfg: Any = None) -> str:
+    """Return active Spotless badge (e.g. ``spotless:4b``) or empty string."""
+    if ACTIVE_SPOTLESS_TIER:
+        return f"spotless:{ACTIVE_SPOTLESS_TIER}"
+    try:
+        from zelyr.tools.mcp_client import get_mcp_servers
+
+        servers = get_mcp_servers(cfg if cfg is not None else get_config())
+        spec = servers.get("spotless")
+        if isinstance(spec, dict) and not spec.get("disabled"):
+            tier = str((spec.get("env") or {}).get("SPOTLESS_TIER") or "4b").strip().lower()
+            return f"spotless:{tier}"
+    except Exception:
+        pass
+    return ""
+
+
+def _format_model_status(model: str, spotless_badge: str = "") -> str:
+    """Format footer model readout including active Spotless companion badge."""
+    base = str(model or "unknown")
+    return f"{base} + {spotless_badge}" if spotless_badge else base
+
+
+def _build_mcp_menu_items(cfg: Any = None) -> list[dict[str, Any]]:
+    """Build interactive /mcp modal rows (configured servers, built-in presets, custom)."""
+    from zelyr.tools.mcp_client import get_mcp_servers, list_mcp_presets
+
+    eff_cfg = cfg if cfg is not None else get_config()
+    servers = get_mcp_servers(eff_cfg)
+    items: list[dict[str, Any]] = []
+    for name, spec in servers.items():
+        disabled = bool(spec.get("disabled")) if isinstance(spec, dict) else False
+        state_lbl = "off" if disabled else "on"
+        items.append({"kind": "server", "name": str(name), "label": f"[server:{state_lbl}] {name}", "action": "probe"})
+        items.append({"kind": "remove", "name": str(name), "label": f"  └ Remove {name}", "action": "remove"})
+    for preset in list_mcp_presets():
+        if preset in servers:
+            continue
+        items.append({"kind": "preset", "name": str(preset), "label": f"[preset] + Add {preset}", "action": "add_preset"})
+    items.append({"kind": "custom", "name": "", "label": "+ Add custom server…", "action": "custom"})
+    return items
+
+
+def render_mcp_modal_content(modal_width: Optional[int] = None) -> FormattedText:
+    """Render width-safe interactive /mcp picker modal."""
+    if modal_width is None:
+        try:
+            cols = get_app().output.get_size().columns
+            modal_width = max(30, min(80, cols - 4))
+        except Exception:
+            modal_width = 76
+    inner_width = max(24, int(modal_width) - 2)
+    narrow = inner_width < 64
+    items = MCP_MENU_ITEMS or _build_mcp_menu_items()
+    total = len(items)
+    cur = max(0, min(MCP_MENU_INDEX, max(0, total - 1)))
+
+    lines: list[tuple[str, str]] = [
+        ("class:modal-text", _fit_modal_line("  MCP Servers & Built-in Presets:", inner_width)),
+        ("class:modal-text", _fit_modal_line("", inner_width)),
+    ]
+    max_vis = 8
+    start = max(0, min(cur - max_vis + 1, max(0, total - max_vis)))
+    end = min(total, start + max_vis)
+    if start > 0:
+        lines.append(("class:reasoning", _fit_modal_line(f"  ↑ {start} more above", inner_width)))
+    for i in range(start, end):
+        item = items[i]
+        selected = i == cur
+        prefix = "  ▶ " if selected else "    "
+        style = "class:input-field" if selected else "class:modal-text"
+        lines.append((style, _fit_modal_line(f"{prefix}{item['label']}", inner_width)))
+    if end < total:
+        lines.append(("class:reasoning", _fit_modal_line(f"  ↓ {total - end} more below", inner_width)))
+    lines.append(("class:modal-text", _fit_modal_line("", inner_width)))
+    if narrow:
+        lines.append(("class:reasoning", _fit_modal_line("  ↑/↓ or j/k Select · Enter Run", inner_width)))
+        lines.append(("class:reasoning", _fit_modal_line("  Esc Close", inner_width)))
+    else:
+        lines.append(("class:reasoning", _fit_modal_line("  ↑/↓ or j/k Select · Enter Run · Esc Close", inner_width)))
+    return FormattedText(lines)
+
+
+def _fit_modal_line(text: str, inner_width: int) -> str:
+    """Truncate/pad one modal line so it never overflows borders or bleeds background text."""
+    w = max(16, int(inner_width))
+    clean = text.replace("\n", "")
+    if len(clean) > w:
+        clean = clean[: w - 1] + "…"
+    return clean.ljust(w) + "\n"
+
+
+def render_model_modal_content(modal_width: Optional[int] = None) -> FormattedText:
+    if modal_width is None:
+        try:
+            cols = get_app().output.get_size().columns
+            modal_width = max(30, min(100, cols - 4))
+        except Exception:
+            modal_width = 76
+    inner_width = max(24, int(modal_width) - 2)
+    narrow = inner_width < 68
+
+    lines: list[tuple[str, str]] = []
+    lines.append(("class:modal-text", _fit_modal_line("  Available Models:", inner_width)))
+
     visible_count = 7
     if not filtered_model_list:
-        lines.append(("class:reasoning", "    No models found.\n"))
-        for _ in range(visible_count - 1): lines.append(("", "\n"))
+        lines.append(("class:reasoning", _fit_modal_line("    No models found.", inner_width)))
+        for _ in range(visible_count - 1):
+            lines.append(("class:modal-text", _fit_modal_line("", inner_width)))
     else:
         start_idx = max(0, min(model_index - visible_count // 2, len(filtered_model_list) - visible_count))
         end_idx = min(len(filtered_model_list), start_idx + visible_count)
-        
+
         for i in range(start_idx, end_idx):
+            name = filtered_model_list[i]
             prefix = "  ▶ " if i == model_index else "    "
+            active_spot = _resolve_active_spotless_badge()
+            if str(name).startswith("spotless:"):
+                tag = " [● Active]" if name == active_spot else " [vision-action]"
+            else:
+                tag = ""
             style = "class:input-field" if i == model_index else "class:modal-text"
-            lines.append((style, f"{prefix}{filtered_model_list[i]}\n"))
-            
+            lines.append((style, _fit_modal_line(f"{prefix}{name}{tag}", inner_width)))
+
         for _ in range(visible_count - (end_idx - start_idx)):
-            lines.append(("", "\n"))
-            
-    lines.append(("class:modal-text", "\n  Effort Tier:\n  "))
-    
-    slider_str = ""
+            lines.append(("class:modal-text", _fit_modal_line("", inner_width)))
+
+    lines.append(("class:modal-text", _fit_modal_line("", inner_width)))
+    lines.append(("class:modal-text", _fit_modal_line("  Effort Tier:", inner_width)))
+
+    short_labels = {"low": "low", "medium": "med", "balanced": "bal", "high": "hi", "max": "max", "ultra": "MAX"}
+    sep = "-" if narrow else "---"
+    parts: list[str] = []
     for i, t in enumerate(EFFORT_TIERS):
-        if i == effort_index:
-            slider_str += f"[{t['label']}]"
-        else:
-            slider_str += f" {t['label']} "
-        if i < len(EFFORT_TIERS) - 1:
-            slider_str += "---"
-            
-    lines.append(("class:system-alert", slider_str + "\n\n"))
-    lines.append(("class:reasoning", "  ↑/↓: Model · ←/→: Effort Tier · Enter: Confirm · Esc: Cancel\n"))
-    
+        lbl = short_labels.get(str(t["id"]).lower(), str(t["label"])) if narrow else str(t["label"])
+        parts.append(f"[{lbl}]" if i == effort_index else f" {lbl} ")
+    slider_str = "  " + sep.join(parts)
+    lines.append(("class:system-alert", _fit_modal_line(slider_str, inner_width)))
+    lines.append(("class:modal-text", _fit_modal_line("", inner_width)))
+
+    if narrow:
+        lines.append(("class:reasoning", _fit_modal_line("  ↑/↓ Model · ←/→ Effort", inner_width)))
+        lines.append(("class:reasoning", _fit_modal_line("  Enter Confirm · Esc Cancel", inner_width)))
+    else:
+        lines.append(
+            ("class:reasoning", _fit_modal_line("  ↑/↓: Model · ←/→: Effort Tier · Enter: Confirm · Esc: Cancel", inner_width))
+        )
+
     return FormattedText(lines)
 
 def _relative_timestamp(value: Any) -> str:
@@ -1509,11 +1627,26 @@ def _apply_settings_toggle(direction: int = 1, orchestrator: Any = None) -> None
         pass
 
 
-def _render_settings_modal_content(visible_rows: Optional[int] = None) -> FormattedText:
+def _render_settings_modal_content(
+    visible_rows: Optional[int] = None,
+    modal_width: Optional[int] = None,
+) -> FormattedText:
+    if modal_width is None:
+        try:
+            cols = get_app().output.get_size().columns
+            modal_width = max(30, min(80, cols - 4))
+        except Exception:
+            modal_width = 76
+    inner_width = max(24, int(modal_width) - 2)
+    narrow = inner_width < 68
+
     rows = _settings_rows()
     total = len(rows)
     cur_idx = SETTINGS_INDEX % total if total else 0
-    lines: list[tuple[str, str]] = [("class:modal-text", "  Use ↑/↓ to select, ←/→ or Enter to change\n\n")]
+    lines: list[tuple[str, str]] = [
+        ("class:modal-text", _fit_modal_line("  Use ↑/↓ or j/k to select, ←/→ or h/l to toggle", inner_width)),
+        ("class:modal-text", _fit_modal_line("", inner_width)),
+    ]
 
     if visible_rows is not None and visible_rows > 0 and total > visible_rows:
         win = max(1, int(visible_rows))
@@ -1523,19 +1656,28 @@ def _render_settings_modal_content(visible_rows: Optional[int] = None) -> Format
         start, end = 0, total
 
     if start > 0:
-        lines.append(("class:reasoning", f"  ↑ {start} more above\n"))
+        lines.append(("class:reasoning", _fit_modal_line(f"  ↑ {start} more above", inner_width)))
     for i in range(start, end):
         label, value = rows[i]
         selected = i == cur_idx
         prefix = "  ▶ " if selected else "    "
         style = "class:input-field" if selected else "class:modal-text"
-        lines.append((style, f"{prefix}{label:<18} {value}\n"))
+        lines.append((style, _fit_modal_line(f"{prefix}{label:<18} {value}", inner_width)))
     if end < total:
-        lines.append(("class:reasoning", f"  ↓ {total - end} more below\n"))
+        lines.append(("class:reasoning", _fit_modal_line(f"  ↓ {total - end} more below", inner_width)))
 
-    lines.append(("class:reasoning", "\n  ↑/↓ or Alt+J/K navigate · ←/→ or Alt+H/L toggle · Esc save\n"))
+    lines.append(("class:modal-text", _fit_modal_line("", inner_width)))
+    if narrow:
+        lines.append(("class:reasoning", _fit_modal_line("  ↑/↓ or j/k nav · ←/→ or h/l toggle", inner_width)))
+        lines.append(("class:reasoning", _fit_modal_line("  Alt+HJKL supported · Esc Close", inner_width)))
+    else:
+        lines.append(
+            ("class:reasoning", _fit_modal_line("  ↑/↓ or Alt+J/K nav · ←/→ or Alt+H/L toggle · Esc Close", inner_width))
+        )
     if SETTINGS_EDITING:
-        lines.append(("class:system-alert", "  Editing Ollama Host above — type local or host:port, Enter applies.\n"))
+        lines.append(
+            ("class:system-alert", _fit_modal_line("  Editing Ollama Host above — Enter applies.", inner_width))
+        )
     return FormattedText(lines)
 
 
@@ -1545,6 +1687,8 @@ def get_modal_title() -> str:
         return "Model & Effort Selection"
     if active_modal == "settings":
         return "Settings"
+    if active_modal == "mcp":
+        return "MCP Servers & Presets"
     if active_modal == "effort":
         return "Effort & Cognitive Mode"
     if active_modal == "agents":
@@ -1573,6 +1717,8 @@ def get_modal_content() -> Any:
         return _render_settings_modal_content(visible_rows=avail)
     elif active_modal == "effort":
         return render_effort_modal_content()
+    elif active_modal == "mcp":
+        return render_mcp_modal_content()
     elif active_modal == "agents":
         lines = ["\n ⬡ Available Agents:\n\n"]
         for agent, desc in AGENT_REGISTRY.items():
@@ -2512,7 +2658,7 @@ def create_tui_app() -> Application[None]:
 
     # 3. TextArea (Input field for user prompt)
     def handle_accept(buff: Any) -> bool:
-        global CURRENT_SESSION_ID, CURRENT_SESSION_TITLE, CURRENT_NUM_CTX, last_ai_response, CURRENT_EFFORT, CURRENT_COGNITIVE_MODE, active_modal, effort_index, MODAL_VISIBLE, CONVERSATION_INDEX, SETTINGS_INDEX, SETTINGS_EDITING, PROMPT_HISTORY_STRINGS, PROMPT_HISTORY_INDEX, PROMPT_HISTORY_DRAFT, LAST_SUGGESTED_LEARN_SLUG
+        global CURRENT_SESSION_ID, CURRENT_SESSION_TITLE, CURRENT_NUM_CTX, last_ai_response, CURRENT_EFFORT, CURRENT_COGNITIVE_MODE, active_modal, effort_index, MODAL_VISIBLE, CONVERSATION_INDEX, CONVERSATION_FILTER, SETTINGS_INDEX, SETTINGS_EDITING, PROMPT_HISTORY_STRINGS, PROMPT_HISTORY_INDEX, PROMPT_HISTORY_DRAFT, LAST_SUGGESTED_LEARN_SLUG, MCP_MENU_ITEMS, MCP_MENU_INDEX, ACTIVE_SPOTLESS_TIER
         text = buff.text.strip()
         if not text:
             return False
@@ -2608,12 +2754,29 @@ def create_tui_app() -> Application[None]:
                     create_session(CURRENT_SESSION_ID, title=session_name)
                     chat_history.text += f"\n[Session] Switched to session '{session_name}'. Use /resume to load history.\n"
                 else:
-                    chat_history.text += f"\n[Session] Current session is '{CURRENT_SESSION_ID}'. Usage: /session <name>\n"
+                    _refresh_conversations()
+                    CONVERSATION_FILTER = ""
+                    CONVERSATION_INDEX = 0
+                    active_modal = "conversations"
+                    MODAL_VISIBLE = True
+                    modal_search_field.text = ""
+                    modal_search_field.prompt = "  Search: "
+                    get_app().layout.focus(modal_search_field)
                 chat_history.buffer.cursor_position = len(chat_history.text)
                 get_app().invalidate()
                 return False
             if cmd == "/context":
                 cfg = get_config()
+                if len(parts) == 1:
+                    SETTINGS_INDEX = 4  # Context Window row
+                    active_modal = "settings"
+                    MODAL_VISIBLE = True
+                    modal_search_field.read_only = True
+                    modal_search_field.text = ""
+                    modal_search_field.prompt = "  Navigate: "
+                    get_app().layout.focus(modal_search_field)
+                    get_app().invalidate()
+                    return False
                 if len(parts) > 1:
                     parsed = parse_num_ctx_value(parts[1])
                     if parsed is None:
@@ -3053,6 +3216,17 @@ def create_tui_app() -> Application[None]:
                     return False
 
                 cfg = get_config()
+                if len(mcp_parts) == 1:
+                    MCP_MENU_ITEMS = _build_mcp_menu_items(cfg)
+                    MCP_MENU_INDEX = 0
+                    active_modal = "mcp"
+                    MODAL_VISIBLE = True
+                    modal_search_field.read_only = True
+                    modal_search_field.text = ""
+                    modal_search_field.prompt = "  Navigate: "
+                    get_app().layout.focus(modal_search_field)
+                    get_app().invalidate()
+                    return False
                 sub = mcp_parts[1].lower() if len(mcp_parts) > 1 else "list"
                 if sub == "list":
                     servers = get_mcp_servers(cfg)
@@ -4486,19 +4660,21 @@ def create_tui_app() -> Application[None]:
     modal_kb = KeyBindings()
     @modal_kb.add("up")
     def _model_up(event: Any) -> None:
-        global model_index, CONVERSATION_INDEX
+        global model_index, CONVERSATION_INDEX, MCP_MENU_INDEX
         if active_modal == "conversations":
             CONVERSATION_INDEX = max(0, CONVERSATION_INDEX - 1)
         elif active_modal == "settings":
             global SETTINGS_INDEX
             SETTINGS_INDEX = max(0, SETTINGS_INDEX - 1)
+        elif active_modal == "mcp":
+            MCP_MENU_INDEX = max(0, MCP_MENU_INDEX - 1)
         else:
             model_index = max(0, model_index - 1)
         event.app.invalidate()
         
     @modal_kb.add("down")
     def _model_down(event: Any) -> None:
-        global model_index, CONVERSATION_INDEX
+        global model_index, CONVERSATION_INDEX, MCP_MENU_INDEX
         if active_modal == "conversations":
             query = CONVERSATION_FILTER.strip().lower()
             visible = [
@@ -4511,6 +4687,8 @@ def create_tui_app() -> Application[None]:
         elif active_modal == "settings":
             global SETTINGS_INDEX
             SETTINGS_INDEX = min(len(_settings_rows()) - 1, SETTINGS_INDEX + 1)
+        elif active_modal == "mcp":
+            MCP_MENU_INDEX = min(max(0, len(MCP_MENU_ITEMS) - 1), MCP_MENU_INDEX + 1)
         else:
             model_index = min(len(filtered_model_list) - 1, model_index + 1)
         event.app.invalidate()
@@ -4530,13 +4708,49 @@ def create_tui_app() -> Application[None]:
     @modal_kb.add("escape", "h")
     @modal_kb.add("escape", "H")
     def _modal_alt_h(event: Any) -> None:
+        global effort_index
         if active_modal == "settings":
             _apply_settings_toggle(-1, state.get("orchestrator"))
+        elif active_modal in ("model", "effort"):
+            effort_index = max(0, effort_index - 1)
         event.app.invalidate()
 
     @modal_kb.add("escape", "l")
     @modal_kb.add("escape", "L")
     def _modal_alt_l(event: Any) -> None:
+        global effort_index
+        if active_modal == "settings":
+            _apply_settings_toggle(1, state.get("orchestrator"))
+        elif active_modal in ("model", "effort"):
+            effort_index = min(len(EFFORT_TIERS) - 1, effort_index + 1)
+        event.app.invalidate()
+
+    _hjkl_direct_filter = Condition(
+        lambda: active_modal == "mcp" or (active_modal == "settings" and not SETTINGS_EDITING)
+    )
+
+    @modal_kb.add("j", filter=_hjkl_direct_filter)
+    @modal_kb.add("J", filter=_hjkl_direct_filter)
+    def _modal_plain_j(event: Any) -> None:
+        _modal_nav_down()
+        event.app.invalidate()
+
+    @modal_kb.add("k", filter=_hjkl_direct_filter)
+    @modal_kb.add("K", filter=_hjkl_direct_filter)
+    def _modal_plain_k(event: Any) -> None:
+        _modal_nav_up()
+        event.app.invalidate()
+
+    @modal_kb.add("h", filter=_hjkl_direct_filter)
+    @modal_kb.add("H", filter=_hjkl_direct_filter)
+    def _modal_plain_h(event: Any) -> None:
+        if active_modal == "settings":
+            _apply_settings_toggle(-1, state.get("orchestrator"))
+        event.app.invalidate()
+
+    @modal_kb.add("l", filter=_hjkl_direct_filter)
+    @modal_kb.add("L", filter=_hjkl_direct_filter)
+    def _modal_plain_l(event: Any) -> None:
         if active_modal == "settings":
             _apply_settings_toggle(1, state.get("orchestrator"))
         event.app.invalidate()
@@ -4564,6 +4778,62 @@ def create_tui_app() -> Application[None]:
     @modal_kb.add("enter")
     def _model_confirm(event: Any) -> None:
         global CURRENT_EFFORT, CURRENT_COGNITIVE_MODE, MODAL_VISIBLE, active_modal, CONVERSATION_INDEX, CONVERSATION_RENAMING, CURRENT_SESSION_TITLE, SETTINGS_EDITING
+        if active_modal == "mcp":
+            global MCP_MENU_ITEMS, MCP_MENU_INDEX, ACTIVE_SPOTLESS_TIER
+            if MCP_MENU_ITEMS and 0 <= MCP_MENU_INDEX < len(MCP_MENU_ITEMS):
+                sel = MCP_MENU_ITEMS[MCP_MENU_INDEX]
+                act = sel.get("action")
+                name = str(sel.get("name") or "")
+                cfg = get_config()
+                if act == "add_preset":
+                    from zelyr.tools.mcp_client import add_mcp_preset
+
+                    try:
+                        added = add_mcp_preset(cfg, name, workspace=Path.cwd())
+                        if added == "spotless":
+                            ACTIVE_SPOTLESS_TIER = "4b"
+                        chat_history.text += f"\n[MCP] Added preset '{added}'.\n"
+                    except Exception as exc:
+                        chat_history.text += f"\n[MCP] {exc}\n"
+                    MCP_MENU_ITEMS = _build_mcp_menu_items(cfg)
+                    MCP_MENU_INDEX = min(MCP_MENU_INDEX, max(0, len(MCP_MENU_ITEMS) - 1))
+                elif act == "remove":
+                    from zelyr.tools.mcp_client import remove_mcp_server
+
+                    try:
+                        remove_mcp_server(cfg, name, persist=False)
+                        remove_mcp_server(name)
+                        if name == "spotless":
+                            ACTIVE_SPOTLESS_TIER = None
+                        chat_history.text += f"\n[MCP] Removed server '{name}'.\n"
+                    except Exception as exc:
+                        chat_history.text += f"\n[MCP] {exc}\n"
+                    MCP_MENU_ITEMS = _build_mcp_menu_items(cfg)
+                    MCP_MENU_INDEX = min(MCP_MENU_INDEX, max(0, len(MCP_MENU_ITEMS) - 1))
+                elif act == "probe":
+                    from zelyr.tools.mcp_client import probe_mcp_servers
+
+                    try:
+                        results = probe_mcp_servers(cfg, name)
+                        r0 = results[0] if results else {"ok": False, "error": "no response"}
+                        if r0.get("ok"):
+                            chat_history.text += f"\n[MCP] ✓ {name} ready ({', '.join(r0.get('tools') or []) or 'no tools'})\n"
+                        else:
+                            chat_history.text += f"\n[MCP] ✗ {name}: {r0.get('error')}\n"
+                    except Exception as exc:
+                        chat_history.text += f"\n[MCP] ✗ {name}: {exc}\n"
+                elif act == "custom":
+                    MODAL_VISIBLE = False
+                    active_modal = None
+                    modal_search_field.read_only = False
+                    modal_search_field.prompt = "  Search: "
+                    input_field.read_only = False
+                    input_field.text = "/mcp add "
+                    input_field.buffer.cursor_position = len(input_field.text)
+                    event.app.layout.focus(input_field)
+            chat_history.buffer.cursor_position = len(chat_history.text)
+            event.app.invalidate()
+            return
         if active_modal == "settings":
             if SETTINGS_EDITING:
                 cfg = get_config()
@@ -4629,11 +4899,26 @@ def create_tui_app() -> Application[None]:
         if filtered_model_list and model_index < len(filtered_model_list):
             selected_model = filtered_model_list[model_index]
             config = get_config()
-            config.ollama_model = selected_model
-            config.model_usage_counts[selected_model] = config.model_usage_counts.get(selected_model, 0) + 1
-            tier = EFFORT_TIERS[effort_index]
-            setattr(config, "effort_tier", tier["id"])
-            config.save()
+            if str(selected_model).startswith("spotless:"):
+                from zelyr.tools.spotless_plugin import activate_spotless_model
+
+                act_res = activate_spotless_model(
+                    selected_model,
+                    active_local_model=getattr(config, "ollama_model", None),
+                    config=config,
+                )
+                if act_res.get("ok"):
+                    ACTIVE_SPOTLESS_TIER = str(act_res.get("tier") or "4b")
+                    role_note = f"\n  Spotless handles vision/actions; {getattr(config, 'ollama_model', 'LLM')} handles reasoning/text."
+                else:
+                    role_note = ""
+                chat_history.text += "\n" + str(act_res.get("message") or act_res.get("error") or "") + role_note + "\n"
+            else:
+                config.ollama_model = selected_model
+                config.model_usage_counts[selected_model] = config.model_usage_counts.get(selected_model, 0) + 1
+                tier = EFFORT_TIERS[effort_index]
+                setattr(config, "effort_tier", tier["id"])
+                config.save()
         tier = EFFORT_TIERS[effort_index]
         if tier["category"] == "compute":
             CURRENT_EFFORT = tier["label"] if tier["id"] == "ultra" else tier["label"].capitalize()
@@ -4831,10 +5116,11 @@ def create_tui_app() -> Application[None]:
         cols = _composer_cols()
         cfg = get_config()
         model = str(getattr(cfg, "ollama_model", "unknown"))
+        model_display = _format_model_status(model, _resolve_active_spotless_badge(cfg))
         thinking = "on" if (THINKING_EXPANDED or bool(getattr(cfg, "show_thinking", True))) else "off"
         ctx_k = format_num_ctx_short(get_display_num_ctx())
         badge = endpoint_badge(cfg.get_effective_ollama_base_url(), model)
-        left = f"{badge + ' · ' if badge else ''}{model} · {ctx_k} · thinking: {thinking}"
+        left = f"{badge + ' · ' if badge else ''}{model_display} · {ctx_k} · thinking: {thinking}"
         if state.get("generating"):
             right = "esc / ctrl+c stop"
         elif cols >= 110:
@@ -5032,18 +5318,20 @@ def create_tui_app() -> Application[None]:
             chat_history.buffer.cursor_position = len(chat_history.text)
 
     def _modal_nav_up() -> None:
-        global SETTINGS_INDEX, CONVERSATION_INDEX, model_index, effort_index
+        global SETTINGS_INDEX, CONVERSATION_INDEX, model_index, effort_index, MCP_MENU_INDEX
         if active_modal == "settings":
             SETTINGS_INDEX = max(0, SETTINGS_INDEX - 1)
         elif active_modal == "conversations":
             CONVERSATION_INDEX = max(0, CONVERSATION_INDEX - 1)
+        elif active_modal == "mcp":
+            MCP_MENU_INDEX = max(0, MCP_MENU_INDEX - 1)
         elif active_modal == "model":
             model_index = max(0, model_index - 1)
         elif active_modal == "effort":
             effort_index = max(0, effort_index - 1)
 
     def _modal_nav_down() -> None:
-        global SETTINGS_INDEX, CONVERSATION_INDEX, model_index, effort_index
+        global SETTINGS_INDEX, CONVERSATION_INDEX, model_index, effort_index, MCP_MENU_INDEX
         if active_modal == "settings":
             SETTINGS_INDEX = min(len(_settings_rows()) - 1, SETTINGS_INDEX + 1)
         elif active_modal == "conversations":
@@ -5055,6 +5343,8 @@ def create_tui_app() -> Application[None]:
                 or query in str(item.get("id") or "").lower()
             ]
             CONVERSATION_INDEX = min(max(0, len(visible) - 1), CONVERSATION_INDEX + 1)
+        elif active_modal == "mcp":
+            MCP_MENU_INDEX = min(max(0, len(MCP_MENU_ITEMS) - 1), MCP_MENU_INDEX + 1)
         elif active_modal == "model":
             model_index = min(max(0, len(filtered_model_list) - 1), model_index + 1)
         elif active_modal == "effort":
@@ -5625,6 +5915,12 @@ async def fetch_local_models():
     except Exception:
         model_list = ["No Ollama instance found"]
     
+    from zelyr.tools.spotless_plugin import SPOTLESS_MODEL_ENTRIES
+
+    spotless_ids = [str(e["id"]) for e in SPOTLESS_MODEL_ENTRIES]
+    for sid in spotless_ids:
+        if sid not in model_list:
+            model_list.append(sid)
     filtered_model_list = model_list.copy()
     model_index = 0
     try:

@@ -103,6 +103,17 @@ MCP_PRESETS: Dict[str, Dict[str, Any]] = {
         "args": ["-y", "@modelcontextprotocol/server-filesystem", "{workspace}"],
         "description": "Scoped filesystem access for the current workspace via npx.",
     },
+    "spotless": {
+        "name": "spotless",
+        "command": "spotless",
+        "args": ["serve-mcp"],
+        "env": {
+            "SPOTLESS_PLUGINS": "arms",
+            "SPOTLESS_DRY_RUN": "1",
+            "SPOTLESS_TIER": "4b",
+        },
+        "description": "Spotless desktop vision-action plugin (dry-run by default).",
+    },
 }
 
 
@@ -126,6 +137,8 @@ def resolve_mcp_preset(preset: Any, workspace: Optional[Any] = None) -> Dict[str
         "args": args,
         "preset": key,
     }
+    if isinstance(spec.get("env"), dict):
+        entry["env"] = dict(spec["env"])
     return entry
 
 
