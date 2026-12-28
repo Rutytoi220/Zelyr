@@ -1113,6 +1113,28 @@ async def _execute_headless_run(
         orch.execute_tool = original_execute if original_execute is not None else original_raw_execute
 
     reached_step_limit = "[Notice: Reached maximum autonomous ReAct steps" in (final_answer or "")
+    from zelyr.agents.completion_guard import (
+        apply_grounded_completion_guard,
+        synthesize_step_limit_summary,
+    )
+
+    recorded_tool_calls: List[Dict[str, Any]] = []
+    for _msg in payload.get("messages") or []:
+        if isinstance(_msg, dict) and _msg.get("role") == "assistant":
+            for _tc in _msg.get("tool_calls") or []:
+                if isinstance(_tc, dict):
+                    _fn = _tc.get("function") if isinstance(_tc.get("function"), dict) else _tc
+                    recorded_tool_calls.append({
+                        "name": str(_fn.get("name") or ""),
+                        "args": _fn.get("arguments") or {},
+                        "ok": True,
+                    })
+
+    if reached_step_limit:
+        final_answer = synthesize_step_limit_summary(clean_prompt, final_answer, recorded_tool_calls)
+
+    final_answer, _guard_triggered = apply_grounded_completion_guard(final_answer, recorded_tool_calls)
+
     is_model_err = final_answer.startswith((
         "⚠️ [Connection Error]",
         "⚠️ [API Error]",
