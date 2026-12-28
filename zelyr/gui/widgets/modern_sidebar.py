@@ -113,7 +113,7 @@ class ModernSidebar(QFrame):
         footer_layout.setContentsMargins(0, 8, 0, 0)
         footer_layout.setSpacing(8)
 
-        self.skills_memory_btn = QPushButton("Skills & Memory")
+        self.skills_memory_btn = QPushButton("Skills && Memory")
         self.skills_memory_btn.setObjectName("sidebarFooterBtn")
         self.skills_memory_btn.clicked.connect(self.skills_memory_requested.emit)
         footer_layout.addWidget(self.skills_memory_btn)

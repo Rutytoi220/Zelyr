@@ -262,6 +262,7 @@ class TuiConfig:
     accent: str = "#a78bfa"
     thinking_default: str = "expanded"
     composer_max_height: int = 6
+    transparent: bool = True
 
     def __post_init__(self) -> None:
         if self.spinner not in TUI_SPINNER_PRESETS:
