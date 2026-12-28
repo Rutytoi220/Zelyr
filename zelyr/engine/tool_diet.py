@@ -27,7 +27,6 @@ TOOL_BUCKETS: Dict[str, tuple[str, ...]] = {
         "file_search",
         "file_read",
         "file_write",
-        "manage_workspace_file",
     ),
     "browser": (
         "interact_with_browser",
@@ -43,7 +42,6 @@ TOOL_BUCKETS: Dict[str, tuple[str, ...]] = {
     ),
     "wiring": (
         "configure_zelyr",
-        "manage_workspace_file",
         "shell",
     ),
     "general": (
