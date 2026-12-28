@@ -5734,21 +5734,38 @@ def cmd_gateway(args: argparse.Namespace) -> None:
 
         port = int(getattr(args, "port", 41146) or 41146)
         if getattr(args, "qr", False):
+            from zelyr.engine.gateway import GatewayConfigStore
+
             base = f"http://127.0.0.1:{port}"
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             start_body: Dict[str, Any] = {}
             host_arg = str(getattr(args, "host", "AUTO") or "AUTO").strip()
             if host_arg.upper() != "AUTO":
                 start_body["host_url"] = host_arg if "://" in host_arg else f"http://{host_arg}:{port}"
+            req_headers: Dict[str, str] = {"Content-Type": "application/json"}
+            try:
+                stored_tok = str(GatewayConfigStore().load().get("bearer_token") or "").strip()
+                if stored_tok:
+                    req_headers["Authorization"] = f"Bearer {stored_tok}"
+            except Exception:
+                pass
             http_req = urllib.request.Request(
                 f"{base}/v1/pair/start",
                 data=json.dumps(start_body).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers=req_headers,
                 method="POST",
             )
             try:
                 with opener.open(http_req, timeout=5) as resp:
                     session = json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                hint = (
+                    " (running gateway may be from an older version — run 'zelyr gateway restart' and retry)"
+                    if exc.code in (401, 404)
+                    else ""
+                )
+                _routine_error(args, f"Could not start QR pairing session on {base}: HTTP {exc.code}{hint}")
+                return
             except Exception as exc:
                 _routine_error(args, f"Could not start QR pairing session on {base}: {exc}")
                 return

@@ -504,13 +504,20 @@ def stop_gateway_daemon(
     timeout: float = 3.0,
 ) -> Dict[str, Any]:
     """Stop the background gateway daemon and clean up ``gateway.pid``."""
-    _, pid_path, _ = _gateway_paths(config_dir)
+    store, pid_path, _ = _gateway_paths(config_dir)
     rec = _read_pid_record(pid_path)
-    if not rec or not isinstance(rec.get("pid"), int):
+    pid: Optional[int] = int(rec["pid"]) if rec and isinstance(rec.get("pid"), int) else None
+    if pid is None and config_dir is None:
+        try:
+            cfg = store.load()
+            port = int(cfg.get("port") or 41146)
+            pid = _find_listening_pid(port)
+        except Exception:
+            pid = None
+    if pid is None:
         pid_path.unlink(missing_ok=True)
         return {"ok": True, "status": "not_running", "pid": None}
 
-    pid = int(rec["pid"])
     alive_fn = is_alive_fn or _default_is_pid_alive
     send_sig = kill_fn or os.kill
 
