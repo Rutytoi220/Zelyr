@@ -1,0 +1,504 @@
+use serde::{Deserialize, Serialize};
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::Duration;
+
+const DEFAULT_PORT: u16 = 41146;
+
+#[derive(Debug, Deserialize)]
+struct RawGatewayConfig {
+    host: Option<String>,
+    port: Option<u16>,
+    bearer_token: Option<String>,
+}
+
+/// Internal-only config struct. Never serialized to the WebView.
+struct LocalGatewayAuth {
+    base_url: String,
+    bearer_token: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HealthResponse {
+    pub online: bool,
+    pub base_url: String,
+    pub status: Option<String>,
+    pub version: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct StatusResponse {
+    pub ok: bool,
+    pub data: serde_json::Value,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ModelsResponse {
+    pub ok: bool,
+    pub provider: String,
+    pub active_model: String,
+    pub models: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SessionSummary {
+    #[serde(alias = "id")]
+    pub session_id: String,
+    #[serde(default = "default_session_title")]
+    pub title: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<serde_json::Value>,
+    #[serde(default)]
+    pub created_at: Option<serde_json::Value>,
+    #[serde(default)]
+    pub message_count: Option<u64>,
+}
+
+fn default_session_title() -> String {
+    "New Session".to_string()
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SessionsResponse {
+    #[serde(default = "default_true")]
+    pub ok: bool,
+    #[serde(default)]
+    pub sessions: Vec<SessionSummary>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SessionMessage {
+    #[serde(default = "default_role")]
+    pub role: String,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub timestamp: Option<serde_json::Value>,
+    #[serde(default)]
+    pub thought: Option<String>,
+}
+
+fn default_role() -> String {
+    "assistant".to_string()
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SessionDetailResponse {
+    #[serde(default = "default_true")]
+    pub ok: bool,
+    pub session: SessionSummary,
+    #[serde(default)]
+    pub messages: Vec<SessionMessage>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CreateSessionResponse {
+    #[serde(default = "default_true")]
+    pub ok: bool,
+    pub session: SessionSummary,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ChatResponse {
+    #[serde(default = "default_true")]
+    pub ok: bool,
+    #[serde(default)]
+    pub reply: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default = "default_session_title")]
+    pub title: String,
+    #[serde(default)]
+    pub thought: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ActionResult {
+    pub ok: bool,
+    pub message: String,
+}
+
+fn config_path() -> PathBuf {
+    if let Ok(dir) = env::var("ZELYR_CONFIG_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("gateway.json");
+        }
+    }
+    let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).join(".config").join("axiom").join("gateway.json")
+}
+
+fn load_local_auth() -> Result<LocalGatewayAuth, String> {
+    let path = config_path();
+    let raw_text = fs::read_to_string(&path)
+        .map_err(|_| format!("Gateway config not found at {}", path.display()))?;
+    let parsed: RawGatewayConfig = serde_json::from_str(&raw_text)
+        .map_err(|_| "Gateway config JSON could not be parsed.".to_string())?;
+
+    let port = parsed.port.unwrap_or(DEFAULT_PORT);
+    let raw_host = parsed.host.unwrap_or_else(|| "127.0.0.1".to_string());
+    // Always connect back to loopback from the local desktop shell.
+    let connect_host = match raw_host.trim() {
+        "" | "0.0.0.0" | "::" => "127.0.0.1",
+        h => h,
+    };
+    let bearer_token = parsed.bearer_token.unwrap_or_default().trim().to_string();
+    if bearer_token.is_empty() {
+        return Err("Gateway bearer token is missing; refusing unauthenticated request.".to_string());
+    }
+
+    Ok(LocalGatewayAuth {
+        base_url: format!("http://{connect_host}:{port}"),
+        bearer_token,
+    })
+}
+
+fn build_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))
+}
+
+fn is_valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+#[tauri::command]
+pub async fn gateway_health() -> Result<HealthResponse, String> {
+    let auth = match load_local_auth() {
+        Ok(a) => a,
+        Err(err) => {
+            return Ok(HealthResponse {
+                online: false,
+                base_url: format!("http://127.0.0.1:{DEFAULT_PORT}"),
+                status: None,
+                version: None,
+                error: Some(err),
+            })
+        }
+    };
+
+    let client = build_client(3)?;
+    let url = format!("{}/v1/health", auth.base_url);
+    match client.get(&url).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            let body: serde_json::Value = resp.json().await.unwrap_or_default();
+            Ok(HealthResponse {
+                online: true,
+                base_url: auth.base_url,
+                status: body.get("status").and_then(|v| v.as_str()).map(String::from),
+                version: body.get("version").and_then(|v| v.as_str()).map(String::from),
+                error: None,
+            })
+        }
+        Ok(resp) => Ok(HealthResponse {
+            online: false,
+            base_url: auth.base_url,
+            status: None,
+            version: None,
+            error: Some(format!("Gateway returned HTTP {}", resp.status().as_u16())),
+        }),
+        Err(_) => Ok(HealthResponse {
+            online: false,
+            base_url: auth.base_url,
+            status: None,
+            version: None,
+            error: Some("Gateway is offline.".to_string()),
+        }),
+    }
+}
+
+#[tauri::command]
+pub async fn gateway_status() -> Result<StatusResponse, String> {
+    let auth = load_local_auth()?;
+    let client = build_client(5)?;
+    let resp = client
+        .get(format!("{}/v1/status", auth.base_url))
+        .bearer_auth(&auth.bearer_token)
+        .send()
+        .await
+        .map_err(|_| "Could not reach Zelyr gateway.".to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("Gateway returned HTTP {}", resp.status().as_u16()));
+    }
+    let data: serde_json::Value = resp.json().await.map_err(|_| "Invalid JSON from gateway.".to_string())?;
+    Ok(StatusResponse { ok: true, data })
+}
+
+#[tauri::command]
+pub async fn gateway_models() -> Result<ModelsResponse, String> {
+    let auth = load_local_auth()?;
+    let client = build_client(8)?;
+    let resp = client
+        .get(format!("{}/v1/models", auth.base_url))
+        .bearer_auth(&auth.bearer_token)
+        .send()
+        .await
+        .map_err(|_| "Could not load models from gateway.".to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("Gateway returned HTTP {}", resp.status().as_u16()));
+    }
+    let raw: serde_json::Value = resp.json().await.map_err(|_| "Invalid models JSON.".to_string())?;
+    let models = raw
+        .get("models")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    item.as_str()
+                        .map(String::from)
+                        .or_else(|| item.get("name").and_then(|n| n.as_str()).map(String::from))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(ModelsResponse {
+        ok: true,
+        provider: raw
+            .get("provider")
+            .and_then(|v| v.as_str())
+            .unwrap_or("ollama")
+            .to_string(),
+        active_model: raw
+            .get("active_model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string(),
+        models,
+    })
+}
+
+fn parse_sessions_payload(raw: serde_json::Value) -> Result<SessionsResponse, String> {
+    if raw.is_array() {
+        let sessions: Vec<SessionSummary> = serde_json::from_value(raw)
+            .map_err(|e| format!("Invalid sessions array JSON: {e}"))?;
+        return Ok(SessionsResponse { ok: true, sessions });
+    }
+    serde_json::from_value::<SessionsResponse>(raw)
+        .map_err(|e| format!("Invalid sessions JSON: {e}"))
+}
+
+#[tauri::command]
+pub async fn gateway_list_sessions() -> Result<SessionsResponse, String> {
+    let auth = load_local_auth()?;
+    let client = build_client(5)?;
+    let resp = client
+        .get(format!("{}/v1/sessions", auth.base_url))
+        .bearer_auth(&auth.bearer_token)
+        .send()
+        .await
+        .map_err(|_| "Could not load sessions from gateway.".to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("Gateway returned HTTP {}", resp.status().as_u16()));
+    }
+    let raw: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|_| "Invalid sessions JSON.".to_string())?;
+    parse_sessions_payload(raw)
+}
+
+#[tauri::command]
+pub async fn gateway_get_session(session_id: String) -> Result<SessionDetailResponse, String> {
+    if !is_valid_session_id(&session_id) {
+        return Err("Invalid session id.".to_string());
+    }
+    let auth = load_local_auth()?;
+    let client = build_client(5)?;
+    let resp = client
+        .get(format!("{}/v1/sessions/{session_id}", auth.base_url))
+        .bearer_auth(&auth.bearer_token)
+        .send()
+        .await
+        .map_err(|_| "Could not load session messages.".to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("Gateway returned HTTP {}", resp.status().as_u16()));
+    }
+    resp.json::<SessionDetailResponse>()
+        .await
+        .map_err(|_| "Invalid session detail JSON.".to_string())
+}
+
+#[tauri::command]
+pub async fn gateway_create_session(title: Option<String>) -> Result<CreateSessionResponse, String> {
+    let auth = load_local_auth()?;
+    let client = build_client(5)?;
+    let payload = serde_json::json!({
+        "title": title.unwrap_or_else(|| "New Session".to_string())
+    });
+    let resp = client
+        .post(format!("{}/v1/sessions", auth.base_url))
+        .bearer_auth(&auth.bearer_token)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|_| "Could not create session.".to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("Gateway returned HTTP {}", resp.status().as_u16()));
+    }
+    resp.json::<CreateSessionResponse>()
+        .await
+        .map_err(|_| "Invalid create session JSON.".to_string())
+}
+
+#[tauri::command]
+pub async fn gateway_delete_session(session_id: String) -> Result<ActionResult, String> {
+    if !is_valid_session_id(&session_id) {
+        return Err("Invalid session id.".to_string());
+    }
+    let auth = load_local_auth()?;
+    let client = build_client(5)?;
+    let resp = client
+        .delete(format!("{}/v1/sessions/{session_id}", auth.base_url))
+        .bearer_auth(&auth.bearer_token)
+        .send()
+        .await
+        .map_err(|_| "Could not delete session.".to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("Gateway returned HTTP {}", resp.status().as_u16()));
+    }
+    Ok(ActionResult {
+        ok: true,
+        message: "Session deleted.".to_string(),
+    })
+}
+
+#[tauri::command]
+pub async fn gateway_chat(
+    message: String,
+    session_id: Option<String>,
+) -> Result<ChatResponse, String> {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return Err("Message cannot be empty.".to_string());
+    }
+    if let Some(ref sid) = session_id {
+        if !sid.is_empty() && !is_valid_session_id(sid) {
+            return Err("Invalid session id.".to_string());
+        }
+    }
+    let auth = load_local_auth()?;
+    let client = build_client(180)?;
+    let mut payload = serde_json::json!({ "message": trimmed });
+    if let Some(sid) = session_id {
+        if !sid.is_empty() {
+            payload["session_id"] = serde_json::Value::String(sid);
+        }
+    }
+    let resp = client
+        .post(format!("{}/v1/chat", auth.base_url))
+        .bearer_auth(&auth.bearer_token)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|_| "Could not reach Zelyr gateway for chat.".to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("Gateway returned HTTP {}", resp.status().as_u16()));
+    }
+    resp.json::<ChatResponse>()
+        .await
+        .map_err(|_| "Invalid chat response JSON.".to_string())
+}
+
+#[tauri::command]
+pub async fn gateway_start() -> Result<ActionResult, String> {
+    let output = Command::new("zelyr")
+        .args(["gateway", "start", "--no-token"])
+        .output()
+        .or_else(|_| {
+            let home = env::var("HOME").unwrap_or_default();
+            let bin = PathBuf::from(home).join(".local").join("bin").join("zelyr");
+            Command::new(bin)
+                .args(["gateway", "start", "--no-token"])
+                .output()
+        })
+        .map_err(|_| "Could not invoke 'zelyr gateway start'.".to_string())?;
+
+    if output.status.success() {
+        Ok(ActionResult {
+            ok: true,
+            message: "Gateway start requested.".to_string(),
+        })
+    } else {
+        Err("Failed to start Zelyr gateway.".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_live_gateway_sessions_with_id_alias() {
+        let payload = serde_json::json!({
+            "ok": true,
+            "sessions": [
+                {
+                    "id": "session_b892f417a442",
+                    "title": "yo",
+                    "model": "",
+                    "message_count": 2,
+                    "updated_at": 1798483550.7681534,
+                    "created_at": 1798483540.4933164
+                }
+            ]
+        });
+        let parsed = parse_sessions_payload(payload).expect("should parse");
+        assert!(parsed.ok);
+        assert_eq!(parsed.sessions.len(), 1);
+        assert_eq!(parsed.sessions[0].session_id, "session_b892f417a442");
+        assert_eq!(parsed.sessions[0].title, "yo");
+        assert_eq!(parsed.sessions[0].message_count, Some(2));
+    }
+
+    #[test]
+    fn parses_bare_sessions_array() {
+        let payload = serde_json::json!([
+            {
+                "id": "session_abc",
+                "title": "Test"
+            }
+        ]);
+        let parsed = parse_sessions_payload(payload).expect("should parse bare array");
+        assert_eq!(parsed.sessions.len(), 1);
+        assert_eq!(parsed.sessions[0].session_id, "session_abc");
+    }
+
+    #[test]
+    fn parses_session_detail_with_id_alias() {
+        let payload = serde_json::json!({
+            "ok": true,
+            "session": {
+                "id": "session_b892f417a442",
+                "title": "yo",
+                "model": "",
+                "message_count": 2,
+                "updated_at": 1798483550.7681534,
+                "created_at": 1798483540.4933164
+            },
+            "messages": [
+                { "role": "user", "content": "yo", "timestamp": 1798483541.0 }
+            ]
+        });
+        let parsed: SessionDetailResponse =
+            serde_json::from_value(payload).expect("should parse detail");
+        assert_eq!(parsed.session.session_id, "session_b892f417a442");
+        assert_eq!(parsed.messages.len(), 1);
+        assert_eq!(parsed.messages[0].role, "user");
+    }
+}
