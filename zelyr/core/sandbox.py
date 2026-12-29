@@ -114,11 +114,17 @@ class SandboxRunner:
                 start_new_session=start_new_session,
             )
 
-        async def _read_bounded(stream: Optional[asyncio.StreamReader]) -> Tuple[bytes, bool]:
+        out_buf = bytearray()
+        err_buf = bytearray()
+        trunc_flags = {"out": False, "err": False}
+
+        async def _read_bounded(
+            stream: Optional[asyncio.StreamReader],
+            buf: bytearray,
+            flag_key: str,
+        ) -> None:
             if stream is None:
-                return b"", False
-            buf = bytearray()
-            truncated = False
+                return
             try:
                 while True:
                     chunk = await stream.read(65536)
@@ -127,13 +133,12 @@ class SandboxRunner:
                     if len(buf) < max_bytes:
                         remaining = max_bytes - len(buf)
                         if len(chunk) > remaining:
-                            truncated = True
+                            trunc_flags[flag_key] = True
                         buf.extend(chunk[:remaining])
                     else:
-                        truncated = True
+                        trunc_flags[flag_key] = True
             except (asyncio.CancelledError, Exception):
                 pass
-            return bytes(buf), truncated
 
         async def _reap_proc() -> None:
             has_pg = hasattr(os, "killpg") and hasattr(os, "getpgid")
@@ -159,23 +164,47 @@ class SandboxRunner:
                 except Exception:
                     pass
 
+        stdout_task = asyncio.create_task(_read_bounded(proc.stdout, out_buf, "out"))
+        stderr_task = asyncio.create_task(_read_bounded(proc.stderr, err_buf, "err"))
+        wait_task = asyncio.create_task(proc.wait())
         try:
-            (stdout_bytes, out_trunc), (stderr_bytes, err_trunc) = await asyncio.wait_for(
-                asyncio.gather(_read_bounded(proc.stdout), _read_bounded(proc.stderr)),
-                timeout=self.policy.timeout_seconds,
-            )
-            await proc.wait()
-            self.last_truncated = bool(out_trunc or err_trunc)
+            # Wait for the direct subprocess to exit (bounded by timeout_seconds).
+            # If a backgrounded child (e.g. `waybar &`) inherited stdout/stderr pipes,
+            # give the readers a short drain grace period instead of blocking until timeout.
+            await asyncio.wait_for(asyncio.shield(wait_task), timeout=self.policy.timeout_seconds)
+            _done, pending = await asyncio.wait({stdout_task, stderr_task}, timeout=0.25)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+                # Close inherited pipe transports so asyncio does not complain on loop shutdown.
+                transport = getattr(proc, "_transport", None)
+                if transport is not None:
+                    try:
+                        for fd in (1, 2):
+                            pipe = transport.get_pipe_transport(fd)
+                            if pipe is not None:
+                                pipe.close()
+                    except Exception:
+                        pass
+
+            self.last_truncated = bool(trunc_flags["out"] or trunc_flags["err"])
             return (
                 proc.returncode if proc.returncode is not None else -1,
-                stdout_bytes.decode(errors="replace"),
-                stderr_bytes.decode(errors="replace"),
+                bytes(out_buf).decode(errors="replace"),
+                bytes(err_buf).decode(errors="replace"),
             )
         except asyncio.TimeoutError:
             self.last_timed_out = True
+            for task in (wait_task, stdout_task, stderr_task):
+                task.cancel()
+            await asyncio.gather(wait_task, stdout_task, stderr_task, return_exceptions=True)
             await _reap_proc()
             return -1, "", f"Execution timed out after {self.policy.timeout_seconds} seconds."
         except asyncio.CancelledError:
+            for task in (wait_task, stdout_task, stderr_task):
+                task.cancel()
+            await asyncio.gather(wait_task, stdout_task, stderr_task, return_exceptions=True)
             await _reap_proc()
             raise
 

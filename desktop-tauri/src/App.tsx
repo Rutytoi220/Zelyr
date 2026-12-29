@@ -76,6 +76,7 @@ export default function App() {
   const [activeTitle, setActiveTitle] = useState("New Session");
   const [messages, setMessages] = useState<SessionMessage[]>([]);
   const [expandedThoughts, setExpandedThoughts] = useState<Record<number, boolean>>({});
+  const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
 
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
@@ -157,11 +158,21 @@ export default function App() {
           const idx = targetIdx !== null && targetIdx < next.length ? targetIdx : next.length - 1;
           if (idx >= 0 && next[idx].role === "assistant") {
             const tools = [...(next[idx].tools ?? [])];
-            const existing = tools.findIndex((t) => t.name === payload.name);
+            const callId = payload.id || payload.name;
+            const existing = tools.findIndex((t) => t.id === callId);
+            const entry = {
+              id: callId,
+              name: payload.name,
+              status: payload.status,
+              summary: payload.summary,
+              args: payload.args,
+              result: payload.result,
+              duration_ms: payload.duration_ms,
+            };
             if (existing >= 0) {
-              tools[existing] = { name: payload.name, status: payload.status };
+              tools[existing] = { ...tools[existing], ...entry };
             } else {
-              tools.push({ name: payload.name, status: payload.status });
+              tools.push(entry);
             }
             next[idx] = { ...next[idx], tools };
           }
@@ -637,7 +648,12 @@ export default function App() {
                     </div>
                   );
                 }
-                const thoughtOpen = !!expandedThoughts[idx];
+                const isStreamingThis = sending && idx === messages.length - 1;
+                const thoughtExplicit = expandedThoughts[idx];
+                const thoughtOpen =
+                  thoughtExplicit !== undefined
+                    ? thoughtExplicit
+                    : isStreamingThis && thinkingOn && Boolean(m.thought);
                 return (
                   <div
                     key={idx}
@@ -653,7 +669,7 @@ export default function App() {
                           onClick={() =>
                             setExpandedThoughts((prev) => ({
                               ...prev,
-                              [idx]: !prev[idx],
+                              [idx]: !thoughtOpen,
                             }))
                           }
                           className="inline-flex items-center gap-1 rounded px-1 py-0.5 font-mono text-[11px] text-faint transition-colors duration-100 hover:text-muted"
@@ -668,25 +684,81 @@ export default function App() {
                       )}
                     </div>
                     {m.thought && thoughtOpen && (
-                      <p className="thought-body whitespace-pre-wrap border-l border-white/[0.08] pl-3.5 font-mono text-[12px] leading-[1.6] text-muted/90">
+                      <p className="thought-body max-h-48 overflow-y-auto whitespace-pre-wrap border-l border-white/[0.08] pl-3.5 font-mono text-[12px] leading-[1.6] text-muted/90">
                         {m.thought}
                       </p>
                     )}
                     {m.tools && m.tools.length > 0 && (
-                      <div className="flex flex-wrap gap-1.5">
-                        {m.tools.map((t) => (
-                          <span
-                            key={t.name}
-                            className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.08] bg-white/[0.03] px-2.5 py-0.5 font-mono text-[10.5px] text-muted"
-                          >
-                            <span
-                              className={`h-1.5 w-1.5 rounded-full ${
-                                t.status === "running" ? "bg-accent" : "bg-emerald-400"
-                              }`}
-                            />
-                            {t.status === "running" ? `Running ${t.name}…` : `${t.name} done`}
-                          </span>
-                        ))}
+                      <div className="flex flex-col gap-1.5">
+                        {m.tools.map((t) => {
+                          const key = `${idx}:${t.id}`;
+                          const open = !!expandedTools[key];
+                          const dotColor =
+                            t.status === "running"
+                              ? "bg-accent animate-pulse"
+                              : t.status === "error"
+                                ? "bg-red-400/80"
+                                : "bg-emerald-400/90";
+                          return (
+                            <div
+                              key={t.id}
+                              className="overflow-hidden rounded-lg border border-white/[0.06] bg-white/[0.025]"
+                            >
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedTools((prev) => ({ ...prev, [key]: !prev[key] }))
+                                }
+                                className="flex w-full items-center gap-2.5 px-3 py-2 text-left transition-colors duration-100 hover:bg-white/[0.03]"
+                              >
+                                <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotColor}`} />
+                                <span className="shrink-0 font-mono text-[11.5px] font-medium text-ink/90">
+                                  {t.name}
+                                </span>
+                                {t.summary && (
+                                  <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-faint">
+                                    {t.summary}
+                                  </span>
+                                )}
+                                {!t.summary && <span className="flex-1" />}
+                                {typeof t.duration_ms === "number" && (
+                                  <span className="shrink-0 font-mono text-[10.5px] text-faint">
+                                    {t.duration_ms}ms
+                                  </span>
+                                )}
+                                <ChevronRight
+                                  className={`thought-chevron h-3.5 w-3.5 shrink-0 text-faint ${
+                                    open ? "thought-chevron-open" : ""
+                                  }`}
+                                />
+                              </button>
+                              {open && (
+                                <div className="thought-body space-y-2 border-t border-white/[0.06] px-3 py-2.5 font-mono text-[11px]">
+                                  {t.args && (
+                                    <div>
+                                      <div className="mb-1 text-[10px] uppercase tracking-wider text-faint">
+                                        Arguments
+                                      </div>
+                                      <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-words rounded bg-[#0a0b12] p-2 text-muted">
+                                        {t.args}
+                                      </pre>
+                                    </div>
+                                  )}
+                                  {t.result && (
+                                    <div>
+                                      <div className="mb-1 text-[10px] uppercase tracking-wider text-faint">
+                                        Output
+                                      </div>
+                                      <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-words rounded bg-[#0a0b12] p-2 text-ink/85">
+                                        {t.result}
+                                      </pre>
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
                       </div>
                     )}
                     {m.content && (

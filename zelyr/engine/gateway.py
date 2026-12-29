@@ -1245,7 +1245,10 @@ def create_gateway_server(
                     if orchestrator_runner is None and not stripped_msg.startswith("/"):
                         import asyncio as _asyncio
 
-                        from zelyr.agents.completion_guard import apply_grounded_completion_guard
+                        from zelyr.agents.completion_guard import (
+                            apply_grounded_completion_guard,
+                            synthesize_step_limit_summary,
+                        )
                         from zelyr.agents.native_orchestrator import NativeOrchestrator
                         from zelyr.config import get_config as _get_config
 
@@ -1255,20 +1258,68 @@ def create_gateway_server(
                         orig_exec = orch.execute_tool
 
                         async def _streaming_exec(t_name: str, **kwargs: Any) -> Any:
-                            _sse_emit("tool", {"name": str(t_name), "status": "running"})
+                            import time as _time
+                            import uuid as _uuid
+
+                            call_id = f"tc_{_uuid.uuid4().hex[:10]}"
+                            name_str = str(t_name)
+                            try:
+                                args_preview = json.dumps(kwargs, ensure_ascii=False, default=str)[:2000]
+                            except Exception:
+                                args_preview = str(kwargs)[:2000]
+
+                            # Concise 1-line summary (command or path/action)
+                            summary = ""
+                            for k in ("command", "cmd", "path", "query", "url"):
+                                if kwargs.get(k):
+                                    summary = str(kwargs[k])
+                                    break
+                            if not summary and kwargs.get("action"):
+                                summary = str(kwargs["action"])
+                            summary = " ".join(summary.split())[:120]
+
+                            _sse_emit("tool", {
+                                "id": call_id,
+                                "name": name_str,
+                                "status": "running",
+                                "summary": summary,
+                                "args": args_preview,
+                            })
+                            t_start = _time.monotonic()
                             try:
                                 res = await orig_exec(t_name, **kwargs)
-                                recorded_calls.append({"name": str(t_name), "args": kwargs, "ok": True})
-                                _sse_emit("tool", {"name": str(t_name), "status": "done"})
+                                dur_ms = round((_time.monotonic() - t_start) * 1000)
+                                res_preview = str(res if res is not None else "")[:2000]
+                                recorded_calls.append({"id": call_id, "name": name_str, "args": kwargs, "ok": True})
+                                _sse_emit("tool", {
+                                    "id": call_id,
+                                    "name": name_str,
+                                    "status": "done",
+                                    "summary": summary,
+                                    "args": args_preview,
+                                    "result": res_preview,
+                                    "duration_ms": dur_ms,
+                                })
                                 return res
                             except Exception as t_exc:
+                                dur_ms = round((_time.monotonic() - t_start) * 1000)
+                                err_preview = str(t_exc)[:2000]
                                 recorded_calls.append({
-                                    "name": str(t_name),
+                                    "id": call_id,
+                                    "name": name_str,
                                     "args": kwargs,
                                     "ok": False,
-                                    "error": str(t_exc),
+                                    "error": err_preview,
                                 })
-                                _sse_emit("tool", {"name": str(t_name), "status": "done"})
+                                _sse_emit("tool", {
+                                    "id": call_id,
+                                    "name": name_str,
+                                    "status": "error",
+                                    "summary": summary,
+                                    "args": args_preview,
+                                    "result": err_preview,
+                                    "duration_ms": dur_ms,
+                                })
                                 raise
 
                         orch.execute_tool = _streaming_exec
@@ -1286,6 +1337,25 @@ def create_gateway_server(
                         thought_parts: list[str] = []
                         token_parts: list[str] = []
                         in_think = False
+                        reached_step_limit = False
+
+                        def _emit_token(raw_text: str) -> None:
+                            nonlocal reached_step_limit
+                            if not raw_text:
+                                return
+                            if "Reached maximum autonomous ReAct steps" in raw_text:
+                                reached_step_limit = True
+                                cleaned = re.sub(
+                                    r"\s*\[Notice:\s*Reached maximum autonomous ReAct steps\s*\(\d+\)\.\]\s*",
+                                    "",
+                                    raw_text,
+                                    flags=re.IGNORECASE,
+                                )
+                                if not cleaned:
+                                    return
+                                raw_text = cleaned
+                            token_parts.append(raw_text)
+                            _sse_emit("token", {"delta": raw_text})
 
                         def _emit_mixed(text_chunk: str) -> None:
                             nonlocal in_think
@@ -1294,14 +1364,11 @@ def create_gateway_server(
                                 if not in_think:
                                     idx_open = rem.find("<think>")
                                     if idx_open == -1:
-                                        if rem:
-                                            token_parts.append(rem)
-                                            _sse_emit("token", {"delta": rem})
+                                        _emit_token(rem)
                                         break
                                     before = rem[:idx_open]
                                     if before:
-                                        token_parts.append(before)
-                                        _sse_emit("token", {"delta": before})
+                                        _emit_token(before)
                                     in_think = True
                                     rem = rem[idx_open + 7 :]
                                 else:
@@ -1336,6 +1403,13 @@ def create_gateway_server(
 
                         full_thought = "".join(thought_parts).strip()
                         full_reply = "".join(token_parts).strip()
+                        if reached_step_limit:
+                            synthesized = synthesize_step_limit_summary(
+                                stripped_msg, full_reply, recorded_calls
+                            )
+                            if not full_reply:
+                                full_reply = synthesized
+                                _sse_emit("token", {"delta": synthesized})
                         guarded, guard_hit = apply_grounded_completion_guard(full_reply, recorded_calls)
                         if guard_hit:
                             corr = f"\n\n> {guarded}"

@@ -26,8 +26,13 @@ export interface SessionsResponse {
 }
 
 export interface ToolChip {
+  id: string;
   name: string;
-  status: "running" | "done";
+  status: "running" | "done" | "error";
+  summary?: string;
+  args?: string;
+  result?: string;
+  duration_ms?: number;
 }
 
 export interface SessionMessage {
@@ -45,7 +50,16 @@ export interface StreamStartResult {
 
 export type ChatStreamEvent =
   | { type: "thought"; delta: string }
-  | { type: "tool"; name: string; status: "running" | "done" }
+  | {
+      type: "tool";
+      id?: string;
+      name: string;
+      status: "running" | "done" | "error";
+      summary?: string;
+      args?: string;
+      result?: string;
+      duration_ms?: number;
+    }
   | { type: "token"; delta: string }
   | { type: "done"; session_id: string; title: string }
   | { type: "error"; message: string };

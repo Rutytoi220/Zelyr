@@ -3556,7 +3556,10 @@ class NativeOrchestrator:
                     else:
                         delta["content"] = r_content
                 elif "content" in delta and delta["content"] and is_reasoning:
-                    if (buffering and open_think_buffered) or (not buffering and open_think_yielded):
+                    if open_think_yielded:
+                        # Close an already-streamed <think> block immediately so clients stop thinking state.
+                        yield {"choices": [{"delta": {"content": "</think>"}}]}
+                    elif buffering and open_think_buffered:
                         delta["content"] = "</think>" + delta["content"]
                     else:
                         collected_assistant_text.append("</think>")
@@ -3623,6 +3626,12 @@ class NativeOrchestrator:
                         buffered_chunks.clear()
                         open_think_buffered = False
                         yield data
+                    elif is_reasoning and not is_recovery_turn and delta.get("content"):
+                        # Stream reasoning chunks immediately instead of buffering until 250 answer chars.
+                        yield data
+                        if open_think_buffered:
+                            open_think_yielded = True
+                            open_think_buffered = False
                     else:
                         buffered_chunks.append(data)
                         text_so_far = "".join(collected_assistant_text)

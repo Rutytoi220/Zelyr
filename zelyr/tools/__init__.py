@@ -210,7 +210,15 @@ Returns:
 Returns:
     Return value.
 """
-        return 'Execute Linux shell commands. Do NOT run interactive commands.'
+        return (
+            'Execute Linux shell commands. Do NOT run interactive commands. '
+            'For running desktop daemons/bars (e.g., waybar, dunst, hyprpaper), check if managed by systemd first '
+            '(systemctl --user is-active --quiet <name>). If active/managed, reload or restart via '
+            'systemctl --user reload-or-restart <name> (or systemctl --user restart <name>) — never use '
+            'setsid -f / nohup / & on a systemd-managed service, or it will spawn a duplicate instance. '
+            'Only if unmanaged, prefer signal reload (pkill -SIGUSR2 <name>) or detached single-instance launch '
+            '(pkill -x <name>; sleep 0.2; setsid -f <name> >/dev/null 2>&1 </dev/null).'
+        )
 
     @property
     def schema(self) -> Dict[str, Any]:
