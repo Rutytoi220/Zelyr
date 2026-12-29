@@ -603,6 +603,96 @@ pub async fn gateway_undo_backup(backup_id: String) -> Result<UndoBackupResponse
     })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettingsResponse {
+    pub ok: bool,
+    pub settings: serde_json::Value,
+    pub wayland_backends: Vec<String>,
+}
+
+#[tauri::command]
+pub async fn gateway_get_settings() -> Result<SettingsResponse, String> {
+    let auth = load_local_auth()?;
+    let client = build_client(15)?;
+    let resp = client
+        .get(format!("{}/v1/settings", auth.base_url))
+        .bearer_auth(&auth.bearer_token)
+        .send()
+        .await
+        .map_err(|_| "Could not reach Zelyr gateway to load settings.".to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("Gateway returned HTTP {}", resp.status().as_u16()));
+    }
+    let val: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|_| "Invalid settings response from gateway.".to_string())?;
+    let backends = val
+        .get("wayland_backends")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(SettingsResponse {
+        ok: val.get("ok").and_then(|v| v.as_bool()).unwrap_or(true),
+        settings: val
+            .get("settings")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({})),
+        wayland_backends: backends,
+    })
+}
+
+#[tauri::command]
+pub async fn gateway_update_settings(
+    updates: serde_json::Value,
+) -> Result<SettingsResponse, String> {
+    if !updates.is_object() {
+        return Err("Invalid settings payload.".to_string());
+    }
+    let auth = load_local_auth()?;
+    let client = build_client(15)?;
+    let resp = client
+        .post(format!("{}/v1/settings", auth.base_url))
+        .bearer_auth(&auth.bearer_token)
+        .json(&updates)
+        .send()
+        .await
+        .map_err(|_| "Could not reach Zelyr gateway to save settings.".to_string())?;
+    let status = resp.status();
+    let val: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|_| "Invalid settings response from gateway.".to_string())?;
+    if !status.is_success() {
+        let msg = val
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Failed to save settings.");
+        return Err(msg.to_string());
+    }
+    let backends = val
+        .get("wayland_backends")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(SettingsResponse {
+        ok: val.get("ok").and_then(|v| v.as_bool()).unwrap_or(true),
+        settings: val
+            .get("settings")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({})),
+        wayland_backends: backends,
+    })
+}
+
 #[tauri::command]
 pub async fn gateway_start() -> Result<ActionResult, String> {
     let output = Command::new("zelyr")

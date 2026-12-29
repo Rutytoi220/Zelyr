@@ -105,3 +105,17 @@ export interface ActionResult {
   ok: boolean;
   message: string;
 }
+
+export interface UiSettings {
+  safety_mode: "ask" | "autopilot";
+  wayland_sandbox: "direct" | "headless";
+  tool_schema_mode: "auto" | "compact" | "full";
+  auto_syntax_check: boolean;
+  show_thinking: boolean;
+}
+
+export interface SettingsResponse {
+  ok: boolean;
+  settings: UiSettings;
+  wayland_backends: string[];
+}

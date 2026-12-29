@@ -10,14 +10,30 @@ import {
   RefreshCw,
   Search,
   Send,
+  Settings,
   Sparkles,
   Terminal,
   Trash2,
+  X,
 } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { Markdown } from "./components/Markdown";
 import { api } from "./lib/api";
-import type { ChatStreamEvent, HealthResponse, SessionMessage, SessionSummary } from "./types";
+import type {
+  ChatStreamEvent,
+  HealthResponse,
+  SessionMessage,
+  SessionSummary,
+  UiSettings,
+} from "./types";
+
+const DEFAULT_UI_SETTINGS: UiSettings = {
+  safety_mode: "ask",
+  wayland_sandbox: "direct",
+  tool_schema_mode: "auto",
+  auto_syntax_check: true,
+  show_thinking: true,
+};
 
 const STARTERS = [
   {
@@ -78,6 +94,10 @@ export default function App() {
   const [expandedThoughts, setExpandedThoughts] = useState<Record<number, boolean>>({});
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [undoPending, setUndoPending] = useState<Record<string, boolean>>({});
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settings, setSettings] = useState<UiSettings>(DEFAULT_UI_SETTINGS);
+  const [waylandBackends, setWaylandBackends] = useState<string[]>([]);
+  const [settingsNote, setSettingsNote] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
 
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
@@ -94,13 +114,22 @@ export default function App() {
       setHealth(h);
       if (h.online) {
         setErrorBanner(null);
-        const [mRes, sRes] = await Promise.allSettled([api.models(), api.listSessions()]);
+        const [mRes, sRes, cfgRes] = await Promise.allSettled([
+          api.models(),
+          api.listSessions(),
+          api.getSettings(),
+        ]);
         if (mRes.status === "fulfilled" && mRes.value.ok) {
           setModels(mRes.value.models);
           if (mRes.value.active_model) setActiveModel(mRes.value.active_model);
         }
         if (sRes.status === "fulfilled" && sRes.value.ok) {
           setSessions(sRes.value.sessions);
+        }
+        if (cfgRes.status === "fulfilled" && cfgRes.value.ok) {
+          setSettings(cfgRes.value.settings);
+          setThinkingOn(cfgRes.value.settings.show_thinking);
+          setWaylandBackends(cfgRes.value.wayland_backends ?? []);
         }
       }
     } catch (err) {
@@ -256,6 +285,7 @@ export default function App() {
         e.preventDefault();
         composerRef.current?.focus();
       } else if (e.key === "Escape") {
+        setSettingsOpen(false);
         setErrorBanner(null);
         composerRef.current?.focus();
       }
@@ -348,6 +378,44 @@ export default function App() {
     },
     [activeSessionId, activeTitle, messages.length, sending],
   );
+
+  const updateSetting = useCallback(async (patch: Partial<UiSettings>) => {
+    setSettings((prev) => ({ ...prev, ...patch }));
+    if (patch.show_thinking !== undefined) setThinkingOn(patch.show_thinking);
+    setSettingsNote({ kind: "ok", text: "Saving..." });
+    try {
+      const res = await api.updateSettings(patch);
+      setSettings(res.settings);
+      setThinkingOn(res.settings.show_thinking);
+      setWaylandBackends(res.wayland_backends ?? []);
+      setSettingsNote({ kind: "ok", text: "Saved" });
+    } catch (err) {
+      setSettingsNote({
+        kind: "err",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }, []);
+
+  const openSettings = useCallback(() => {
+    setSettingsNote(null);
+    setSettingsOpen(true);
+    void api
+      .getSettings()
+      .then((res) => {
+        if (res.ok) {
+          setSettings(res.settings);
+          setThinkingOn(res.settings.show_thinking);
+          setWaylandBackends(res.wayland_backends ?? []);
+        }
+      })
+      .catch((err) => {
+        setSettingsNote({
+          kind: "err",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      });
+  }, []);
 
   const handleUndoBackup = useCallback(async (msgIdx: number, toolId: string, backupId: string) => {
     const key = `${msgIdx}:${toolId}`;
@@ -518,11 +586,22 @@ export default function App() {
           )}
         </div>
 
-        <div className="flex h-10 items-center gap-2 border-t border-white/[0.06] px-3.5 font-mono text-[11px] text-faint">
-          <span
-            className={`h-1.5 w-1.5 rounded-full ${health.online ? "bg-emerald-400" : "bg-amber-400"}`}
-          />
-          <span className="truncate">{health.online ? "Local" : "Offline"}</span>
+        <div className="flex h-10 items-center justify-between gap-2 border-t border-white/[0.06] px-3.5 font-mono text-[11px] text-faint">
+          <div className="flex min-w-0 items-center gap-2">
+            <span
+              className={`h-1.5 w-1.5 shrink-0 rounded-full ${health.online ? "bg-emerald-400" : "bg-amber-400"}`}
+            />
+            <span className="truncate">{health.online ? "Local" : "Offline"}</span>
+          </div>
+          <button
+            type="button"
+            onClick={openSettings}
+            title="Settings"
+            aria-label="Open settings"
+            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-faint transition-colors hover:bg-white/[0.06] hover:text-ink"
+          >
+            <Settings className="h-3.5 w-3.5" strokeWidth={1.75} />
+          </button>
         </div>
       </aside>
 
@@ -915,6 +994,172 @@ export default function App() {
           </div>
         </div>
       </main>
+
+      {settingsOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4"
+          onClick={() => setSettingsOpen(false)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Zelyr Settings"
+        >
+          <div
+            className="w-full max-w-[460px] rounded-xl border border-white/[0.08] bg-[#0f101a] shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-white/[0.08] px-4 py-3">
+              <div>
+                <h2 className="text-[14px] font-semibold text-ink">Settings</h2>
+                <p className="font-mono text-[10.5px] text-faint">
+                  Safe defaults · saved to config.json
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(false)}
+                aria-label="Close settings"
+                className="flex h-7 w-7 items-center justify-center rounded-md text-faint hover:bg-white/[0.06] hover:text-ink"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3.5 px-4 py-4">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-[12.5px] font-medium text-ink">Safety Mode</div>
+                  <div className="text-[11px] text-faint">
+                    Ask before risky changes, or run faster with fewer prompts.
+                  </div>
+                </div>
+                <select
+                  value={settings.safety_mode}
+                  onChange={(e) =>
+                    void updateSetting({
+                      safety_mode: e.target.value as UiSettings["safety_mode"],
+                    })
+                  }
+                  aria-label="Safety Mode"
+                  className="shrink-0 rounded-md border border-white/[0.1] bg-[#07070d] px-2.5 py-1 font-mono text-[11px] text-ink focus:outline-none"
+                >
+                  <option value="ask">Ask first (default)</option>
+                  <option value="autopilot">Autopilot</option>
+                </select>
+              </div>
+
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-[12.5px] font-medium text-ink">Desktop Isolation</div>
+                  <div className="text-[11px] text-faint">
+                    {waylandBackends.length > 0
+                      ? `Headless available: ${waylandBackends.join(", ")}`
+                      : "No headless compositor detected (install weston or cage)."}
+                  </div>
+                </div>
+                <select
+                  value={settings.wayland_sandbox}
+                  onChange={(e) =>
+                    void updateSetting({
+                      wayland_sandbox: e.target.value as UiSettings["wayland_sandbox"],
+                    })
+                  }
+                  aria-label="Desktop Isolation"
+                  className="shrink-0 rounded-md border border-white/[0.1] bg-[#07070d] px-2.5 py-1 font-mono text-[11px] text-ink focus:outline-none"
+                >
+                  <option value="direct">Direct desktop (default)</option>
+                  <option value="headless">Headless Wayland</option>
+                </select>
+              </div>
+
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-[12.5px] font-medium text-ink">Tool Schema Diet</div>
+                  <div className="text-[11px] text-faint">
+                    Compact (~474 tok) saves memory on 8 GB PCs; Full maximizes accuracy.
+                  </div>
+                </div>
+                <select
+                  value={settings.tool_schema_mode}
+                  onChange={(e) =>
+                    void updateSetting({
+                      tool_schema_mode: e.target.value as UiSettings["tool_schema_mode"],
+                    })
+                  }
+                  aria-label="Tool Schema Diet"
+                  className="shrink-0 rounded-md border border-white/[0.1] bg-[#07070d] px-2.5 py-1 font-mono text-[11px] text-ink focus:outline-none"
+                >
+                  <option value="auto">Auto (default)</option>
+                  <option value="compact">Compact</option>
+                  <option value="full">Full</option>
+                </select>
+              </div>
+
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-[12.5px] font-medium text-ink">Post-Edit Syntax Check</div>
+                  <div className="text-[11px] text-faint">
+                    Catch broken JSON/JSONC/TOML/Python edits immediately.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={settings.auto_syntax_check}
+                  onClick={() =>
+                    void updateSetting({ auto_syntax_check: !settings.auto_syntax_check })
+                  }
+                  className={`shrink-0 rounded-md border px-2.5 py-1 font-mono text-[11px] transition-colors ${
+                    settings.auto_syntax_check
+                      ? "border-accent/50 bg-accent/15 text-accent"
+                      : "border-white/[0.1] bg-[#07070d] text-faint"
+                  }`}
+                >
+                  {settings.auto_syntax_check ? "On" : "Off"}
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-[12.5px] font-medium text-ink">Show Thinking</div>
+                  <div className="text-[11px] text-faint">
+                    Stream Zelyr's reasoning live while generating replies.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={settings.show_thinking}
+                  onClick={() => void updateSetting({ show_thinking: !settings.show_thinking })}
+                  className={`shrink-0 rounded-md border px-2.5 py-1 font-mono text-[11px] transition-colors ${
+                    settings.show_thinking
+                      ? "border-accent/50 bg-accent/15 text-accent"
+                      : "border-white/[0.1] bg-[#07070d] text-faint"
+                  }`}
+                >
+                  {settings.show_thinking ? "On" : "Off"}
+                </button>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between gap-3 border-t border-white/[0.08] px-4 py-2.5">
+              <button
+                type="button"
+                onClick={() => void updateSetting(DEFAULT_UI_SETTINGS)}
+                className="font-mono text-[11px] text-muted transition-colors hover:text-accent"
+              >
+                Reset to recommended defaults
+              </button>
+              <span
+                className={`font-mono text-[11px] ${
+                  settingsNote?.kind === "err" ? "text-red-300" : "text-emerald-300"
+                }`}
+              >
+                {settingsNote ? settingsNote.text : ""}
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

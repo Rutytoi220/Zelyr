@@ -14,6 +14,8 @@ pub fn run() {
             gateway::gateway_chat,
             gateway::gateway_chat_stream,
             gateway::gateway_undo_backup,
+            gateway::gateway_get_settings,
+            gateway::gateway_update_settings,
             gateway::gateway_start,
         ])
         .run(tauri::generate_context!())

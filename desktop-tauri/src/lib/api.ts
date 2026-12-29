@@ -7,7 +7,9 @@ import type {
   ModelsResponse,
   SessionDetailResponse,
   SessionsResponse,
+  SettingsResponse,
   StreamStartResult,
+  UiSettings,
   UndoBackupResponse,
 } from "../types";
 
@@ -33,5 +35,8 @@ export const api = {
     }),
   undoBackup: (backupId: string) =>
     invoke<UndoBackupResponse>("gateway_undo_backup", { backupId }),
+  getSettings: () => invoke<SettingsResponse>("gateway_get_settings"),
+  updateSettings: (updates: Partial<UiSettings>) =>
+    invoke<SettingsResponse>("gateway_update_settings", { updates }),
   startGateway: () => invoke<ActionResult>("gateway_start"),
 };

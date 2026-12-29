@@ -85,6 +85,77 @@ def _read_json(path: Path) -> Dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+_UI_SETTINGS_DEFAULTS: Dict[str, Any] = {
+    "safety_mode": "ask",
+    "wayland_sandbox": "direct",
+    "tool_schema_mode": "auto",
+    "auto_syntax_check": True,
+    "show_thinking": True,
+}
+_UI_SETTINGS_ENUMS: Dict[str, tuple[str, ...]] = {
+    "safety_mode": ("ask", "autopilot"),
+    "wayland_sandbox": ("direct", "headless"),
+    "tool_schema_mode": ("auto", "compact", "full"),
+}
+_UI_SETTINGS_BOOLS = ("auto_syntax_check", "show_thinking")
+
+
+def _read_ui_settings(config_dir: Optional[Any] = None) -> Dict[str, Any]:
+    """Return safe, non-secret UI settings merged with beginner-friendly defaults."""
+    cfg_path = _resolve_root(config_dir) / "config.json"
+    raw = _read_json(cfg_path)
+    out = dict(_UI_SETTINGS_DEFAULTS)
+
+    if raw.get("safety_mode") in _UI_SETTINGS_ENUMS["safety_mode"]:
+        out["safety_mode"] = str(raw["safety_mode"])
+    elif raw.get("auth_mode") == "autopilot":
+        out["safety_mode"] = "autopilot"
+
+    for key in ("wayland_sandbox", "tool_schema_mode"):
+        val = raw.get(key)
+        if isinstance(val, str) and val in _UI_SETTINGS_ENUMS[key]:
+            out[key] = val
+
+    for key in _UI_SETTINGS_BOOLS:
+        if isinstance(raw.get(key), bool):
+            out[key] = raw[key]
+
+    try:
+        from zelyr.core.wayland_sandbox import detect_headless_backends
+
+        backends = [name for name, _ in detect_headless_backends()]
+    except Exception:
+        backends = []
+
+    return {"settings": out, "wayland_backends": backends}
+
+
+def _update_ui_settings(config_dir: Optional[Any], updates: Mapping[str, Any]) -> Dict[str, Any]:
+    """Validate and persist only allowlisted UI settings keys in ``config.json`` (0600)."""
+    if not isinstance(updates, Mapping):
+        raise ValueError("Settings payload must be a JSON object.")
+
+    cfg_path = _resolve_root(config_dir) / "config.json"
+    data = _read_json(cfg_path)
+
+    for key, val in updates.items():
+        if key in _UI_SETTINGS_ENUMS:
+            allowed = _UI_SETTINGS_ENUMS[key]
+            if not isinstance(val, str) or val not in allowed:
+                raise ValueError(f"Invalid value for '{key}': expected one of {', '.join(allowed)}.")
+            data[key] = val
+            if key == "safety_mode":
+                data["auth_mode"] = "autopilot" if val == "autopilot" else "basic"
+        elif key in _UI_SETTINGS_BOOLS:
+            if not isinstance(val, bool):
+                raise ValueError(f"Invalid value for '{key}': expected a boolean.")
+            data[key] = val
+        # Ignore unknown/secret keys strictly (allowlist enforced).
+
+    _write_private_json(cfg_path, data)
+    return _read_ui_settings(config_dir)
+
+
 class GatewayConfigStore:
     """Read/write `<config_dir>/gateway.json` with an auto-generated bearer token."""
 
@@ -888,6 +959,10 @@ def create_gateway_server(
                 )
                 return
 
+            if path == "/v1/settings":
+                self._reply(200, {"ok": True, **_read_ui_settings(config_dir)})
+                return
+
             if path == "/v1/sessions":
                 rows = session_mgr.list_sessions(limit=50)
                 self._reply(200, {"ok": True, "sessions": [_public_session(r) for r in rows]})
@@ -1160,6 +1235,16 @@ def create_gateway_server(
                 else:
                     code = 500
                 self._reply(code, res)
+                return
+
+            if path == "/v1/settings":
+                body = self._body()
+                try:
+                    updated = _update_ui_settings(config_dir, body)
+                except ValueError as exc:
+                    self._reply(400, {"ok": False, "error": str(exc)})
+                    return
+                self._reply(200, {"ok": True, **updated})
                 return
 
             if path == "/v1/sessions":

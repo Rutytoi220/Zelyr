@@ -115,15 +115,32 @@ def strip_jsonc(text: str) -> str:
     return "".join(final)
 
 
+def _is_auto_syntax_check_enabled() -> bool:
+    """Return False only when ``auto_syntax_check`` is explicitly disabled in config.json."""
+    try:
+        from zelyr.compat import config_dir as _cfg
+
+        cfg_path = Path(_cfg()).expanduser() / "config.json"
+        if cfg_path.is_file():
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and "auto_syntax_check" in data:
+                return bool(data["auto_syntax_check"])
+    except Exception:
+        pass
+    return True
+
+
 def check_file_syntax(path: Path) -> Optional[str]:
     """Validate syntax of *path* based on its extension.
 
-    Returns ``None`` if valid or unsupported, or a concise single-line error
-    string describing the syntax error if invalid.
+    Returns ``None`` if valid, unsupported, or disabled via ``auto_syntax_check: false``,
+    or a concise single-line error string describing the syntax error if invalid.
     """
     p = Path(path)
     suffix = p.suffix.lower()
     if suffix not in _SUPPORTED_SUFFIXES:
+        return None
+    if not _is_auto_syntax_check_enabled():
         return None
     if not p.is_file():
         return None
