@@ -77,6 +77,7 @@ export default function App() {
   const [messages, setMessages] = useState<SessionMessage[]>([]);
   const [expandedThoughts, setExpandedThoughts] = useState<Record<number, boolean>>({});
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
+  const [undoPending, setUndoPending] = useState<Record<string, boolean>>({});
 
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
@@ -168,6 +169,10 @@ export default function App() {
               args: payload.args,
               result: payload.result,
               duration_ms: payload.duration_ms,
+              backup_id: payload.backup_id,
+              backup_action: payload.backup_action,
+              undo_available: payload.undo_available,
+              undo_status: payload.undo_status,
             };
             if (existing >= 0) {
               tools[existing] = { ...tools[existing], ...entry };
@@ -343,6 +348,55 @@ export default function App() {
     },
     [activeSessionId, activeTitle, messages.length, sending],
   );
+
+  const handleUndoBackup = useCallback(async (msgIdx: number, toolId: string, backupId: string) => {
+    const key = `${msgIdx}:${toolId}`;
+    setUndoPending((prev) => ({ ...prev, [key]: true }));
+    try {
+      const res = await api.undoBackup(backupId);
+      setMessages((prev) => {
+        const next = [...prev];
+        const msg = next[msgIdx];
+        if (!msg || !msg.tools) return prev;
+        next[msgIdx] = {
+          ...msg,
+          tools: msg.tools.map((tool) =>
+            tool.id === toolId
+              ? {
+                  ...tool,
+                  undo_available: res.ok ? false : false,
+                  undo_status: res.status || (res.ok ? "undone" : "failed"),
+                  undo_message: res.message,
+                }
+              : tool,
+          ),
+        };
+        return next;
+      });
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      setMessages((prev) => {
+        const next = [...prev];
+        const msg = next[msgIdx];
+        if (!msg || !msg.tools) return prev;
+        next[msgIdx] = {
+          ...msg,
+          tools: msg.tools.map((tool) =>
+            tool.id === toolId
+              ? {
+                  ...tool,
+                  undo_status: "failed",
+                  undo_message: errMsg,
+                }
+              : tool,
+          ),
+        };
+        return next;
+      });
+    } finally {
+      setUndoPending((prev) => ({ ...prev, [key]: false }));
+    }
+  }, []);
 
   const handleStartGateway = useCallback(async () => {
     setStartingGateway(true);
@@ -721,19 +775,67 @@ export default function App() {
                                   </span>
                                 )}
                                 {!t.summary && <span className="flex-1" />}
-                                {typeof t.duration_ms === "number" && (
-                                  <span className="shrink-0 font-mono text-[10.5px] text-faint">
-                                    {t.duration_ms}ms
-                                  </span>
-                                )}
-                                <ChevronRight
-                                  className={`thought-chevron h-3.5 w-3.5 shrink-0 text-faint ${
-                                    open ? "thought-chevron-open" : ""
-                                  }`}
-                                />
-                              </button>
-                              {open && (
-                                <div className="thought-body space-y-2 border-t border-white/[0.06] px-3 py-2.5 font-mono text-[11px]">
+                                  {typeof t.duration_ms === "number" && (
+                                    <span className="shrink-0 font-mono text-[10.5px] text-faint">
+                                      {t.duration_ms}ms
+                                    </span>
+                                  )}
+                                  {t.backup_id && (
+                                    <span
+                                      className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[9.5px] uppercase tracking-wide ${
+                                        t.undo_status === "undone"
+                                          ? "bg-white/[0.06] text-muted"
+                                          : t.undo_status === "conflict" || t.undo_status === "failed"
+                                            ? "bg-red-500/15 text-red-300"
+                                            : "bg-accent/15 text-accent"
+                                      }`}
+                                    >
+                                      {t.undo_status === "undone"
+                                        ? "Undone"
+                                        : t.undo_status === "conflict"
+                                          ? "Conflict"
+                                          : t.undo_status === "failed"
+                                            ? "Failed"
+                                            : t.backup_action === "create"
+                                              ? "New file"
+                                              : "Backup"}
+                                    </span>
+                                  )}
+                                  <ChevronRight
+                                    className={`thought-chevron h-3.5 w-3.5 shrink-0 text-faint ${
+                                      open ? "thought-chevron-open" : ""
+                                    }`}
+                                  />
+                                </button>
+                                {open && (
+                                  <div className="thought-body space-y-2 border-t border-white/[0.06] px-3 py-2.5 font-mono text-[11px]">
+                                    {t.backup_id && (
+                                      <div className="flex flex-wrap items-center justify-between gap-2 rounded bg-[#0a0b12] px-2.5 py-1.5">
+                                        <span className="text-[10.5px] text-muted">
+                                          {t.undo_message
+                                            ? t.undo_message
+                                            : t.undo_status === "undone"
+                                              ? "Reverted successfully."
+                                              : t.undo_available
+                                                ? t.backup_action === "create"
+                                                  ? "Created file tracked — undo will remove it if unchanged."
+                                                  : "Pre-edit snapshot saved."
+                                                : `Backup status: ${t.undo_status || "unavailable"}`}
+                                        </span>
+                                        {t.undo_available && t.undo_status === "available" && (
+                                          <button
+                                            type="button"
+                                            disabled={!!undoPending[key]}
+                                            onClick={() =>
+                                              void handleUndoBackup(idx, t.id, t.backup_id as string)
+                                            }
+                                            className="shrink-0 rounded border border-white/[0.1] bg-white/[0.05] px-2 py-0.5 font-mono text-[10px] font-medium text-ink transition-colors hover:bg-accent/20 hover:text-accent disabled:opacity-50"
+                                          >
+                                            {undoPending[key] ? "Undoing..." : "Undo"}
+                                          </button>
+                                        )}
+                                      </div>
+                                    )}
                                   {t.args && (
                                     <div>
                                       <div className="mb-1 text-[10px] uppercase tracking-wider text-faint">

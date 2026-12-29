@@ -1123,6 +1123,45 @@ def create_gateway_server(
                 self._reply(401, {"ok": False, "error": "Unauthorized"})
                 return
 
+            if path == "/v1/backups/undo":
+                body = self._body()
+                backup_id = str(body.get("backup_id") or "").strip()
+                if not backup_id:
+                    self._reply(
+                        400,
+                        {
+                            "ok": False,
+                            "backup_id": "",
+                            "status": "failed",
+                            "error": "invalid_backup_id",
+                            "message": "backup_id is required.",
+                            "original_path": None,
+                        },
+                    )
+                    return
+                from zelyr.core.file_backups import undo_backup
+
+                res = undo_backup(backup_id)
+                if res.get("ok"):
+                    code = 200
+                elif res.get("error") == "not_found":
+                    code = 404
+                elif res.get("error") == "invalid_backup_id":
+                    code = 400
+                elif res.get("error") in (
+                    "external_modification",
+                    "already_undone",
+                    "symlink_rejected",
+                    "backup_corrupted",
+                    "backup_missing",
+                    "not_available",
+                ):
+                    code = 409
+                else:
+                    code = 500
+                self._reply(code, res)
+                return
+
             if path == "/v1/sessions":
                 body = self._body()
                 title = " ".join(str(body.get("title") or "New Session").split()).strip()[:120] or "New Session"
@@ -1261,6 +1300,11 @@ def create_gateway_server(
                             import time as _time
                             import uuid as _uuid
 
+                            from zelyr.core.file_backups import (
+                                current_backup_records,
+                                current_tool_call_id,
+                            )
+
                             call_id = f"tc_{_uuid.uuid4().hex[:10]}"
                             name_str = str(t_name)
                             try:
@@ -1285,13 +1329,16 @@ def create_gateway_server(
                                 "summary": summary,
                                 "args": args_preview,
                             })
+                            backup_bucket: list[Dict[str, Any]] = []
+                            tok_cid = current_tool_call_id.set(call_id)
+                            tok_bks = current_backup_records.set(backup_bucket)
                             t_start = _time.monotonic()
                             try:
                                 res = await orig_exec(t_name, **kwargs)
                                 dur_ms = round((_time.monotonic() - t_start) * 1000)
                                 res_preview = str(res if res is not None else "")[:2000]
                                 recorded_calls.append({"id": call_id, "name": name_str, "args": kwargs, "ok": True})
-                                _sse_emit("tool", {
+                                ev_payload: Dict[str, Any] = {
                                     "id": call_id,
                                     "name": name_str,
                                     "status": "done",
@@ -1299,7 +1346,10 @@ def create_gateway_server(
                                     "args": args_preview,
                                     "result": res_preview,
                                     "duration_ms": dur_ms,
-                                })
+                                }
+                                if backup_bucket:
+                                    ev_payload.update(backup_bucket[-1])
+                                _sse_emit("tool", ev_payload)
                                 return res
                             except Exception as t_exc:
                                 dur_ms = round((_time.monotonic() - t_start) * 1000)
@@ -1311,7 +1361,7 @@ def create_gateway_server(
                                     "ok": False,
                                     "error": err_preview,
                                 })
-                                _sse_emit("tool", {
+                                ev_payload = {
                                     "id": call_id,
                                     "name": name_str,
                                     "status": "error",
@@ -1319,8 +1369,14 @@ def create_gateway_server(
                                     "args": args_preview,
                                     "result": err_preview,
                                     "duration_ms": dur_ms,
-                                })
+                                }
+                                if backup_bucket:
+                                    ev_payload.update(backup_bucket[-1])
+                                _sse_emit("tool", ev_payload)
                                 raise
+                            finally:
+                                current_tool_call_id.reset(tok_cid)
+                                current_backup_records.reset(tok_bks)
 
                         orch.execute_tool = _streaming_exec
                         history_msgs: list[Dict[str, Any]] = [

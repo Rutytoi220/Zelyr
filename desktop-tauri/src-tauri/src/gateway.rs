@@ -542,6 +542,67 @@ pub async fn gateway_chat_stream(
     Ok(StreamStartResult { used_stream: true })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UndoBackupResponse {
+    pub ok: bool,
+    pub backup_id: String,
+    pub status: String,
+    pub error: Option<String>,
+    pub message: String,
+    pub original_path: Option<String>,
+}
+
+#[tauri::command]
+pub async fn gateway_undo_backup(backup_id: String) -> Result<UndoBackupResponse, String> {
+    let trimmed = backup_id.trim();
+    if trimmed.is_empty()
+        || !trimmed.starts_with("bk_")
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err("Invalid backup id.".to_string());
+    }
+    let auth = load_local_auth()?;
+    let client = build_client(30)?;
+    let resp = client
+        .post(format!("{}/v1/backups/undo", auth.base_url))
+        .bearer_auth(&auth.bearer_token)
+        .json(&serde_json::json!({ "backup_id": trimmed }))
+        .send()
+        .await
+        .map_err(|_| "Could not reach Zelyr gateway to undo backup.".to_string())?;
+
+    let val: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|_| "Invalid undo response from gateway.".to_string())?;
+
+    Ok(UndoBackupResponse {
+        ok: val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false),
+        backup_id: val
+            .get("backup_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or(trimmed)
+            .to_string(),
+        status: val
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("failed")
+            .to_string(),
+        error: val.get("error").and_then(|v| v.as_str()).map(String::from),
+        message: val
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Undo request completed.")
+            .to_string(),
+        original_path: val
+            .get("original_path")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+    })
+}
+
 #[tauri::command]
 pub async fn gateway_start() -> Result<ActionResult, String> {
     let output = Command::new("zelyr")

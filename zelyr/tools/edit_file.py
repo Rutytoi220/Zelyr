@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import os
 import shlex
-import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from zelyr.core.file_backups import (
+    BackupError,
+    compact_backup_event,
+    prepare_file_backup,
+)
 from zelyr.tools.core import BaseTool, ToolParameter, ToolResult
 
 REQUIRED_RING = 1
@@ -120,10 +124,16 @@ class EditFileTool(BaseTool):
         if old_text == new_text:
             return ToolResult(success=False, error="InputValidationError: 'new_text' is identical to 'old_text'.", error_type="invalid_argument")
 
-        path = Path(raw_path).expanduser()
-        if not path.is_absolute():
-            path = Path.cwd() / path
-        path = path.resolve(strict=False)
+        raw_candidate = Path(raw_path).expanduser()
+        if not raw_candidate.is_absolute():
+            raw_candidate = Path.cwd() / raw_candidate
+        if raw_candidate.is_symlink():
+            return ToolResult(
+                success=False,
+                error=f"SymlinkRejectedError: Refusing to follow symlink '{raw_candidate}'.",
+                error_type="symlink_rejected",
+            )
+        path = raw_candidate.resolve(strict=False)
         if workspace_root is not None:
             root = Path(str(workspace_root)).expanduser().resolve(strict=False)
             try:
@@ -172,15 +182,25 @@ class EditFileTool(BaseTool):
                 checkpoint_id = checkpoint.get("id")
         except Exception:
             checkpoint_id = None
-        backup = path.with_name(path.name + ".bak")
         try:
-            shutil.copy2(path, backup)
-            os.chmod(backup, 0o600)
-        except OSError:
-            backup = None  # type: ignore[assignment]
+            handle = prepare_file_backup(
+                raw_candidate,
+                tool_name="edit_file",
+                workspace_root=Path(str(workspace_root)).expanduser() if workspace_root is not None else None,
+            )
+        except BackupError as exc:
+            return ToolResult(
+                success=False,
+                error=f"BackupError ({exc.code}): {exc.message}",
+                error_type=exc.code,
+            )
 
         updated = original.replace(old_text, new_text, 1)
-        _atomic_write(path, updated, mode)
+        try:
+            _atomic_write(path, updated, mode)
+        except Exception as exc:
+            handle.finalize_failure(str(exc), cleanup_if_untouched=True)
+            return ToolResult(success=False, error=f"EditWriteError: {exc}", error_type="io_error")
 
         verify_output = ""
         if verify_cmd:
@@ -196,6 +216,7 @@ class EditFileTool(BaseTool):
             )
             if not bool(getattr(decision, "allowed", False)):
                 _atomic_write(path, original, mode)
+                handle.finalize_failure("verify_cmd blocked by policy", cleanup_if_untouched=True)
                 return ToolResult(
                     success=False,
                     error=(
@@ -217,6 +238,7 @@ class EditFileTool(BaseTool):
                 verify_output = (proc.stdout or "") + (proc.stderr or "")
                 if proc.returncode != 0:
                     _atomic_write(path, original, mode)
+                    handle.finalize_failure(f"verify_cmd exited {proc.returncode}", cleanup_if_untouched=True)
                     tail = "\n".join(verify_output.strip().splitlines()[-20:])
                     return ToolResult(
                         success=False,
@@ -236,6 +258,7 @@ class EditFileTool(BaseTool):
                     )
             except Exception as exc:
                 _atomic_write(path, original, mode)
+                handle.finalize_failure(str(exc), cleanup_if_untouched=True)
                 return ToolResult(
                     success=False,
                     error=f"VerificationError: could not run '{verify_cmd}': {exc}. Edit rolled back.",
@@ -243,6 +266,8 @@ class EditFileTool(BaseTool):
                     metadata={"path": str(path), "rolled_back": True},
                 )
 
+        rec = handle.finalize_success(post_bytes=updated.encode("utf-8"))
+        b_meta = compact_backup_event(rec)
         return ToolResult(
             success=True,
             output=(
@@ -251,7 +276,8 @@ class EditFileTool(BaseTool):
             ),
             metadata={
                 "path": str(path),
-                "backup": str(backup) if backup else None,
+                "backup": rec.get("backup_path"),
+                **b_meta,
                 "replaced": 1,
                 "verify_cmd": verify_cmd or None,
                 "verify_output": verify_output[-4000:] if verify_output else "",

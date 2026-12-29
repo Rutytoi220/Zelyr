@@ -33,6 +33,20 @@ export interface ToolChip {
   args?: string;
   result?: string;
   duration_ms?: number;
+  backup_id?: string | null;
+  backup_action?: "modify" | "create" | null;
+  undo_available?: boolean;
+  undo_status?: string | null;
+  undo_message?: string | null;
+}
+
+export interface UndoBackupResponse {
+  ok: boolean;
+  backup_id: string;
+  status: string;
+  error?: string | null;
+  message: string;
+  original_path?: string | null;
 }
 
 export interface SessionMessage {
@@ -59,6 +73,10 @@ export type ChatStreamEvent =
       args?: string;
       result?: string;
       duration_ms?: number;
+      backup_id?: string | null;
+      backup_action?: "modify" | "create" | null;
+      undo_available?: boolean;
+      undo_status?: string | null;
     }
   | { type: "token"; delta: string }
   | { type: "done"; session_id: string; title: string }

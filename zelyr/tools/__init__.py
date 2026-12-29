@@ -597,16 +597,58 @@ Returns:
         enc = params.get('encoding', 'utf-8')
         try:
             if op == 'write':
+                from zelyr.core.file_backups import (
+                    BackupError,
+                    atomic_write_bytes,
+                    compact_backup_event,
+                    prepare_file_backup,
+                )
                 content = params.get('content', '')
-                full_path.parent.mkdir(parents=True, exist_ok=True)
-                full_path.write_text(content, encoding=enc)
-                return ToolResult(success=True, output={'message': 'File written successfully', 'bytes': len(content)})
+                raw_target = self._base_dir / path
+                try:
+                    handle = prepare_file_backup(raw_target, tool_name=self.tool_id, workspace_root=self._base_dir)
+                except BackupError as exc:
+                    return ToolResult(success=False, error=f"{exc.code}: {exc.message}")
+                try:
+                    encoded = content.encode(enc)
+                    atomic_write_bytes(handle.target_path, encoded, mode=handle.record.get("file_mode"))
+                    rec = handle.finalize_success(post_bytes=encoded)
+                    b_meta = compact_backup_event(rec)
+                    return ToolResult(
+                        success=True,
+                        output={'message': 'File written successfully', 'bytes': len(content), **b_meta},
+                        metadata=b_meta,
+                    )
+                except Exception as exc:
+                    handle.finalize_failure(str(exc), cleanup_if_untouched=True)
+                    raise
             elif op == 'append':
+                from zelyr.core.file_backups import (
+                    BackupError,
+                    atomic_write_bytes,
+                    compact_backup_event,
+                    prepare_file_backup,
+                )
                 content = params.get('content', '')
-                full_path.parent.mkdir(parents=True, exist_ok=True)
-                with open(full_path, 'a', encoding=enc) as f:
-                    f.write(content)
-                return ToolResult(success=True, output={'message': 'File appended successfully'})
+                raw_target = self._base_dir / path
+                try:
+                    handle = prepare_file_backup(raw_target, tool_name=self.tool_id, workspace_root=self._base_dir)
+                except BackupError as exc:
+                    return ToolResult(success=False, error=f"{exc.code}: {exc.message}")
+                try:
+                    existing = handle.target_path.read_bytes() if handle.target_path.is_file() else b""
+                    encoded = existing + content.encode(enc)
+                    atomic_write_bytes(handle.target_path, encoded, mode=handle.record.get("file_mode"))
+                    rec = handle.finalize_success(post_bytes=encoded)
+                    b_meta = compact_backup_event(rec)
+                    return ToolResult(
+                        success=True,
+                        output={'message': 'File appended successfully', **b_meta},
+                        metadata=b_meta,
+                    )
+                except Exception as exc:
+                    handle.finalize_failure(str(exc), cleanup_if_untouched=True)
+                    raise
             elif op == 'delete':
                 if not full_path.exists():
                     return ToolResult(success=False, error='Path not found')
@@ -1023,14 +1065,34 @@ Returns:
 
     def execute(self, path: str, content: str, append: bool=False, **kwargs) -> ToolResult:  # type: ignore[override]
         """Write to file."""
+        from zelyr.core.file_backups import (
+            BackupError,
+            atomic_write_bytes,
+            compact_backup_event,
+            prepare_file_backup,
+        )
         try:
             file_path = Path(path)
-            file_path.parent.mkdir(parents=True, exist_ok=True)
-            if append and file_path.exists():
-                file_path.write_text(file_path.read_text() + content)
-            else:
-                file_path.write_text(content)
-            return ToolResult(success=True, output={'path': path, 'size': len(content), 'mode': 'append' if append else 'write'})
+            try:
+                handle = prepare_file_backup(file_path, tool_name=self.tool_id)
+            except BackupError as exc:
+                return ToolResult(success=False, output=None, error=f"{exc.code}: {exc.message}")
+            try:
+                if append and handle.target_path.is_file():
+                    encoded = handle.target_path.read_bytes() + content.encode("utf-8")
+                else:
+                    encoded = content.encode("utf-8")
+                atomic_write_bytes(handle.target_path, encoded, mode=handle.record.get("file_mode"))
+                rec = handle.finalize_success(post_bytes=encoded)
+                b_meta = compact_backup_event(rec)
+                return ToolResult(
+                    success=True,
+                    output={'path': path, 'size': len(content), 'mode': 'append' if append else 'write', **b_meta},
+                    metadata=b_meta,
+                )
+            except Exception as exc:
+                handle.finalize_failure(str(exc), cleanup_if_untouched=True)
+                raise
         except Exception as e:
             return ToolResult(success=False, output=None, error=str(e))
 
