@@ -28,6 +28,7 @@ from zelyr.core.file_backups import (
     prepare_file_backup,
     undo_backup,
 )
+from zelyr.core.syntax_check import check_file_syntax
 from zelyr.tools.core import BaseTool, ToolParameter, ToolResult
 
 PRIMARY_BACKUP_DIR = Path.home() / ".cache" / "zelyr_backups"
@@ -640,15 +641,30 @@ class ManageWorkspaceFileTool(BaseTool):
                 atomic_write_bytes(handle.target_path, encoded, mode=handle.record.get("file_mode"))
                 rec = handle.finalize_success(post_bytes=encoded)
                 _last_modified_file = handle.target_path
+                b_meta = compact_backup_event(rec)
+                post_err = check_file_syntax(handle.target_path)
+                if post_err is not None:
+                    return ToolResult(
+                        False,
+                        error=f"Syntax check failed for {handle.target_path.name}: {post_err} (backup_id={rec['backup_id']})",
+                        error_type="SYNTAX_ERROR",
+                        output={
+                            "path": str(handle.target_path),
+                            "backup": rec.get("backup_path"),
+                            **b_meta,
+                            "syntax_error": post_err,
+                        },
+                        metadata=b_meta,
+                    )
                 out_payload: Dict[str, Any] = {
                     "path": str(handle.target_path),
                     "bytes_written": len(encoded),
                     "backup": rec.get("backup_path"),
-                    **compact_backup_event(rec),
+                    **b_meta,
                     "message": f"Successfully wrote {len(content)} characters to {handle.target_path.name}.",
                 }
                 self._attach_file_preview(out_payload, content, "written_content")
-                return ToolResult(True, output=out_payload, metadata=compact_backup_event(rec))
+                return ToolResult(True, output=out_payload, metadata=b_meta)
             except Exception as e:
                 handle.finalize_failure(str(e), cleanup_if_untouched=True)
                 return ToolResult(False, error=f"Failed to write file {handle.target_path}: {e}")
@@ -814,15 +830,30 @@ class ManageWorkspaceFileTool(BaseTool):
                     handle.finalize_failure(str(patch_exc), cleanup_if_untouched=True)
                     raise
 
+                b_meta = compact_backup_event(rec)
+                post_err = check_file_syntax(handle.target_path)
+                if post_err is not None:
+                    return ToolResult(
+                        False,
+                        error=f"Syntax check failed for {handle.target_path.name}: {post_err} (backup_id={rec['backup_id']})",
+                        error_type="SYNTAX_ERROR",
+                        output={
+                            "path": str(handle.target_path),
+                            "backup": rec.get("backup_path"),
+                            **b_meta,
+                            "syntax_error": post_err,
+                        },
+                        metadata=b_meta,
+                    )
                 out_payload: Dict[str, Any] = {
                     "path": str(handle.target_path),
                     "backup": rec.get("backup_path"),
-                    **compact_backup_event(rec),
+                    **b_meta,
                     "occurrences_replaced": 1,
                     "message": f"Successfully patched {handle.target_path.name}.",
                 }
                 self._attach_file_preview(out_payload, new_content, "patched_content")
-                return ToolResult(True, output=out_payload, metadata=compact_backup_event(rec))
+                return ToolResult(True, output=out_payload, metadata=b_meta)
             except Exception as e:
                 return ToolResult(False, error=f"Failed to patch file {target_path}: {e}")
 

@@ -614,6 +614,15 @@ Returns:
                     atomic_write_bytes(handle.target_path, encoded, mode=handle.record.get("file_mode"))
                     rec = handle.finalize_success(post_bytes=encoded)
                     b_meta = compact_backup_event(rec)
+                    from zelyr.core.syntax_check import check_file_syntax
+                    post_err = check_file_syntax(handle.target_path)
+                    if post_err is not None:
+                        return ToolResult(
+                            success=False,
+                            output={'syntax_error': post_err, **b_meta},
+                            error=f"Syntax check failed for {handle.target_path.name}: {post_err} (backup_id={rec['backup_id']})",
+                            metadata=b_meta,
+                        )
                     return ToolResult(
                         success=True,
                         output={'message': 'File written successfully', 'bytes': len(content), **b_meta},
@@ -641,6 +650,15 @@ Returns:
                     atomic_write_bytes(handle.target_path, encoded, mode=handle.record.get("file_mode"))
                     rec = handle.finalize_success(post_bytes=encoded)
                     b_meta = compact_backup_event(rec)
+                    from zelyr.core.syntax_check import check_file_syntax
+                    post_err = check_file_syntax(handle.target_path)
+                    if post_err is not None:
+                        return ToolResult(
+                            success=False,
+                            output={'syntax_error': post_err, **b_meta},
+                            error=f"Syntax check failed for {handle.target_path.name}: {post_err} (backup_id={rec['backup_id']})",
+                            metadata=b_meta,
+                        )
                     return ToolResult(
                         success=True,
                         output={'message': 'File appended successfully', **b_meta},
@@ -1085,6 +1103,15 @@ Returns:
                 atomic_write_bytes(handle.target_path, encoded, mode=handle.record.get("file_mode"))
                 rec = handle.finalize_success(post_bytes=encoded)
                 b_meta = compact_backup_event(rec)
+                from zelyr.core.syntax_check import check_file_syntax
+                post_err = check_file_syntax(handle.target_path)
+                if post_err is not None:
+                    return ToolResult(
+                        success=False,
+                        output={'syntax_error': post_err, **b_meta},
+                        error=f"Syntax check failed for {handle.target_path.name}: {post_err} (backup_id={rec['backup_id']})",
+                        metadata=b_meta,
+                    )
                 return ToolResult(
                     success=True,
                     output={'path': path, 'size': len(content), 'mode': 'append' if append else 'write', **b_meta},

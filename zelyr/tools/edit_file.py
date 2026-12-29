@@ -14,6 +14,7 @@ from zelyr.core.file_backups import (
     compact_backup_event,
     prepare_file_backup,
 )
+from zelyr.core.syntax_check import check_file_syntax
 from zelyr.tools.core import BaseTool, ToolParameter, ToolResult
 
 REQUIRED_RING = 1
@@ -268,6 +269,20 @@ class EditFileTool(BaseTool):
 
         rec = handle.finalize_success(post_bytes=updated.encode("utf-8"))
         b_meta = compact_backup_event(rec)
+        post_err = check_file_syntax(path)
+        if post_err is not None:
+            return ToolResult(
+                success=False,
+                error=f"Syntax check failed for {path.name}: {post_err} (backup_id={rec['backup_id']})",
+                error_type="syntax_error",
+                metadata={
+                    "path": str(path),
+                    "backup": rec.get("backup_path"),
+                    **b_meta,
+                    "syntax_error": post_err,
+                    "checkpoint_id": checkpoint_id,
+                },
+            )
         return ToolResult(
             success=True,
             output=(
