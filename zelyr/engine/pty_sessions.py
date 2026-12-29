@@ -33,12 +33,18 @@ import concurrent.futures
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import errno
-import fcntl
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
 import importlib.util
 import logging
 import os
 from pathlib import Path
-import pty
+try:
+    import pty
+except ImportError:  # pragma: no cover - Windows fallback
+    pty = None  # type: ignore[assignment]
 import re
 import secrets
 import shlex
@@ -46,7 +52,10 @@ import shutil
 import signal
 import struct
 import subprocess
-import termios
+try:
+    import termios
+except ImportError:  # pragma: no cover - Windows fallback
+    termios = None  # type: ignore[assignment]
 import threading
 import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
@@ -154,12 +163,16 @@ def _clamp_timeout(timeout: Optional[float], default: float = DEFAULT_READ_TIMEO
 
 def _set_winsize(fd: int, rows: int, cols: int) -> None:
     """Apply TIOCSWINSZ terminal dimensions to a PTY file descriptor."""
+    if fcntl is None or termios is None:
+        return
     packed = struct.pack("HHHH", int(rows), int(cols), 0, 0)
     fcntl.ioctl(fd, termios.TIOCSWINSZ, packed)
 
 
 def get_winsize(fd: int) -> Tuple[int, int]:
     """Read `(rows, cols)` from a PTY file descriptor via TIOCGWINSZ."""
+    if fcntl is None or termios is None:
+        return 24, 80
     raw = fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\x00" * 8)
     rows, cols, _, _ = struct.unpack("HHHH", raw)
     return int(rows), int(cols)
@@ -167,6 +180,8 @@ def get_winsize(fd: int) -> Tuple[int, int]:
 
 def _make_controlling_tty() -> None:
     """Bind stdin (slave PTY) as the new session's controlling terminal in child."""
+    if fcntl is None or termios is None:
+        return
     try:
         fcntl.ioctl(0, termios.TIOCSCTTY, 0)
     except OSError:

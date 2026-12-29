@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import atexit
 import ctypes
-import fcntl
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
 import json
 import logging
 import math
@@ -635,7 +638,8 @@ class _UInputBackend:
             if fd is not None:
                 setattr(self, attr, None)
                 try:
-                    fcntl.ioctl(fd, _UI_DEV_DESTROY)
+                    if fcntl is not None:
+                        fcntl.ioctl(fd, _UI_DEV_DESTROY)
                 except OSError:
                     pass
                 try:

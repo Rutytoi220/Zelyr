@@ -22,7 +22,8 @@ def main():
         cli_main()
         return
 
-    os.environ["QT_QPA_PLATFORM"] = os.environ.get("QT_QPA_PLATFORM", "xcb")
+    if sys.platform.startswith("linux"):
+        os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
     
     daemon_process = None
     if not is_daemon_running():
