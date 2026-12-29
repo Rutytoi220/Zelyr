@@ -1053,8 +1053,13 @@ export default function App() {
                   <div className="text-[11px] text-faint">
                     {waylandBackends.length > 0
                       ? `Headless available: ${waylandBackends.join(", ")}`
-                      : "No headless compositor detected (install weston or cage)."}
+                      : "No headless compositor detected."}
                   </div>
+                  {settings.wayland_sandbox === "headless" && waylandBackends.length === 0 && (
+                    <div className="mt-0.5 text-[10.5px] text-amber-300/90">
+                      Install weston or cage to enable headless Wayland isolation.
+                    </div>
+                  )}
                 </div>
                 <select
                   value={settings.wayland_sandbox}

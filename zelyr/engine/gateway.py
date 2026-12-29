@@ -156,6 +156,36 @@ def _update_ui_settings(config_dir: Optional[Any], updates: Mapping[str, Any]) -
     return _read_ui_settings(config_dir)
 
 
+def _resolve_runtime_stream_settings(
+    config_dir: Optional[Any],
+    body: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Compute effective runtime flags for ``/v1/chat/stream`` from ``config.json`` + request body."""
+    ui_info = _read_ui_settings(config_dir)
+    s = ui_info["settings"]
+    mode = str(s.get("tool_schema_mode") or "auto")
+    if mode == "compact":
+        compact_schemas: Optional[bool] = True
+    elif mode == "full":
+        compact_schemas = False
+    else:
+        compact_schemas = None
+
+    if isinstance(body, Mapping) and isinstance(body.get("think"), bool):
+        show_thinking = bool(body["think"])
+    else:
+        show_thinking = bool(s.get("show_thinking", True))
+
+    return {
+        "safety_mode": s.get("safety_mode", "ask"),
+        "tool_schema_mode": mode,
+        "compact_schemas": compact_schemas,
+        "show_thinking": show_thinking,
+        "wayland_sandbox": s.get("wayland_sandbox", "direct"),
+        "wayland_backends": ui_info.get("wayland_backends", []),
+    }
+
+
 class GatewayConfigStore:
     """Read/write `<config_dir>/gateway.json` with an auto-generated bearer token."""
 
@@ -930,7 +960,13 @@ def create_gateway_server(
                 try:
                     cfg = get_config()
                     telemetry = collect_subsystem_telemetry(config_dir=config_dir, config=cfg)
-                    payload: Dict[str, Any] = {"ok": True, "status": telemetry}
+                    ui_info = _read_ui_settings(config_dir)
+                    payload: Dict[str, Any] = {
+                        "ok": True,
+                        "status": telemetry,
+                        "wayland_sandbox": ui_info["settings"]["wayland_sandbox"],
+                        "wayland_backends": ui_info["wayland_backends"],
+                    }
                     raw_accent = str(getattr(getattr(cfg, "tui", None), "accent", "") or "").strip()
                     if not raw_accent:
                         raw_accent = str(gateway_store.load().get("accent") or "").strip()
@@ -1464,6 +1500,18 @@ def create_gateway_server(
                                 current_backup_records.reset(tok_bks)
 
                         orch.execute_tool = _streaming_exec
+                        rt_settings = _resolve_runtime_stream_settings(config_dir, body)
+                        eff_think = bool(rt_settings["show_thinking"])
+                        if rt_settings["compact_schemas"] is not None:
+                            try:
+                                cfg.compact_schemas = bool(rt_settings["compact_schemas"])
+                            except Exception:
+                                pass
+                            if getattr(orch, "config", None) is not None:
+                                try:
+                                    orch.config.compact_schemas = bool(rt_settings["compact_schemas"])
+                                except Exception:
+                                    pass
                         history_msgs: list[Dict[str, Any]] = [
                             {"role": str(m.get("role") or "user"), "content": str(m.get("content") or "")}
                             for m in prior_msgs[-12:]
@@ -1473,7 +1521,10 @@ def create_gateway_server(
                             "model": str(getattr(cfg, "ollama_model", "gemma4:e4b") or "gemma4:e4b"),
                             "messages": history_msgs,
                             "stream": True,
+                            "think": eff_think,
                         }
+                        if rt_settings["compact_schemas"] is not None:
+                            payload_stream["compact_schemas"] = bool(rt_settings["compact_schemas"])
 
                         thought_parts: list[str] = []
                         token_parts: list[str] = []
@@ -1517,12 +1568,14 @@ def create_gateway_server(
                                     if idx_close == -1:
                                         if rem:
                                             thought_parts.append(rem)
-                                            _sse_emit("thought", {"delta": rem})
+                                            if eff_think:
+                                                _sse_emit("thought", {"delta": rem})
                                         break
                                     inside = rem[:idx_close]
                                     if inside:
                                         thought_parts.append(inside)
-                                        _sse_emit("thought", {"delta": inside})
+                                        if eff_think:
+                                            _sse_emit("thought", {"delta": inside})
                                     in_think = False
                                     rem = rem[idx_close + 8 :]
 
@@ -1535,7 +1588,8 @@ def create_gateway_server(
                                 r_delta = delta.get("reasoning_content") or delta.get("thinking")
                                 if isinstance(r_delta, str) and r_delta:
                                     thought_parts.append(r_delta)
-                                    _sse_emit("thought", {"delta": r_delta})
+                                    if eff_think:
+                                        _sse_emit("thought", {"delta": r_delta})
                                 c_delta = delta.get("content")
                                 if isinstance(c_delta, str) and c_delta:
                                     _emit_mixed(c_delta)

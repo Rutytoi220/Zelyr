@@ -117,3 +117,35 @@ def test_auto_syntax_check_setting_toggles_checker(tmp_path: Path, monkeypatch: 
     # Explicitly disabled skips the check.
     (cfg_dir / "config.json").write_text(json.dumps({"auto_syntax_check": False}), encoding="utf-8")
     assert check_file_syntax(bad) is None
+
+
+def test_runtime_stream_settings_follow_config_and_request_overrides(tmp_path: Path) -> None:
+    from zelyr.engine.gateway import _resolve_runtime_stream_settings, _update_ui_settings
+
+    cfg_dir = tmp_path / "rt_cfg"
+    cfg_dir.mkdir(parents=True)
+
+    # Defaults: auto schema (None = heuristic), show_thinking True, direct desktop.
+    rt0 = _resolve_runtime_stream_settings(cfg_dir)
+    assert rt0["compact_schemas"] is None
+    assert rt0["show_thinking"] is True
+    assert rt0["wayland_sandbox"] == "direct"
+
+    # Compact + thinking off.
+    _update_ui_settings(
+        cfg_dir,
+        {"tool_schema_mode": "compact", "show_thinking": False, "wayland_sandbox": "headless"},
+    )
+    rt1 = _resolve_runtime_stream_settings(cfg_dir)
+    assert rt1["compact_schemas"] is True
+    assert rt1["show_thinking"] is False
+    assert rt1["wayland_sandbox"] == "headless"
+
+    # Explicit request override wins over config default.
+    rt_override = _resolve_runtime_stream_settings(cfg_dir, {"think": True})
+    assert rt_override["show_thinking"] is True
+
+    # Full schema forces compact_schemas=False.
+    _update_ui_settings(cfg_dir, {"tool_schema_mode": "full"})
+    rt2 = _resolve_runtime_stream_settings(cfg_dir)
+    assert rt2["compact_schemas"] is False
