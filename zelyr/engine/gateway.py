@@ -1241,6 +1241,126 @@ def create_gateway_server(
 
                 try:
                     prior_msgs = session_mgr.get_messages(eff_sid)
+                    stripped_msg = message.strip()
+                    if orchestrator_runner is None and not stripped_msg.startswith("/"):
+                        import asyncio as _asyncio
+
+                        from zelyr.agents.completion_guard import apply_grounded_completion_guard
+                        from zelyr.agents.native_orchestrator import NativeOrchestrator
+                        from zelyr.config import get_config as _get_config
+
+                        cfg = _get_config()
+                        orch = NativeOrchestrator(max_steps=8)
+                        recorded_calls: list[Dict[str, Any]] = []
+                        orig_exec = orch.execute_tool
+
+                        async def _streaming_exec(t_name: str, **kwargs: Any) -> Any:
+                            _sse_emit("tool", {"name": str(t_name), "status": "running"})
+                            try:
+                                res = await orig_exec(t_name, **kwargs)
+                                recorded_calls.append({"name": str(t_name), "args": kwargs, "ok": True})
+                                _sse_emit("tool", {"name": str(t_name), "status": "done"})
+                                return res
+                            except Exception as t_exc:
+                                recorded_calls.append({
+                                    "name": str(t_name),
+                                    "args": kwargs,
+                                    "ok": False,
+                                    "error": str(t_exc),
+                                })
+                                _sse_emit("tool", {"name": str(t_name), "status": "done"})
+                                raise
+
+                        orch.execute_tool = _streaming_exec
+                        history_msgs: list[Dict[str, Any]] = [
+                            {"role": str(m.get("role") or "user"), "content": str(m.get("content") or "")}
+                            for m in prior_msgs[-12:]
+                        ]
+                        history_msgs.append({"role": "user", "content": stripped_msg})
+                        payload_stream: Dict[str, Any] = {
+                            "model": str(getattr(cfg, "ollama_model", "gemma4:e4b") or "gemma4:e4b"),
+                            "messages": history_msgs,
+                            "stream": True,
+                        }
+
+                        thought_parts: list[str] = []
+                        token_parts: list[str] = []
+                        in_think = False
+
+                        def _emit_mixed(text_chunk: str) -> None:
+                            nonlocal in_think
+                            rem = text_chunk
+                            while rem:
+                                if not in_think:
+                                    idx_open = rem.find("<think>")
+                                    if idx_open == -1:
+                                        if rem:
+                                            token_parts.append(rem)
+                                            _sse_emit("token", {"delta": rem})
+                                        break
+                                    before = rem[:idx_open]
+                                    if before:
+                                        token_parts.append(before)
+                                        _sse_emit("token", {"delta": before})
+                                    in_think = True
+                                    rem = rem[idx_open + 7 :]
+                                else:
+                                    idx_close = rem.find("</think>")
+                                    if idx_close == -1:
+                                        if rem:
+                                            thought_parts.append(rem)
+                                            _sse_emit("thought", {"delta": rem})
+                                        break
+                                    inside = rem[:idx_close]
+                                    if inside:
+                                        thought_parts.append(inside)
+                                        _sse_emit("thought", {"delta": inside})
+                                    in_think = False
+                                    rem = rem[idx_close + 8 :]
+
+                        async def _run_stream() -> None:
+                            async for chunk in orch.generate_stream(payload_stream):
+                                choices = chunk.get("choices") or []
+                                if not choices:
+                                    continue
+                                delta = choices[0].get("delta") or {}
+                                r_delta = delta.get("reasoning_content") or delta.get("thinking")
+                                if isinstance(r_delta, str) and r_delta:
+                                    thought_parts.append(r_delta)
+                                    _sse_emit("thought", {"delta": r_delta})
+                                c_delta = delta.get("content")
+                                if isinstance(c_delta, str) and c_delta:
+                                    _emit_mixed(c_delta)
+
+                        _asyncio.run(_run_stream())
+
+                        full_thought = "".join(thought_parts).strip()
+                        full_reply = "".join(token_parts).strip()
+                        guarded, guard_hit = apply_grounded_completion_guard(full_reply, recorded_calls)
+                        if guard_hit:
+                            corr = f"\n\n> {guarded}"
+                            _sse_emit("token", {"delta": corr})
+                            full_reply = f"{full_reply}{corr}".strip()
+
+                        session_mgr.append_message(eff_sid, "user", stripped_msg)
+                        stored_assistant = (
+                            f"<think>{full_thought}</think>\n{full_reply}" if full_thought else full_reply
+                        )
+                        session_mgr.append_message(
+                            eff_sid,
+                            "assistant",
+                            stored_assistant,
+                            tool_calls=recorded_calls or None,
+                        )
+                        cur_title = str((sess_rec or {}).get("title") or "New Session")
+                        if cur_title == "New Session":
+                            auto_title = " ".join(stripped_msg.split())[:48]
+                            if auto_title:
+                                session_mgr.rename_session(eff_sid, auto_title)
+                                cur_title = auto_title
+                        _sse_emit("done", {"session_id": eff_sid, "title": cur_title})
+                        return
+
                     rich = dispatch_remote_message_rich(
                         message,
                         source="gateway",
