@@ -3557,8 +3557,10 @@ class NativeOrchestrator:
                         delta["content"] = r_content
                 elif "content" in delta and delta["content"] and is_reasoning:
                     if open_think_yielded:
-                        # Close an already-streamed <think> block immediately so clients stop thinking state.
+                        # Close an already-streamed <think> block immediately so clients stop thinking state,
+                        # and record </think> in collected_assistant_text so clean_text isn't stripped to "".
                         yield {"choices": [{"delta": {"content": "</think>"}}]}
+                        collected_assistant_text.append("</think>")
                     elif buffering and open_think_buffered:
                         delta["content"] = "</think>" + delta["content"]
                     else:
@@ -3653,7 +3655,7 @@ class NativeOrchestrator:
                                 not is_recovery_turn
                                 and not eff_ledger.has_unresolved_failures()
                                 and not (depth == 0 and has_imperative_action_intent(user_query_for_intent))
-                                and len(clean_text) > 250
+                                and len(clean_text) > (250 if is_interface_action else 24)
                             ):
                                 buffering = False
                                 for b in buffered_chunks:
