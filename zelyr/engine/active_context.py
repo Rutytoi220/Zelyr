@@ -257,6 +257,34 @@ def get_active_browser_tab(bridge: Optional[Any] = None) -> Optional[Dict[str, s
     return None
 
 
+_FILE_EXCERPT_RE = re.compile(
+    r"\b(?:what\s+is\s+this\s+file|what'?s\s+this\s+file|about|explain|summarize|summary|recent\s+file|last\s+edited)\b",
+    re.IGNORECASE,
+)
+
+
+def is_file_content_question(query: str) -> bool:
+    """Return True if the user asks what a recent/active file is about."""
+    return bool(_FILE_EXCERPT_RE.search(str(query or "")))
+
+
+def get_file_excerpt(path: Path, max_chars: int = 320) -> Optional[str]:
+    """Read a tiny, secret-safe, non-binary excerpt from the start of ``path``."""
+    try:
+        raw_bytes = path.read_bytes()[:4096]
+    except OSError:
+        return None
+    if not raw_bytes or b"\x00" in raw_bytes:
+        return None
+    text = raw_bytes.decode("utf-8", errors="ignore")
+    cleaned = re.sub(r"\s+", " ", text).strip()
+    if not cleaned or is_secret_like(cleaned):
+        return None
+    if len(cleaned) > max_chars:
+        return cleaned[: max_chars - 3].rstrip() + "..."
+    return cleaned
+
+
 def _estimate_tokens(text: str) -> int:
     if not text:
         return 0
@@ -294,6 +322,11 @@ def resolve_active_context(
         recent = get_recent_files(workspace=workspace)
         if recent:
             lines.append(f"[Recent Files: {', '.join(recent)}]")
+            if is_file_content_question(query):
+                root = Path(workspace) if workspace is not None else Path.cwd()
+                excerpt = get_file_excerpt(root / recent[0], max_chars=320)
+                if excerpt:
+                    lines.append(f"[Excerpt ({recent[0]}): {excerpt}]")
 
     if include_clipboard:
         clip = get_clipboard_snippet()

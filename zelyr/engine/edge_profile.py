@@ -428,8 +428,10 @@ def build_micro_system_prompt(
         lines.append("/no_think")
     if not include_tools:
         lines.append("Local assistant. Answer directly and concisely.")
+        lines.append("Use [Recent Files], [Excerpt], and [Active Window] context directly; never guess filenames.")
         return "\n".join(lines)
     lines.append("Local Linux assistant. Be concise. One tool call per step.")
+    lines.append("If [Recent Files] or [Excerpt] is provided, use it directly; never guess filenames.")
     if cwd:
         lines.append(f"CWD: {cwd} (use relative paths).")
     tool_names: list[str] = []
@@ -598,16 +600,22 @@ def enforce_budget_8k(
         if isinstance(history[-1].get("content"), str):
             history[-1]["content"] = _truncate_to_tokens(history[-1]["content"], remaining)
 
-    # Rebuild message list (inject active_context cleanly as a separate small system slot if provided).
-    out_messages: List[Dict[str, Any]] = [sys_msg]
-    if capped_ctx:
-        out_messages.append({"role": "system", "content": capped_ctx})
-    out_messages.extend(history)
-
     tools_tokens = _estimate_text_tokens(json.dumps(trimmed_tools, ensure_ascii=False)) if trimmed_tools else 0
     sys_tokens = _estimate_msg_tokens(sys_msg)
     hist_tokens = _history_tokens()
     total_used = sys_tokens + tools_tokens + ctx_tokens + hist_tokens
+
+    # Rebuild message list, merging active_context into the single system message so
+    # chat templates that ignore secondary system messages (e.g. qwen3) always see it.
+    if capped_ctx:
+        wire_sys_msg = {
+            **sys_msg,
+            "content": f"{str(sys_msg.get('content') or '').rstrip()}\n\n{capped_ctx}",
+        }
+    else:
+        wire_sys_msg = sys_msg
+    out_messages: List[Dict[str, Any]] = [wire_sys_msg]
+    out_messages.extend(history)
 
     report = {
         "max_ctx": max_ctx,

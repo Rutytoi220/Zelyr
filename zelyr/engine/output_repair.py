@@ -18,6 +18,20 @@ from zelyr.engine.tool_diet import format_missing_arg_hint
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
 _UNCLOSED_THINK_RE = re.compile(r"<think>.*$", re.IGNORECASE | re.DOTALL)
 _FENCE_RE = re.compile(r"```(?:json|JSON)?\s*\n?(.*?)\n?```", re.DOTALL)
+_JSON_ONLY_RE = re.compile(
+    r"\b(?:"
+    r"(?:reply|respond|answer|return|output|print)\s+(?:with\s+)?(?:only\s+)?(?:valid\s+)?json\b"
+    r"|only\s+valid\s+json\b"
+    r"|valid\s+json\s+only\b"
+    r"|json\s+only\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def is_json_only_request(text: str) -> bool:
+    """Return True if the user explicitly asks for JSON-only output."""
+    return bool(_JSON_ONLY_RE.search(str(text or "")))
 
 _TYPE_CHECKERS: Dict[str, tuple[type, ...]] = {
     "object": (dict,),

@@ -3389,6 +3389,13 @@ class NativeOrchestrator:
             resolve_runtime_profile,
             select_edge_tools,
         )
+        from zelyr.engine.output_repair import is_json_only_request
+
+        _user_q_json = self._extract_current_user_prompt(payload.get("messages"))
+        _is_json_only = depth == 0 and is_json_only_request(_user_q_json)
+        if _is_json_only:
+            payload.pop("tools", None)
+            payload.setdefault("format", "json")
 
         edge_meta = getattr(self, "_edge_metadata_cache", {}).get(str(payload["model"]))
         edge_profile = resolve_runtime_profile(str(payload["model"]), metadata=edge_meta, config=config)
@@ -3401,9 +3408,9 @@ class NativeOrchestrator:
             opts.setdefault("num_predict", BUDGET_8K_RESPONSE_RESERVE_TOKENS)
             opts.setdefault("temperature", 0.2)
             payload.setdefault("think", edge_profile.think)
-            user_query = self._extract_current_user_prompt(payload.get("messages"))
+            user_query = _user_q_json
             is_deictic = needs_active_context(user_query)
-            attach_tools = edge_should_attach_tools(user_query)
+            attach_tools = False if _is_json_only else edge_should_attach_tools(user_query)
             raw_tools = payload.get("tools") or []
             if attach_tools and raw_tools:
                 from zelyr.engine.schema_compact import CompactSchemaGenerator
@@ -3434,18 +3441,31 @@ class NativeOrchestrator:
                                 _c,
                             ).strip() or _c
             active_ctx_block = ""
-            if is_deictic and not has_existing_active_ctx:
+            if is_deictic and not has_existing_active_ctx and not _is_json_only:
                 active_ctx_block = resolve_active_context(
                     user_query,
                     max_tokens=BUDGET_8K_MAX_ACTIVE_CONTEXT_TOKENS,
                 )
-            micro_sys = build_micro_system_prompt(
-                selected,
-                use_native_tools=edge_profile.use_native_tools if attach_tools else False,
-                no_think=not edge_profile.think,
-                include_tools=attach_tools,
-                cwd=os.getcwd(),
-            )
+            _has_excerpt = "[Excerpt (" in active_ctx_block
+            _asks_mutation = bool(re.search(r"\b(?:edit|write|create|patch|fix|delete|remove|run|execute)\b", user_query, re.IGNORECASE))
+            if _has_excerpt and not _asks_mutation:
+                attach_tools = False
+                selected = []
+                payload.pop("tools", None)
+            if _is_json_only:
+                micro_sys = (
+                    ("/no_think\n" if not edge_profile.think else "")
+                    + "Output ONLY a single valid JSON object matching the user request. "
+                    + "No markdown fences, no prose, no tool calls."
+                )
+            else:
+                micro_sys = build_micro_system_prompt(
+                    selected,
+                    use_native_tools=edge_profile.use_native_tools if attach_tools else False,
+                    no_think=not edge_profile.think,
+                    include_tools=attach_tools,
+                    cwd=os.getcwd(),
+                )
             msgs = list(payload.get("messages") or [])
             if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system":
                 sys_msg = {"role": "system", "content": micro_sys}

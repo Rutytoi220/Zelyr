@@ -209,6 +209,19 @@ class FastestPathRouter:
             " ".join(plan.command),
         )
         try:
+            if plan.category == "status_builtin":
+                from zelyr import __version__ as z_ver
+                from zelyr.config import get_config
+                from zelyr.engine.edge_profile import resolve_runtime_profile
+
+                cfg = get_config()
+                prof = resolve_runtime_profile(getattr(cfg, "ollama_model", ""), config=cfg)
+                return (
+                    True,
+                    f"Zelyr {z_ver} | profile={prof.profile_name} ({prof.reason}) | "
+                    f"model={getattr(cfg, 'ollama_model', 'unknown')} | ctx={prof.num_ctx}",
+                )
+
             # For GUI launching tools (xdg-open, apps, window focus), run detached/non-blocking
             if plan.category in ("browser", "app", "file", "window"):
                 subprocess.Popen(
@@ -352,14 +365,29 @@ class FastestPathRouter:
                     category="audio",
                 )
 
-        # 6. Quick read-only system status lookup via zelyr-fast when installed
-        if low in ("zelyr status", "system status", "show status") and shutil.which("zelyr-fast"):
+        # 6. Quick read-only system status lookup via zelyr-fast (PATH, repo release, or builtin fallback)
+        if low in ("zelyr status", "system status", "show status"):
+            from pathlib import Path
+
+            fast_bin = shutil.which("zelyr-fast")
+            if not fast_bin:
+                repo_bin = Path(__file__).resolve().parents[2] / "rust" / "zelyr-fast" / "target" / "release" / "zelyr-fast"
+                if repo_bin.is_file():
+                    fast_bin = str(repo_bin)
+            if fast_bin:
+                return FastPathPlan(
+                    original_action=raw,
+                    command=[fast_bin, "status"],
+                    description="Reading status via zelyr-fast",
+                    confidence=0.96,
+                    category="status",
+                )
             return FastPathPlan(
                 original_action=raw,
-                command=["zelyr-fast", "status"],
-                description="Reading status via zelyr-fast",
-                confidence=0.96,
-                category="status",
+                command=["builtin:status"],
+                description="Reading local Zelyr status without an LLM call",
+                confidence=0.95,
+                category="status_builtin",
             )
 
         return None

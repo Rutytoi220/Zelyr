@@ -149,7 +149,7 @@ class TestPreLlmFastPathRouter:
         assert FastestPathRouter.match_user_prompt("focus firefox").command == ["hyprctl", "dispatch", "focuswindow", "class:firefox"]
         assert FastestPathRouter.match_user_prompt("mute").command == ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1"]
         assert FastestPathRouter.match_user_prompt("volume up").command == ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "5%+"]
-        assert FastestPathRouter.match_user_prompt("zelyr status").command == ["zelyr-fast", "status"]
+        assert FastestPathRouter.match_user_prompt("zelyr status").command == ["/usr/bin/zelyr-fast", "status"]
 
     @pytest.mark.parametrize(
         "prompt",
@@ -239,3 +239,70 @@ def test_repl_undo_prefers_newer_checkpoint_over_stale_legacy_file(tmp_path, mon
     assert repl.handle_command("/undo") is True
     assert target.read_text(encoding="utf-8") == "value = 1\n"
     assert stale.read_text(encoding="utf-8") == "stale = 1\n"
+
+
+def test_json_only_request_detection_and_orchestrator_sets_format_without_tools() -> None:
+    from zelyr.engine.output_repair import is_json_only_request
+
+    assert is_json_only_request('Reply with ONLY valid JSON: {"ok": true}') is True
+    assert is_json_only_request("Return json only for this status") is True
+    assert is_json_only_request("Write a Python function to parse JSON") is False
+
+    captured: dict = {}
+
+    async def _mock_stream(payload: dict):
+        captured.update(payload)
+        yield {"choices": [{"delta": {"content": '{"project": "zelyr-core", "mode": "budget-8k", "ok": true}'}}]}
+
+    orch = NativeOrchestrator(
+        tool_schemas=[{"type": "function", "function": {"name": "configure_zelyr", "parameters": {"type": "object"}}}],
+        stream_provider=_mock_stream,
+    )
+
+    async def _run() -> str:
+        out = []
+        async for chunk in orch.generate_stream(
+            {
+                "model": "qwen3:1.7b",
+                "messages": [{"role": "user", "content": 'Reply with ONLY valid JSON: {"ok": true}'}],
+            }
+        ):
+            for ch in chunk.get("choices", []):
+                out.append(ch.get("delta", {}).get("content", ""))
+        return "".join(out)
+
+    text = asyncio.run(_run())
+    assert json.loads(text)["ok"] is True
+    assert captured.get("format") == "json"
+    assert "tools" not in captured
+
+
+def test_active_context_injects_recent_file_excerpt_within_300_tokens(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    recent = tmp_path / "notes.md"
+    recent.write_text("# Release Notes\nZelyr budget-8k profile reduces VRAM usage.\n", encoding="utf-8")
+    monkeypatch.setattr(ac, "get_active_window_sync", lambda **_kw: None)
+    monkeypatch.setattr(ac, "get_clipboard_snippet", lambda **_kw: None)
+
+    block = ac.resolve_active_context(
+        "Which recent file was edited and what is this file about?",
+        workspace=tmp_path,
+        include_browser_tab=False,
+        max_tokens=BUDGET_8K_MAX_ACTIVE_CONTEXT_TOKENS,
+    )
+    assert "[Recent Files: notes.md]" in block
+    assert "[Excerpt (notes.md):" in block
+    assert "budget-8k" in block
+    assert ac._estimate_tokens(block) <= BUDGET_8K_MAX_ACTIVE_CONTEXT_TOKENS
+
+
+def test_zelyr_status_builtin_fallback_without_rust_binary(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("zelyr.core.fast_path_router.shutil.which", lambda _exe: None)
+    monkeypatch.setattr("pathlib.Path.is_file", lambda self: False)
+    plan = FastestPathRouter.match_user_prompt("zelyr status")
+    assert plan is not None
+    assert plan.category == "status_builtin"
+    ok, msg = FastestPathRouter.execute_fast_path(plan)
+    assert ok is True
+    assert "Zelyr " in msg and "profile=" in msg
