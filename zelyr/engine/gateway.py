@@ -1432,6 +1432,7 @@ def create_gateway_server(
                         import asyncio as _asyncio
 
                         from zelyr.agents.completion_guard import (
+                            apply_browser_access_contradiction_guard,
                             apply_goal_substitution_guard,
                             apply_grounded_completion_guard,
                             synthesize_step_limit_summary,
@@ -1644,6 +1645,10 @@ def create_gateway_server(
                         sub_guarded, sub_hit = apply_goal_substitution_guard(stripped_msg, guarded, recorded_calls)
                         if sub_hit:
                             guarded = sub_guarded
+                            guard_hit = True
+                        br_guarded, br_hit = apply_browser_access_contradiction_guard(guarded, recorded_calls)
+                        if br_hit:
+                            guarded = br_guarded
                             guard_hit = True
                         if guard_hit:
                             corr = f"\n\n> {guarded}"

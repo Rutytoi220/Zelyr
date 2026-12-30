@@ -1130,6 +1130,7 @@ async def _execute_headless_run(
 
     reached_step_limit = "[Notice: Reached maximum autonomous ReAct steps" in (final_answer or "")
     from zelyr.agents.completion_guard import (
+        apply_browser_access_contradiction_guard,
         apply_goal_substitution_guard,
         apply_grounded_completion_guard,
         synthesize_step_limit_summary,
@@ -1153,6 +1154,9 @@ async def _execute_headless_run(
 
     final_answer, _guard_triggered = apply_grounded_completion_guard(final_answer, recorded_tool_calls)
     final_answer, _sub_guard_triggered = apply_goal_substitution_guard(prompt, final_answer, recorded_tool_calls)
+    final_answer, _br_guard_triggered = apply_browser_access_contradiction_guard(
+        final_answer, recorded_tool_calls
+    )
 
     is_model_err = final_answer.startswith((
         "⚠️ [Connection Error]",

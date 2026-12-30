@@ -102,3 +102,55 @@ class TestGoalSubstitutionGuard:
         updated, triggered = apply_goal_substitution_guard(prompt, "Sent!", tool_calls)
         assert triggered is False
         assert updated == "Sent!"
+
+
+class TestBrowserExtensionSelfKnowledgeAndStatus:
+    def test_fast_path_returns_exact_local_extension_path_and_floorp_steps(self) -> None:
+        from zelyr.core.fast_path_router import FastestPathRouter
+
+        plan = FastestPathRouter.match_user_prompt("Where is the Zelyr browser extension and how do I install it in Floorp?")
+        assert plan is not None
+        assert plan.category == "help_builtin"
+        ok, msg = FastestPathRouter.execute_fast_path(plan)
+        assert ok is True
+        assert "zelyr/tools/extension" in msg
+        assert "manifest.json" in msg
+        assert "about:debugging#/runtime/this-firefox" in msg
+        assert "zelyr browser install-host" in msg
+        assert "NOT on the Chrome Web Store" in msg
+
+    def test_orchestrator_injects_disconnected_browser_bridge_status(self) -> None:
+        import asyncio
+
+        from zelyr.agents.native_orchestrator import NativeOrchestrator
+
+        seen: dict = {}
+
+        async def _spy(payload: dict):
+            seen["sys"] = payload["messages"][0]["content"]
+            yield {"choices": [{"delta": {"content": "ok"}}]}
+
+        orch = NativeOrchestrator(stream_provider=_spy)
+
+        async def _run() -> None:
+            async for _ in orch.generate_stream(
+                {
+                    "model": "qwen3:8b",
+                    "messages": [{"role": "user", "content": "Check my Floorp browser tab"}],
+                }
+            ):
+                pass
+
+        asyncio.run(_run())
+        assert "Browser bridge: DISCONNECTED (ws://127.0.0.1:41144 not connected)." in seen["sys"]
+
+    def test_contradiction_guard_blocks_full_browser_access_claim_after_failure(self) -> None:
+        from zelyr.agents.completion_guard import apply_browser_access_contradiction_guard
+
+        updated, triggered = apply_browser_access_contradiction_guard(
+            "I have full access to the browser using the interact_with_browser tool.",
+            [{"name": "interact_with_browser", "status": "error", "error_type": "BROWSER_UNAVAILABLE"}],
+        )
+        assert triggered is True
+        assert "DISCONNECTED" in updated
+        assert "zelyr/tools/extension" in updated

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Mapping, Sequence, Tuple
+from typing import Any, Mapping, Optional, Sequence, Tuple
 
 _STEP_LIMIT_RE = re.compile(
     r"\s*\[Notice:\s*Reached maximum autonomous ReAct steps\s*\((\d+)\)\.\]\s*",
@@ -221,6 +221,50 @@ def apply_goal_substitution_guard(
         )
 
     return str(final_answer or "").strip(), False
+
+
+_FALSE_BROWSER_ACCESS_RE = re.compile(
+    r"\b(?:i\s+have\s+(?:full|direct|live|active)?\s*access\s+to\s+(?:the|your)\s+browser"
+    r"|i\s+can\s+(?:directly\s+)?access\s+(?:the|your)\s+browser"
+    r"|browser\s+bridge\s+is\s+connected)\b",
+    re.IGNORECASE,
+)
+
+
+def apply_browser_access_contradiction_guard(
+    final_answer: str,
+    tool_calls: Sequence[Mapping[str, Any]],
+    *,
+    bridge_connected: Optional[bool] = None,
+) -> Tuple[str, bool]:
+    """Prevent claiming active browser access when the bridge is disconnected or returned BROWSER_UNAVAILABLE."""
+    text = str(final_answer or "").strip()
+    if not text or not _FALSE_BROWSER_ACCESS_RE.search(text):
+        return text, False
+
+    browser_unavailable = False
+    for tc in tool_calls or ():
+        if not isinstance(tc, Mapping):
+            continue
+        name = str(tc.get("name") or tc.get("tool") or "").strip().lower()
+        if name == "interact_with_browser" and not _is_tool_ok(tc):
+            browser_unavailable = True
+            break
+
+    is_disconnected = bridge_connected is False or browser_unavailable
+    if not is_disconnected:
+        return text, False
+
+    from pathlib import Path
+
+    ext_dir = (Path(__file__).resolve().parents[1] / "tools" / "extension").resolve()
+    return (
+        "Correction: the Zelyr Browser Bridge is currently DISCONNECTED (ws://127.0.0.1:41144 is not connected), "
+        "so I do NOT have live browser access yet. "
+        f"Load the local extension from {ext_dir}/manifest.json (Floorp/Firefox/Zen: about:debugging#/runtime/this-firefox; "
+        "Chromium: chrome://extensions -> Load unpacked) and verify with `zelyr browser status`.",
+        True,
+    )
 
 
 def synthesize_step_limit_summary(

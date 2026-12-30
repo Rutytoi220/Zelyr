@@ -3496,6 +3496,33 @@ class NativeOrchestrator:
                 payload.pop("tools", None)
                 _tools_stripped_intentionally = True
 
+        # Inject live 1-line browser bridge capability status into the single system message
+        # so the model never contradicts actual runtime bridge availability.
+        try:
+            from zelyr.tools.browser_extension import BrowserExtensionBridge
+
+            _br = getattr(BrowserExtensionBridge, "_instance", None)
+            _br_connected = bool(_br is not None and _br.is_connected())
+        except Exception:
+            _br_connected = False
+        _br_status_line = (
+            "Browser bridge: CONNECTED (ws://127.0.0.1:41144)."
+            if _br_connected
+            else "Browser bridge: DISCONNECTED (ws://127.0.0.1:41144 not connected). "
+            "Do NOT claim browser access until the Zelyr Browser Bridge extension is connected."
+        )
+        _p_msgs = list(payload.get("messages") or [])
+        _want_br_line = not edge_profile.is_edge or bool(
+            re.search(r"\b(?:browser|tab|floorp|firefox|zen|chrom|extension|bridge)\b", _user_q_json, re.IGNORECASE)
+        )
+        if _want_br_line and _p_msgs and isinstance(_p_msgs[0], dict) and _p_msgs[0].get("role") == "system":
+            if "Browser bridge:" not in str(_p_msgs[0].get("content") or ""):
+                _p_msgs[0] = {
+                    **_p_msgs[0],
+                    "content": f"{str(_p_msgs[0].get('content') or '').rstrip()}\n{_br_status_line}",
+                }
+                payload["messages"] = _p_msgs
+
         # Apply adaptive context window budgeting using final scoped/compacted schemas and safe reserve
         if 4096 <= eff_ctx <= 8192:
             eff_reserve: Optional[int] = max(1638, int(eff_ctx * 0.25))

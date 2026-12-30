@@ -209,6 +209,23 @@ class FastestPathRouter:
             " ".join(plan.command),
         )
         try:
+            if plan.category == "help_builtin" and plan.command == ["builtin:browser_extension_help"]:
+                from pathlib import Path
+
+                ext_dir = (Path(__file__).resolve().parents[1] / "tools" / "extension").resolve()
+                manifest_path = ext_dir / "manifest.json"
+                return (
+                    True,
+                    "Zelyr Browser Bridge extension (local, NOT on the Chrome Web Store):\n"
+                    f"- Location: {ext_dir}\n"
+                    f"- Manifest: {manifest_path} (exists={manifest_path.is_file()}, gecko id: zelyr-bridge@local)\n"
+                    "- Floorp / Firefox / Zen Browser: open about:debugging#/runtime/this-firefox -> "
+                    f"'Load Temporary Add-on...' -> select {manifest_path}\n"
+                    "- Chromium / Chrome / Brave / Vivaldi / Edge: open chrome://extensions -> enable Developer mode -> "
+                    f"'Load unpacked' -> select {ext_dir}\n"
+                    "- Optional host & check: `zelyr browser install-host --browser chromium` and `zelyr browser status`",
+                )
+
             if plan.category == "status_builtin":
                 from zelyr import __version__ as z_ver
                 from zelyr.config import get_config
@@ -273,9 +290,31 @@ class FastestPathRouter:
         raw = str(prompt or "").strip()
         if not raw or len(raw) > 200 or "\n" in raw:
             return None
+        low = raw.lower().rstrip(".!?")
+
+        # Deterministic read-only self-knowledge: where to find/install the Zelyr Browser Bridge extension
+        if (
+            re.search(r"\b(?:extension|add-?on|bridge)\b", low)
+            and re.search(r"\b(?:where|how|download|install|load|find|setup|set up|get)\b", low)
+            and (
+                "zelyr" in low
+                or "browser" in low
+                or "floorp" in low
+                or "firefox" in low
+                or "zen" in low
+                or "chrom" in low
+            )
+        ):
+            return FastPathPlan(
+                original_action=raw,
+                command=["builtin:browser_extension_help"],
+                description="Returning exact local Zelyr Browser Bridge extension path and install steps",
+                confidence=0.97,
+                category="help_builtin",
+            )
+
         if cls._COMPOUND_OR_UNSAFE_RE.search(raw):
             return None
-        low = raw.lower().rstrip(".!?")
 
         # 1. Explicit URL opening: "open https://example.com" / "go to https://..."
         url_open = re.match(r"^(?:open|go to|browse to|visit)\s+(https?://\S+)$", raw, re.IGNORECASE)
