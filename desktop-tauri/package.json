@@ -2,6 +2,7 @@
   "name": "zelyr-desktop",
   "private": true,
   "version": "0.1.0",
+  "packageManager": "pnpm@10.34.10",
   "type": "module",
   "scripts": {
     "dev": "vite",

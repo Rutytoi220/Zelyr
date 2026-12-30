@@ -167,15 +167,29 @@ fn parse_sse_frames(buffer: &mut String) -> Vec<SseFrame> {
     frames
 }
 
-fn config_path() -> PathBuf {
-    if let Ok(dir) = env::var("ZELYR_CONFIG_DIR") {
+fn resolve_config_path(override_dir: Option<&str>, home: &str) -> PathBuf {
+    if let Some(dir) = override_dir {
         let trimmed = dir.trim();
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed).join("gateway.json");
         }
     }
+    let home_path = PathBuf::from(home);
+    let primary = home_path.join(".config").join("zelyr").join("gateway.json");
+    if primary.exists() {
+        return primary;
+    }
+    let legacy = home_path.join(".config").join("axiom").join("gateway.json");
+    if legacy.exists() {
+        return legacy;
+    }
+    primary
+}
+
+fn config_path() -> PathBuf {
+    let override_dir = env::var("ZELYR_CONFIG_DIR").ok();
     let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".config").join("axiom").join("gateway.json")
+    resolve_config_path(override_dir.as_deref(), &home)
 }
 
 fn load_local_auth() -> Result<LocalGatewayAuth, String> {
@@ -895,5 +909,40 @@ mod tests {
         assert_eq!(tail.len(), 1);
         assert_eq!(tail[0].event, "token");
         assert_eq!(tail[0].data["delta"], "hi");
+    }
+
+    #[test]
+    fn resolves_config_path_prefers_zelyr_with_axiom_fallback() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let base = env::temp_dir().join(format!("zelyr-cfg-test-{stamp}"));
+        let zelyr_dir = base.join(".config").join("zelyr");
+        let axiom_dir = base.join(".config").join("axiom");
+        fs::create_dir_all(&zelyr_dir).unwrap();
+        fs::create_dir_all(&axiom_dir).unwrap();
+        let home = base.to_string_lossy();
+
+        // Override always wins.
+        assert_eq!(
+            resolve_config_path(Some("/custom/dir"), &home),
+            PathBuf::from("/custom/dir/gateway.json")
+        );
+        // Neither exists -> defaults to .config/zelyr/gateway.json.
+        assert_eq!(
+            resolve_config_path(None, &home),
+            zelyr_dir.join("gateway.json")
+        );
+        // Only legacy axiom exists -> falls back to axiom.
+        let legacy = axiom_dir.join("gateway.json");
+        fs::write(&legacy, "{}").unwrap();
+        assert_eq!(resolve_config_path(None, &home), legacy);
+        // Primary zelyr exists -> prefers zelyr over axiom.
+        let primary = zelyr_dir.join("gateway.json");
+        fs::write(&primary, "{}").unwrap();
+        assert_eq!(resolve_config_path(None, &home), primary);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
