@@ -4700,7 +4700,7 @@ def create_tui_app() -> Application[None]:
         max_turns = limits.get("max_orchestration_turns", 15)
         tools = usage.get("tool_calls", 0)
         max_tools = limits.get("max_tool_calls", 25)
-        left = f" ChienGPT:{BRANCH_NAME or 'main'}"
+        left = f" Zelyr:{BRANCH_NAME or 'main'}"
         right = f"t:{turns}/{max_turns} · tool:{tools}/{max_tools}"
         available = max(0, cols - 1)
         gap = available - len(left) - len(right)

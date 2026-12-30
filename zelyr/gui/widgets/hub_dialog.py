@@ -70,7 +70,7 @@ MOCK_THEME_CONTENTS = {
     })
 }
 
-MANIFEST_URL = "https://raw.githubusercontent.com/ChienGPT/zelyr-registry/main/manifest.json"
+MANIFEST_URL = "https://raw.githubusercontent.com/Rutytoi220/zelyr-registry/main/manifest.json"
 
 class FetchManifestThread(QThread):
     finished = Signal(list)

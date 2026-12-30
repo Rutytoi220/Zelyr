@@ -1,6 +1,6 @@
 [Unit]
 Description=Zelyr AI Orchestration Daemon
-Documentation=https://github.com/rutytoi/ChienGPT
+Documentation=https://github.com/Rutytoi220/Zelyr
 After=network-online.target
 Wants=network-online.target
 

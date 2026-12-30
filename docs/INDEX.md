@@ -1,6 +1,6 @@
 # Zelyr Documentation Index & AI Navigation Map
 
-Welcome to the technical documentation map for **Zelyr** (v1.4.1).
+Welcome to the technical documentation map for **Zelyr** (v1.6.0a1).
 This index serves as the primary navigation hub for software engineers and local coding agents (including smaller models running via OpenCode and Ollama) navigating the repository.
 
 Every statement, code path, and interface in these documents is grounded in verified source code, active configurations, and observed test executions.
@@ -16,7 +16,7 @@ Every statement, code path, and interface in these documents is grounded in veri
 | **Add or Modify a Tool** | [`TOOLS.md: Tool Creation & Extension`](TOOLS.md) | [`zelyr/core/plugins.py`](../zelyr/core/plugins.py), [`zelyr/tools/base.py`](../zelyr/tools/base.py) |
 | **Understand Subsystems** | [`SUBSYSTEMS.md: Subsystem Catalog`](SUBSYSTEMS.md) | [`zelyr/`](../zelyr/) |
 | **Inspect Security & SSRF** | [`SECURITY.md: Security Architecture`](SECURITY.md) | [`zelyr/security/network.py`](../zelyr/security/network.py), [`zelyr/tools/__init__.py`](../zelyr/tools/__init__.py) |
-| **Manage Context & Tokens** | [`ARCHITECTURE.md: Context Budgeting`](ARCHITECTURE.md#4-context-budgeting-sliding-window-algorithm-verified) | [`zelyr/config.py`](../zelyr/config.py), [`zelyr/agents/native_orchestrator.py`](../zelyr/agents/native_orchestrator.py) |
+| **Manage Context & Tokens** | [`ARCHITECTURE.md: Context Budgeting`](ARCHITECTURE.md#4-context-budgeting-sliding-window-algorithm-verified) | [`zelyr/config.py`](../zelyr/config.py), [`zelyr/engine/edge_profile.py`](../zelyr/engine/edge_profile.py), [`zelyr/engine/active_context.py`](../zelyr/engine/active_context.py), [`zelyr/engine/output_repair.py`](../zelyr/engine/output_repair.py), [`zelyr/agents/native_orchestrator.py`](../zelyr/agents/native_orchestrator.py) |
 | **Run Tests & Verify Headless** | [`DEVELOPER_GUIDE.md: Testing`](DEVELOPER_GUIDE.md#2-testing-verification-standards-verified) | [`tests/`](../tests/), [`tests/conftest.py`](../tests/conftest.py), [`pyproject.toml`](../pyproject.toml) |
 | **Build Wheels & Bootstrap** | [`DEVELOPER_GUIDE.md: Release & Packaging`](DEVELOPER_GUIDE.md#4-packaging-distribution-bootstrapping-verified) | [`pyproject.toml`](../pyproject.toml), [`tests/test_install_bootstrap.py`](../tests/test_install_bootstrap.py) |
 | **Agent Operational Rules** | [`../AGENTS.md`](../AGENTS.md) | [`AGENTS.md`](../AGENTS.md) |
@@ -28,7 +28,8 @@ Every statement, code path, and interface in these documents is grounded in veri
 When tasked with investigating or modifying Zelyr, start at these verified entry points:
 
 ```
-ChienGPT/
+Zelyr/
+├── .env.example               # Documented environment variables (Core, Ollama, Browser, Remote Shell, UI, Legacy)
 ├── AGENTS.md                  # Behavioral and empirical verification protocol for coding agents
 ├── README.md                  # Project overview, installation, and user CLI guide
 ├── pyproject.toml             # Python package manifest, dependencies, entry points, pytest config
@@ -51,6 +52,10 @@ ChienGPT/
 │   │   └── tui.py             # [VERIFIED] Fullscreen OpenCode-tier TUI
 │   ├── engine/                # Ledger, continuity, TaskGraph, recovery, policy & diagnostics
 │   │   ├── execution_ledger.py     # [VERIFIED] Central & turn execution ledgers (SQLite)
+│   │   ├── edge_profile.py         # [VERIFIED] Unified budget-8k / standard-32k / auto profile & hardware detection
+│   │   ├── active_context.py       # [VERIFIED] Deterministic Active Context Resolver (window, clipboard, recent files, tab)
+│   │   ├── output_repair.py        # [VERIFIED] JSON sanitization, extraction, repair, and retry-once helper
+│   │   ├── tool_diet.py            # [VERIFIED] Compact tool-subset selection & 1-line missing-arg hints
 │   │   ├── checkpoint.py           # [VERIFIED] TaskCheckpoint & PendingActionProposal continuity
 │   │   ├── task_graph.py           # [VERIFIED] Dependency-aware TaskGraph & conflict reservations
 │   │   ├── recovery.py             # [VERIFIED] Evidence-driven node recovery engine
@@ -90,7 +95,9 @@ ChienGPT/
     ├── conftest.py            # [VERIFIED] Headless fixtures, mock home dir, network blocking
     ├── test_argument_normalizer.py  # [VERIFIED] SafeArgumentNormalizer & schema validation tests
     ├── test_command_output_hardened_boundary.py # [VERIFIED] Hardened command execution boundary tests
-    ├── test_context_budget_fix.py   # [VERIFIED] 8K context token limits & tier filtering
+    ├── test_budget_8k_profile.py    # [VERIFIED] budget-8k profile, hardware thresholds, 35-tool budget, JSON repair
+    ├── test_active_context_and_fast_path.py # [VERIFIED] Active Context Resolver, pre-LLM fast-path, undo precedence
+    ├── test_context_budget_fix.py   # [VERIFIED] Context token limits & tier filtering (budget-8k & standard-32k)
     ├── test_custom_executor_isolation.py # [VERIFIED] Custom executor isolation & legacy agent boundary tests
     ├── test_distributed_eval.py     # [VERIFIED] Distributed evaluation worker subprocess & runner tests
     ├── test_execution_ledger.py     # [VERIFIED] TurnExecutionLedger & observation framing tests

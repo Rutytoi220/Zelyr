@@ -129,7 +129,7 @@ def test_tui_layout_compact_header_footer_and_required_commands(
     assert "[ ●" not in header_text
     assert "██████" not in header_text
     footer_text = _plain(footer.content.text())
-    assert "ChienGPT:" in footer_text
+    assert "Zelyr:" in footer_text
     assert "t:0/15" in footer_text
     assert "tool:0/25" in footer_text
     assert "/status" not in footer_text
