@@ -5,6 +5,7 @@ import type {
   CreateSessionResponse,
   HealthResponse,
   ModelsResponse,
+  OllamaStatusResponse,
   SessionDetailResponse,
   SessionsResponse,
   SettingsResponse,
@@ -38,5 +39,8 @@ export const api = {
   getSettings: () => invoke<SettingsResponse>("gateway_get_settings"),
   updateSettings: (updates: Partial<UiSettings>) =>
     invoke<SettingsResponse>("gateway_update_settings", { updates }),
+  ollamaStatus: () => invoke<OllamaStatusResponse>("gateway_ollama_status"),
+  ollamaStart: () => invoke<OllamaStatusResponse>("gateway_ollama_start"),
+  ollamaInstall: () => invoke<OllamaStatusResponse>("gateway_ollama_install"),
   startGateway: () => invoke<ActionResult>("gateway_start"),
 };

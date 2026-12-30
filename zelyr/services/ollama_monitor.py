@@ -65,29 +65,7 @@ class OllamaHealthMonitor(QObject):
 
     @staticmethod
     def spawn_ollama_service() -> bool:
-        """Spawn the Ollama daemon non-blockingly."""
-        import os
-        import platform
-        
-        # 1. Try systemctl user service first (common on Bazzite/Linux)
-        try:
-            res = subprocess.run(["systemctl", "--user", "is-enabled", "ollama"], capture_output=True, text=True)
-            if "enabled" in res.stdout or "disabled" in res.stdout:
-                # Service exists, try to start it
-                subprocess.run(["systemctl", "--user", "start", "ollama"], check=False)
-                return True
-        except FileNotFoundError:
-            pass
-            
-        # 2. Try raw subprocess spawn
-        try:
-            subprocess.Popen(
-                ["ollama", "serve"],
-                start_new_session=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL
-            )
-            return True
-        except Exception as e:
-            logger.error(f"Failed to spawn ollama serve: {e}")
-            return False
+        """Spawn the Ollama daemon non-blockingly via the shared cross-platform runtime helper."""
+        from zelyr.core.ollama_runtime import spawn_ollama_service as _spawn
+
+        return _spawn()

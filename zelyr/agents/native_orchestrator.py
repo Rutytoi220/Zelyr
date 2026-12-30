@@ -3697,7 +3697,25 @@ class NativeOrchestrator:
                 eff_ledger._root_meta["connection_error"] = True
                 eff_ledger._root_meta["error"] = str(exc)
             eff_ledger._active_pending_queue = list(curr_pending_proposals)
-            yield {"choices": [{"delta": {"content": f"\n⚠️ [Connection Error] Could not connect to local AI engine at {base_url}: {exc}. Ensure Ollama is running.\n"}}]}
+            try:
+                from zelyr.core.ollama_runtime import get_ollama_status, is_local_ollama_url
+
+                if is_local_ollama_url(base_url):
+                    st = get_ollama_status(base_url)
+                    if not st.get("installed"):
+                        friendly = (
+                            f"\n⚠️ Ollama is not installed on this machine. {st.get('install_hint', '')}\n"
+                        )
+                    else:
+                        friendly = (
+                            f"\n⚠️ Ollama is installed but not running at {base_url}. "
+                            "Start it from the banner above or run `ollama serve`.\n"
+                        )
+                else:
+                    friendly = f"\n⚠️ [Connection Error] Could not connect to AI engine at {base_url}: {exc}.\n"
+            except Exception:
+                friendly = f"\n⚠️ [Connection Error] Could not connect to local AI engine at {base_url}: {exc}. Ensure Ollama is running.\n"
+            yield {"choices": [{"delta": {"content": friendly}}]}
             return
         except httpx.RequestError as exc:
             if hasattr(eff_ledger, "_root_meta") and isinstance(eff_ledger._root_meta, dict):

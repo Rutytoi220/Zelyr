@@ -432,32 +432,9 @@ def clear_screen() -> None:
 
 def ensure_ollama_running(base_url: str = "http://127.0.0.1:11434") -> bool:
     """Checks if Ollama daemon is responsive; if not, attempts to spawn it."""
-    import urllib.request
-    clean_url = (base_url or "http://127.0.0.1:11434").rstrip("/")
-    try:
-        req = urllib.request.Request(f"{clean_url}/api/version", method="GET")
-        with urllib.request.urlopen(req, timeout=1.0) as resp:
-            if resp.status == 200:
-                return True
-    except Exception:
-        pass
+    from zelyr.core.ollama_runtime import ensure_ollama_running as _ensure_ollama
 
-    try:
-        from zelyr.services.ollama_monitor import OllamaHealthMonitor
-        OllamaHealthMonitor.spawn_ollama_service()
-        import time
-        for _ in range(6):
-            time.sleep(0.5)
-            try:
-                req = urllib.request.Request(f"{clean_url}/api/version", method="GET")
-                with urllib.request.urlopen(req, timeout=1.0) as resp:
-                    if resp.status == 200:
-                        return True
-            except Exception:
-                pass
-    except Exception:
-        pass
-    return False
+    return _ensure_ollama(base_url=base_url, timeout_s=3.0)
 
 
 def select_model_interactive(models: List[str], active_model: str) -> Optional[str]:

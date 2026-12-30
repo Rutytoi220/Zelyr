@@ -119,3 +119,14 @@ export interface SettingsResponse {
   settings: UiSettings;
   wayland_backends: string[];
 }
+
+export interface OllamaStatusResponse {
+  ok: boolean;
+  installed: boolean;
+  running: boolean;
+  binary_path?: string | null;
+  base_url?: string | null;
+  download_url?: string | null;
+  install_hint?: string | null;
+  message?: string | null;
+}

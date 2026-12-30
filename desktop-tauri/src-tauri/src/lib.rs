@@ -16,6 +16,9 @@ pub fn run() {
             gateway::gateway_undo_backup,
             gateway::gateway_get_settings,
             gateway::gateway_update_settings,
+            gateway::gateway_ollama_status,
+            gateway::gateway_ollama_start,
+            gateway::gateway_ollama_install,
             gateway::gateway_start,
         ])
         .run(tauri::generate_context!())

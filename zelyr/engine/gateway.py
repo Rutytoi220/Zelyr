@@ -995,6 +995,14 @@ def create_gateway_server(
                 )
                 return
 
+            if path == "/v1/ollama/status":
+                from zelyr.config import get_config as _get_config
+                from zelyr.core.ollama_runtime import get_ollama_status
+
+                base_url = str(getattr(_get_config(), "ollama_base_url", "http://127.0.0.1:11434") or "http://127.0.0.1:11434")
+                self._reply(200, {"ok": True, **get_ollama_status(base_url)})
+                return
+
             if path == "/v1/settings":
                 self._reply(200, {"ok": True, **_read_ui_settings(config_dir)})
                 return
@@ -1271,6 +1279,24 @@ def create_gateway_server(
                 else:
                     code = 500
                 self._reply(code, res)
+                return
+
+            if path == "/v1/ollama/start":
+                from zelyr.config import get_config as _get_config
+                from zelyr.core.ollama_runtime import ensure_ollama_running, get_ollama_status
+
+                base_url = str(getattr(_get_config(), "ollama_base_url", "http://127.0.0.1:11434") or "http://127.0.0.1:11434")
+                started = ensure_ollama_running(base_url, timeout_s=8.0)
+                st = get_ollama_status(base_url)
+                code = 200 if started else (409 if not st.get("installed") else 500)
+                self._reply(code, {"ok": bool(started), **st})
+                return
+
+            if path == "/v1/ollama/install":
+                from zelyr.core.ollama_runtime import install_ollama
+
+                res = install_ollama()
+                self._reply(200 if res.get("ok") else 409, res)
                 return
 
             if path == "/v1/settings":
@@ -1580,6 +1606,14 @@ def create_gateway_server(
                                     rem = rem[idx_close + 8 :]
 
                         async def _run_stream() -> None:
+                            try:
+                                from zelyr.core.ollama_runtime import ensure_ollama_running, is_local_ollama_url
+
+                                ollama_url = str(getattr(cfg, "ollama_base_url", "http://127.0.0.1:11434") or "http://127.0.0.1:11434")
+                                if is_local_ollama_url(ollama_url):
+                                    ensure_ollama_running(ollama_url, timeout_s=8.0)
+                            except Exception:
+                                pass
                             async for chunk in orch.generate_stream(payload_stream):
                                 choices = chunk.get("choices") or []
                                 if not choices:

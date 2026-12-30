@@ -4,6 +4,16 @@
 # ═══════════════════════════════════════════════════════════════
 set -euo pipefail
 
+# ── Options ─────────────────────────────────────────────────────
+WITH_OLLAMA=0
+for arg in "$@"; do
+    case "$arg" in
+        --with-ollama)
+            WITH_OLLAMA=1
+            ;;
+    esac
+done
+
 # ── Colors ──────────────────────────────────────────────────────
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -117,6 +127,34 @@ fi
 if command -v gtk-update-icon-cache &>/dev/null; then
     gtk-update-icon-cache -f -t "${HOME}/.local/share/icons/hicolor" 2>/dev/null || true
     success "Icon cache updated."
+fi
+
+# ── Optional Ollama Setup ───────────────────────────────────────
+echo ""
+if command -v ollama &>/dev/null; then
+    success "Ollama detected ($(command -v ollama))."
+else
+    if [ "${WITH_OLLAMA}" -eq 1 ]; then
+        info "Installing Ollama (--with-ollama)..."
+        if command -v curl &>/dev/null && curl -fsSL https://ollama.com/install.sh | sh; then
+            success "Ollama installed."
+        else
+            warn "Ollama install failed; you can install it manually from https://ollama.com/download"
+        fi
+    elif [ -t 0 ]; then
+        read -r -p "Ollama is not installed. Install it now for local AI? [y/N] " REPLY
+        if [[ "${REPLY}" =~ ^[Yy]$ ]]; then
+            if command -v curl &>/dev/null && curl -fsSL https://ollama.com/install.sh | sh; then
+                success "Ollama installed."
+            else
+                warn "Ollama install failed; you can install it manually from https://ollama.com/download"
+            fi
+        else
+            info "Skipped Ollama install. You can install it later via https://ollama.com/download"
+        fi
+    else
+        info "Ollama not found (non-interactive mode). Re-run with --with-ollama to auto-install."
+    fi
 fi
 
 # ── Summary ────────────────────────────────────────────────────

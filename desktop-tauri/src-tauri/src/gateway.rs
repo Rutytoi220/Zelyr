@@ -693,6 +693,102 @@ pub async fn gateway_update_settings(
     })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OllamaStatusResponse {
+    pub ok: bool,
+    pub installed: bool,
+    pub running: bool,
+    pub binary_path: Option<String>,
+    pub base_url: Option<String>,
+    pub download_url: Option<String>,
+    pub install_hint: Option<String>,
+    pub message: Option<String>,
+}
+
+fn parse_ollama_status(val: &serde_json::Value, fallback_ok: bool) -> OllamaStatusResponse {
+    OllamaStatusResponse {
+        ok: val.get("ok").and_then(|v| v.as_bool()).unwrap_or(fallback_ok),
+        installed: val
+            .get("installed")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        running: val.get("running").and_then(|v| v.as_bool()).unwrap_or(false),
+        binary_path: val
+            .get("binary_path")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        base_url: val
+            .get("base_url")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        download_url: val
+            .get("download_url")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        install_hint: val
+            .get("install_hint")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        message: val
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+    }
+}
+
+#[tauri::command]
+pub async fn gateway_ollama_status() -> Result<OllamaStatusResponse, String> {
+    let auth = load_local_auth()?;
+    let client = build_client(10)?;
+    let resp = client
+        .get(format!("{}/v1/ollama/status", auth.base_url))
+        .bearer_auth(&auth.bearer_token)
+        .send()
+        .await
+        .map_err(|_| "Could not reach Zelyr gateway for Ollama status.".to_string())?;
+    let val: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|_| "Invalid Ollama status response.".to_string())?;
+    Ok(parse_ollama_status(&val, true))
+}
+
+#[tauri::command]
+pub async fn gateway_ollama_start() -> Result<OllamaStatusResponse, String> {
+    let auth = load_local_auth()?;
+    let client = build_client(20)?;
+    let resp = client
+        .post(format!("{}/v1/ollama/start", auth.base_url))
+        .bearer_auth(&auth.bearer_token)
+        .send()
+        .await
+        .map_err(|_| "Could not reach Zelyr gateway to start Ollama.".to_string())?;
+    let ok = resp.status().is_success();
+    let val: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|_| "Invalid Ollama start response.".to_string())?;
+    Ok(parse_ollama_status(&val, ok))
+}
+
+#[tauri::command]
+pub async fn gateway_ollama_install() -> Result<OllamaStatusResponse, String> {
+    let auth = load_local_auth()?;
+    let client = build_client(310)?;
+    let resp = client
+        .post(format!("{}/v1/ollama/install", auth.base_url))
+        .bearer_auth(&auth.bearer_token)
+        .send()
+        .await
+        .map_err(|_| "Could not reach Zelyr gateway to install Ollama.".to_string())?;
+    let ok = resp.status().is_success();
+    let val: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|_| "Invalid Ollama install response.".to_string())?;
+    Ok(parse_ollama_status(&val, ok))
+}
+
 #[tauri::command]
 pub async fn gateway_start() -> Result<ActionResult, String> {
     let output = Command::new("zelyr")

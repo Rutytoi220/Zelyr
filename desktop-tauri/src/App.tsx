@@ -22,6 +22,7 @@ import { api } from "./lib/api";
 import type {
   ChatStreamEvent,
   HealthResponse,
+  OllamaStatusResponse,
   SessionMessage,
   SessionSummary,
   UiSettings,
@@ -98,6 +99,8 @@ export default function App() {
   const [settings, setSettings] = useState<UiSettings>(DEFAULT_UI_SETTINGS);
   const [waylandBackends, setWaylandBackends] = useState<string[]>([]);
   const [settingsNote, setSettingsNote] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [ollamaStatus, setOllamaStatus] = useState<OllamaStatusResponse | null>(null);
+  const [ollamaBusy, setOllamaBusy] = useState(false);
 
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
@@ -114,10 +117,11 @@ export default function App() {
       setHealth(h);
       if (h.online) {
         setErrorBanner(null);
-        const [mRes, sRes, cfgRes] = await Promise.allSettled([
+        const [mRes, sRes, cfgRes, olRes] = await Promise.allSettled([
           api.models(),
           api.listSessions(),
           api.getSettings(),
+          api.ollamaStatus(),
         ]);
         if (mRes.status === "fulfilled" && mRes.value.ok) {
           setModels(mRes.value.models);
@@ -130,6 +134,9 @@ export default function App() {
           setSettings(cfgRes.value.settings);
           setThinkingOn(cfgRes.value.settings.show_thinking);
           setWaylandBackends(cfgRes.value.wayland_backends ?? []);
+        }
+        if (olRes.status === "fulfilled") {
+          setOllamaStatus(olRes.value);
         }
       }
     } catch (err) {
@@ -466,6 +473,42 @@ export default function App() {
     }
   }, []);
 
+  const handleStartOllama = useCallback(async () => {
+    setOllamaBusy(true);
+    try {
+      const res = await api.ollamaStart();
+      setOllamaStatus(res);
+      if (res.running) {
+        await refreshBackend();
+      } else if (res.install_hint) {
+        setErrorBanner(res.install_hint);
+      }
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    } finally {
+      setOllamaBusy(false);
+    }
+  }, [refreshBackend]);
+
+  const handleInstallOllama = useCallback(async () => {
+    setOllamaBusy(true);
+    try {
+      const res = await api.ollamaInstall();
+      setOllamaStatus(res);
+      if (res.installed && !res.running) {
+        const started = await api.ollamaStart();
+        setOllamaStatus(started);
+      }
+      if (!res.ok && res.message) {
+        setErrorBanner(res.message);
+      }
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    } finally {
+      setOllamaBusy(false);
+    }
+  }, []);
+
   const handleStartGateway = useCallback(async () => {
     setStartingGateway(true);
     try {
@@ -701,6 +744,45 @@ export default function App() {
                 className="rounded-md bg-accent px-2.5 py-1 text-[11px] font-medium text-obsidian hover:bg-accent-hover disabled:opacity-50"
               >
                 {startingGateway ? "Starting..." : "Start gateway"}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Ollama Offline / Missing Banner */}
+        {health.online && ollamaStatus && !ollamaStatus.running && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-accent/25 bg-accent/[0.07] px-4 py-1.5 text-[12px] text-ink">
+            <span className="font-mono text-[11px] text-ink/90">
+              {ollamaStatus.installed
+                ? "Local AI engine (Ollama) is stopped."
+                : "Ollama is not installed — install it to run local models."}
+            </span>
+            <div className="flex items-center gap-2">
+              {!ollamaStatus.installed && (
+                <a
+                  href={ollamaStatus.download_url || "https://ollama.com/download"}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="rounded-md px-2 py-1 text-[11px] text-muted hover:bg-white/[0.06] hover:text-ink"
+                >
+                  Download page
+                </a>
+              )}
+              <button
+                type="button"
+                disabled={ollamaBusy}
+                onClick={() =>
+                  void (ollamaStatus.installed ? handleStartOllama() : handleInstallOllama())
+                }
+                className="rounded-md bg-accent px-2.5 py-1 text-[11px] font-medium text-obsidian hover:bg-accent-hover disabled:opacity-50"
+              >
+                {ollamaBusy
+                  ? ollamaStatus.installed
+                    ? "Starting..."
+                    : "Installing..."
+                  : ollamaStatus.installed
+                    ? "Start Ollama"
+                    : "Install Ollama"}
               </button>
             </div>
           </div>
