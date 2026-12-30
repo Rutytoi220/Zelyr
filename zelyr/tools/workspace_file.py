@@ -863,7 +863,8 @@ class ManageWorkspaceFileTool(BaseTool):
                 res = undo_backup(backup_id_arg)
                 if res.get("ok"):
                     _last_modified_file = Path(str(res["original_path"])) if res.get("original_path") else None
-                    return ToolResult(True, output=res, metadata=res)
+                    compat_out = {**res, "restored_path": res.get("original_path")}
+                    return ToolResult(True, output=compat_out, metadata=compat_out)
                 return ToolResult(False, output=res, error=res.get("message") or res.get("error"), error_type=res.get("error"))
 
             if not path_str:
@@ -880,7 +881,8 @@ class ManageWorkspaceFileTool(BaseTool):
                 res = undo_backup(str(latest_meta["backup_id"]))
                 if res.get("ok"):
                     _last_modified_file = target_path
-                    return ToolResult(True, output=res, metadata=res)
+                    compat_out = {**res, "restored_path": res.get("original_path")}
+                    return ToolResult(True, output=compat_out, metadata=compat_out)
                 return ToolResult(False, output=res, error=res.get("message") or res.get("error"), error_type=res.get("error"))
 
             candidate_dirs = [get_backup_dir(), PRIMARY_BACKUP_DIR, LEGACY_BACKUP_DIR]

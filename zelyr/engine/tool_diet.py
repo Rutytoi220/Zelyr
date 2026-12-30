@@ -79,8 +79,18 @@ BUCKET_KEYWORDS: Dict[str, tuple[str, ...]] = {
 }
 
 
-def should_use_compact_mode(model_name: Optional[str], *, explicit: Optional[bool] = None) -> bool:
-    """Return True when compact tool diet mode should be enabled."""
+def should_use_compact_mode(
+    model_name: Optional[str],
+    *,
+    explicit: Optional[bool] = None,
+    config: Optional[Any] = None,
+) -> bool:
+    """Return True when compact tool diet mode should be enabled.
+
+    Defers to :func:`zelyr.engine.edge_profile.resolve_runtime_profile` when
+    ``explicit`` and ``ZELYR_COMPACT_TOOLS`` are unset so runtime profile
+    selection has a single source of truth.
+    """
     if explicit is True:
         return True
     if explicit is False:
@@ -90,6 +100,14 @@ def should_use_compact_mode(model_name: Optional[str], *, explicit: Optional[boo
         return True
     if env_raw in ("0", "false", "no", "off"):
         return False
+    try:
+        from zelyr.engine.edge_profile import resolve_runtime_profile
+
+        prof = resolve_runtime_profile(str(model_name or ""), config=config)
+        if prof.is_edge:
+            return True
+    except Exception:
+        pass
     return bool(TINY_MODEL_RE.search(str(model_name or "").strip()))
 
 

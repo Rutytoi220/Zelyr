@@ -3377,21 +3377,24 @@ class NativeOrchestrator:
         payload["model"] = payload.get("model") or config.ollama_model
 
         from zelyr.engine.edge_profile import (
+            BUDGET_8K_MAX_CTX,
+            BUDGET_8K_RESPONSE_RESERVE_TOKENS,
             build_micro_system_prompt,
             edge_should_attach_tools,
-            resolve_edge_profile,
+            enforce_budget_8k,
+            resolve_runtime_profile,
             select_edge_tools,
         )
 
         edge_meta = getattr(self, "_edge_metadata_cache", {}).get(str(payload["model"]))
-        edge_profile = resolve_edge_profile(str(payload["model"]), metadata=edge_meta, config=config)
+        edge_profile = resolve_runtime_profile(str(payload["model"]), metadata=edge_meta, config=config)
         if edge_profile.is_edge:
             eff_ctx = min(eff_ctx, edge_profile.num_ctx)
             opts = payload.setdefault("options", {})
             opts["num_ctx"] = eff_ctx
             opts.setdefault("repeat_penalty", 1.18)
             opts.setdefault("repeat_last_n", 128)
-            opts.setdefault("num_predict", 768)
+            opts.setdefault("num_predict", BUDGET_8K_RESPONSE_RESERVE_TOKENS)
             opts.setdefault("temperature", 0.2)
             payload.setdefault("think", edge_profile.think)
             user_query = self._extract_current_user_prompt(payload.get("messages"))
@@ -3437,8 +3440,18 @@ class NativeOrchestrator:
             max_msgs = max(2, edge_profile.max_history_turns * 2)
             if len(tail) > max_msgs:
                 tail = tail[-max_msgs:]
-            payload["messages"] = [sys_msg, *tail]
+            budget_tools = list(payload.get("tools") or []) if edge_profile.use_native_tools else []
+            enforced_msgs, enforced_tools, _budget_report = enforce_budget_8k(
+                [sys_msg, *tail],
+                budget_tools,
+                max_ctx=min(BUDGET_8K_MAX_CTX, eff_ctx) if eff_ctx >= 4096 else BUDGET_8K_MAX_CTX,
+            )
+            payload["messages"] = enforced_msgs
             if not edge_profile.use_native_tools:
+                payload.pop("tools", None)
+            elif enforced_tools:
+                payload["tools"] = enforced_tools
+            else:
                 payload.pop("tools", None)
 
         # Apply adaptive context window budgeting using final scoped/compacted schemas and safe reserve
@@ -3628,8 +3641,13 @@ class NativeOrchestrator:
                         buffered_chunks.clear()
                         open_think_buffered = False
                         yield data
-                    elif is_reasoning and not is_recovery_turn and delta.get("content"):
-                        # Stream reasoning chunks immediately instead of buffering until 250 answer chars.
+                    elif (
+                        is_reasoning
+                        and not is_recovery_turn
+                        and delta.get("content")
+                        and payload.get("think") is not False
+                    ):
+                        # Stream reasoning chunks immediately unless caller explicitly disables thinking.
                         yield data
                         if open_think_buffered:
                             open_think_yielded = True
@@ -3704,11 +3722,11 @@ class NativeOrchestrator:
                     st = get_ollama_status(base_url)
                     if not st.get("installed"):
                         friendly = (
-                            f"\n⚠️ Ollama is not installed on this machine. {st.get('install_hint', '')}\n"
+                            f"\n⚠️ [Connection Error] Ollama is not installed on this machine. {st.get('install_hint', '')}\n"
                         )
                     else:
                         friendly = (
-                            f"\n⚠️ Ollama is installed but not running at {base_url}. "
+                            f"\n⚠️ [Connection Error] Ollama is installed but not running at {base_url}. "
                             "Start it from the banner above or run `ollama serve`.\n"
                         )
                 else:

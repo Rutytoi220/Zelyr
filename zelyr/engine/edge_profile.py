@@ -1,16 +1,34 @@
-"""Automatic 1B / edge runtime profile for low-compute & mobile-class models."""
+"""Unified runtime profile resolver (budget-8k / standard-32k / auto) with hardware detection."""
 
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
+import subprocess
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+# Fixed token ceilings for the first-class budget-8k runtime profile.
+BUDGET_8K_MAX_CTX = 8192
+BUDGET_8K_MAX_SYSTEM_AND_TOOLS_TOKENS = 900
+BUDGET_8K_MAX_ACTIVE_CONTEXT_TOKENS = 300
+BUDGET_8K_MAX_HISTORY_TOKENS = 3000
+BUDGET_8K_RESPONSE_RESERVE_TOKENS = 768
+BUDGET_8K_MIN_HEADROOM_TOKENS = 2000
+
+# Hardware auto-detection thresholds for defaulting `auto` into `budget-8k`.
+LOW_VRAM_THRESHOLD_GB = 6.0
+LOW_RAM_THRESHOLD_GB = 12.0
+
+VALID_RUNTIME_PROFILES = ("auto", "budget-8k", "standard-32k")
 
 
 @dataclass(frozen=True)
 class EdgeProfile:
-    """Resolved runtime profile for 1B / edge-class models."""
+    """Resolved runtime profile for budget-8k (1B / low-VRAM) or standard-32k execution."""
 
     is_edge: bool
     use_native_tools: bool
@@ -21,6 +39,7 @@ class EdgeProfile:
     param_billions: Optional[float] = None
     reason: str = "standard"
     think: bool = False
+    profile_name: str = "standard-32k"
 
 
 _PARAM_SIZE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([bm])\b", re.IGNORECASE)
@@ -50,17 +69,96 @@ def parse_parameter_billions(
     return None
 
 
-def resolve_edge_profile(
+def _probe_nvidia_vram_gb() -> Optional[float]:
+    if not shutil.which("nvidia-smi"):
+        return None
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        vals: List[float] = []
+        for line in proc.stdout.splitlines():
+            raw = line.strip().split()[0] if line.strip() else ""
+            if raw.replace(".", "", 1).isdigit():
+                vals.append(float(raw) / 1024.0)
+        return max(vals) if vals else None
+    except Exception:
+        return None
+
+
+def _probe_sysfs_drm_vram_gb() -> Optional[float]:
+    drm = Path("/sys/class/drm")
+    if not drm.is_dir():
+        return None
+    vals: List[float] = []
+    try:
+        for path in drm.glob("card*/device/mem_info_vram_total"):
+            raw = path.read_text(encoding="utf-8", errors="ignore").strip()
+            if raw.isdigit():
+                vals.append(int(raw) / (1024.0 ** 3))
+    except Exception:
+        return None
+    return max(vals) if vals else None
+
+
+def detect_hardware_limits() -> Dict[str, Optional[float]]:
+    """Detect host RAM and GPU VRAM in GB (best-effort, never raises)."""
+    ram_gb: Optional[float] = None
+    try:
+        import psutil
+
+        ram_gb = float(psutil.virtual_memory().total) / (1024.0 ** 3)
+    except Exception:
+        ram_gb = None
+
+    vram_gb = _probe_nvidia_vram_gb()
+    if vram_gb is None:
+        vram_gb = _probe_sysfs_drm_vram_gb()
+
+    return {"ram_gb": ram_gb, "vram_gb": vram_gb}
+
+
+def _normalize_profile_name(raw: Any) -> Optional[str]:
+    if raw is None:
+        return None
+    val = str(raw).strip().lower().replace("_", "-")
+    if val in ("budget-8k", "budget8k", "budget", "edge", "1b", "on"):
+        return "budget-8k"
+    if val in ("standard-32k", "standard32k", "standard", "32k", "full", "off"):
+        return "standard-32k"
+    if val in ("auto", ""):
+        return "auto"
+    return None
+
+
+def resolve_runtime_profile(
     model_name: str,
     metadata: Optional[Dict[str, Any]] = None,
     config: Optional[Any] = None,
+    hardware_info: Optional[Dict[str, Optional[float]]] = None,
 ) -> EdgeProfile:
-    """Resolve whether 1B / edge mode is active for the given model and config."""
+    """Resolve the active runtime profile (``budget-8k`` or ``standard-32k``).
+
+    Precedence:
+    1. ``ZELYR_RUNTIME_PROFILE`` environment variable (``budget-8k`` | ``standard-32k`` | ``auto``)
+    2. ``config.runtime_profile`` (when explicitly set to ``budget-8k`` or ``standard-32k``)
+    3. Legacy alias ``config.edge_mode`` (``on`` | ``off`` | ``auto``)
+    4. Auto-detection: ``budget-8k`` when param size <= 2.2B, missing ``tools`` cap,
+       VRAM < 6 GB, or RAM < 12 GB.
+    """
+    env_raw = _normalize_profile_name(os.environ.get("ZELYR_RUNTIME_PROFILE"))
+    cfg_profile = _normalize_profile_name(getattr(config, "runtime_profile", None))
     edge_mode = str(getattr(config, "edge_mode", "auto") or "auto").strip().lower()
     if edge_mode not in ("auto", "on", "off"):
         edge_mode = "auto"
 
-    num_ctx = max(1024, min(8192, int(getattr(config, "edge_num_ctx", 3072) or 3072)))
+    num_ctx = max(1024, min(BUDGET_8K_MAX_CTX, int(getattr(config, "edge_num_ctx", 3072) or 3072)))
     max_tools = max(1, min(6, int(getattr(config, "edge_max_tools", 3) or 3)))
     max_obs = max(
         200, min(2000, int(getattr(config, "edge_max_observation_chars", 600) or 600))
@@ -76,7 +174,23 @@ def resolve_edge_profile(
         else None
     )
 
-    if edge_mode == "off":
+    if env_raw in ("budget-8k", "standard-32k"):
+        requested = env_raw
+        req_source = f"ZELYR_RUNTIME_PROFILE={env_raw}"
+    elif cfg_profile in ("budget-8k", "standard-32k"):
+        requested = cfg_profile
+        req_source = f"runtime_profile={cfg_profile}"
+    elif edge_mode == "on":
+        requested = "budget-8k"
+        req_source = "edge_mode=on"
+    elif edge_mode == "off":
+        requested = "standard-32k"
+        req_source = "edge_mode=off"
+    else:
+        requested = "auto"
+        req_source = "auto"
+
+    if requested == "standard-32k":
         return EdgeProfile(
             is_edge=False,
             use_native_tools=True if native_override is None else bool(native_override),
@@ -85,14 +199,25 @@ def resolve_edge_profile(
             max_observation_chars=max_obs,
             max_history_turns=max_hist,
             param_billions=param_b,
-            reason="edge_mode=off",
+            reason=req_source,
+            profile_name="standard-32k",
         )
 
     missing_tools_cap = caps is not None and "tools" not in caps
     small_param = param_b is not None and param_b <= 2.2
-    is_edge = edge_mode == "on" or (edge_mode == "auto" and (small_param or missing_tools_cap))
 
-    if not is_edge:
+    hw_reason: Optional[str] = None
+    if requested == "auto" and not (small_param or missing_tools_cap):
+        hw = hardware_info if hardware_info is not None else detect_hardware_limits()
+        vram_gb = hw.get("vram_gb") if isinstance(hw, dict) else None
+        ram_gb = hw.get("ram_gb") if isinstance(hw, dict) else None
+        if vram_gb is not None and vram_gb < LOW_VRAM_THRESHOLD_GB:
+            hw_reason = f"low_vram={vram_gb:.1f}GB"
+        elif ram_gb is not None and ram_gb < LOW_RAM_THRESHOLD_GB:
+            hw_reason = f"low_ram={ram_gb:.1f}GB"
+
+    is_budget = requested == "budget-8k" or small_param or missing_tools_cap or hw_reason is not None
+    if not is_budget:
         return EdgeProfile(
             is_edge=False,
             use_native_tools=True if native_override is None else bool(native_override),
@@ -102,6 +227,7 @@ def resolve_edge_profile(
             max_history_turns=max_hist,
             param_billions=param_b,
             reason="standard",
+            profile_name="standard-32k",
         )
 
     if native_override is not None:
@@ -111,23 +237,47 @@ def resolve_edge_profile(
     else:
         use_native = True
 
-    reason = "edge_mode=on" if edge_mode == "on" else (
-        "no_tools_cap" if missing_tools_cap else f"param_b={param_b}"
-    )
+    if requested == "budget-8k":
+        reason = req_source
+    elif missing_tools_cap:
+        reason = "no_tools_cap"
+    elif small_param:
+        reason = f"param_b={param_b}"
+    else:
+        reason = hw_reason or "budget-8k"
+
+    # Hardware-constrained auto-fallback on larger models can use up to 8192 tokens;
+    # 1B/2B models stay capped at config.edge_num_ctx (default 3072).
+    if hw_reason is not None and not small_param and not missing_tools_cap and requested == "auto":
+        effective_budget_ctx = BUDGET_8K_MAX_CTX
+    else:
+        effective_budget_ctx = num_ctx
+
     edge_think = bool(getattr(config, "edge_think", False))
     if param_b is not None and param_b <= 1.5 and getattr(config, "edge_think", None) is None:
         edge_think = False
+
     return EdgeProfile(
         is_edge=True,
         use_native_tools=use_native,
-        num_ctx=num_ctx,
+        num_ctx=effective_budget_ctx,
         max_tools=max_tools,
         max_observation_chars=max_obs,
         max_history_turns=max_hist,
         param_billions=param_b,
         reason=reason,
         think=edge_think,
+        profile_name="budget-8k",
     )
+
+
+def resolve_edge_profile(
+    model_name: str,
+    metadata: Optional[Dict[str, Any]] = None,
+    config: Optional[Any] = None,
+) -> EdgeProfile:
+    """Backwards-compatible alias for :func:`resolve_runtime_profile`."""
+    return resolve_runtime_profile(model_name, metadata=metadata, config=config)
 
 
 _NON_TOOL_GREETING_RE = re.compile(
@@ -145,9 +295,9 @@ _TOOL_ACTION_HINT_RE = re.compile(
     r"|\b(?:file|files|directory|dir|folder|repo|repository|git|branch|commit"
     r"|shell|bash|cmd|command|terminal|script|pytest|test|tests|build|install"
     r"|web|url|http|https|search|browse|fetch|network|dns|ping|port|ip"
-    r"|window|desktop|clipboard|notification|media|memory|process|journal|log"
+    r"|window|desktop|clipboard|notification|media|memory|process|journal|log|system"
     r"|list|read|write|create|edit|delete|remove|run|exec|execute|check|inspect"
-    r"|find|open|close|fix|debug|save|remember)\b"
+    r"|find|open|close|fix|debug|save|remember|launch)\b"
     r")",
     re.IGNORECASE,
 )
@@ -160,7 +310,7 @@ _ACTIVE_WINDOW_PREFIX_RE = re.compile(
 
 
 def edge_should_attach_tools(query: str) -> bool:
-    """Return True if a 1B edge prompt has tool/workspace/web/system intent."""
+    """Return True if a budget-8k prompt has tool/workspace/web/system intent."""
     q = _ACTIVE_WINDOW_PREFIX_RE.sub("", str(query or "")).strip()
     if not q:
         return False
@@ -174,34 +324,80 @@ def select_edge_tools(
     all_schemas: Sequence[Dict[str, Any]],
     max_tools: int = 3,
 ) -> List[Dict[str, Any]]:
-    """Select the top-K most relevant tool schemas for a 1B edge turn."""
+    """Select the top-K most relevant registered tool schemas for a budget-8k turn."""
     q = str(query or "").lower()
-    is_web = any(w in q for w in ("search web", "web search", "http://", "https://", "url", "browse", "online", "news", "latest"))
+    is_web = bool(
+        re.search(
+            r"(?:search\s+web|web\s+search|https?://|\burl\b|\bbrowse\b|\bonline\b|\bnews\b|\blatest\b)",
+            q,
+        )
+    )
+    is_desktop = any(
+        w in q
+        for w in ("window", "desktop", "focus", "launch app", "open app", "workspace", "monitor", "minimize", "maximize")
+    )
+    is_system = any(
+        w in q
+        for w in ("disk", "memory", "ram", "cpu", "uptime", "system info", "os info", "hardware", "gpu", "battery")
+    )
     is_file = any(
         w in q
         for w in (
-            "file", "read", "write", "create", "edit", "patch", "fix", "bug",
-            "grep", "code", "repo", "script", ".py", ".txt", ".md", ".json", ".toml",
+            "file", "folder", "dir", "read", "write", "create", "edit", "patch", "fix", "bug",
+            "grep", "code", "repo", "script", "open", "find", ".py", ".txt", ".md", ".json", ".toml",
         )
     )
 
     preferred_order: tuple[str, ...]
-    if is_web:
-        preferred_order = ("web_search", "fetch_web_page", "execute_command", "manage_workspace_file", "read_file")
-    elif is_file:
+    if is_web and not is_desktop:
         preferred_order = (
+            "web_search",
+            "fetch_web_page",
+            "shell",
+            "file_read",
             "manage_workspace_file",
             "execute_command",
-            "search_code",
             "read_file",
+        )
+    elif is_desktop:
+        preferred_order = (
+            "manage_desktop_window",
+            "app_launcher",
+            "shell",
+            "system_info",
+            "file_search",
+            "execute_command",
+        )
+    elif is_system:
+        preferred_order = (
+            "system_info",
+            "shell",
+            "file_read",
+            "execute_command",
+            "read_file",
+        )
+    elif is_file:
+        preferred_order = (
+            "file_read",
+            "file_search",
+            "shell",
+            "manage_workspace_file",
+            "execute_command",
             "edit_file",
+            "search_code",
+            "app_launcher",
+            "read_file",
             "search_codebase",
         )
     else:
         preferred_order = (
-            "execute_command",
+            "shell",
+            "file_read",
+            "file_search",
+            "system_info",
             "manage_workspace_file",
             "search_code",
+            "execute_command",
             "read_file",
             "search_codebase",
             "web_search",
@@ -226,7 +422,7 @@ def build_micro_system_prompt(
     include_tools: bool = True,
     cwd: Optional[str] = None,
 ) -> str:
-    """Build a compact (<280 tokens) system prompt for 1B / edge models."""
+    """Build a compact (<280 tokens) system prompt for budget-8k / 1B models."""
     lines = []
     if no_think:
         lines.append("/no_think")
@@ -253,10 +449,14 @@ def build_micro_system_prompt(
         lines.append(
             'File ops: manage_workspace_file with {"action": "read"|"write"|"patch", "path": "<file>", "content": "<text>"}.'
         )
-    if "execute_command" in tool_names:
-        lines.append(
-            "Shell: execute_command with a one-shot command (never start an interactive REPL)."
-        )
+    if "shell" in tool_names:
+        lines.append("Shell: shell with a one-shot command (never start an interactive REPL).")
+    elif "execute_command" in tool_names:
+        lines.append("Shell: execute_command with a one-shot command (never start an interactive REPL).")
+    if "app_launcher" in tool_names:
+        lines.append("Apps: app_launcher to open an application or URL.")
+    if "manage_desktop_window" in tool_names:
+        lines.append("Windows: manage_desktop_window to focus, move, or list desktop windows.")
     lines.append("When done, reply with only the final answer.")
 
     if not use_native_tools and tool_names:
@@ -265,12 +465,20 @@ def build_micro_system_prompt(
         )
         examples = []
         for t in tool_names[:2]:
-            if t == "execute_command":
+            if t in ("shell", "execute_command"):
                 examples.append("<shell>ls -la</shell>")
             elif t == "manage_workspace_file":
                 examples.append('<manage_workspace_file>{"action": "read", "path": "data.txt"}</manage_workspace_file>')
-            elif t == "read_file":
+            elif t in ("file_read", "read_file"):
                 examples.append("<file_read>README.md</file_read>")
+            elif t == "file_search":
+                examples.append('<file_search>{"query": "*.py"}</file_search>')
+            elif t == "app_launcher":
+                examples.append('<app_launcher>{"app": "firefox"}</app_launcher>')
+            elif t == "manage_desktop_window":
+                examples.append('<manage_desktop_window>{"action": "list"}</manage_desktop_window>')
+            elif t == "system_info":
+                examples.append("<system_info>{}</system_info>")
             elif t == "web_search":
                 examples.append("<web_search>python release</web_search>")
             else:
@@ -281,6 +489,139 @@ def build_micro_system_prompt(
     if mem:
         lines.append(f"Context: {mem[:250]}")
     return "\n".join(lines)
+
+
+def _estimate_text_tokens(text: str) -> int:
+    if not text:
+        return 0
+    return max(1, (len(text) + 3) // 4)
+
+
+def _estimate_msg_tokens(msg: Dict[str, Any]) -> int:
+    content = msg.get("content")
+    if isinstance(content, str):
+        body = content
+    elif content is None:
+        body = ""
+    else:
+        body = json.dumps(content, ensure_ascii=False)
+    extra = json.dumps(msg.get("tool_calls"), ensure_ascii=False) if msg.get("tool_calls") else ""
+    return _estimate_text_tokens(body) + _estimate_text_tokens(extra) + 4
+
+
+def _truncate_to_tokens(text: str, max_tokens: int) -> str:
+    if max_tokens <= 0:
+        return ""
+    max_chars = max_tokens * 4
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= 32:
+        return text[:max_chars]
+    head = text[: max_chars // 2 - 8].rstrip()
+    tail = text[-(max_chars // 2 - 8) :].lstrip()
+    return f"{head}\n...[truncated]\n{tail}"[:max_chars]
+
+
+def enforce_budget_8k(
+    messages: Sequence[Dict[str, Any]],
+    tools: Sequence[Dict[str, Any]],
+    *,
+    active_context: str = "",
+    max_ctx: int = BUDGET_8K_MAX_CTX,
+    max_system_and_tools: int = BUDGET_8K_MAX_SYSTEM_AND_TOOLS_TOKENS,
+    max_active_context: int = BUDGET_8K_MAX_ACTIVE_CONTEXT_TOKENS,
+    max_history: int = BUDGET_8K_MAX_HISTORY_TOKENS,
+    response_reserve: int = BUDGET_8K_RESPONSE_RESERVE_TOKENS,
+    min_headroom: int = BUDGET_8K_MIN_HEADROOM_TOKENS,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, int]]:
+    """Deterministically enforce the fixed 8K token budget.
+
+    Trimming order when over budget:
+    1. Cap active context slot (<= 300 tokens).
+    2. Drop lowest-priority tools, then shorten tool descriptions/system prompt (<= 900 tokens combined).
+    3. Drop oldest history turns, then compact long tool outputs (<= 3,000 tokens).
+    4. Guarantee total ``system + tools + active_context + history + response_reserve <= max_ctx - min_headroom``.
+    """
+    msgs = [dict(m) for m in messages if isinstance(m, dict)]
+    sys_msg: Optional[Dict[str, Any]] = None
+    history: List[Dict[str, Any]] = []
+    for i, m in enumerate(msgs):
+        if i == 0 and m.get("role") == "system":
+            sys_msg = m
+        else:
+            history.append(m)
+
+    if sys_msg is None:
+        sys_msg = {"role": "system", "content": "Local Linux assistant. Be concise."}
+
+    # 1. Active context slot (capped <= max_active_context).
+    capped_ctx = _truncate_to_tokens(str(active_context or "").strip(), max_active_context)
+    ctx_tokens = _estimate_text_tokens(capped_ctx)
+
+    # 2. System prompt + tools (capped <= max_system_and_tools).
+    trimmed_tools = [dict(t) for t in (tools or ()) if isinstance(t, dict)]
+
+    def _sys_tools_tokens() -> int:
+        t_tok = _estimate_text_tokens(json.dumps(trimmed_tools, ensure_ascii=False)) if trimmed_tools else 0
+        return _estimate_msg_tokens(sys_msg) + t_tok
+
+    while trimmed_tools and _sys_tools_tokens() > max_system_and_tools:
+        trimmed_tools.pop()
+
+    if _sys_tools_tokens() > max_system_and_tools:
+        t_tok = _estimate_text_tokens(json.dumps(trimmed_tools, ensure_ascii=False)) if trimmed_tools else 0
+        allowed_sys = max(24, max_system_and_tools - t_tok - 4)
+        sys_msg["content"] = _truncate_to_tokens(str(sys_msg.get("content") or ""), allowed_sys)
+
+    # 3. History (capped <= max_history): drop oldest non-final messages first, then compact contents.
+    def _history_tokens() -> int:
+        return sum(_estimate_msg_tokens(m) for m in history)
+
+    while len(history) > 1 and _history_tokens() > max_history:
+        history.pop(0)
+
+    if _history_tokens() > max_history:
+        # Compact tool outputs first, then the remaining messages proportionally.
+        per_msg = max(32, (max_history // max(1, len(history))) - 4)
+        for m in history:
+            if isinstance(m.get("content"), str) and _estimate_text_tokens(m["content"]) > per_msg:
+                m["content"] = _truncate_to_tokens(m["content"], per_msg)
+
+    # 4. Enforce global ceiling leaving response_reserve + min_headroom inside max_ctx.
+    total_budget = max(256, max_ctx - response_reserve - min_headroom)
+    while len(history) > 1 and (_sys_tools_tokens() + ctx_tokens + _history_tokens()) > total_budget:
+        history.pop(0)
+    while trimmed_tools and (_sys_tools_tokens() + ctx_tokens + _history_tokens()) > total_budget:
+        trimmed_tools.pop()
+    if (_sys_tools_tokens() + ctx_tokens + _history_tokens()) > total_budget and history:
+        remaining = max(32, total_budget - _sys_tools_tokens() - ctx_tokens - 4)
+        if isinstance(history[-1].get("content"), str):
+            history[-1]["content"] = _truncate_to_tokens(history[-1]["content"], remaining)
+
+    # Rebuild message list (inject active_context cleanly as a separate small system slot if provided).
+    out_messages: List[Dict[str, Any]] = [sys_msg]
+    if capped_ctx:
+        out_messages.append({"role": "system", "content": capped_ctx})
+    out_messages.extend(history)
+
+    tools_tokens = _estimate_text_tokens(json.dumps(trimmed_tools, ensure_ascii=False)) if trimmed_tools else 0
+    sys_tokens = _estimate_msg_tokens(sys_msg)
+    hist_tokens = _history_tokens()
+    total_used = sys_tokens + tools_tokens + ctx_tokens + hist_tokens
+
+    report = {
+        "max_ctx": max_ctx,
+        "system_tokens": sys_tokens,
+        "tools_tokens": tools_tokens,
+        "system_and_tools_tokens": sys_tokens + tools_tokens,
+        "active_context_tokens": ctx_tokens,
+        "history_tokens": hist_tokens,
+        "response_reserve_tokens": response_reserve,
+        "total_prompt_tokens": total_used,
+        "headroom_tokens": max_ctx - total_used - response_reserve,
+        "tool_count": len(trimmed_tools),
+    }
+    return out_messages, trimmed_tools, report
 
 
 def compact_edge_observation(

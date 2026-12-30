@@ -34,7 +34,7 @@ def _fake_schema(name: str, desc: str = "Long verbose description. More details 
 
 ALL_FAKE = [
     _fake_schema("manage_workspace_file"),
-    _fake_schema("execute_command"),
+    _fake_schema("shell"),
     _fake_schema("search_code"),
     _fake_schema("interact_with_browser"),
     _fake_schema("web_search"),
@@ -64,7 +64,7 @@ class TestCompactModeDetection:
 class TestSelectToolsForGoal:
     def test_coding_browser_desktop_wiring_subsets_are_bounded(self) -> None:
         c_names = [s["function"]["name"] for s in select_tools_for_goal("Fix bug in server.py and run pytest", ALL_FAKE, max_tools=6)]
-        assert len(c_names) <= 6 and "manage_workspace_file" in c_names and "execute_command" in c_names
+        assert len(c_names) <= 6 and "manage_workspace_file" in c_names and "shell" in c_names
 
         b_names = [s["function"]["name"] for s in select_tools_for_goal("Open http://127.0.0.1:8000 in browser and click submit", ALL_FAKE, max_tools=6)]
         assert len(b_names) <= 6 and "interact_with_browser" in b_names
