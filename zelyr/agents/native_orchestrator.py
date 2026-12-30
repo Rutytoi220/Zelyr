@@ -3645,9 +3645,9 @@ class NativeOrchestrator:
                         is_reasoning
                         and not is_recovery_turn
                         and delta.get("content")
-                        and payload.get("think") is not False
+                        and payload.get("think") is True
                     ):
-                        # Stream reasoning chunks immediately unless caller explicitly disables thinking.
+                        # Stream reasoning chunks immediately only when caller explicitly requests live thinking.
                         yield data
                         if open_think_buffered:
                             open_think_yielded = True
