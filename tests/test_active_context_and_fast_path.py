@@ -306,3 +306,45 @@ def test_zelyr_status_builtin_fallback_without_rust_binary(monkeypatch: pytest.M
     ok, msg = FastestPathRouter.execute_fast_path(plan)
     assert ok is True
     assert "Zelyr " in msg and "profile=" in msg
+
+
+def test_fallback_tool_parser_skipped_when_tools_stripped_for_excerpt(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When tools are intentionally stripped (e.g. excerpt injected), tool-like text stays text."""
+    exec_calls: list[tuple[str, dict]] = []
+
+    monkeypatch.setattr(ac, "get_active_window_sync", lambda **_kw: None)
+    monkeypatch.setattr(ac, "get_clipboard_snippet", lambda **_kw: None)
+    monkeypatch.setattr(ac, "get_recent_files", lambda **_kw: ["demo.py"])
+    monkeypatch.setattr(ac, "get_file_excerpt", lambda *_a, **_kw: "print('hello')")
+
+    hallucinated = '{"name": "search_code", "arguments": {"query": "demo.py", "mode": "files"}}'
+
+    async def _mock_stream(payload: dict):
+        assert "tools" not in payload
+        yield {"choices": [{"delta": {"content": hallucinated}}]}
+
+    async def _mock_exec(name: str, args: dict) -> str:
+        exec_calls.append((name, args))
+        return "{}"
+
+    orch = NativeOrchestrator(
+        tool_schemas=[{"type": "function", "function": {"name": "search_code", "parameters": {"type": "object"}}}],
+        stream_provider=_mock_stream,
+        tool_executor=_mock_exec,
+    )
+
+    async def _run() -> str:
+        out = []
+        async for chunk in orch.generate_stream(
+            {
+                "model": "qwen3:1.7b",
+                "messages": [{"role": "user", "content": "Which recent file was edited and what is this file about?"}],
+            }
+        ):
+            for ch in chunk.get("choices", []):
+                out.append(ch.get("delta", {}).get("content", ""))
+        return "".join(out)
+
+    text = asyncio.run(_run())
+    assert exec_calls == []
+    assert "search_code" in text

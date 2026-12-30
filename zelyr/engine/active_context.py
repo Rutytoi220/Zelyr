@@ -324,9 +324,11 @@ def resolve_active_context(
             lines.append(f"[Recent Files: {', '.join(recent)}]")
             if is_file_content_question(query):
                 root = Path(workspace) if workspace is not None else Path.cwd()
-                excerpt = get_file_excerpt(root / recent[0], max_chars=320)
-                if excerpt:
-                    lines.append(f"[Excerpt ({recent[0]}): {excerpt}]")
+                for rel_candidate in recent:
+                    excerpt = get_file_excerpt(root / rel_candidate, max_chars=320)
+                    if excerpt:
+                        lines.append(f"[Excerpt ({rel_candidate}): {excerpt}]")
+                        break
 
     if include_clipboard:
         clip = get_clipboard_snippet()

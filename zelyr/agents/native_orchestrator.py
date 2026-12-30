@@ -3393,9 +3393,11 @@ class NativeOrchestrator:
 
         _user_q_json = self._extract_current_user_prompt(payload.get("messages"))
         _is_json_only = depth == 0 and is_json_only_request(_user_q_json)
+        _tools_stripped_intentionally = False
         if _is_json_only:
             payload.pop("tools", None)
             payload.setdefault("format", "json")
+            _tools_stripped_intentionally = True
 
         edge_meta = getattr(self, "_edge_metadata_cache", {}).get(str(payload["model"]))
         edge_profile = resolve_runtime_profile(str(payload["model"]), metadata=edge_meta, config=config)
@@ -3441,7 +3443,7 @@ class NativeOrchestrator:
                                 _c,
                             ).strip() or _c
             active_ctx_block = ""
-            if is_deictic and not has_existing_active_ctx and not _is_json_only:
+            if is_deictic and not _is_json_only:
                 active_ctx_block = resolve_active_context(
                     user_query,
                     max_tokens=BUDGET_8K_MAX_ACTIVE_CONTEXT_TOKENS,
@@ -3452,6 +3454,8 @@ class NativeOrchestrator:
                 attach_tools = False
                 selected = []
                 payload.pop("tools", None)
+            if not attach_tools:
+                _tools_stripped_intentionally = True
             if _is_json_only:
                 micro_sys = (
                     ("/no_think\n" if not edge_profile.think else "")
@@ -3490,6 +3494,7 @@ class NativeOrchestrator:
                 payload["tools"] = enforced_tools
             else:
                 payload.pop("tools", None)
+                _tools_stripped_intentionally = True
 
         # Apply adaptive context window budgeting using final scoped/compacted schemas and safe reserve
         if 4096 <= eff_ctx <= 8192:
@@ -3912,7 +3917,7 @@ class NativeOrchestrator:
                     "proposal_order": (p_meta or {}).get("proposal_order", idx_rem),
                 })
 
-        if not disable_tools and not pending_tool_calls and collected_assistant_text:
+        if not disable_tools and not _tools_stripped_intentionally and not pending_tool_calls and collected_assistant_text:
             full_text = "".join(collected_assistant_text).strip()
             non_think_text = re.sub(r"<think>.*?</think>", "", full_text, flags=re.DOTALL)
             non_think_text = re.sub(r"<think>.*$", "", non_think_text, flags=re.DOTALL).strip()
