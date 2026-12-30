@@ -48,11 +48,23 @@ DEFAULT_IGNORES = {
 }
 
 _last_modified_file: Optional[Path] = None
+_last_modified_at: float = 0.0
+
+
+def _record_last_modified_file(path: Optional[Path]) -> None:
+    global _last_modified_file, _last_modified_at
+    _last_modified_file = path
+    _last_modified_at = time.time() if path is not None else 0.0
 
 
 def get_last_modified_file() -> Optional[Path]:
     """Returns the last file path modified by write, patch, or rollback."""
     return _last_modified_file
+
+
+def get_last_modified_file_info() -> tuple[Optional[Path], float]:
+    """Return ``(last_modified_path, recorded_timestamp)`` for undo precedence checks."""
+    return _last_modified_file, _last_modified_at
 
 
 def _unescape_double_escaped_text(text: str, suffix: str = "") -> str:
@@ -640,7 +652,7 @@ class ManageWorkspaceFileTool(BaseTool):
                 encoded = content.encode("utf-8")
                 atomic_write_bytes(handle.target_path, encoded, mode=handle.record.get("file_mode"))
                 rec = handle.finalize_success(post_bytes=encoded)
-                _last_modified_file = handle.target_path
+                _record_last_modified_file(handle.target_path)
                 b_meta = compact_backup_event(rec)
                 post_err = check_file_syntax(handle.target_path)
                 if post_err is not None:
@@ -825,7 +837,7 @@ class ManageWorkspaceFileTool(BaseTool):
                     encoded = new_content.encode("utf-8")
                     atomic_write_bytes(handle.target_path, encoded, mode=handle.record.get("file_mode"))
                     rec = handle.finalize_success(post_bytes=encoded)
-                    _last_modified_file = handle.target_path
+                    _record_last_modified_file(handle.target_path)
                 except Exception as patch_exc:
                     handle.finalize_failure(str(patch_exc), cleanup_if_untouched=True)
                     raise
@@ -862,7 +874,7 @@ class ManageWorkspaceFileTool(BaseTool):
             if backup_id_arg:
                 res = undo_backup(backup_id_arg)
                 if res.get("ok"):
-                    _last_modified_file = Path(str(res["original_path"])) if res.get("original_path") else None
+                    _record_last_modified_file(Path(str(res["original_path"])) if res.get("original_path") else None)
                     compat_out = {**res, "restored_path": res.get("original_path")}
                     return ToolResult(True, output=compat_out, metadata=compat_out)
                 return ToolResult(False, output=res, error=res.get("message") or res.get("error"), error_type=res.get("error"))
@@ -880,7 +892,7 @@ class ManageWorkspaceFileTool(BaseTool):
             if latest_meta is not None:
                 res = undo_backup(str(latest_meta["backup_id"]))
                 if res.get("ok"):
-                    _last_modified_file = target_path
+                    _record_last_modified_file(target_path)
                     compat_out = {**res, "restored_path": res.get("original_path")}
                     return ToolResult(True, output=compat_out, metadata=compat_out)
                 return ToolResult(False, output=res, error=res.get("message") or res.get("error"), error_type=res.get("error"))
@@ -914,7 +926,7 @@ class ManageWorkspaceFileTool(BaseTool):
                     shutil.copymode(latest_bak, target_path)
                 except Exception:
                     pass
-                _last_modified_file = target_path
+                _record_last_modified_file(target_path)
                 restored_size = len(content.encode("utf-8"))
 
                 try:

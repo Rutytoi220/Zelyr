@@ -209,8 +209,8 @@ class FastestPathRouter:
             " ".join(plan.command),
         )
         try:
-            # For GUI launching tools (xdg-open, apps), run detached/non-blocking
-            if plan.category in ("browser", "app", "file"):
+            # For GUI launching tools (xdg-open, apps, window focus), run detached/non-blocking
+            if plan.category in ("browser", "app", "file", "window"):
                 subprocess.Popen(
                     plan.command,
                     stdout=subprocess.DEVNULL,
@@ -242,6 +242,127 @@ class FastestPathRouter:
         except Exception as e:
             logger.warning("[FASTEST PATH ROUTER] Execution error: %s", e)
             return False, f"Failed executing fast path command: {e}"
+
+    _COMPOUND_OR_UNSAFE_RE = re.compile(
+        r"(?:\band\b|\bthen\b|;|&&|\|\||\||\bdelete\b|\brm\b|\bsudo\b|\bformat\b|\bkill\b|\bdrop\b|\brestart\b|\bstop\b)",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def match_user_prompt(cls, prompt: str) -> Optional[FastPathPlan]:
+        """Conservatively match unambiguous single-step prompts for zero-LLM execution.
+
+        Returns a ``FastPathPlan`` only for safe, single-step intents (open URL,
+        launch known app, open existing local path, Hyprland window focus,
+        volume/mute, or read-only status lookup). Returns ``None`` for ambiguous,
+        multi-step, or potentially risky prompts so the LLM + policy gates handle them.
+        """
+        raw = str(prompt or "").strip()
+        if not raw or len(raw) > 200 or "\n" in raw:
+            return None
+        if cls._COMPOUND_OR_UNSAFE_RE.search(raw):
+            return None
+        low = raw.lower().rstrip(".!?")
+
+        # 1. Explicit URL opening: "open https://example.com" / "go to https://..."
+        url_open = re.match(r"^(?:open|go to|browse to|visit)\s+(https?://\S+)$", raw, re.IGNORECASE)
+        if url_open and shutil.which("xdg-open"):
+            url = url_open.group(1).rstrip(".,;!?")
+            return FastPathPlan(
+                original_action=raw,
+                command=["xdg-open", url],
+                description=f"Opening URL '{url}' via xdg-open",
+                confidence=0.98,
+                category="browser",
+            )
+
+        # 2. Explicit local path opening: "open ./README.md" / "open /tmp/a.txt"
+        path_open = re.match(r"^(?:open|view)\s+((?:/|~/|\./)[^\s]+)$", raw, re.IGNORECASE)
+        if path_open and shutil.which("xdg-open"):
+            target = path_open.group(1)
+            return FastPathPlan(
+                original_action=raw,
+                command=["xdg-open", target],
+                description=f"Opening path '{target}' via xdg-open",
+                confidence=0.95,
+                category="file",
+            )
+
+        # 3. Launch known desktop application: "open firefox" / "launch kitty"
+        app_open = re.match(r"^(?:open|launch|start)\s+([a-zA-Z0-9 _\-]+)$", low)
+        if app_open:
+            app_key = app_open.group(1).strip()
+            if app_key in cls.KNOWN_APP_BINARIES:
+                bin_name = cls.KNOWN_APP_BINARIES[app_key]
+                resolved = shutil.which(bin_name)
+                if resolved:
+                    return FastPathPlan(
+                        original_action=raw,
+                        command=[resolved],
+                        description=f"Launching '{app_key}' ({resolved})",
+                        confidence=0.96,
+                        category="app",
+                    )
+
+        # 4. Window focus via Hyprland: "focus firefox" / "switch to kitty"
+        focus_match = re.match(r"^(?:focus|switch to)\s+(?:window\s+)?([a-zA-Z0-9_\-]+)$", low)
+        if focus_match and shutil.which("hyprctl"):
+            target = focus_match.group(1).strip()
+            if target not in ("it", "this", "that"):
+                return FastPathPlan(
+                    original_action=raw,
+                    command=["hyprctl", "dispatch", "focuswindow", f"class:{target}"],
+                    description=f"Focusing window class '{target}' via hyprctl",
+                    confidence=0.92,
+                    category="window",
+                )
+
+        # 5. Volume / mute via wpctl
+        if shutil.which("wpctl"):
+            if low in ("mute", "mute audio", "mute sound", "mute volume"):
+                return FastPathPlan(
+                    original_action=raw,
+                    command=["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1"],
+                    description="Muting default audio sink via wpctl",
+                    confidence=0.97,
+                    category="audio",
+                )
+            if low in ("unmute", "unmute audio", "unmute sound", "unmute volume"):
+                return FastPathPlan(
+                    original_action=raw,
+                    command=["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"],
+                    description="Unmuting default audio sink via wpctl",
+                    confidence=0.97,
+                    category="audio",
+                )
+            if low in ("volume up", "turn up volume", "turn up the volume", "louder", "increase volume"):
+                return FastPathPlan(
+                    original_action=raw,
+                    command=["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "5%+"],
+                    description="Increasing volume by 5% via wpctl",
+                    confidence=0.95,
+                    category="audio",
+                )
+            if low in ("volume down", "turn down volume", "turn down the volume", "quieter", "decrease volume"):
+                return FastPathPlan(
+                    original_action=raw,
+                    command=["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "5%-"],
+                    description="Decreasing volume by 5% via wpctl",
+                    confidence=0.95,
+                    category="audio",
+                )
+
+        # 6. Quick read-only system status lookup via zelyr-fast when installed
+        if low in ("zelyr status", "system status", "show status") and shutil.which("zelyr-fast"):
+            return FastPathPlan(
+                original_action=raw,
+                command=["zelyr-fast", "status"],
+                description="Reading status via zelyr-fast",
+                confidence=0.96,
+                category="status",
+            )
+
+        return None
 
     @classmethod
     def evaluate_and_intercept(
