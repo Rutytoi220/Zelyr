@@ -159,6 +159,70 @@ def apply_grounded_completion_guard(
     return correction, True
 
 
+_EXTERNAL_DELIVERY_RE = re.compile(
+    r"\b(?:send|type|post|message|reply|paste|submit|deliver)\b[^.\n]{0,120}\b(?:to|in|on|into)\b"
+    r"[^.\n]{0,80}\b(?:window|tab|browser|floorp|firefox|zen|chrome|chromium|gemini|chatgpt|discord|slack|telegram|whatsapp|email|mail|chat|website|site|page)\b",
+    re.IGNORECASE,
+)
+
+_REAL_DELIVERY_TOOLS = frozenset({
+    "interact_with_browser",
+    "desktop_control",
+    "desktop_automation",
+    "keyboard_type",
+    "som_type",
+})
+
+
+def is_external_message_delivery_prompt(prompt: str) -> bool:
+    """Return True when the prompt asks to send/type/post a message into an external app/tab/site."""
+    return bool(_EXTERNAL_DELIVERY_RE.search(str(prompt or "").strip()))
+
+
+def apply_goal_substitution_guard(
+    prompt: str,
+    final_answer: str,
+    tool_calls: Sequence[Mapping[str, Any]],
+) -> Tuple[str, bool]:
+    """Block ``send_desktop_notification`` from silently substituting for external message delivery.
+
+    Returns ``(updated_text, triggered)``.
+    """
+    if not is_external_message_delivery_prompt(prompt):
+        return str(final_answer or "").strip(), False
+
+    used_notification = False
+    delivered = False
+    browser_failed = False
+
+    for tc in tool_calls or ():
+        if not isinstance(tc, Mapping):
+            continue
+        name = str(tc.get("name") or tc.get("tool") or "").strip().lower()
+        ok = _is_tool_ok(tc)
+        if name == "send_desktop_notification":
+            used_notification = True
+        elif name in _REAL_DELIVERY_TOOLS and ok:
+            delivered = True
+        elif name == "interact_with_browser" and not ok:
+            browser_failed = True
+
+    if used_notification and not delivered:
+        reason = (
+            "The browser automation bridge was unavailable (`BROWSER_UNAVAILABLE`), so I could not interact with the target tab/window."
+            if browser_failed
+            else "No browser or keyboard delivery tool succeeded on the target app/window."
+        )
+        return (
+            f"I could not complete your request: {reason} "
+            "Sending a local desktop notification (`send_desktop_notification`) does NOT deliver the message "
+            "to the requested target, so the task is incomplete.",
+            True,
+        )
+
+    return str(final_answer or "").strip(), False
+
+
 def synthesize_step_limit_summary(
     prompt: str,
     raw_answer: str,

@@ -1432,6 +1432,7 @@ def create_gateway_server(
                         import asyncio as _asyncio
 
                         from zelyr.agents.completion_guard import (
+                            apply_goal_substitution_guard,
                             apply_grounded_completion_guard,
                             synthesize_step_limit_summary,
                         )
@@ -1640,6 +1641,10 @@ def create_gateway_server(
                                 full_reply = synthesized
                                 _sse_emit("token", {"delta": synthesized})
                         guarded, guard_hit = apply_grounded_completion_guard(full_reply, recorded_calls)
+                        sub_guarded, sub_hit = apply_goal_substitution_guard(stripped_msg, guarded, recorded_calls)
+                        if sub_hit:
+                            guarded = sub_guarded
+                            guard_hit = True
                         if guard_hit:
                             corr = f"\n\n> {guarded}"
                             _sse_emit("token", {"delta": corr})

@@ -295,11 +295,34 @@ def classify_tool_error(
         or "no browser extension connected" in combined
         or ("remote debugging" in combined and ("unreachable" in combined or "enabled" in combined or "port" in combined))
     ):
+        import os
+        import shutil
+
+        spotless_on = os.environ.get("ZELYR_USE_SPOTLESS_ARMS", "").strip().lower() in ("1", "true", "yes", "on")
+        has_tier3_gui = bool(spotless_on or shutil.which("ydotool") or shutil.which("xdotool"))
+        if has_tier3_gui:
+            tier3_note = (
+                "Tier 3 fallback: use manage_desktop_window(action='focus') to focus the browser window "
+                "and desktop_control / visual grounding (or spotless-arms if ZELYR_USE_SPOTLESS_ARMS=1) "
+                "to click and type directly."
+            )
+            allowed = ["manage_desktop_window", "desktop_control", "capture_screen", "interact_with_browser", "execute_command"]
+        else:
+            tier3_note = (
+                "No Tier 3 GUI actuator is available here: stop and report the blocker plainly to the user. "
+                "Do NOT substitute a desktop notification (send_desktop_notification) or claim the action succeeded."
+            )
+            allowed = ["interact_with_browser", "manage_desktop_window"]
         return ErrorClassification(
             error_type="BROWSER_UNAVAILABLE",
-            summary="Browser debugging port is unreachable",
-            remedy_hint="Browser remote debugging port (9222) unreachable. Launch Chromium/Chrome with --remote-debugging-port=9222 or verify browser is running.",
-            allowed_actions=["interact_with_browser", "execute_command"],
+            summary="Browser bridge / debugging port is unavailable",
+            remedy_hint=(
+                "No browser extension is connected on ws://127.0.0.1:41144 and CDP port 9222 is unreachable. "
+                "Firefox-based browsers (Floorp, Firefox, Zen Browser) require the Zelyr browser extension; "
+                "Chromium/Chrome can also use --remote-debugging-port=9222. "
+                f"{tier3_note}"
+            ),
+            allowed_actions=allowed,
         )
 
     # 8. Element not found
