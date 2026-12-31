@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Zelyr Browser Bridge</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="header">
+    <div class="brand">
+      <img src="icons/icon-16.png" alt="Zelyr" width="16" height="16">
+      <span>Zelyr Bridge</span>
+    </div>
+    <span id="status-badge" class="badge badge-disconnected">DISCONNECTED</span>
+  </header>
+
+  <div class="meta-row">
+    <span class="label">Last attempt:</span>
+    <span id="last-attempt" class="mono muted">never</span>
+  </div>
+
+  <section class="card">
+    <label class="field">
+      <span>WebSocket URL</span>
+      <input id="ws-url" type="text" placeholder="ws://127.0.0.1:41144" spellcheck="false" autocomplete="off">
+    </label>
+
+    <label class="field">
+      <span>Auth Token (optional)</span>
+      <div class="input-row">
+        <input id="ws-token" type="password" placeholder="Leave blank if unset" spellcheck="false" autocomplete="off">
+        <button id="btn-clear-token" type="button" class="btn-ghost" title="Clear token">Clear</button>
+      </div>
+    </label>
+
+    <label class="toggle-row">
+      <input id="auto-reconnect" type="checkbox" checked>
+      <span>Auto-reconnect (max 4s backoff)</span>
+    </label>
+
+    <div class="btn-row">
+      <button id="btn-save" type="button" class="btn-primary">Save</button>
+      <button id="btn-reconnect" type="button">Reconnect now</button>
+    </div>
+  </section>
+
+  <section class="actions-row">
+    <button id="btn-copy-log" type="button">Copy error log</button>
+    <button id="btn-clear-log" type="button">Clear logs</button>
+    <button id="btn-copy-cmd" type="button">Copy install cmd</button>
+  </section>
+
+  <section class="log-card">
+    <div class="log-header">
+      <span>Event &amp; Error Log</span>
+      <span id="log-count" class="muted mono">0/30</span>
+    </div>
+    <pre id="event-log" class="log-view">No events yet.</pre>
+  </section>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="popup.js"></script>
+</body>
+</html>

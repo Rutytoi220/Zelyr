@@ -43,6 +43,16 @@ class CronService:
         try:
             async with aiosqlite.connect(self.db_path) as db:
                 db.row_factory = aiosqlite.Row
+                await db.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS scheduled_tasks (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        prompt TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'pending',
+                        execution_time TEXT NOT NULL
+                    )
+                    """
+                )
                 async with db.execute(
                     "SELECT id, prompt FROM scheduled_tasks WHERE status = 'pending' AND execution_time <= ?",
                     (now_iso,)

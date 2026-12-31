@@ -6,22 +6,96 @@
 
 const WS_URL = "ws://127.0.0.1:41144";
 const NATIVE_HOST_NAME = "ai.zelyr.browser_host";
+const MAX_EVENT_LOG = 30;
 let socket = null;
 let nativePort = null;
 let reconnectTimer = null;
 let nativeReconnectTimer = null;
 let pingTimer = null;
-const INITIAL_RECONNECT_DELAY = 1000; // 1000ms initial reconnect delay (legacy 2000)
-const MAX_RECONNECT_DELAY = 10000;    // 10000ms max reconnect delay (legacy 5000)
-const MAX_NATIVE_RECONNECT_DELAY = 30000;
+const INITIAL_RECONNECT_DELAY = 1000;
+const MAX_RECONNECT_DELAY = 4000;     // Cap WS backoff at 4s so popup/reconnect stays snappy
+const MAX_NATIVE_RECONNECT_DELAY = 4000;
+const MAX_NATIVE_FAILURES = 2;
 const RECONNECT_MULTIPLIER = 1.5;
 const PING_INTERVAL_MS = 10000; // 10 seconds
 let reconnectDelay = INITIAL_RECONNECT_DELAY;
 let nativeReconnectDelay = INITIAL_RECONNECT_DELAY;
+let nativeFailures = 0;
+let nativeDisabledUntilManual = false;
+let activeWsUrl = WS_URL;
+let autoReconnectEnabled = true;
+let connectionState = "DISCONNECTED";
+let lastAttemptAt = "";
+const eventLog = [];
 const _replyTransports = new Map();
 
+function _nowStamp() {
+  const d = new Date();
+  return d.toTimeString().slice(0, 8);
+}
+
 function log(msg, ...args) {
+  const suffix = args.length
+    ? " " + args.map((a) => {
+        if (a instanceof Error) return a.message;
+        if (typeof a === "object" && a !== null) {
+          try { return JSON.stringify(a); } catch (_) { return String(a); }
+        }
+        return String(a);
+      }).join(" ")
+    : "";
+  const full = `${msg}${suffix}`;
+  const lower = full.toLowerCase();
+  const level = (lower.includes("error") || lower.includes("failed") || lower.includes("invalid")) ? "error" : "info";
+  eventLog.push({ ts: _nowStamp(), level, msg: full });
+  if (eventLog.length > MAX_EVENT_LOG) {
+    eventLog.splice(0, eventLog.length - MAX_EVENT_LOG);
+  }
   console.log(`[Zelyr Extension] ${msg}`, ...args);
+}
+
+function _getStorageApi() {
+  if (typeof browser !== "undefined" && browser.storage && browser.storage.local) return browser.storage.local;
+  if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) return chrome.storage.local;
+  return null;
+}
+
+async function loadBridgeSettings() {
+  const store = _getStorageApi();
+  if (!store || typeof store.get !== "function") {
+    return { wsUrl: WS_URL, wsToken: "", autoReconnect: true };
+  }
+  try {
+    const stored = await new Promise((resolve) => {
+      try {
+        const res = store.get(["zelyr_ws_url", "zelyr_ws_token", "zelyr_auto_reconnect"], (items) => resolve(items || {}));
+        if (res && typeof res.then === "function") {
+          res.then((items) => resolve(items || {})).catch(() => resolve({}));
+        }
+      } catch (_) {
+        resolve({});
+      }
+    });
+    const wsUrl = (stored.zelyr_ws_url && String(stored.zelyr_ws_url).trim()) || WS_URL;
+    const wsToken = stored.zelyr_ws_token ? String(stored.zelyr_ws_token).trim() : "";
+    const autoReconnect = stored.zelyr_auto_reconnect !== false;
+    activeWsUrl = wsUrl;
+    autoReconnectEnabled = autoReconnect;
+    return { wsUrl, wsToken, autoReconnect };
+  } catch (_) {
+    return { wsUrl: WS_URL, wsToken: "", autoReconnect: true };
+  }
+}
+
+function getStatusSnapshot() {
+  return {
+    state: connectionState,
+    wsUrl: activeWsUrl,
+    autoReconnect: autoReconnectEnabled,
+    lastAttemptAt: lastAttemptAt || "never",
+    maxLogs: MAX_EVENT_LOG,
+    logs: eventLog.slice(-MAX_EVENT_LOG),
+  };
 }
 
 function startKeepAlivePing() {
@@ -45,40 +119,49 @@ function stopKeepAlivePing() {
   }
 }
 
-function connect() {
+async function connect(forceReconnect = false) {
   if (typeof WebSocket === "undefined") {
     return;
+  }
+  if (forceReconnect && socket) {
+    try { socket.close(); } catch (_) {}
+    socket = null;
   }
   if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
     return;
   }
 
-  log(`Connecting to daemon at ${WS_URL}...`);
+  const settings = await loadBridgeSettings();
+  const targetUrl = settings.wsUrl || WS_URL;
+  connectionState = "CONNECTING";
+  lastAttemptAt = _nowStamp();
+  log(`Connecting to daemon at ${targetUrl}...`);
   try {
-    socket = new WebSocket(WS_URL);
+    socket = new WebSocket(targetUrl);
   } catch (err) {
+    connectionState = "DISCONNECTED";
     log(`WebSocket creation failed: ${err.message}`);
     scheduleReconnect();
     return;
   }
 
   socket.onopen = async () => {
-    log("Connected to Zelyr daemon.");
+    connectionState = "CONNECTED";
+    log(`Connected to Zelyr daemon (${targetUrl}).`);
     reconnectDelay = INITIAL_RECONNECT_DELAY;
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
     try {
-      let wsToken = "";
-      if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local && typeof chrome.storage.local.get === "function") {
-        const stored = await chrome.storage.local.get(["zelyr_ws_token"]);
-        wsToken = stored && stored.zelyr_ws_token ? String(stored.zelyr_ws_token) : "";
-      }
+      const wsToken = settings.wsToken || "";
       if (wsToken && socket && socket.readyState === WebSocket.OPEN) {
         socket.send(JSON.stringify({ type: "auth", token: wsToken }));
+        log("Sent auth token to daemon.");
       }
-    } catch (_) {}
+    } catch (authErr) {
+      log("Auth send error:", authErr);
+    }
     startKeepAlivePing();
   };
 
@@ -104,23 +187,30 @@ function connect() {
     }
   };
 
-  socket.onclose = () => {
-    log("Disconnected from daemon.");
+  socket.onclose = (ev) => {
+    const code = ev && typeof ev.code !== "undefined" ? ev.code : "?";
+    const reason = ev && ev.reason ? ` (${ev.reason})` : "";
+    connectionState = "DISCONNECTED";
+    log(`Disconnected from daemon [code=${code}${reason}].`);
     stopKeepAlivePing();
     socket = null;
     scheduleReconnect();
   };
 
   socket.onerror = (err) => {
-    log("WebSocket error:", err);
+    log("WebSocket error:", err && err.message ? err.message : "connection failed");
     stopKeepAlivePing();
     if (socket) {
-      socket.close();
+      try { socket.close(); } catch (_) {}
     }
   };
 }
 
 function scheduleReconnect() {
+  if (!autoReconnectEnabled) {
+    log("Auto-reconnect disabled; waiting for manual reconnect.");
+    return;
+  }
   if (reconnectTimer) return;
   log(`Scheduling reconnect in ${reconnectDelay}ms...`);
   reconnectTimer = setTimeout(() => {
@@ -131,6 +221,9 @@ function scheduleReconnect() {
 }
 
 function connectNativeHost() {
+  if (nativeDisabledUntilManual) {
+    return;
+  }
   if (typeof chrome === "undefined" || !chrome.runtime || typeof chrome.runtime.connectNative !== "function") {
     return;
   }
@@ -142,17 +235,27 @@ function connectNativeHost() {
     nativePort = chrome.runtime.connectNative(NATIVE_HOST_NAME);
   } catch (err) {
     log("Native messaging connection failed:", err);
+    nativeFailures += 1;
+    if (nativeFailures >= MAX_NATIVE_FAILURES) {
+      nativeDisabledUntilManual = true;
+      log("Native Messaging unavailable; falling back to WebSocket only.");
+      connect();
+      return;
+    }
     scheduleNativeReconnect();
     return;
   }
 
-  nativeReconnectDelay = INITIAL_RECONNECT_DELAY;
+  let receivedNativeMessage = false;
   if (nativeReconnectTimer) {
     clearTimeout(nativeReconnectTimer);
     nativeReconnectTimer = null;
   }
 
   nativePort.onMessage.addListener(async (msg) => {
+    receivedNativeMessage = true;
+    nativeFailures = 0;
+    nativeReconnectDelay = INITIAL_RECONNECT_DELAY;
     try {
       if (!msg) return;
       if (msg.type === "pong" || msg.action === "pong") {
@@ -171,14 +274,26 @@ function connectNativeHost() {
 
   nativePort.onDisconnect.addListener(() => {
     const err = chrome.runtime && chrome.runtime.lastError ? chrome.runtime.lastError.message : "disconnected";
-    log(`Native messaging host disconnected: ${err}`);
     nativePort = null;
+    if (!receivedNativeMessage) {
+      nativeFailures += 1;
+    }
+    log(`Native messaging host disconnected: ${err}`);
+    if (nativeFailures >= MAX_NATIVE_FAILURES) {
+      nativeDisabledUntilManual = true;
+      log(`Native Messaging unavailable after ${nativeFailures} attempts; falling back to WebSocket (${activeWsUrl}).`);
+      connect();
+      return;
+    }
     scheduleNativeReconnect();
+    connect();
   });
 }
 
 function scheduleNativeReconnect() {
+  if (nativeDisabledUntilManual || !autoReconnectEnabled) return;
   if (nativeReconnectTimer) return;
+  log(`Scheduling native reconnect in ${nativeReconnectDelay}ms...`);
   nativeReconnectTimer = setTimeout(() => {
     nativeReconnectTimer = null;
     nativeReconnectDelay = Math.min(Math.round(nativeReconnectDelay * RECONNECT_MULTIPLIER), MAX_NATIVE_RECONNECT_DELAY);
@@ -2222,8 +2337,42 @@ async function handleCommand(msg) {
               el.dispatchEvent(new Event("input", { bubbles: true }));
               el.dispatchEvent(new Event("change", { bubbles: true }));
             } else {
-              el.textContent = val;
-              el.dispatchEvent(new Event("input", { bubbles: true }));
+              // Rich-text / contenteditable editors (e.g. Gemini Quill, ProseMirror)
+              // ignore raw textContent assignment; focus + execCommand("insertText") first.
+              try { el.focus(); } catch (_) {}
+              let inserted = false;
+              if (el.isContentEditable || el.getAttribute("contenteditable") !== null) {
+                try {
+                  const sel = window.getSelection ? window.getSelection() : null;
+                  if (sel && document.createRange) {
+                    const range = document.createRange();
+                    range.selectNodeContents(el);
+                    sel.removeAllRanges();
+                    sel.addRange(range);
+                  }
+                  if (typeof document.execCommand === "function") {
+                    inserted = document.execCommand("insertText", false, val);
+                  }
+                } catch (_) {
+                  inserted = false;
+                }
+              }
+              if (!inserted) {
+                try {
+                  el.dispatchEvent(new InputEvent("beforeinput", {
+                    bubbles: true,
+                    cancelable: true,
+                    inputType: "insertText",
+                    data: val,
+                  }));
+                } catch (_) {}
+                el.textContent = val;
+              }
+              try {
+                el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: val }));
+              } catch (_) {
+                el.dispatchEvent(new Event("input", { bubbles: true }));
+              }
               el.dispatchEvent(new Event("change", { bubbles: true }));
             }
 
@@ -3375,6 +3524,57 @@ if (typeof chrome !== "undefined" && chrome.alarms) {
   } catch (err) {
     log("Failed to register chrome.alarms keep-alive:", err);
   }
+}
+
+if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage) {
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (!msg || typeof msg !== "object") return false;
+    if (msg.type === "zelyr_get_status") {
+      sendResponse(getStatusSnapshot());
+      return true;
+    }
+    if (msg.type === "zelyr_clear_logs") {
+      eventLog.length = 0;
+      sendResponse(getStatusSnapshot());
+      return true;
+    }
+    if (msg.type === "zelyr_settings_updated") {
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (nativeReconnectTimer) {
+        clearTimeout(nativeReconnectTimer);
+        nativeReconnectTimer = null;
+      }
+      loadBridgeSettings().then(() => {
+        if (!autoReconnectEnabled) {
+          log("Settings saved (auto-reconnect disabled).");
+        } else {
+          reconnectDelay = INITIAL_RECONNECT_DELAY;
+          nativeReconnectDelay = INITIAL_RECONNECT_DELAY;
+          log(`Settings saved (target=${activeWsUrl}).`);
+        }
+        sendResponse(getStatusSnapshot());
+      });
+      return true;
+    }
+    if (msg.type === "zelyr_reconnect") {
+      reconnectDelay = INITIAL_RECONNECT_DELAY;
+      nativeReconnectDelay = INITIAL_RECONNECT_DELAY;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (nativeReconnectTimer) {
+        clearTimeout(nativeReconnectTimer);
+        nativeReconnectTimer = null;
+      }
+      connect(true).then(() => sendResponse(getStatusSnapshot()));
+      return true;
+    }
+    return false;
+  });
 }
 
 if (typeof module !== "undefined" && module.exports) {

@@ -3444,6 +3444,36 @@ def cmd_browser(args: argparse.Namespace) -> None:
     user_data_dir = Path(args.user_data_dir) if getattr(args, "user_data_dir", None) else None
     output_json = bool(getattr(args, "json", False))
 
+    if sub == "package":
+        import importlib.util
+
+        script_path = Path(__file__).resolve().parents[2] / "scripts" / "package_extension.py"
+        if not script_path.is_file():
+            err_msg = f"Extension packager script not found at {script_path}"
+            if output_json:
+                print(json.dumps({"success": False, "error": err_msg}, indent=2))
+            else:
+                print(err_msg, file=sys.stderr)
+            sys.exit(1)
+        spec = importlib.util.spec_from_file_location("zelyr_package_extension", script_path)
+        mod = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(mod)
+        out_path = Path(args.out) if getattr(args, "out", None) else None
+        try:
+            info = mod.package_extension(out_path=out_path, also_zip=bool(getattr(args, "zip", False)))
+        except (FileNotFoundError, RuntimeError, OSError, ValueError) as exc:
+            if output_json:
+                print(json.dumps({"success": False, "error": str(exc)}, indent=2))
+            else:
+                print(f"Extension packaging failed: {exc}", file=sys.stderr)
+            sys.exit(1)
+        if output_json:
+            print(json.dumps(info, indent=2))
+        else:
+            print(mod.format_install_report(info))
+        return
+
     if sub == "install-host":
         allowed_hosts = None
         if getattr(args, "allowed_hosts", None):
@@ -8126,6 +8156,14 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_br_tabs = browser_sub.add_parser("tabs", help="List open tabs from the connected browser extension")
     p_br_tabs.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+
+    p_br_pkg = browser_sub.add_parser(
+        "package",
+        help="Build a deterministic .xpi (and optional .zip) for permanent Floorp/Firefox/Zen install",
+    )
+    p_br_pkg.add_argument("--out", type=str, default=None, help="Output .xpi path (default: ~/.local/share/zelyr/extensions/zelyr-browser-bridge.xpi)")
+    p_br_pkg.add_argument("--zip", action="store_true", default=False, help="Also emit zelyr-browser-bridge.zip next to the .xpi")
+    p_br_pkg.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
 
     # ── SmartRouter inspection ───────────────────────────────────────────────
     p_router = sub.add_parser(

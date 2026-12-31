@@ -221,6 +221,8 @@ class FastestPathRouter:
                     f"- Manifest: {manifest_path} (exists={manifest_path.is_file()}, gecko id: zelyr-bridge@local)\n"
                     "- Floorp / Firefox / Zen Browser: open about:debugging#/runtime/this-firefox -> "
                     f"'Load Temporary Add-on...' -> select {manifest_path}\n"
+                    "- Permanent .xpi (Floorp / Firefox / Zen): run `zelyr browser package` "
+                    "(prints policies.json, about:config, and AMO web-ext sign steps)\n"
                     "- Chromium / Chrome / Brave / Vivaldi / Edge: open chrome://extensions -> enable Developer mode -> "
                     f"'Load unpacked' -> select {ext_dir}\n"
                     "- Optional host & check: `zelyr browser install-host --browser chromium` and `zelyr browser status`",
