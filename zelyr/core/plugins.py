@@ -1374,6 +1374,7 @@ def get_tier_timeout(tool_name: str) -> float:
 
 async def execute_tool(
     name: str,
+    /,
     *,
     caller_ring: Optional[int] = None,
     allowed_tools: Optional[Any] = None,

@@ -3391,7 +3391,7 @@ class InlineRepl:
         # 3. Intercept execute_tool to render transient spinners during tool dispatch
         original_execute = nat_orch.execute_tool
 
-        async def inline_execute_tool(name: str, **kwargs):
+        async def inline_execute_tool(name: str, /, **kwargs):
             if in_think:
                 end_thought()
 

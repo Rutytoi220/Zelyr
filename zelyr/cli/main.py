@@ -712,7 +712,7 @@ async def _execute_headless_run(
         sys.stderr.write(f"[task] {p_preview} | model={active_model} | cwd={Path.cwd()}\n")
         sys.stderr.flush()
 
-    async def headless_execute_tool(name: str, **kwargs: Any) -> str:
+    async def headless_execute_tool(name: str, /, **kwargs: Any) -> str:
         nonlocal exec_step_counter
         from zelyr.tool_registry import authorize_and_validate_tool_call, canonicalize_tool_invocation
 

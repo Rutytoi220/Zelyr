@@ -78,6 +78,71 @@ _AMBIGUOUS_DELETE_TARGET_RE = re.compile(
 
 _EXPLICIT_FILE_EXT_RE = re.compile(r"\b[\w-]+\.[a-zA-Z0-9]{1,6}\b")
 
+_READ_QUERY_TOOLS = frozenset({
+    "execute_command",
+    "run_command",
+    "run_shell",
+    "shell",
+    "bash",
+    "query_system_journal",
+    "manage_workspace_file",
+    "read_file",
+    "file_read",
+    "search_code",
+    "search_codebase",
+    "inspect_network",
+})
+
+_PHANTOM_ALREADY_PROVIDED_RE = re.compile(
+    r"\b(?:"
+    r"already\s+(?:provided|answered|summarized|shown|displayed|given|shared|presented|listed)"
+    r"|(?:in|from)\s+the\s+(?:previous|prior|earlier)\s+(?:response|message|turn|answer|output)"
+    r"|(?:as\s+)?(?:shown|provided|summarized|listed|displayed)\s+above"
+    r"|see\s+(?:the\s+)?(?:previous|above|prior|earlier)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def is_phantom_already_provided(
+    text: str,
+    messages: Optional[Sequence[Mapping[str, Any]]] = None,
+) -> bool:
+    """Return True when the model claims the answer was 'already provided' right after a tool call.
+
+    Only triggers when:
+    1. ``text`` matches a phantom prior-output reference (and is concise, < 600 chars, so it
+       doesn't falsely reject a real full summary that happens to say 'as shown above').
+    2. The most recent ``role: "tool"`` message in ``messages`` (after any prior visible
+       assistant text) came from a read/query tool and returned substantial output (>= 20 chars).
+    """
+    cleaned = str(text or "").strip()
+    if not cleaned or len(cleaned) >= 600:
+        return False
+    if not _PHANTOM_ALREADY_PROVIDED_RE.search(cleaned):
+        return False
+    if not messages:
+        return False
+    for msg in reversed(messages):
+        if not isinstance(msg, Mapping):
+            continue
+        role = str(msg.get("role") or "").lower()
+        if role == "assistant" and not msg.get("tool_calls"):
+            content = str(msg.get("content") or "").strip()
+            if content:
+                # A prior visible assistant message already existed after the tool call.
+                return False
+            continue
+        if role == "tool":
+            t_name = str(msg.get("name") or msg.get("tool_name") or "").strip().lower()
+            t_content = str(msg.get("content") or "").strip()
+            if t_name in _READ_QUERY_TOOLS and len(t_content) >= 20:
+                return True
+            if not t_name and len(t_content) >= 20:
+                return True
+            return False
+    return False
+
 
 def is_ambiguous_delete_prompt(prompt: str) -> bool:
     """Return True for broad/ambiguous delete requests lacking an explicit named target."""

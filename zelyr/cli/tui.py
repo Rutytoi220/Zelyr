@@ -2482,7 +2482,11 @@ def create_tui_app() -> Application[None]:
                         if "function" in tc:
                             if tc["function"].get("name"):
                                 func_name = tc["function"]["name"]
-                                execution_trace[idx]["name"] = func_name
+                                if execution_trace[idx].get("name"):
+                                    execution_trace.append({"name": func_name, "arguments": ""})
+                                    idx = len(execution_trace) - 1
+                                else:
+                                    execution_trace[idx]["name"] = func_name
                                 raw_init_args = tc["function"].get("arguments")
                                 init_args_dict: dict[str, Any] = {}
                                 if isinstance(raw_init_args, dict):

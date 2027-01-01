@@ -4226,6 +4226,52 @@ class NativeOrchestrator:
                     yield retry_chunk
                 return
 
+            # Phantom "already provided" guard: reject premature claims right after a read/query
+            # tool returned output that has not yet been shown to the user, and synthesize once.
+            from zelyr.agents.completion_guard import is_phantom_already_provided
+
+            if (
+                clean_text
+                and not is_retry
+                and (depth < eff_max_depth - 1 or (depth < eff_max_depth and actual_step_count > 0))
+                and not getattr(self, "_cancelled", False)
+                and not payload.get("cancelled", False)
+                and is_phantom_already_provided(clean_text, payload.get("messages"))
+            ):
+                buffered_chunks.clear()
+                collected_assistant_text.clear()
+                payload.setdefault("messages", []).append({
+                    "role": "user",
+                    "content": (
+                        "[SYSTEM NOTICE: Output Not Yet Shown] The user has NOT seen the tool output yet. "
+                        "Do not say it was already provided or shown above. Present the actual numbers "
+                        "and findings directly from the most recent tool output in a concise summary."
+                    ),
+                })
+                payload.setdefault("options", {})["temperature"] = 0.1
+                payload["temperature"] = 0.1
+                synthesis_only = depth + 1 >= eff_max_depth
+                async for retry_chunk in self.generate_stream(
+                    payload,
+                    depth=depth + 1,
+                    is_retry=True,
+                    stream_provider=eff_stream_provider,
+                    tool_schemas=eff_tool_schemas,
+                    tool_executor=eff_tool_executor,
+                    db_path=eff_db_path,
+                    max_depth=(depth + 2) if synthesis_only else eff_max_depth,
+                    turn_tool_history=curr_tool_history,
+                    actual_step_count=actual_step_count,
+                    disable_tools=True,
+                    ledger=eff_ledger,
+                    enable_cycle_detection=eff_cycle_detection,
+                    replanning_attempts=replanning_attempts,
+                    max_replanning_attempts=eff_max_replanning,
+                    task_local_scope=eff_task_local_scope,
+                ):
+                    yield retry_chunk
+                return
+
             # 1. Authoritative Runtime Invariants: Unresolved Failure Gate
             unresolved_exec_for_gate = [
                 r for r in eff_ledger.unresolved_failures()
