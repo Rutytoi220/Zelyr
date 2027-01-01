@@ -1,0 +1,54 @@
+{"id": "sr-ho-01", "domain": "casual", "complexity": 0.06, "prompt": "hey there"}
+{"id": "sr-ho-02", "domain": "casual", "complexity": 0.12, "prompt": "translate hello world into Spanish"}
+{"id": "sr-ho-03", "domain": "casual", "complexity": 0.15, "prompt": "give me a quick fun fact about penguins"}
+{"id": "sr-ho-04", "domain": "casual", "complexity": 0.10, "prompt": "thank you very much"}
+{"id": "sr-ho-05", "domain": "casual", "complexity": 0.14, "prompt": "what is 9 multiplied by 8?"}
+{"id": "sr-ho-06", "domain": "casual", "complexity": 0.16, "prompt": "write a one-sentence birthday wish"}
+{"id": "sr-ho-07", "domain": "file_lookup", "complexity": 0.20, "prompt": "open Cargo.toml and read the package name"}
+{"id": "sr-ho-08", "domain": "file_lookup", "complexity": 0.22, "prompt": "list every file in the ./tests folder"}
+{"id": "sr-ho-09", "domain": "file_lookup", "complexity": 0.24, "prompt": "check if docs/INDEX.md exists on disk"}
+{"id": "sr-ho-10", "domain": "file_lookup", "complexity": 0.26, "prompt": "find the yaml config file inside /etc/myapp"}
+{"id": "sr-ho-11", "domain": "file_lookup", "complexity": 0.25, "prompt": "grep for logger.warning inside zelyr/cli"}
+{"id": "sr-ho-12", "domain": "file_lookup", "complexity": 0.22, "prompt": "show the first 20 lines of LICENSE.txt"}
+{"id": "sr-ho-13", "domain": "sysadmin", "complexity": 0.42, "prompt": "check systemctl status of postgresql and view journalctl logs"}
+{"id": "sr-ho-14", "domain": "sysadmin", "complexity": 0.38, "prompt": "display free disk space and memory utilization"}
+{"id": "sr-ho-15", "domain": "sysadmin", "complexity": 0.48, "prompt": "find which process owns port 5432 and inspect ssh firewall rules"}
+{"id": "sr-ho-16", "domain": "sysadmin", "complexity": 0.45, "prompt": "inspect docker ps and diagnose high CPU load"}
+{"id": "sr-ho-17", "domain": "sysadmin", "complexity": 0.42, "prompt": "check nginx config syntax and reload the service"}
+{"id": "sr-ho-18", "domain": "sysadmin", "complexity": 0.44, "prompt": "show active GPU memory usage and running cron jobs"}
+{"id": "sr-ho-19", "domain": "coding", "complexity": 0.62, "prompt": "refactor the retry loop in client.py and add pytest coverage"}
+{"id": "sr-ho-20", "domain": "coding", "complexity": 0.66, "prompt": "debug this KeyError traceback in api/handlers.py"}
+{"id": "sr-ho-21", "domain": "coding", "complexity": 0.56, "prompt": "write a JavaScript function to deep clone nested objects"}
+{"id": "sr-ho-22", "domain": "coding", "complexity": 0.60, "prompt": "fix the SQL query syntax error and verify unit tests pass"}
+{"id": "sr-ho-23", "domain": "coding", "complexity": 0.68, "prompt": "implement an async rate limiter class in Python"}
+{"id": "sr-ho-24", "domain": "coding", "complexity": 0.58, "prompt": "review git diff for the parser bug before commit"}
+{"id": "sr-ho-25", "domain": "reasoning", "complexity": 0.84, "prompt": "compare event sourcing vs CRUD architecture trade-offs step by step"}
+{"id": "sr-ho-26", "domain": "reasoning", "complexity": 0.88, "prompt": "prove that the square root of 2 is irrational by contradiction"}
+{"id": "sr-ho-27", "domain": "reasoning", "complexity": 0.82, "prompt": "analyze the big-O complexity trade-offs of quicksort vs mergesort"}
+{"id": "sr-ho-28", "domain": "reasoning", "complexity": 0.86, "prompt": "design a zero-trust authentication architecture and evaluate failure modes"}
+{"id": "sr-ho-29", "domain": "reasoning", "complexity": 0.80, "prompt": "derive the variance of a binomial distribution step by step"}
+{"id": "sr-ho-30", "domain": "reasoning", "complexity": 0.78, "prompt": "explain why caching invalidation creates consistency anomalies in distributed systems"}
+{"id": "sr-ho-31", "domain": "vision", "complexity": 0.58, "prompt": "describe the UI layout issues visible in this screenshot.png"}
+{"id": "sr-ho-32", "domain": "vision", "complexity": 0.62, "prompt": "read the table values shown inside invoice.jpg"}
+{"id": "sr-ho-33", "domain": "vision", "complexity": 0.60, "prompt": "analyze this chart.png and summarize the peak value"}
+{"id": "sr-ho-34", "domain": "vision", "complexity": 0.64, "prompt": "check if the header text overlaps the logo in the attached screenshot"}
+{"id": "sr-ho-35", "domain": "vision", "complexity": 0.54, "prompt": "list the objects visible in photo.webp"}
+{"id": "sr-ho-36", "domain": "vision", "complexity": 0.62, "prompt": "inspect the diagram image and trace the arrow from auth to db"}
+{"id": "sr-ho-37", "domain": "casual", "complexity": 0.08, "prompt": "coucou hello!"}
+{"id": "sr-ho-38", "domain": "casual", "complexity": 0.10, "prompt": "merci bcp"}
+{"id": "sr-ho-39", "domain": "casual", "complexity": 0.14, "prompt": "how r u doing?"}
+{"id": "sr-ho-40", "domain": "file_lookup", "complexity": 0.22, "prompt": "lis le fichier AGENTS.md"}
+{"id": "sr-ho-41", "domain": "file_lookup", "complexity": 0.24, "prompt": "find setup.cfg in this repo pls"}
+{"id": "sr-ho-42", "domain": "file_lookup", "complexity": 0.20, "prompt": "est-ce que Dockerfile existe ici"}
+{"id": "sr-ho-43", "domain": "sysadmin", "complexity": 0.42, "prompt": "verifie le status systemd de ssh"}
+{"id": "sr-ho-44", "domain": "sysadmin", "complexity": 0.38, "prompt": "free disk space and ram?"}
+{"id": "sr-ho-45", "domain": "sysadmin", "complexity": 0.44, "prompt": "check ngnix error log via journalctl"}
+{"id": "sr-ho-46", "domain": "coding", "complexity": 0.60, "prompt": "debug cette exception python dans server.py"}
+{"id": "sr-ho-47", "domain": "coding", "complexity": 0.64, "prompt": "fix failing unit test in auth.ts"}
+{"id": "sr-ho-48", "domain": "coding", "complexity": 0.56, "prompt": "write a quick rust fn for reversing a string"}
+{"id": "sr-ho-49", "domain": "reasoning", "complexity": 0.82, "prompt": "compare rest vs graphql architecture trade-offs"}
+{"id": "sr-ho-50", "domain": "reasoning", "complexity": 0.86, "prompt": "explique pourquoi le consensus distribue est difficile"}
+{"id": "sr-ho-51", "domain": "reasoning", "complexity": 0.80, "prompt": "analyze memory vs speed tradeoff in hash maps"}
+{"id": "sr-ho-52", "domain": "vision", "complexity": 0.58, "prompt": "what error shows in this screenshot.jpg"}
+{"id": "sr-ho-53", "domain": "vision", "complexity": 0.60, "prompt": "regarde cette image chart.png et donne le max"}
+{"id": "sr-ho-54", "domain": "vision", "complexity": 0.62, "prompt": "check UI layout overlap in capture.webp"}

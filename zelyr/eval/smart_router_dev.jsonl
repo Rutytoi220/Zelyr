@@ -1,0 +1,120 @@
+{"id": "sr-dev-01", "domain": "casual", "complexity": 0.05, "prompt": "hi"}
+{"id": "sr-dev-02", "domain": "casual", "complexity": 0.08, "prompt": "hello how are you doing today"}
+{"id": "sr-dev-03", "domain": "casual", "complexity": 0.10, "prompt": "thanks a lot for the help"}
+{"id": "sr-dev-04", "domain": "casual", "complexity": 0.12, "prompt": "what is 17 + 25?"}
+{"id": "sr-dev-05", "domain": "casual", "complexity": 0.15, "prompt": "tell me a short joke about programmers"}
+{"id": "sr-dev-06", "domain": "casual", "complexity": 0.18, "prompt": "summarize what a CPU does in one sentence"}
+{"id": "sr-dev-07", "domain": "casual", "complexity": 0.10, "prompt": "say good morning in French"}
+{"id": "sr-dev-08", "domain": "casual", "complexity": 0.15, "prompt": "what is the capital of Japan?"}
+{"id": "sr-dev-09", "domain": "casual", "complexity": 0.12, "prompt": "give me a quick synonym for reliable"}
+{"id": "sr-dev-10", "domain": "casual", "complexity": 0.08, "prompt": "ok got it"}
+{"id": "sr-dev-11", "domain": "casual", "complexity": 0.16, "prompt": "who wrote the novel Dune?"}
+{"id": "sr-dev-12", "domain": "casual", "complexity": 0.14, "prompt": "convert 100 fahrenheit to celsius"}
+{"id": "sr-dev-13", "domain": "casual", "complexity": 0.10, "prompt": "good night"}
+{"id": "sr-dev-14", "domain": "casual", "complexity": 0.18, "prompt": "name three benefits of local AI assistants"}
+{"id": "sr-dev-15", "domain": "casual", "complexity": 0.20, "prompt": "reply with just yes or no: is water wet?"}
+{"id": "sr-dev-16", "domain": "file_lookup", "complexity": 0.20, "prompt": "read pyproject.toml and tell me the project name"}
+{"id": "sr-dev-17", "domain": "file_lookup", "complexity": 0.18, "prompt": "check whether tests/test_budget_8k_profile.py exists"}
+{"id": "sr-dev-18", "domain": "file_lookup", "complexity": 0.22, "prompt": "list all markdown files in docs/"}
+{"id": "sr-dev-19", "domain": "file_lookup", "complexity": 0.25, "prompt": "find where MEMORY.md is located in the repo"}
+{"id": "sr-dev-20", "domain": "file_lookup", "complexity": 0.24, "prompt": "open README.md and show the first 10 lines"}
+{"id": "sr-dev-21", "domain": "file_lookup", "complexity": 0.28, "prompt": "search for the string DEFAULT_CTX in config.yaml"}
+{"id": "sr-dev-22", "domain": "file_lookup", "complexity": 0.20, "prompt": "what files are inside ./scripts directory"}
+{"id": "sr-dev-23", "domain": "file_lookup", "complexity": 0.26, "prompt": "locate all .json files under ~/.config/zelyr"}
+{"id": "sr-dev-24", "domain": "file_lookup", "complexity": 0.22, "prompt": "check the contents of .env.example"}
+{"id": "sr-dev-25", "domain": "file_lookup", "complexity": 0.25, "prompt": "grep for TODO comments across zelyr/engine"}
+{"id": "sr-dev-26", "domain": "file_lookup", "complexity": 0.24, "prompt": "show the tail of /tmp/app.log"}
+{"id": "sr-dev-27", "domain": "file_lookup", "complexity": 0.20, "prompt": "does src/main.rs exist in this folder"}
+{"id": "sr-dev-28", "domain": "file_lookup", "complexity": 0.28, "prompt": "read the version field from package.json"}
+{"id": "sr-dev-29", "domain": "file_lookup", "complexity": 0.26, "prompt": "list files modified inside notes/ directory"}
+{"id": "sr-dev-30", "domain": "file_lookup", "complexity": 0.22, "prompt": "find the path to the settings.ini file"}
+{"id": "sr-dev-31", "domain": "sysadmin", "complexity": 0.42, "prompt": "restart the nginx systemd service and check status"}
+{"id": "sr-dev-32", "domain": "sysadmin", "complexity": 0.35, "prompt": "check disk usage and free RAM on this Linux machine"}
+{"id": "sr-dev-33", "domain": "sysadmin", "complexity": 0.45, "prompt": "show journalctl errors for docker from the last hour"}
+{"id": "sr-dev-34", "domain": "sysadmin", "complexity": 0.40, "prompt": "which process is listening on port 8080 right now"}
+{"id": "sr-dev-35", "domain": "sysadmin", "complexity": 0.50, "prompt": "configure ufw firewall to allow ssh and deny port 3000"}
+{"id": "sr-dev-36", "domain": "sysadmin", "complexity": 0.42, "prompt": "check GPU VRAM usage and temperature via nvidia-smi"}
+{"id": "sr-dev-37", "domain": "sysadmin", "complexity": 0.48, "prompt": "kill the stuck python process and verify port 41144 is free"}
+{"id": "sr-dev-38", "domain": "sysadmin", "complexity": 0.45, "prompt": "diagnose DNS resolution failure for local network host"}
+{"id": "sr-dev-39", "domain": "sysadmin", "complexity": 0.40, "prompt": "add a cron job to run backup.sh every night at 2am"}
+{"id": "sr-dev-40", "domain": "sysadmin", "complexity": 0.38, "prompt": "fix chmod permissions on ~/.ssh/id_ed25519"}
+{"id": "sr-dev-41", "domain": "sysadmin", "complexity": 0.55, "prompt": "inspect systemctl unit file and mount table for nvme drive"}
+{"id": "sr-dev-42", "domain": "sysadmin", "complexity": 0.36, "prompt": "show CPU load average and top memory processes"}
+{"id": "sr-dev-43", "domain": "sysadmin", "complexity": 0.44, "prompt": "check ollama service logs and restart ollama daemon"}
+{"id": "sr-dev-44", "domain": "sysadmin", "complexity": 0.46, "prompt": "troubleshoot docker container networking bridge iptables"}
+{"id": "sr-dev-45", "domain": "sysadmin", "complexity": 0.42, "prompt": "verify sudoers configuration and user group memberships"}
+{"id": "sr-dev-46", "domain": "coding", "complexity": 0.55, "prompt": "write a python function to parse JSON with trailing commas"}
+{"id": "sr-dev-47", "domain": "coding", "complexity": 0.72, "prompt": "refactor the async HTTP retry middleware in server.py and add pytest unit tests"}
+{"id": "sr-dev-48", "domain": "coding", "complexity": 0.65, "prompt": "debug this TypeError exception traceback in zelyr/engine/edge_profile.py"}
+{"id": "sr-dev-49", "domain": "coding", "complexity": 0.60, "prompt": "implement a FastAPI endpoint returning paginated SQL query results"}
+{"id": "sr-dev-50", "domain": "coding", "complexity": 0.58, "prompt": "fix the failing pytest test in tests/test_tool_diet.py"}
+{"id": "sr-dev-51", "domain": "coding", "complexity": 0.62, "prompt": "write a TypeScript debounce hook with cleanup on unmount"}
+{"id": "sr-dev-52", "domain": "coding", "complexity": 0.68, "prompt": "review git diff and resolve the merge conflict in router.rs"}
+{"id": "sr-dev-53", "domain": "coding", "complexity": 0.52, "prompt": "create a regex in bash to extract semantic version tags"}
+{"id": "sr-dev-54", "domain": "coding", "complexity": 0.75, "prompt": "add thread-safe caching class with TTL eviction and unit test coverage"}
+{"id": "sr-dev-55", "domain": "coding", "complexity": 0.50, "prompt": "implement binary search algorithm in Rust returning Option<usize>"}
+{"id": "sr-dev-56", "domain": "coding", "complexity": 0.64, "prompt": "patch the SQL injection bug in api/users.py and verify tests compile"}
+{"id": "sr-dev-57", "domain": "coding", "complexity": 0.60, "prompt": "build a Python dataclass parser for markdown tables"}
+{"id": "sr-dev-58", "domain": "coding", "complexity": 0.70, "prompt": "optimize the slow nested loop in preprocess.py using numpy vectorization"}
+{"id": "sr-dev-59", "domain": "coding", "complexity": 0.55, "prompt": "write a SQL migration adding an index on created_at"}
+{"id": "sr-dev-60", "domain": "coding", "complexity": 0.62, "prompt": "fix the broken import cycle between agent.py and ledger.py"}
+{"id": "sr-dev-61", "domain": "reasoning", "complexity": 0.85, "prompt": "prove mathematically that there are infinitely many prime numbers step by step"}
+{"id": "sr-dev-62", "domain": "reasoning", "complexity": 0.88, "prompt": "compare microservices vs modular monolith architecture trade-offs for a 3-person team"}
+{"id": "sr-dev-63", "domain": "reasoning", "complexity": 0.82, "prompt": "analyze the time and space complexity big-O of Dijkstra with a Fibonacci heap"}
+{"id": "sr-dev-64", "domain": "reasoning", "complexity": 0.90, "prompt": "design a fault-tolerant distributed consensus strategy under network partitions"}
+{"id": "sr-dev-65", "domain": "reasoning", "complexity": 0.78, "prompt": "explain why greedy scheduling fails for weighted interval jobs with a counterexample"}
+{"id": "sr-dev-66", "domain": "reasoning", "complexity": 0.86, "prompt": "evaluate the hypothesis that quantization noise degrades tool-calling accuracy more than prose"}
+{"id": "sr-dev-67", "domain": "reasoning", "complexity": 0.84, "prompt": "derive the gradient of softmax cross-entropy loss step by step"}
+{"id": "sr-dev-68", "domain": "reasoning", "complexity": 0.80, "prompt": "plan a zero-downtime database schema migration strategy with rollback criteria"}
+{"id": "sr-dev-69", "domain": "reasoning", "complexity": 0.82, "prompt": "compare B-tree vs LSM-tree write amplification and read latency trade-offs"}
+{"id": "sr-dev-70", "domain": "reasoning", "complexity": 0.76, "prompt": "analyze the game theory Nash equilibrium in the prisoner's dilemma"}
+{"id": "sr-dev-71", "domain": "reasoning", "complexity": 0.88, "prompt": "prove Bayes theorem and apply it to a medical false positive paradox"}
+{"id": "sr-dev-72", "domain": "reasoning", "complexity": 0.85, "prompt": "design an evaluation methodology to prevent held-out overfitting in agent benchmarks"}
+{"id": "sr-dev-73", "domain": "reasoning", "complexity": 0.78, "prompt": "explain why transformer attention scales quadratically and compare linear alternatives"}
+{"id": "sr-dev-74", "domain": "reasoning", "complexity": 0.92, "prompt": "derive the closed-form solution for ridge regression and prove invertibility"}
+{"id": "sr-dev-75", "domain": "reasoning", "complexity": 0.80, "prompt": "evaluate CAP theorem trade-offs between strong consistency and availability"}
+{"id": "sr-dev-76", "domain": "vision", "complexity": 0.55, "prompt": "describe what is shown in this screenshot.png"}
+{"id": "sr-dev-77", "domain": "vision", "complexity": 0.62, "prompt": "inspect the UI layout in the image and check if any button is clipped or overlapping"}
+{"id": "sr-dev-78", "domain": "vision", "complexity": 0.58, "prompt": "read the text visible inside photo.jpg"}
+{"id": "sr-dev-79", "domain": "vision", "complexity": 0.65, "prompt": "analyze this architecture diagram.png and list the connected components"}
+{"id": "sr-dev-80", "domain": "vision", "complexity": 0.60, "prompt": "look at the screen capture and find where the modal dialog close icon is"}
+{"id": "sr-dev-81", "domain": "vision", "complexity": 0.54, "prompt": "extract the numbers from this chart.webp image"}
+{"id": "sr-dev-82", "domain": "vision", "complexity": 0.66, "prompt": "compare these two UI screenshots for visual misalignment"}
+{"id": "sr-dev-83", "domain": "vision", "complexity": 0.52, "prompt": "what color is the button in the attached screenshot"}
+{"id": "sr-dev-84", "domain": "vision", "complexity": 0.68, "prompt": "identify the error banner rendered on screen in this capture.png"}
+{"id": "sr-dev-85", "domain": "vision", "complexity": 0.58, "prompt": "transcribe the handwritten formula in notebook.jpeg"}
+{"id": "sr-dev-86", "domain": "vision", "complexity": 0.60, "prompt": "check the camera frame for any visual glitch or pixel distortion"}
+{"id": "sr-dev-87", "domain": "vision", "complexity": 0.56, "prompt": "explain what this flowchart image depicts"}
+{"id": "sr-dev-88", "domain": "vision", "complexity": 0.64, "prompt": "spot the overlapping sidebar labels in dashboard_layout.png"}
+{"id": "sr-dev-89", "domain": "vision", "complexity": 0.55, "prompt": "count how many icons appear in the top toolbar screenshot"}
+{"id": "sr-dev-90", "domain": "vision", "complexity": 0.62, "prompt": "describe the graph axes and trend line in metrics.png"}
+{"id": "sr-dev-91", "domain": "casual", "complexity": 0.08, "prompt": "salut ca va?"}
+{"id": "sr-dev-92", "domain": "casual", "complexity": 0.12, "prompt": "merci beaucoup pour ton aide"}
+{"id": "sr-dev-93", "domain": "casual", "complexity": 0.10, "prompt": "thx bro thats cool"}
+{"id": "sr-dev-94", "domain": "casual", "complexity": 0.14, "prompt": "bonjour, quel temps fait-il en general en hiver?"}
+{"id": "sr-dev-95", "domain": "casual", "complexity": 0.12, "prompt": "c'est quoi 12 * 12"}
+{"id": "sr-dev-96", "domain": "file_lookup", "complexity": 0.22, "prompt": "verifie si README.md existe dans le dossier"}
+{"id": "sr-dev-97", "domain": "file_lookup", "complexity": 0.24, "prompt": "ouvre config.toml et lis la version"}
+{"id": "sr-dev-98", "domain": "file_lookup", "complexity": 0.20, "prompt": "chck pyproject.toml for version"}
+{"id": "sr-dev-99", "domain": "file_lookup", "complexity": 0.22, "prompt": "montre les fichiers dans ./docs"}
+{"id": "sr-dev-100", "domain": "file_lookup", "complexity": 0.25, "prompt": "wheres the settings.yaml file"}
+{"id": "sr-dev-101", "domain": "sysadmin", "complexity": 0.44, "prompt": "redemarre le service nginx et verifie systemctl status"}
+{"id": "sr-dev-102", "domain": "sysadmin", "complexity": 0.40, "prompt": "restatr ngnix daemon and check logs"}
+{"id": "sr-dev-103", "domain": "sysadmin", "complexity": 0.36, "prompt": "cpu et ram usage sur cette machine linux?"}
+{"id": "sr-dev-104", "domain": "sysadmin", "complexity": 0.42, "prompt": "quel process utilise le port 8080"}
+{"id": "sr-dev-105", "domain": "sysadmin", "complexity": 0.45, "prompt": "montre les erreurs docker dans journalctl"}
+{"id": "sr-dev-106", "domain": "coding", "complexity": 0.58, "prompt": "ecris une fonction python pour trier une liste"}
+{"id": "sr-dev-107", "domain": "coding", "complexity": 0.62, "prompt": "pyhton fucntion to fix json trailing comma bug"}
+{"id": "sr-dev-108", "domain": "coding", "complexity": 0.66, "prompt": "corrige le test pytest qui fail dans tests/test_router.py"}
+{"id": "sr-dev-109", "domain": "coding", "complexity": 0.60, "prompt": "fix this traceback error in api.py pls"}
+{"id": "sr-dev-110", "domain": "coding", "complexity": 0.64, "prompt": "refactor ce script bash et ajoute des tests unitaires"}
+{"id": "sr-dev-111", "domain": "reasoning", "complexity": 0.84, "prompt": "explique pourquoi cette architecture microservices a des trade-offs"}
+{"id": "sr-dev-112", "domain": "reasoning", "complexity": 0.82, "prompt": "compare les deux algorithmes en complexite big-O"}
+{"id": "sr-dev-113", "domain": "reasoning", "complexity": 0.86, "prompt": "prouve que la somme des angles d'un triangle vaut 180"}
+{"id": "sr-dev-114", "domain": "reasoning", "complexity": 0.78, "prompt": "analyse the tradeoffs between sqlite and postgres step by step"}
+{"id": "sr-dev-115", "domain": "reasoning", "complexity": 0.85, "prompt": "design a reliable caching strategy and explain why it avoids staleness"}
+{"id": "sr-dev-116", "domain": "vision", "complexity": 0.58, "prompt": "decris ce que tu vois sur ce screenshot.png"}
+{"id": "sr-dev-117", "domain": "vision", "complexity": 0.60, "prompt": "check the screnshot for overlapping ui text"}
+{"id": "sr-dev-118", "domain": "vision", "complexity": 0.56, "prompt": "lis le texte dans cette image photo.png"}
+{"id": "sr-dev-119", "domain": "vision", "complexity": 0.62, "prompt": "regarde la capture d'ecran et trouve le bouton ferme"}
+{"id": "sr-dev-120", "domain": "vision", "complexity": 0.58, "prompt": "analyze this diagramme.jpg and list labels"}

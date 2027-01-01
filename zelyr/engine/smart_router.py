@@ -669,3 +669,105 @@ def get_router_status(
             catalog=catalog,
         ).to_dict()
     return result
+
+
+def match_profile_to_model(
+    domain: str,
+    complexity: float,
+    registry_models: Sequence[Any],
+    *,
+    preferred_by_domain: Optional[Dict[str, str]] = None,
+) -> Optional[Any]:
+    """Deterministically match a predicted ``(domain, complexity)`` to the best model in ``MODELS.md``.
+
+    Only considers models with ``installed=True`` and ``enabled=True``. Never
+    hardcodes model names — scores purely on registry capabilities, domain match,
+    and closeness/sufficiency of ``max_complexity``.
+    """
+    eligible = [m for m in registry_models if getattr(m, "installed", True) and getattr(m, "enabled", True)]
+    if not eligible:
+        return None
+
+    dom = str(domain or "casual").strip().lower()
+    comp = max(0.0, min(1.0, float(complexity)))
+    pref_sel = (preferred_by_domain or {}).get(dom)
+
+    best_model: Optional[Any] = None
+    best_key: Optional[tuple[float, float, float, str]] = None
+    for m in eligible:
+        domains = tuple(getattr(m, "domains", ()) or ())
+        max_c = float(getattr(m, "max_complexity", 0.5))
+        has_vision = bool(getattr(m, "vision", False))
+        has_tools = bool(getattr(m, "tools", True))
+        size_gb = float(getattr(m, "size_gb", None) or 999.0)
+        sel = str(getattr(m, "selector", "") or "")
+        name = str(getattr(m, "name", "") or "")
+
+        score = 0.0
+        if pref_sel and pref_sel.strip().lower() in (sel.lower(), name.lower()):
+            score += 100.0
+        if dom == "vision":
+            score += 40.0 if has_vision else -40.0
+        if dom in ("file_lookup", "sysadmin", "coding"):
+            score += 12.0 if has_tools else -20.0
+        if dom in domains:
+            score += 25.0
+        if max_c >= comp:
+            # Prefer the leanest sufficient model (don't waste a 36 GB model on "hi").
+            overshoot = max_c - comp
+            score += 20.0 - overshoot * 12.0
+        else:
+            # Penalize under-powered models sharply.
+            score -= (comp - max_c) * 45.0
+
+        # Deterministic tie-breaker: higher score, smaller footprint, stable selector name.
+        key = (round(score, 6), -size_gb, 0.0 if getattr(m, "provider", "") == "strata" else -0.1, sel)
+        if best_key is None or key > best_key:
+            best_key = key
+            best_model = m
+    return best_model
+
+
+def route_with_classifier(
+    goal: str,
+    *,
+    models_md_path: Optional[Path] = None,
+    classifier: Optional[Any] = None,
+) -> Optional[RouteDecision]:
+    """Route ``goal`` using the learned ``(domain, complexity)`` classifier and ``MODELS.md``.
+
+    Leaves ``fast_path_router.py`` at Tier 0 (callers should check fast-path first).
+    Returns ``None`` if no classifier artifact or no eligible registry model is available.
+    """
+    from zelyr.engine.models_registry import default_models_md_path, parse_models_md
+    from zelyr.engine.task_classifier import load_default_classifier
+
+    clf = classifier if classifier is not None else load_default_classifier()
+    if clf is None:
+        return None
+    md_path = models_md_path or default_models_md_path()
+    reg_models = parse_models_md(md_path)
+    if not reg_models:
+        return None
+
+    pred = clf.predict(goal)
+    settings = get_router_settings()
+    picked = match_profile_to_model(
+        pred.domain,
+        pred.complexity,
+        reg_models,
+        preferred_by_domain=settings.get("preferred_by_bucket") or {},
+    )
+    if picked is None:
+        return None
+    return RouteDecision(
+        provider=picked.provider,
+        model=picked.name,
+        bucket=pred.domain,
+        reason=(
+            f"classifier domain={pred.domain} complexity={pred.complexity:.2f} "
+            f"conf={pred.confidence:.2f} lat={pred.latency_ms:.2f}ms"
+        ),
+        compact_recommended=(picked.tier == "tiny"),
+        mode="classifier",
+    )

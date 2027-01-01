@@ -8261,7 +8261,11 @@ def _build_parser() -> argparse.ArgumentParser:
     router_sub = p_router.add_subparsers(dest="router_cmd")
     p_router_status = router_sub.add_parser("status", help="Show discovered models, profiles, and active config")
     p_router_status.add_argument("--prompt", type=str, default=None, help="Optionally show how a sample prompt would route")
+    p_router_status.add_argument("--classifier", action="store_true", default=False, help="Use learned (domain, complexity) classifier + MODELS.md for --prompt")
     p_router_status.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+    p_router_sync = router_sub.add_parser("sync", help="Auto-discover local models and update MODELS.md preserving manual edits")
+    p_router_sync.add_argument("--path", type=str, default=None, help="Optional path to MODELS.md")
+    p_router_sync.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
 
     return parser
 
@@ -8514,11 +8518,44 @@ def main(argv: Optional[List[str]] = None) -> None:
         else:
             parser.parse_args(["browser", "--help"])
     elif args.command == "router":
-        if getattr(args, "router_cmd", None) == "status":
-            _print_router_status(
-                output_json=bool(getattr(args, "json", False)),
-                sample_goal=getattr(args, "prompt", None),
-            )
+        rcmd = getattr(args, "router_cmd", None)
+        if rcmd == "status":
+            sample_goal = getattr(args, "prompt", None)
+            use_clf = bool(getattr(args, "classifier", False))
+            out_json = bool(getattr(args, "json", False))
+            if use_clf and sample_goal:
+                from zelyr.engine.smart_router import route_with_classifier
+
+                dec = route_with_classifier(sample_goal)
+                if dec is not None:
+                    if out_json:
+                        print(json.dumps(dec.to_dict(), indent=2))
+                    else:
+                        print(dec.format_line())
+                else:
+                    _print_router_status(output_json=out_json, sample_goal=sample_goal)
+            else:
+                _print_router_status(output_json=out_json, sample_goal=sample_goal)
+        elif rcmd == "sync":
+            from zelyr.engine.models_registry import sync_models_registry
+
+            target_p = Path(args.path) if getattr(args, "path", None) else None
+            summary = sync_models_registry(path=target_p)
+            if getattr(args, "json", False):
+                print(
+                    json.dumps(
+                        {
+                            "path": str(summary.path),
+                            "total": summary.total,
+                            "added": list(summary.added),
+                            "removed": list(summary.removed),
+                            "unchanged": list(summary.unchanged),
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print(summary.format_summary())
         else:
             parser.parse_args(["router", "--help"])
     elif args.command == "model":
