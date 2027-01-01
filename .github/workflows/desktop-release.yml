@@ -8,6 +8,12 @@ on:
         required: false
         type: string
   push:
+    # TEMPORARY: test build on feat/core-e2e-evals before merging PR #8 (remove once green)
+    branches:
+      - feat/core-e2e-evals
+    paths:
+      - "desktop-tauri/**"
+      - ".github/workflows/desktop-release.yml"
     tags:
       - "v*.*.*"
 
