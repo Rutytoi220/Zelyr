@@ -178,13 +178,17 @@ def cmd_chat(args: argparse.Namespace) -> None:
     elif getattr(args, "resume_session", None):
         resume_id = args.resume_session
         if resume_id == "__LATEST__":
-            recent = session_mgr.list_sessions(limit=1)
-            session_id = recent[0]["session_id"] if recent else None
+            recent = session_mgr.list_sessions(limit=20)
+            non_empty = [s for s in recent if int(s.get("message_count") or 0) > 0]
+            chosen = non_empty[0] if non_empty else (recent[0] if recent else None)
+            session_id = chosen["session_id"] if chosen else None
         else:
             session_id = resume_id
     elif getattr(args, "continue_session", False):
-        recent = session_mgr.list_sessions(limit=1)
-        session_id = recent[0]["session_id"] if recent else None
+        recent = session_mgr.list_sessions(limit=20)
+        non_empty = [s for s in recent if int(s.get("message_count") or 0) > 0]
+        chosen = non_empty[0] if non_empty else (recent[0] if recent else None)
+        session_id = chosen["session_id"] if chosen else None
 
     # 4. Handle model override
     model_override = getattr(args, "model", None)
@@ -4241,9 +4245,9 @@ def cmd_memory(args: argparse.Namespace) -> None:
                 session_id = ""
         if session_id:
             try:
-                from zelyr.db.memory import get_session_messages
+                from zelyr.memory.sessions import SessionManager
 
-                messages = get_session_messages(session_id)
+                messages = SessionManager().get_messages(session_id)
             except Exception:
                 messages = []
         result = distill_memory_from_messages(messages, config_dir=get_config_dir())

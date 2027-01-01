@@ -928,6 +928,7 @@ def set_session_project_state(
 ) -> bool:
     """Persist the active TaskProgressTracker/checkpoint state for a conversation."""
     init_db(db_path)
+    create_session(session_id, db_path=db_path)
     payload = json.dumps(project_state) if project_state else None
     with get_connection(db_path) as conn:
         with managed_transaction(conn):

@@ -551,20 +551,17 @@ def test_tui_conversation_lifecycle_autosave_title_switch_and_project_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setenv("ZELYR_SESSION_DB", str(tmp_path / "sessions.db"))
     monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
     monkeypatch.setattr(tui_mod, "CURRENT_SESSION_TITLE", "New Conversation")
     monkeypatch.setattr(tui_mod, "THINKING_BLOCKS", [])
 
     from zelyr.config import ZelyrConfig
-    from zelyr.db.memory import (
-        add_message,
-        get_all_sessions,
-        get_session,
-        get_session_messages,
-        set_session_project_state,
-    )
+    from zelyr.db.memory import set_session_project_state
     from zelyr.engine.task_progress import TaskProgressTracker
+    from zelyr.memory.sessions import SessionManager
 
+    session_mgr = SessionManager(db_path=tmp_path / "sessions.db")
     cfg = ZelyrConfig()
     monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
 
@@ -578,8 +575,8 @@ def test_tui_conversation_lifecycle_autosave_title_switch_and_project_state(
     monkeypatch.setattr(tui_mod, "get_app", lambda: fake_app)
 
     first_id = tui_mod.CURRENT_SESSION_ID
-    add_message(first_id, "user", "Refactor the auth middleware")
-    add_message(first_id, "assistant", "I will break this into safe steps.")
+    session_mgr.append_message(first_id, "user", "Refactor the auth middleware")
+    session_mgr.append_message(first_id, "assistant", "I will break this into safe steps.")
     tracker = TaskProgressTracker()
     tracker.set_objective("Auth refactor")
     tracker.upsert_milestone("m1", "Extract middleware", status="completed")
@@ -587,13 +584,13 @@ def test_tui_conversation_lifecycle_autosave_title_switch_and_project_state(
     set_session_project_state(first_id, tracker.to_dict())
 
     accept(SimpleNamespace(text="/save Auth Refactor"))
-    record = get_session(first_id)
+    record = session_mgr.get_session(first_id)
     assert record and record["title"] == "Auth Refactor"
 
     accept(SimpleNamespace(text="/new Scratch"))
     second_id = tui_mod.CURRENT_SESSION_ID
     assert second_id != first_id
-    add_message(second_id, "user", "Second conversation")
+    session_mgr.append_message(second_id, "user", "Second conversation")
 
     accept(SimpleNamespace(text="/switch Auth Refactor"))
     assert tui_mod.CURRENT_SESSION_ID == first_id
@@ -607,7 +604,7 @@ def test_tui_conversation_lifecycle_autosave_title_switch_and_project_state(
     tui_mod.active_modal = None
 
     accept(SimpleNamespace(text="/delete Auth Refactor"))
-    assert all(item["id"] != first_id for item in get_all_sessions())
+    assert all(item["session_id"] != first_id for item in session_mgr.list_sessions())
     assert tui_mod.CURRENT_SESSION_ID != first_id
 
 
@@ -640,6 +637,7 @@ def test_tui_thinking_stream_transitions_and_ctrl_o_toggle(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setenv("ZELYR_SESSION_DB", str(tmp_path / "sessions.db"))
     monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
     monkeypatch.setattr(tui_mod, "CURRENT_SESSION_TITLE", "New Conversation")
     monkeypatch.setattr(tui_mod, "THINKING_BLOCKS", [])
@@ -760,6 +758,9 @@ def test_tui_auto_scroll_history_copy_and_mouse_toggle(
 ) -> None:
     monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
     monkeypatch.setenv("ZELYR_CONFIG_DIR", str(tmp_path / "config" / "zelyr"))
+    monkeypatch.setenv("ZELYR_SESSION_DB", str(tmp_path / "sessions.db"))
+    monkeypatch.setattr(tui_mod, "MODAL_VISIBLE", False)
+    monkeypatch.setattr(tui_mod, "active_modal", None)
     monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
     monkeypatch.setattr(tui_mod, "THINKING_BLOCKS", [])
     monkeypatch.setattr(tui_mod, "RESPONSE_HISTORY", ["copy target"])
@@ -3882,6 +3883,7 @@ def test_tui_and_repl_undo_restore_checkpoint(tmp_path, monkeypatch):
     config_dir = tmp_path / "config"
     monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_dir))
     monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setenv("ZELYR_SESSION_DB", str(tmp_path / "sessions.db"))
     monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
     monkeypatch.setattr(tui_mod, "get_config", lambda: ZelyrConfig())
     monkeypatch.setattr(workspace_file_mod, "_last_modified_file", None)
@@ -3998,6 +4000,7 @@ def test_tui_and_repl_distill_goal_commands(tmp_path, monkeypatch):
     config_dir = tmp_path / "config"
     monkeypatch.setenv("ZELYR_CONFIG_DIR", str(config_dir))
     monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
+    monkeypatch.setenv("ZELYR_SESSION_DB", str(tmp_path / "sessions.db"))
     monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
     monkeypatch.setattr(tui_mod, "get_config", lambda: ZelyrConfig())
 
@@ -4013,9 +4016,13 @@ def test_tui_and_repl_distill_goal_commands(tmp_path, monkeypatch):
     history = app.layout.container.content.children[1].content.buffer.text
     assert "Ship the docs" in history
 
-    from zelyr.db.memory import add_message
+    from zelyr.memory.sessions import SessionManager
 
-    add_message(tui_mod.CURRENT_SESSION_ID, "user", "I prefer terse answers and my project is at /home/rutytoi/work.")
+    SessionManager(db_path=tmp_path / "sessions.db").append_message(
+        tui_mod.CURRENT_SESSION_ID,
+        "user",
+        "I prefer terse answers and my project is at /home/rutytoi/work.",
+    )
     accept(SimpleNamespace(text="/distill"))
     history = app.layout.container.content.children[1].content.buffer.text
     assert "Distill" in history
@@ -4038,7 +4045,9 @@ def test_tui_and_repl_distill_goal_commands(tmp_path, monkeypatch):
     )
     assert repl.handle_command("/goal list") is True
     assert "Ship the docs" in buf.getvalue()
-    add_message(repl.session_id, "user", "I use Arch Linux.")
+    from zelyr.db.memory import add_message as legacy_add_message
+
+    legacy_add_message(repl.session_id, "user", "I use Arch Linux.")
     assert repl.handle_command("/distill") is True
     assert "Distill" in buf.getvalue()
 
@@ -4161,6 +4170,7 @@ def test_tui_shift_enter_and_ctrl_enter_insert_newline_without_submitting(
     monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
     monkeypatch.setattr(tui_mod, "MODAL_VISIBLE", False)
     monkeypatch.setattr(tui_mod, "active_modal", None)
+    monkeypatch.setattr(tui_mod, "active_modal", None)
     monkeypatch.setattr(tui_mod, "PROMPT_HISTORY_STRINGS", [])
 
     from zelyr.agents.native_orchestrator import NativeOrchestrator
@@ -4244,17 +4254,30 @@ def test_tui_resume_empty_session_opens_conversations(
     monkeypatch.setenv("ZELYR_DISABLE_NOTIFY", "1")
     monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "session_8ab630cc926d")
     monkeypatch.setattr(tui_mod, "MODAL_VISIBLE", False)
+    monkeypatch.setattr(tui_mod, "active_modal", None)
 
-    import zelyr.db.memory as mem_mod
     from zelyr.config import ZelyrConfig
+    from zelyr.memory.sessions import SessionManager
 
     monkeypatch.setattr(
-        mem_mod,
-        "get_session_messages",
-        lambda _sid: [
+        SessionManager,
+        "get_messages",
+        lambda _self, _sid: [
             {"role": "user", "content": "hi"},
             {"role": "assistant", "content": "<think>plan</think>Hello!"},
         ],
+    )
+    monkeypatch.setattr(
+        SessionManager,
+        "get_session",
+        lambda _self, sid: {
+            "session_id": sid,
+            "title": "Resumed Chat",
+            "created_at": 1.0,
+            "updated_at": 2.0,
+            "model_name": "",
+            "message_count": 2,
+        },
     )
 
     monkeypatch.setattr(tui_mod, "get_config", lambda: ZelyrConfig())

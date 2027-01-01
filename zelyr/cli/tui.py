@@ -2054,15 +2054,76 @@ def create_tui_app() -> Application[None]:
     global CURRENT_SESSION_ID, CURRENT_SESSION_TITLE, ACTIVE_PROGRESS
     from zelyr.db.memory import (
         conversation_title_from_prompt,
-        create_session,
-        delete_session,
-        get_all_sessions,
-        get_latest_session_id,
-        get_session,
-        get_session_messages,
+        get_session as get_legacy_session,
         set_session_project_state,
-        update_session_title,
     )
+    from zelyr.memory.sessions import SessionManager
+
+    def _resolve_tui_session_db() -> Optional[Path]:
+        explicit = os.environ.get("ZELYR_SESSION_DB", "").strip()
+        if explicit:
+            return Path(explicit)
+        mem_env = os.environ.get("ZELYR_MEMORY_DB", "").strip()
+        if mem_env and not os.environ.get("XDG_DATA_HOME", "").strip():
+            return Path(mem_env).with_name("sessions.db")
+        return None
+
+    session_mgr = SessionManager(db_path=_resolve_tui_session_db())
+    session_mgr.import_legacy_memory_sessions()
+
+    def _normalize_session_record(rec: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        if not rec:
+            return None
+        sid = str(rec.get("session_id") or rec.get("id") or "")
+        project_state = rec.get("project_state")
+        if project_state is None and sid:
+            try:
+                legacy = get_legacy_session(sid)
+                if legacy:
+                    project_state = legacy.get("project_state")
+            except Exception:
+                project_state = None
+        return {
+            **rec,
+            "id": sid,
+            "session_id": sid,
+            "title": rec.get("title") or "New Conversation",
+            "project_state": project_state,
+        }
+
+    def create_session(session_id: str, title: str = "New Session") -> None:
+        session_mgr.create_session(session_id=session_id, title=title)
+
+    def get_session(session_id: str) -> Optional[Dict[str, Any]]:
+        return _normalize_session_record(session_mgr.get_session(session_id))
+
+    def get_all_sessions(limit: int = 50) -> List[Dict[str, Any]]:
+        return [
+            norm
+            for row in session_mgr.list_sessions(limit=limit)
+            if (norm := _normalize_session_record(row)) is not None
+        ]
+
+    def get_latest_session_id() -> Optional[str]:
+        rows = session_mgr.list_sessions(limit=1)
+        return str(rows[0]["session_id"]) if rows else None
+
+    def get_session_messages(session_id: str) -> List[Dict[str, Any]]:
+        return session_mgr.get_messages(session_id)
+
+    def add_message(
+        session_id: str,
+        role: str,
+        content: str,
+        tool_calls: Optional[List[Dict[str, Any]]] = None,
+    ) -> None:
+        session_mgr.append_message(session_id, role, content, tool_calls=tool_calls)
+
+    def update_session_title(session_id: str, title: str) -> None:
+        session_mgr.rename_session(session_id, title)
+
+    def delete_session(session_id: str) -> bool:
+        return session_mgr.delete_session(session_id)
 
     if not CURRENT_SESSION_ID:
         # Cold launch always starts a clean conversation. Prior sessions stay
@@ -2744,7 +2805,6 @@ def create_tui_app() -> Application[None]:
                             "arguments": t["arguments"]
                         }
                     })
-            from zelyr.db.memory import add_message
             add_message(CURRENT_SESSION_ID, "assistant", full_response, tool_calls_for_db if tool_calls_for_db else None)
 
             try:
@@ -2961,8 +3021,6 @@ def create_tui_app() -> Application[None]:
                     messages = []
                     if CURRENT_SESSION_ID:
                         try:
-                            from zelyr.db.memory import get_session_messages
-
                             messages = get_session_messages(CURRENT_SESSION_ID)
                         except Exception:
                             messages = []
@@ -3165,8 +3223,6 @@ def create_tui_app() -> Application[None]:
                 turns = list(TURN_TRANSCRIPTS[-8:])
                 if not turns:
                     try:
-                        from zelyr.db.memory import get_session_messages
-
                         for msg in get_session_messages(CURRENT_SESSION_ID):
                             if msg.get("role") == "user":
                                 turns.append({"user": msg.get("content", ""), "tools": [], "response": ""})
@@ -3668,7 +3724,6 @@ def create_tui_app() -> Application[None]:
                     get_app().layout.focus(modal_search_field)
                     get_app().invalidate()
                     return False
-                from zelyr.db.memory import get_session_messages
                 from zelyr.llm.protocol_tags import strip_control_tokens
                 from zelyr.llm.thinking_parser import split_thinking_text
 
@@ -3888,8 +3943,6 @@ def create_tui_app() -> Application[None]:
                 messages = []
                 if CURRENT_SESSION_ID:
                     try:
-                        from zelyr.db.memory import get_session_messages
-
                         messages = get_session_messages(CURRENT_SESSION_ID)
                     except Exception:
                         messages = []
@@ -4688,7 +4741,6 @@ def create_tui_app() -> Application[None]:
         _ensure_autotitle(text)
         chat_history.text += format_you_turn(text) + "\n  Zelyr. ›  "
         chat_history.buffer.cursor_position = len(chat_history.text)
-        from zelyr.db.memory import add_message
         add_message(CURRENT_SESSION_ID, "user", text)
         app = get_app()
         state["generating"] = True
@@ -6178,9 +6230,9 @@ async def async_run_tui() -> None:
         """Warm session index and subsystem counters without blocking first paint."""
         try:
             def _hydrate() -> None:
-                from zelyr.db.memory import get_all_sessions
+                from zelyr.memory.sessions import SessionManager
 
-                get_all_sessions(limit=50)
+                SessionManager().list_sessions(limit=50)
 
             await asyncio.to_thread(_hydrate)
         except Exception:

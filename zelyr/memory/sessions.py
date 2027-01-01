@@ -180,6 +180,132 @@ class SessionManager:
                 "message_count": count,
             }
 
+    def import_legacy_memory_sessions(
+        self,
+        memory_db_path: Optional[Union[str, Path]] = None,
+    ) -> Dict[str, int]:
+        """Idempotently import sessions/messages from legacy ``memory.db`` (read-only).
+
+        Existing rows in ``memory.db`` are never modified or deleted. Any session ID
+        already present in ``sessions.db`` is skipped so repeated calls never create
+        duplicate sessions or messages.
+        """
+        from datetime import datetime
+
+        from zelyr.db.connection import get_default_db_path
+
+        src_path = Path(memory_db_path) if memory_db_path is not None else Path(get_default_db_path("memory.db"))
+        if not src_path.exists():
+            return {"sessions_imported": 0, "messages_imported": 0}
+
+        def _to_epoch(val: Any, fallback: float) -> float:
+            if val is None:
+                return fallback
+            if isinstance(val, (int, float)):
+                return float(val)
+            try:
+                return datetime.fromisoformat(str(val).replace("Z", "+00:00")).timestamp()
+            except Exception:
+                return fallback
+
+        try:
+            src_conn = sqlite3.connect(f"file:{src_path}?mode=ro", uri=True, timeout=10.0)
+            src_conn.row_factory = sqlite3.Row
+        except Exception as exc:
+            logger.debug("Could not open legacy memory.db read-only: %s", exc)
+            return {"sessions_imported": 0, "messages_imported": 0}
+
+        sessions_imported = 0
+        messages_imported = 0
+        try:
+            tbl = src_conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='sessions'"
+            ).fetchone()
+            if not tbl:
+                return {"sessions_imported": 0, "messages_imported": 0}
+
+            has_msgs = bool(
+                src_conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='messages'"
+                ).fetchone()
+            )
+            legacy_sessions = src_conn.execute(
+                "SELECT id, title, created_at, updated_at FROM sessions"
+            ).fetchall()
+
+            with self._get_conn() as dst_conn:
+                existing_ids = {
+                    row["session_id"]
+                    for row in dst_conn.execute("SELECT session_id FROM sessions").fetchall()
+                }
+                for s_row in legacy_sessions:
+                    sid = str(s_row["id"] or "").strip()
+                    if not sid or sid in existing_ids:
+                        continue
+                    now = time.time()
+                    created_at = _to_epoch(s_row["created_at"], now)
+                    updated_at = _to_epoch(s_row["updated_at"], created_at)
+                    title = str(s_row["title"] or "New Session")
+
+                    legacy_msgs = (
+                        src_conn.execute(
+                            "SELECT role, content, tool_calls, timestamp FROM messages WHERE session_id = ? ORDER BY rowid ASC",
+                            (sid,),
+                        ).fetchall()
+                        if has_msgs
+                        else []
+                    )
+
+                    history_list: List[Dict[str, Any]] = []
+                    msg_rows = []
+                    for m_row in legacy_msgs:
+                        role = str(m_row["role"] or "user")
+                        content = str(m_row["content"] or "")
+                        raw_tc = m_row["tool_calls"]
+                        tc_str: Optional[str] = None
+                        tc_obj: Any = None
+                        if raw_tc:
+                            try:
+                                parsed = json.loads(raw_tc) if isinstance(raw_tc, str) else raw_tc
+                                tc_obj = parsed
+                                tc_str = json.dumps(parsed)
+                            except Exception:
+                                tc_str = None
+                        ts = _to_epoch(m_row["timestamp"], updated_at)
+                        msg_obj: Dict[str, Any] = {"role": role, "content": content}
+                        if tc_obj is not None:
+                            msg_obj["tool_calls"] = tc_obj
+                        history_list.append(msg_obj)
+                        msg_rows.append((sid, role, content, tc_str, ts))
+
+                    dst_conn.execute(
+                        """
+                        INSERT OR IGNORE INTO sessions (session_id, title, created_at, updated_at, model_name, message_history)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (sid, title, created_at, updated_at, None, json.dumps(history_list)),
+                    )
+                    if msg_rows:
+                        dst_conn.executemany(
+                            """
+                            INSERT INTO session_messages (session_id, role, content, tool_calls, timestamp)
+                            VALUES (?, ?, ?, ?, ?)
+                            """,
+                            msg_rows,
+                        )
+                    existing_ids.add(sid)
+                    sessions_imported += 1
+                    messages_imported += len(msg_rows)
+        except Exception as exc:
+            logger.debug("Legacy memory.db session import failed: %s", exc)
+        finally:
+            src_conn.close()
+
+        return {
+            "sessions_imported": sessions_imported,
+            "messages_imported": messages_imported,
+        }
+
     def update_model_name(self, session_id: str, model_name: str) -> bool:
         """Persist the model currently selected for a session."""
         with self._get_conn() as conn:
