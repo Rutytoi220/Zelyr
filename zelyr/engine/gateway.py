@@ -815,6 +815,7 @@ def create_gateway_server(
     token_issuer: Callable[[], str] = lambda: str(gateway_config.get("bearer_token") or "")
     eff_db = session_db_path or (Path(config_dir) / "sessions.db" if config_dir is not None else None)
     session_mgr = SessionManager(db_path=eff_db)
+    session_mgr.import_legacy_memory_sessions(config_dir=config_dir)
     session_id_re = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
     def _public_session(rec: Mapping[str, Any]) -> Dict[str, Any]:

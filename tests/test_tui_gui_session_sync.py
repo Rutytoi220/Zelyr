@@ -70,3 +70,44 @@ def test_import_legacy_memory_sessions_is_idempotent_and_non_destructive(tmp_pat
     with sqlite3.connect(legacy_db) as conn:
         count = conn.execute("SELECT COUNT(*) FROM sessions WHERE id = ?", ("session_legacy_1",)).fetchone()[0]
     assert count == 1
+
+
+def test_import_skips_corrupt_data_dir_memory_and_imports_config_dir_memory(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Gateway startup must survive a corrupt 28-byte <data_dir>/memory.db and
+    still import valid sessions idempotently from <config_dir>/memory.db."""
+    cfg_dir = tmp_path / "config" / "zelyr"
+    data_dir = tmp_path / "data" / "zelyr"
+    cfg_dir.mkdir(parents=True)
+    data_dir.mkdir(parents=True)
+
+    # Corrupt 28-byte memory.db in data_dir (mirrors real ~/.local/share/zelyr/memory.db)
+    corrupt_db = data_dir / "memory.db"
+    corrupt_db.write_bytes(b"not a valid sqlite database!")
+    assert corrupt_db.stat().st_size == 28
+
+    # Valid legacy memory.db in config_dir (mirrors real ~/.config/zelyr/memory.db)
+    valid_db = str(cfg_dir / "memory.db")
+    legacy_create_session("session_cfg_1", title="Config Dir Chat", db_path=valid_db)
+    legacy_add_message("session_cfg_1", "user", "Hello from config_dir", db_path=valid_db)
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(cfg_dir))
+    monkeypatch.delenv("ZELYR_MEMORY_DB", raising=False)
+
+    mgr = SessionManager(db_path=data_dir / "sessions.db")
+    first = mgr.import_legacy_memory_sessions(config_dir=cfg_dir)
+    assert first == {"sessions_imported": 1, "messages_imported": 1}
+
+    second = mgr.import_legacy_memory_sessions(config_dir=cfg_dir)
+    assert second == {"sessions_imported": 0, "messages_imported": 0}
+
+    assert [s["session_id"] for s in mgr.list_sessions()] == ["session_cfg_1"]
+    assert [(m["role"], m["content"]) for m in mgr.get_messages("session_cfg_1")] == [
+        ("user", "Hello from config_dir")
+    ]
+    # Corrupt file untouched
+    assert corrupt_db.read_bytes() == b"not a valid sqlite database!"
