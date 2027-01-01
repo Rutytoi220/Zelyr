@@ -441,23 +441,10 @@ class NativeOrchestrator:
 
     @classmethod
     def get_active_window_sync(cls) -> Optional[Dict[str, Any]]:
-        """Query hyprctl activewindow -j synchronously with quick timeout."""
-        if not shutil.which("hyprctl"):
-            return None
-        try:
-            import subprocess
-            res = subprocess.run(
-                ["hyprctl", "activewindow", "-j"],
-                capture_output=True,
-                timeout=0.5,
-            )
-            if res.returncode == 0 and res.stdout:
-                data = json.loads(res.stdout.decode())
-                if isinstance(data, dict):
-                    return data
-        except Exception:
-            pass
-        return None
+        """Query active window metadata via active_context (hyprctl -> X11 fallback)."""
+        from zelyr.engine.active_context import get_active_window_sync as _resolve_win
+
+        return _resolve_win(timeout=0.5)
 
     async def get_active_window_context(self) -> Optional[str]:
         """Query hyprctl activewindow -j non-blockingly and format telemetry header."""
@@ -2608,6 +2595,21 @@ class NativeOrchestrator:
 
         messages = payload.get("messages", [])
 
+        # Conservative pre-LLM fast-path intent check (zero LLM calls on safe single-step commands).
+        if depth == 0 and not is_retry and payload.get("fast_path") is not False:
+            fp_flag = getattr(self, "enable_pre_llm_fast_path", None)
+            allow_fp = fp_flag is True or (fp_flag is not False and eff_stream_provider is None)
+            if allow_fp:
+                _fp_query = self._extract_current_user_prompt(messages)
+                if _fp_query:
+                    from zelyr.core.fast_path_router import FastestPathRouter
+
+                    _fp_plan = FastestPathRouter.match_user_prompt(_fp_query)
+                    if _fp_plan is not None:
+                        _ok, _fp_msg = FastestPathRouter.execute_fast_path(_fp_plan)
+                        yield {"choices": [{"delta": {"content": _fp_msg}, "finish_reason": "stop"}]}
+                        return
+
         if ledger is not None:
             eff_ledger = ledger
             self.current_ledger = ledger
@@ -2836,8 +2838,22 @@ class NativeOrchestrator:
 
                 from zelyr.agents.actuator_arbiter import ActuatorArbiter as _CtxArbiter
 
+                cwd_path = os.getcwd()
+                cwd_entries: List[str] = []
+                try:
+                    with os.scandir(cwd_path) as it:
+                        for entry in it:
+                            if entry.name.startswith("."):
+                                continue
+                            cwd_entries.append(f"{entry.name}/" if entry.is_dir(follow_symlinks=False) else entry.name)
+                            if len(cwd_entries) >= 12:
+                                break
+                except OSError:
+                    cwd_entries = []
+                entries_hint = f" | entries: {', '.join(sorted(cwd_entries))}" if cwd_entries else ""
+                cwd_header = f'[Workspace CWD: "{cwd_path}"{entries_hint}]'
+
                 if _CtxArbiter.has_pure_repo_coding_intent(raw_user_for_ctx):
-                    cwd_header = f'[Workspace CWD: "{os.getcwd()}"]'
                     for msg in reversed(payload.get("messages", [])):
                         if msg.get("role") == "user":
                             content = msg.get("content", "")
@@ -2854,21 +2870,21 @@ class NativeOrchestrator:
                             break
                 else:
                     active_win_header = await self.get_active_window_context()
-                    if active_win_header:
-                        for msg in reversed(payload.get("messages", [])):
-                            if msg.get("role") == "user":
-                                content = msg.get("content", "")
-                                if isinstance(content, str):
-                                    if "[Active Window:" not in content:
-                                        msg["content"] = f"{active_win_header}\n{content}"
-                                elif isinstance(content, list):
-                                    for part in content:
-                                        if isinstance(part, dict) and part.get("type") == "text":
-                                            t = part.get("text", "")
-                                            if "[Active Window:" not in t:
-                                                part["text"] = f"{active_win_header}\n{t}"
-                                            break
-                                break
+                    combined_header = f"{cwd_header}\n{active_win_header}" if active_win_header else cwd_header
+                    for msg in reversed(payload.get("messages", [])):
+                        if msg.get("role") == "user":
+                            content = msg.get("content", "")
+                            if isinstance(content, str):
+                                if "[Workspace CWD:" not in content:
+                                    msg["content"] = f"{combined_header}\n{content}"
+                            elif isinstance(content, list):
+                                for part in content:
+                                    if isinstance(part, dict) and part.get("type") == "text":
+                                        t = part.get("text", "")
+                                        if "[Workspace CWD:" not in t:
+                                            part["text"] = f"{combined_header}\n{t}"
+                                        break
+                            break
 
             # Query relevance-based persistent memory (Phase 2 token-budgeted hydration)
             user_prompt = ""
@@ -3362,26 +3378,41 @@ class NativeOrchestrator:
 
         payload["model"] = payload.get("model") or config.ollama_model
 
+        from zelyr.engine.active_context import needs_active_context, resolve_active_context
         from zelyr.engine.edge_profile import (
+            BUDGET_8K_MAX_ACTIVE_CONTEXT_TOKENS,
+            BUDGET_8K_MAX_CTX,
+            BUDGET_8K_RESPONSE_RESERVE_TOKENS,
             build_micro_system_prompt,
             edge_should_attach_tools,
-            resolve_edge_profile,
+            enforce_budget_8k,
+            resolve_runtime_profile,
             select_edge_tools,
         )
+        from zelyr.engine.output_repair import is_json_only_request
+
+        _user_q_json = self._extract_current_user_prompt(payload.get("messages"))
+        _is_json_only = depth == 0 and is_json_only_request(_user_q_json)
+        _tools_stripped_intentionally = False
+        if _is_json_only:
+            payload.pop("tools", None)
+            payload.setdefault("format", "json")
+            _tools_stripped_intentionally = True
 
         edge_meta = getattr(self, "_edge_metadata_cache", {}).get(str(payload["model"]))
-        edge_profile = resolve_edge_profile(str(payload["model"]), metadata=edge_meta, config=config)
+        edge_profile = resolve_runtime_profile(str(payload["model"]), metadata=edge_meta, config=config)
         if edge_profile.is_edge:
             eff_ctx = min(eff_ctx, edge_profile.num_ctx)
             opts = payload.setdefault("options", {})
             opts["num_ctx"] = eff_ctx
             opts.setdefault("repeat_penalty", 1.18)
             opts.setdefault("repeat_last_n", 128)
-            opts.setdefault("num_predict", 768)
+            opts.setdefault("num_predict", BUDGET_8K_RESPONSE_RESERVE_TOKENS)
             opts.setdefault("temperature", 0.2)
             payload.setdefault("think", edge_profile.think)
-            user_query = self._extract_current_user_prompt(payload.get("messages"))
-            attach_tools = edge_should_attach_tools(user_query)
+            user_query = _user_q_json
+            is_deictic = needs_active_context(user_query)
+            attach_tools = False if _is_json_only else edge_should_attach_tools(user_query)
             raw_tools = payload.get("tools") or []
             if attach_tools and raw_tools:
                 from zelyr.engine.schema_compact import CompactSchemaGenerator
@@ -3396,23 +3427,49 @@ class NativeOrchestrator:
             else:
                 selected = []
                 payload.pop("tools", None)
-            # Strip [Active Window: ...] header on edge queries so tiny models don't get distracted or echo window metadata
+            # Strip [Active Window: ...] header on non-deictic edge queries so tiny models
+            # don't get distracted or echo window metadata; preserve it on deictic queries.
+            has_existing_active_ctx = False
             for _m in payload.get("messages") or []:
                 if isinstance(_m, dict) and _m.get("role") == "user":
                     _c = _m.get("content")
                     if isinstance(_c, str) and re.search(r"\[active window", _c, re.IGNORECASE):
-                        _m["content"] = re.sub(
-                            r"(?is)^\s*\[active window[^\]]*\](?:\s*(?:title|class|workspace)\s*:[^\n]*)*\s*",
-                            "",
-                            _c,
-                        ).strip() or _c
-            micro_sys = build_micro_system_prompt(
-                selected,
-                use_native_tools=edge_profile.use_native_tools if attach_tools else False,
-                no_think=not edge_profile.think,
-                include_tools=attach_tools,
-                cwd=os.getcwd(),
-            )
+                        if is_deictic:
+                            has_existing_active_ctx = True
+                        else:
+                            _m["content"] = re.sub(
+                                r"(?is)^\s*\[active window[^\]]*\](?:\s*(?:title|class|workspace)\s*:[^\n]*)*\s*",
+                                "",
+                                _c,
+                            ).strip() or _c
+            active_ctx_block = ""
+            if is_deictic and not _is_json_only:
+                active_ctx_block = resolve_active_context(
+                    user_query,
+                    max_tokens=BUDGET_8K_MAX_ACTIVE_CONTEXT_TOKENS,
+                )
+            _has_excerpt = "[Excerpt (" in active_ctx_block
+            _asks_mutation = bool(re.search(r"\b(?:edit|write|create|patch|fix|delete|remove|run|execute)\b", user_query, re.IGNORECASE))
+            if _has_excerpt and not _asks_mutation:
+                attach_tools = False
+                selected = []
+                payload.pop("tools", None)
+            if not attach_tools:
+                _tools_stripped_intentionally = True
+            if _is_json_only:
+                micro_sys = (
+                    ("/no_think\n" if not edge_profile.think else "")
+                    + "Output ONLY a single valid JSON object matching the user request. "
+                    + "No markdown fences, no prose, no tool calls."
+                )
+            else:
+                micro_sys = build_micro_system_prompt(
+                    selected,
+                    use_native_tools=edge_profile.use_native_tools if attach_tools else False,
+                    no_think=not edge_profile.think,
+                    include_tools=attach_tools,
+                    cwd=os.getcwd(),
+                )
             msgs = list(payload.get("messages") or [])
             if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system":
                 sys_msg = {"role": "system", "content": micro_sys}
@@ -3422,10 +3479,62 @@ class NativeOrchestrator:
                 tail = msgs
             max_msgs = max(2, edge_profile.max_history_turns * 2)
             if len(tail) > max_msgs:
-                tail = tail[-max_msgs:]
-            payload["messages"] = [sys_msg, *tail]
+                anchor_idx = next(
+                    (
+                        i
+                        for i in range(len(tail) - 1, -1, -1)
+                        if isinstance(tail[i], dict)
+                        and tail[i].get("role") == "user"
+                        and not str(tail[i].get("content", "")).startswith("[SYSTEM")
+                    ),
+                    None,
+                )
+                if anchor_idx is not None and anchor_idx < len(tail) - max_msgs:
+                    tail = [tail[anchor_idx], *tail[-(max_msgs - 1) :]]
+                else:
+                    tail = tail[-max_msgs:]
+            budget_tools = list(payload.get("tools") or []) if edge_profile.use_native_tools else []
+            enforced_msgs, enforced_tools, _budget_report = enforce_budget_8k(
+                [sys_msg, *tail],
+                budget_tools,
+                active_context=active_ctx_block,
+                max_ctx=min(BUDGET_8K_MAX_CTX, eff_ctx) if eff_ctx >= 4096 else BUDGET_8K_MAX_CTX,
+            )
+            payload["messages"] = enforced_msgs
             if not edge_profile.use_native_tools:
                 payload.pop("tools", None)
+            elif enforced_tools:
+                payload["tools"] = enforced_tools
+            else:
+                payload.pop("tools", None)
+                _tools_stripped_intentionally = True
+
+        # Inject live 1-line browser bridge capability status into the single system message
+        # so the model never contradicts actual runtime bridge availability.
+        try:
+            from zelyr.tools.browser_extension import BrowserExtensionBridge
+
+            _br = getattr(BrowserExtensionBridge, "_instance", None)
+            _br_connected = bool(_br is not None and _br.is_connected())
+        except Exception:
+            _br_connected = False
+        _br_status_line = (
+            "Browser bridge: CONNECTED (ws://127.0.0.1:41144)."
+            if _br_connected
+            else "Browser bridge: DISCONNECTED (ws://127.0.0.1:41144 not connected). "
+            "Do NOT claim browser access until the Zelyr Browser Bridge extension is connected."
+        )
+        _p_msgs = list(payload.get("messages") or [])
+        _want_br_line = not edge_profile.is_edge or bool(
+            re.search(r"\b(?:browser|tab|floorp|firefox|zen|chrom|extension|bridge)\b", _user_q_json, re.IGNORECASE)
+        )
+        if _want_br_line and _p_msgs and isinstance(_p_msgs[0], dict) and _p_msgs[0].get("role") == "system":
+            if "Browser bridge:" not in str(_p_msgs[0].get("content") or ""):
+                _p_msgs[0] = {
+                    **_p_msgs[0],
+                    "content": f"{str(_p_msgs[0].get('content') or '').rstrip()}\n{_br_status_line}",
+                }
+                payload["messages"] = _p_msgs
 
         # Apply adaptive context window budgeting using final scoped/compacted schemas and safe reserve
         if 4096 <= eff_ctx <= 8192:
@@ -3542,7 +3651,12 @@ class NativeOrchestrator:
                     else:
                         delta["content"] = r_content
                 elif "content" in delta and delta["content"] and is_reasoning:
-                    if (buffering and open_think_buffered) or (not buffering and open_think_yielded):
+                    if open_think_yielded:
+                        # Close an already-streamed <think> block immediately so clients stop thinking state,
+                        # and record </think> in collected_assistant_text so clean_text isn't stripped to "".
+                        yield {"choices": [{"delta": {"content": "</think>"}}]}
+                        collected_assistant_text.append("</think>")
+                    elif buffering and open_think_buffered:
                         delta["content"] = "</think>" + delta["content"]
                     else:
                         collected_assistant_text.append("</think>")
@@ -3609,6 +3723,17 @@ class NativeOrchestrator:
                         buffered_chunks.clear()
                         open_think_buffered = False
                         yield data
+                    elif (
+                        is_reasoning
+                        and not is_recovery_turn
+                        and delta.get("content")
+                        and payload.get("think") is True
+                    ):
+                        # Stream reasoning chunks immediately only when caller explicitly requests live thinking.
+                        yield data
+                        if open_think_buffered:
+                            open_think_yielded = True
+                            open_think_buffered = False
                     else:
                         buffered_chunks.append(data)
                         text_so_far = "".join(collected_assistant_text)
@@ -3630,7 +3755,7 @@ class NativeOrchestrator:
                                 not is_recovery_turn
                                 and not eff_ledger.has_unresolved_failures()
                                 and not (depth == 0 and has_imperative_action_intent(user_query_for_intent))
-                                and len(clean_text) > 250
+                                and len(clean_text) > (250 if is_interface_action else 24)
                             ):
                                 buffering = False
                                 for b in buffered_chunks:
@@ -3672,7 +3797,25 @@ class NativeOrchestrator:
                 eff_ledger._root_meta["connection_error"] = True
                 eff_ledger._root_meta["error"] = str(exc)
             eff_ledger._active_pending_queue = list(curr_pending_proposals)
-            yield {"choices": [{"delta": {"content": f"\n⚠️ [Connection Error] Could not connect to local AI engine at {base_url}: {exc}. Ensure Ollama is running.\n"}}]}
+            try:
+                from zelyr.core.ollama_runtime import get_ollama_status, is_local_ollama_url
+
+                if is_local_ollama_url(base_url):
+                    st = get_ollama_status(base_url)
+                    if not st.get("installed"):
+                        friendly = (
+                            f"\n⚠️ [Connection Error] Ollama is not installed on this machine. {st.get('install_hint', '')}\n"
+                        )
+                    else:
+                        friendly = (
+                            f"\n⚠️ [Connection Error] Ollama is installed but not running at {base_url}. "
+                            "Start it from the banner above or run `ollama serve`.\n"
+                        )
+                else:
+                    friendly = f"\n⚠️ [Connection Error] Could not connect to AI engine at {base_url}: {exc}.\n"
+            except Exception:
+                friendly = f"\n⚠️ [Connection Error] Could not connect to local AI engine at {base_url}: {exc}. Ensure Ollama is running.\n"
+            yield {"choices": [{"delta": {"content": friendly}}]}
             return
         except httpx.RequestError as exc:
             if hasattr(eff_ledger, "_root_meta") and isinstance(eff_ledger._root_meta, dict):
@@ -3814,7 +3957,7 @@ class NativeOrchestrator:
                     "proposal_order": (p_meta or {}).get("proposal_order", idx_rem),
                 })
 
-        if not disable_tools and not pending_tool_calls and collected_assistant_text:
+        if not disable_tools and not _tools_stripped_intentionally and not pending_tool_calls and collected_assistant_text:
             full_text = "".join(collected_assistant_text).strip()
             non_think_text = re.sub(r"<think>.*?</think>", "", full_text, flags=re.DOTALL)
             non_think_text = re.sub(r"<think>.*$", "", non_think_text, flags=re.DOTALL).strip()

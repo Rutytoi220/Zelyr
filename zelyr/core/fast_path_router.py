@@ -209,8 +209,40 @@ class FastestPathRouter:
             " ".join(plan.command),
         )
         try:
-            # For GUI launching tools (xdg-open, apps), run detached/non-blocking
-            if plan.category in ("browser", "app", "file"):
+            if plan.category == "help_builtin" and plan.command == ["builtin:browser_extension_help"]:
+                from pathlib import Path
+
+                ext_dir = (Path(__file__).resolve().parents[1] / "tools" / "extension").resolve()
+                manifest_path = ext_dir / "manifest.json"
+                return (
+                    True,
+                    "Zelyr Browser Bridge extension (local, NOT on the Chrome Web Store):\n"
+                    f"- Location: {ext_dir}\n"
+                    f"- Manifest: {manifest_path} (exists={manifest_path.is_file()}, gecko id: zelyr-bridge@local)\n"
+                    "- Floorp / Firefox / Zen Browser: open about:debugging#/runtime/this-firefox -> "
+                    f"'Load Temporary Add-on...' -> select {manifest_path}\n"
+                    "- Permanent .xpi (Floorp / Firefox / Zen): run `zelyr browser package` "
+                    "(prints policies.json, about:config, and AMO web-ext sign steps)\n"
+                    "- Chromium / Chrome / Brave / Vivaldi / Edge: open chrome://extensions -> enable Developer mode -> "
+                    f"'Load unpacked' -> select {ext_dir}\n"
+                    "- Optional host & check: `zelyr browser install-host --browser chromium` and `zelyr browser status`",
+                )
+
+            if plan.category == "status_builtin":
+                from zelyr import __version__ as z_ver
+                from zelyr.config import get_config
+                from zelyr.engine.edge_profile import resolve_runtime_profile
+
+                cfg = get_config()
+                prof = resolve_runtime_profile(getattr(cfg, "ollama_model", ""), config=cfg)
+                return (
+                    True,
+                    f"Zelyr {z_ver} | profile={prof.profile_name} ({prof.reason}) | "
+                    f"model={getattr(cfg, 'ollama_model', 'unknown')} | ctx={prof.num_ctx}",
+                )
+
+            # For GUI launching tools (xdg-open, apps, window focus), run detached/non-blocking
+            if plan.category in ("browser", "app", "file", "window"):
                 subprocess.Popen(
                     plan.command,
                     stdout=subprocess.DEVNULL,
@@ -242,6 +274,164 @@ class FastestPathRouter:
         except Exception as e:
             logger.warning("[FASTEST PATH ROUTER] Execution error: %s", e)
             return False, f"Failed executing fast path command: {e}"
+
+    _COMPOUND_OR_UNSAFE_RE = re.compile(
+        r"(?:\band\b|\bthen\b|;|&&|\|\||\||\bdelete\b|\brm\b|\bsudo\b|\bformat\b|\bkill\b|\bdrop\b|\brestart\b|\bstop\b)",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def match_user_prompt(cls, prompt: str) -> Optional[FastPathPlan]:
+        """Conservatively match unambiguous single-step prompts for zero-LLM execution.
+
+        Returns a ``FastPathPlan`` only for safe, single-step intents (open URL,
+        launch known app, open existing local path, Hyprland window focus,
+        volume/mute, or read-only status lookup). Returns ``None`` for ambiguous,
+        multi-step, or potentially risky prompts so the LLM + policy gates handle them.
+        """
+        raw = str(prompt or "").strip()
+        if not raw or len(raw) > 200 or "\n" in raw:
+            return None
+        low = raw.lower().rstrip(".!?")
+
+        # Deterministic read-only self-knowledge: where to find/install the Zelyr Browser Bridge extension
+        if (
+            re.search(r"\b(?:extension|add-?on|bridge)\b", low)
+            and re.search(r"\b(?:where|how|download|install|load|find|setup|set up|get)\b", low)
+            and (
+                "zelyr" in low
+                or "browser" in low
+                or "floorp" in low
+                or "firefox" in low
+                or "zen" in low
+                or "chrom" in low
+            )
+        ):
+            return FastPathPlan(
+                original_action=raw,
+                command=["builtin:browser_extension_help"],
+                description="Returning exact local Zelyr Browser Bridge extension path and install steps",
+                confidence=0.97,
+                category="help_builtin",
+            )
+
+        if cls._COMPOUND_OR_UNSAFE_RE.search(raw):
+            return None
+
+        # 1. Explicit URL opening: "open https://example.com" / "go to https://..."
+        url_open = re.match(r"^(?:open|go to|browse to|visit)\s+(https?://\S+)$", raw, re.IGNORECASE)
+        if url_open and shutil.which("xdg-open"):
+            url = url_open.group(1).rstrip(".,;!?")
+            return FastPathPlan(
+                original_action=raw,
+                command=["xdg-open", url],
+                description=f"Opening URL '{url}' via xdg-open",
+                confidence=0.98,
+                category="browser",
+            )
+
+        # 2. Explicit local path opening: "open ./README.md" / "open /tmp/a.txt"
+        path_open = re.match(r"^(?:open|view)\s+((?:/|~/|\./)[^\s]+)$", raw, re.IGNORECASE)
+        if path_open and shutil.which("xdg-open"):
+            target = path_open.group(1)
+            return FastPathPlan(
+                original_action=raw,
+                command=["xdg-open", target],
+                description=f"Opening path '{target}' via xdg-open",
+                confidence=0.95,
+                category="file",
+            )
+
+        # 3. Launch known desktop application: "open firefox" / "launch kitty"
+        app_open = re.match(r"^(?:open|launch|start)\s+([a-zA-Z0-9 _\-]+)$", low)
+        if app_open:
+            app_key = app_open.group(1).strip()
+            if app_key in cls.KNOWN_APP_BINARIES:
+                bin_name = cls.KNOWN_APP_BINARIES[app_key]
+                resolved = shutil.which(bin_name)
+                if resolved:
+                    return FastPathPlan(
+                        original_action=raw,
+                        command=[resolved],
+                        description=f"Launching '{app_key}' ({resolved})",
+                        confidence=0.96,
+                        category="app",
+                    )
+
+        # 4. Window focus via Hyprland: "focus firefox" / "switch to kitty"
+        focus_match = re.match(r"^(?:focus|switch to)\s+(?:window\s+)?([a-zA-Z0-9_\-]+)$", low)
+        if focus_match and shutil.which("hyprctl"):
+            target = focus_match.group(1).strip()
+            if target not in ("it", "this", "that"):
+                return FastPathPlan(
+                    original_action=raw,
+                    command=["hyprctl", "dispatch", "focuswindow", f"class:{target}"],
+                    description=f"Focusing window class '{target}' via hyprctl",
+                    confidence=0.92,
+                    category="window",
+                )
+
+        # 5. Volume / mute via wpctl
+        if shutil.which("wpctl"):
+            if low in ("mute", "mute audio", "mute sound", "mute volume"):
+                return FastPathPlan(
+                    original_action=raw,
+                    command=["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1"],
+                    description="Muting default audio sink via wpctl",
+                    confidence=0.97,
+                    category="audio",
+                )
+            if low in ("unmute", "unmute audio", "unmute sound", "unmute volume"):
+                return FastPathPlan(
+                    original_action=raw,
+                    command=["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"],
+                    description="Unmuting default audio sink via wpctl",
+                    confidence=0.97,
+                    category="audio",
+                )
+            if low in ("volume up", "turn up volume", "turn up the volume", "louder", "increase volume"):
+                return FastPathPlan(
+                    original_action=raw,
+                    command=["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "5%+"],
+                    description="Increasing volume by 5% via wpctl",
+                    confidence=0.95,
+                    category="audio",
+                )
+            if low in ("volume down", "turn down volume", "turn down the volume", "quieter", "decrease volume"):
+                return FastPathPlan(
+                    original_action=raw,
+                    command=["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "5%-"],
+                    description="Decreasing volume by 5% via wpctl",
+                    confidence=0.95,
+                    category="audio",
+                )
+
+        # 6. Quick read-only system status lookup via zelyr-fast (PATH, repo release, or builtin fallback)
+        if low in ("zelyr status", "system status", "show status"):
+            from pathlib import Path
+
+            fast_bin = shutil.which("zelyr-fast")
+            if not fast_bin:
+                repo_bin = Path(__file__).resolve().parents[2] / "rust" / "zelyr-fast" / "target" / "release" / "zelyr-fast"
+                if repo_bin.is_file():
+                    fast_bin = str(repo_bin)
+            if fast_bin:
+                return FastPathPlan(
+                    original_action=raw,
+                    command=[fast_bin, "status"],
+                    description="Reading status via zelyr-fast",
+                    confidence=0.96,
+                    category="status",
+                )
+            return FastPathPlan(
+                original_action=raw,
+                command=["builtin:status"],
+                description="Reading local Zelyr status without an LLM call",
+                confidence=0.95,
+                category="status_builtin",
+            )
+
+        return None
 
     @classmethod
     def evaluate_and_intercept(

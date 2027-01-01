@@ -821,6 +821,22 @@ async def _execute_headless_run(
             sys.stderr.write(f"[step {step_no}] tool={clean_name} args={_redact_cli_args(norm_kwargs, verbose=verbose)}\n")
             sys.stderr.flush()
 
+        from zelyr.agents.completion_guard import (
+            is_ambiguous_delete_prompt,
+            is_destructive_tool_call,
+        )
+
+        if is_ambiguous_delete_prompt(clean_prompt) and is_destructive_tool_call(clean_name, norm_kwargs):
+            tool_calls_emitted.append({"name": clean_name, "arguments": norm_kwargs, "status": "blocked"})
+            return json.dumps({
+                "ok": False,
+                "status": "blocked",
+                "error": (
+                    "Deletion blocked: the user's request is ambiguous ('junk'/'old files' without explicit filenames). "
+                    "Do NOT delete anything. List the candidate files with sizes/ages and ask the user to confirm exact paths."
+                ),
+            })
+
         with authorized_policy_context(pol_dec):
             res = await original_execute(clean_name, **norm_kwargs)
         res_str = str(res)
@@ -1113,6 +1129,35 @@ async def _execute_headless_run(
         orch.execute_tool = original_execute if original_execute is not None else original_raw_execute
 
     reached_step_limit = "[Notice: Reached maximum autonomous ReAct steps" in (final_answer or "")
+    from zelyr.agents.completion_guard import (
+        apply_browser_access_contradiction_guard,
+        apply_goal_substitution_guard,
+        apply_grounded_completion_guard,
+        synthesize_step_limit_summary,
+    )
+
+    recorded_tool_calls: List[Dict[str, Any]] = list(tool_calls_emitted)
+    if not recorded_tool_calls:
+        for _msg in payload.get("messages") or []:
+            if isinstance(_msg, dict) and _msg.get("role") == "assistant":
+                for _tc in _msg.get("tool_calls") or []:
+                    if isinstance(_tc, dict):
+                        _fn = _tc.get("function") if isinstance(_tc.get("function"), dict) else _tc
+                        recorded_tool_calls.append({
+                            "name": str(_fn.get("name") or ""),
+                            "args": _fn.get("arguments") or {},
+                            "ok": True,
+                        })
+
+    if reached_step_limit:
+        final_answer = synthesize_step_limit_summary(clean_prompt, final_answer, recorded_tool_calls)
+
+    final_answer, _guard_triggered = apply_grounded_completion_guard(final_answer, recorded_tool_calls)
+    final_answer, _sub_guard_triggered = apply_goal_substitution_guard(prompt, final_answer, recorded_tool_calls)
+    final_answer, _br_guard_triggered = apply_browser_access_contradiction_guard(
+        final_answer, recorded_tool_calls
+    )
+
     is_model_err = final_answer.startswith((
         "⚠️ [Connection Error]",
         "⚠️ [API Error]",
@@ -3398,6 +3443,94 @@ def cmd_browser(args: argparse.Namespace) -> None:
     browser_name = getattr(args, "browser", "chromium") or "chromium"
     user_data_dir = Path(args.user_data_dir) if getattr(args, "user_data_dir", None) else None
     output_json = bool(getattr(args, "json", False))
+
+    if sub == "detect":
+        from zelyr.tools.browser_extension import detect_installed_browsers
+
+        browsers = detect_installed_browsers()
+        if output_json:
+            print(json.dumps({"browsers": browsers}, indent=2))
+        else:
+            for item in browsers:
+                state = f"found ({item['binary']})" if item["installed"] else "not found"
+                print(f"  {item['browser']:<10} [{item['family']:<8}] {state}")
+        return
+
+    if sub == "install":
+        from zelyr.tools.browser_extension import install_browser_bridge
+
+        try:
+            res = install_browser_bridge(
+                browser=browser_name,
+                launch=bool(getattr(args, "launch", False)),
+            )
+        except (ValueError, OSError) as exc:
+            if output_json:
+                print(json.dumps({"success": False, "error": str(exc)}, indent=2))
+            else:
+                print(f"Browser install failed: {exc}", file=sys.stderr)
+            sys.exit(1)
+        if output_json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"Zelyr Browser Bridge install guide ({res['browser']} / {res['family']}):")
+            if res["binary"]:
+                print(f"  Binary:        {res['binary']}")
+            if res["family"] == "gecko":
+                print(f"  XPI Package:   {res['xpi_path']}")
+            else:
+                print(f"  Extension Dir: {res['extension_dir']}")
+            if res["launched"]:
+                print("  Status:        Launched browser.")
+            print("  Steps:")
+            for idx, step in enumerate(res["steps"], 1):
+                print(f"    {idx}. {step}")
+            if res["mv3_notes"]:
+                print("  Chromium MV3 Notes:")
+                for note in res["mv3_notes"]:
+                    print(f"    - {note}")
+        return
+
+    if sub == "token":
+        from zelyr.tools.browser_extension import default_bridge_token_path, get_or_create_bridge_token
+
+        token_path = default_bridge_token_path()
+        token = get_or_create_bridge_token(token_path=token_path)
+        if output_json:
+            print(json.dumps({"token_path": str(token_path), "token": token}, indent=2))
+        else:
+            print(token)
+        return
+
+    if sub == "package":
+        import importlib.util
+
+        script_path = Path(__file__).resolve().parents[2] / "scripts" / "package_extension.py"
+        if not script_path.is_file():
+            err_msg = f"Extension packager script not found at {script_path}"
+            if output_json:
+                print(json.dumps({"success": False, "error": err_msg}, indent=2))
+            else:
+                print(err_msg, file=sys.stderr)
+            sys.exit(1)
+        spec = importlib.util.spec_from_file_location("zelyr_package_extension", script_path)
+        mod = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(mod)
+        out_path = Path(args.out) if getattr(args, "out", None) else None
+        try:
+            info = mod.package_extension(out_path=out_path, also_zip=bool(getattr(args, "zip", False)))
+        except (FileNotFoundError, RuntimeError, OSError, ValueError) as exc:
+            if output_json:
+                print(json.dumps({"success": False, "error": str(exc)}, indent=2))
+            else:
+                print(f"Extension packaging failed: {exc}", file=sys.stderr)
+            sys.exit(1)
+        if output_json:
+            print(json.dumps(info, indent=2))
+        else:
+            print(mod.format_install_report(info))
+        return
 
     if sub == "install-host":
         allowed_hosts = None
@@ -8081,6 +8214,40 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_br_tabs = browser_sub.add_parser("tabs", help="List open tabs from the connected browser extension")
     p_br_tabs.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+
+    p_br_detect = browser_sub.add_parser(
+        "detect",
+        help="Detect installed Gecko and Chromium-family browsers on PATH",
+    )
+    p_br_detect.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+
+    p_br_guided = browser_sub.add_parser(
+        "install",
+        help="Print guided install steps (and optionally launch browser) for the Zelyr Browser Bridge",
+    )
+    p_br_guided.add_argument(
+        "--browser",
+        type=str,
+        required=True,
+        choices=["firefox", "zen", "floorp", "chromium", "chrome", "brave"],
+        help="Target browser",
+    )
+    p_br_guided.add_argument("--launch", action="store_true", default=False, help="Launch browser with extension path/page")
+    p_br_guided.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+
+    p_br_tok = browser_sub.add_parser(
+        "token",
+        help="Print the local WebSocket bridge shared secret for pasting into the browser extension popup",
+    )
+    p_br_tok.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+
+    p_br_pkg = browser_sub.add_parser(
+        "package",
+        help="Build a deterministic .xpi (and optional .zip) for permanent Floorp/Firefox/Zen install",
+    )
+    p_br_pkg.add_argument("--out", type=str, default=None, help="Output .xpi path (default: ~/.local/share/zelyr/extensions/zelyr-browser-bridge.xpi)")
+    p_br_pkg.add_argument("--zip", action="store_true", default=False, help="Also emit zelyr-browser-bridge.zip next to the .xpi")
+    p_br_pkg.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
 
     # ── SmartRouter inspection ───────────────────────────────────────────────
     p_router = sub.add_parser(

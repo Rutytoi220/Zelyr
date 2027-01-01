@@ -47,6 +47,10 @@ MAX_COMPLETED_IDS = 512
 
 EXTENSION_ID_RE = re.compile(r"^[a-p]{32}$")
 EXTENSION_ORIGIN_RE = re.compile(r"^chrome-extension://([a-p]{32})/?$")
+FIREFOX_EXTENSION_ID = "zelyr-bridge@local"
+FIREFOX_EXTENSION_ID_RE = re.compile(
+    r"^(?:[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+|\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\})$"
+)
 VALID_SCHEMES = frozenset({"http", "https"})
 
 SUPPORTED_CHROMIUM_BROWSERS: Dict[str, Tuple[str, ...]] = {
@@ -55,6 +59,11 @@ SUPPORTED_CHROMIUM_BROWSERS: Dict[str, Tuple[str, ...]] = {
     "brave": ("BraveSoftware", "Brave-Browser", "NativeMessagingHosts"),
     "vivaldi": ("vivaldi", "NativeMessagingHosts"),
     "edge": ("microsoft-edge", "NativeMessagingHosts"),
+}
+
+SUPPORTED_GECKO_BROWSERS: Dict[str, Tuple[str, ...]] = {
+    "firefox": (".mozilla", "native-messaging-hosts"),
+    "zen": (".zen", "native-messaging-hosts"),
 }
 
 ALLOWED_NATIVE_ACTIONS = frozenset({
@@ -868,6 +877,147 @@ def install_native_messaging_host(
         "extension_dir": str(ext_dir),
         "extension_id": ext_id,
         "allowed_origins": origins,
+        "manifest_path": str(manifest_file),
+        "launcher_path": str(launcher),
+        "manifest_mode": oct(stat.S_IMODE(os.lstat(manifest_file).st_mode)),
+        "launcher_mode": oct(stat.S_IMODE(os.lstat(launcher).st_mode)),
+        "state": "installed",
+    }
+
+
+def default_gecko_hosts_dir(browser: str = "firefox", *, home_dir: Optional[Path] = None) -> Path:
+    """Return the NativeMessagingHosts directory for a Gecko/Firefox-family browser."""
+    canon = str(browser or "firefox").strip().lower()
+    if canon not in SUPPORTED_GECKO_BROWSERS:
+        supported = ", ".join(sorted(SUPPORTED_GECKO_BROWSERS))
+        raise ValueError(f"Unsupported Gecko browser '{browser}'. Supported: {supported}")
+    base = Path(home_dir).expanduser() if home_dir is not None else Path.home()
+    return base.joinpath(*SUPPORTED_GECKO_BROWSERS[canon])
+
+
+def validate_firefox_host_manifest(manifest_path: Path) -> Dict[str, Any]:
+    """Validate a Firefox/Gecko Native Messaging host manifest."""
+    path = Path(manifest_path).expanduser()
+    errors: List[str] = []
+    valid_exts: List[str] = []
+
+    if not path.exists():
+        return {"valid": False, "errors": [f"Manifest does not exist: {path}"], "allowed_extensions": []}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {"valid": False, "errors": [f"Invalid manifest JSON: {exc}"], "allowed_extensions": []}
+
+    if data.get("name") != NATIVE_HOST_NAME:
+        errors.append(f"Manifest 'name' must be '{NATIVE_HOST_NAME}'.")
+    if data.get("type") != "stdio":
+        errors.append("Manifest 'type' must be 'stdio'.")
+    if not data.get("path"):
+        errors.append("Manifest 'path' is required.")
+    if "allowed_origins" in data:
+        errors.append("Firefox manifest must use 'allowed_extensions', not 'allowed_origins'.")
+
+    raw_exts = data.get("allowed_extensions")
+    if not isinstance(raw_exts, list) or not raw_exts:
+        errors.append("Manifest 'allowed_extensions' must be a non-empty list.")
+    else:
+        for item in raw_exts:
+            ext_id = str(item or "").strip()
+            if FIREFOX_EXTENSION_ID_RE.match(ext_id):
+                valid_exts.append(ext_id)
+            else:
+                errors.append(f"Invalid Gecko extension ID: {item!r}")
+
+    return {
+        "valid": len(errors) == 0,
+        "errors": errors,
+        "allowed_extensions": valid_exts,
+        "manifest_path": str(path),
+        "launcher_path": str(data.get("path") or ""),
+    }
+
+
+def install_firefox_native_host(
+    *,
+    browser: str = "firefox",
+    hosts_dir: Optional[Path] = None,
+    home_dir: Optional[Path] = None,
+    wrapper_path: Optional[Path] = None,
+    allowed_extensions: Optional[Sequence[str]] = None,
+    python_executable: Optional[str] = None,
+    socket_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Install the shared Zelyr Native Messaging host manifest for Firefox/Gecko."""
+    canon_browser = str(browser or "firefox").strip().lower()
+    if canon_browser not in SUPPORTED_GECKO_BROWSERS:
+        supported = ", ".join(sorted(SUPPORTED_GECKO_BROWSERS))
+        raise ValueError(f"Unsupported Gecko browser '{browser}'. Supported: {supported}")
+
+    target_hosts_dir = (
+        Path(hosts_dir).expanduser()
+        if hosts_dir is not None
+        else default_gecko_hosts_dir(canon_browser, home_dir=home_dir)
+    )
+    target_hosts_dir.mkdir(parents=True, exist_ok=True)
+    launcher = (
+        Path(wrapper_path).expanduser()
+        if wrapper_path is not None
+        else default_host_wrapper_path()
+    )
+    manifest_file = target_hosts_dir / f"{NATIVE_HOST_NAME}.json"
+    _reject_symlink(target_hosts_dir, label="NativeMessagingHosts directory")
+    _reject_symlink(manifest_file, label="native host manifest")
+    _reject_symlink(launcher.parent, label="launcher directory")
+    _reject_symlink(launcher, label="launcher executable")
+    _ensure_private_directory(target_hosts_dir, mode=0o700, tighten=True)
+    _ensure_private_directory(launcher.parent, mode=0o700, tighten=True)
+
+    raw_exts = list(allowed_extensions) if allowed_extensions is not None else [FIREFOX_EXTENSION_ID]
+    exts = [str(e).strip() for e in raw_exts if str(e).strip()]
+    if not exts or any(not FIREFOX_EXTENSION_ID_RE.match(e) for e in exts):
+        raise ValueError(f"Invalid allowed_extensions list: {raw_exts!r}")
+
+    py_exe = python_executable or sys.executable
+    env_exports: List[str] = []
+    if socket_path is not None:
+        env_exports.append(f"export ZELYR_BROWSER_NATIVE_SOCKET={shlex.quote(str(socket_path))}")
+
+    script_lines = [
+        "#!/bin/sh",
+        LAUNCHER_OWNERSHIP_MARKER,
+        f"# host={NATIVE_HOST_NAME}",
+        *env_exports,
+        f'exec {shlex.quote(py_exe)} -m zelyr.tools.browser_native_host "$@"',
+        "",
+    ]
+    launcher_content = "\n".join(script_lines)
+
+    manifest_data = {
+        "name": NATIVE_HOST_NAME,
+        "description": "Zelyr Local Browser Native Messaging Host",
+        "path": str(launcher),
+        "type": "stdio",
+        "allowed_extensions": exts,
+    }
+    manifest_content = json.dumps(manifest_data, indent=2) + "\n"
+
+    prev_launcher = _snapshot_file(launcher)
+    prev_manifest = _snapshot_file(manifest_file)
+    try:
+        _atomic_write_private_file(launcher, launcher_content, mode=0o700)
+        _atomic_write_private_file(manifest_file, manifest_content, mode=0o600)
+        validation = validate_firefox_host_manifest(manifest_file)
+        if not validation["valid"]:
+            raise RuntimeError(f"Post-install Firefox manifest validation failed: {'; '.join(validation['errors'])}")
+    except Exception:
+        _restore_file_snapshot(manifest_file, *prev_manifest)
+        _restore_file_snapshot(launcher, *prev_launcher)
+        raise
+
+    return {
+        "host_name": NATIVE_HOST_NAME,
+        "browser": canon_browser,
+        "allowed_extensions": exts,
         "manifest_path": str(manifest_file),
         "launcher_path": str(launcher),
         "manifest_mode": oct(stat.S_IMODE(os.lstat(manifest_file).st_mode)),

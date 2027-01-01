@@ -129,7 +129,7 @@ def test_tui_layout_compact_header_footer_and_required_commands(
     assert "[ ●" not in header_text
     assert "██████" not in header_text
     footer_text = _plain(footer.content.text())
-    assert "ChienGPT:" in footer_text
+    assert "Zelyr:" in footer_text
     assert "t:0/15" in footer_text
     assert "tool:0/25" in footer_text
     assert "/status" not in footer_text
@@ -3874,6 +3874,7 @@ def test_tui_and_repl_undo_restore_checkpoint(tmp_path, monkeypatch):
     import io
     from rich.console import Console
     import zelyr.cli.repl as repl_mod
+    import zelyr.tools.workspace_file as workspace_file_mod
     from zelyr.config import ZelyrConfig
     from zelyr.engine.checkpoints import record_file_checkpoint
     from zelyr.tools.edit_file import EditFileTool
@@ -3883,6 +3884,7 @@ def test_tui_and_repl_undo_restore_checkpoint(tmp_path, monkeypatch):
     monkeypatch.setenv("ZELYR_MEMORY_DB", str(tmp_path / "memory.db"))
     monkeypatch.setattr(tui_mod, "CURRENT_SESSION_ID", "")
     monkeypatch.setattr(tui_mod, "get_config", lambda: ZelyrConfig())
+    monkeypatch.setattr(workspace_file_mod, "_last_modified_file", None)
 
     target = tmp_path / "undo_me.py"
     target.write_text("value = 1\n", encoding="utf-8")

@@ -20,7 +20,7 @@ The critical constraint was that Zelyr's GUI event loop (`qasync` wrapping `asyn
 
 ## Decision
 
-We built a custom, single-class `EventBus` ([events.py](file:///home/rutytoi/Documents/ChienGPT/zelyr/core/events.py)) that is both synchronous-safe and async-aware:
+We built a custom, single-class `EventBus` ([events.py](../../zelyr/core/events.py)) that is both synchronous-safe and async-aware:
 
 ### Core Design
 

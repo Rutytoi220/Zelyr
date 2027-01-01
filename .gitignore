@@ -18,6 +18,9 @@ downloads/
 eggs/
 .eggs/
 lib/
+# Keep Tauri frontend source helpers tracked.
+!desktop-tauri/src/lib/
+!desktop-tauri/src/lib/**
 lib64/
 parts/
 sdist/

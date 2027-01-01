@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import atexit
 import ctypes
-import fcntl
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
 import json
 import logging
 import math
@@ -635,7 +638,8 @@ class _UInputBackend:
             if fd is not None:
                 setattr(self, attr, None)
                 try:
-                    fcntl.ioctl(fd, _UI_DEV_DESTROY)
+                    if fcntl is not None:
+                        fcntl.ioctl(fd, _UI_DEV_DESTROY)
                 except OSError:
                     pass
                 try:
@@ -967,6 +971,32 @@ class WaylandInputController:
         if res_lua.returncode != 0 or lua_combined.lower().startswith("error:"):
             raise InputFailedError(f"hyprctl eval cursor.move failed (exit {res_lua.returncode}): {lua_combined}")
 
+    def _is_explicit_x11_session(self) -> bool:
+        session_type = (os.environ.get("XDG_SESSION_TYPE") or "").strip().lower()
+        display = (os.environ.get("DISPLAY") or "").strip()
+        wayland = (os.environ.get("WAYLAND_DISPLAY") or "").strip()
+        return bool(display and (session_type == "x11" or not wayland))
+
+    def _xdotool_move(self, ix: int, iy: int) -> Tuple[int, int]:
+        if not (os.environ.get("DISPLAY") or "").strip():
+            raise BackendUnavailableError("DISPLAY is not set for xdotool mousemove.")
+        if not self.xdotool_bin:
+            raise BackendUnavailableError("xdotool binary is not available.")
+        res = self._runner([self.xdotool_bin, "mousemove", "--sync", str(ix), str(iy)], timeout=self.timeout)
+        if res.returncode != 0:
+            raise InputFailedError(f"xdotool mousemove failed: {res.stderr or res.stdout}")
+        return ix, iy
+
+    def _xdotool_click(self, btn_lower: str, clicks: int) -> None:
+        if not (os.environ.get("DISPLAY") or "").strip():
+            raise BackendUnavailableError("DISPLAY is not set for xdotool click.")
+        if not self.xdotool_bin:
+            raise BackendUnavailableError("xdotool binary is not available.")
+        x11_btn = {"left": "1", "middle": "2", "right": "3"}.get(btn_lower, "1")
+        res = self._runner([self.xdotool_bin, "click", "--repeat", str(clicks), x11_btn], timeout=self.timeout)
+        if res.returncode != 0:
+            raise InputFailedError(f"xdotool click failed: {res.stderr or res.stdout}")
+
     def mouse_move(
         self,
         x: Union[int, float],
@@ -977,6 +1007,12 @@ class WaylandInputController:
         """Move the mouse cursor to validated logical desktop coordinates (x, y)."""
         self._ensure_display_session()
         ix, iy = self.validate_coordinates(x, y, monitors=monitors)
+
+        if self.backend_preference == "xdotool":
+            return self._xdotool_move(ix, iy)
+
+        if self.backend_preference == "auto" and self._is_explicit_x11_session() and self.xdotool_bin:
+            return self._xdotool_move(ix, iy)
 
         if self.backend_preference == "ydotool" or (not (os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") or "").strip() and self.is_daemon_running()):
             self._execute_ydotool(["mousemove", "-a", "-x", str(ix), "-y", str(iy)])
@@ -991,10 +1027,7 @@ class WaylandInputController:
             return ix, iy
 
         if (os.environ.get("DISPLAY") or "").strip() and self.xdotool_bin:
-            res = self._runner([self.xdotool_bin, "mousemove", "--sync", str(ix), str(iy)], timeout=self.timeout)
-            if res.returncode != 0:
-                raise InputFailedError(f"xdotool mousemove failed: {res.stderr or res.stdout}")
-            return ix, iy
+            return self._xdotool_move(ix, iy)
 
         raise BackendUnavailableError(
             "No absolute pointer positioning backend available (need Hyprland IPC/hyprctl, ydotoold, or X11 xdotool)."
@@ -1030,6 +1063,14 @@ class WaylandInputController:
         if x is not None and y is not None:
             self.mouse_move(x, y, monitors=monitors)
 
+        if self.backend_preference == "xdotool":
+            self._xdotool_click(btn_lower, clicks)
+            return
+
+        if self.backend_preference == "auto" and self._is_explicit_x11_session() and self.xdotool_bin:
+            self._xdotool_click(btn_lower, clicks)
+            return
+
         if self.backend_preference == "ydotool":
             args = ["click"]
             if clicks > 1:
@@ -1053,10 +1094,7 @@ class WaylandInputController:
                     self._execute_ydotool(args)
                     return
                 if (os.environ.get("DISPLAY") or "").strip() and self.xdotool_bin:
-                    x11_btn = {"left": "1", "middle": "2", "right": "3"}.get(btn_lower, "1")
-                    res = self._runner([self.xdotool_bin, "click", "--repeat", str(clicks), x11_btn], timeout=self.timeout)
-                    if res.returncode != 0:
-                        raise InputFailedError(f"xdotool click failed: {res.stderr or res.stdout}")
+                    self._xdotool_click(btn_lower, clicks)
                     return
                 raise uinput_exc
 

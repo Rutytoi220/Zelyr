@@ -678,9 +678,29 @@ class ActuatorArbiter:
             cls.has_explicit_desktop_gui_intent(prompt_text)
             or has_desktop_criteria
         )
+        explicit_focus_target = False
+        if is_mut_win and act_low in ("focus", "switch", "activate", "") and prompt_text:
+            target_raw = str(
+                (canon_args or {}).get("target")
+                or (canon_args or {}).get("window")
+                or (canon_args or {}).get("title")
+                or (canon_args or {}).get("class")
+                or ""
+            ).strip().lower()
+            prompt_clean = re.sub(r"\[(?:Active Window|Workspace CWD):[^\]]*\]\s*", "", prompt_text).lower()
+            if len(target_raw) >= 3 and re.search(rf"\b{re.escape(target_raw)}\b", prompt_clean):
+                if re.search(
+                    rf"\b(?:on|in|to|focus|switch\s+to)\s+(?:my\s+|the\s+)?{re.escape(target_raw)}(?:\s+window|\s+tab|\s+browser|\b)",
+                    prompt_clean,
+                ) or re.search(
+                    r"\b(?:on|in)\s+(?:my\s+|the\s+)?[a-z0-9_.-]+\s+window\b",
+                    prompt_clean,
+                ):
+                    explicit_focus_target = True
         win_allowed = (
             gui_allowed
             or cls.has_explicit_window_control_intent(prompt_text)
+            or explicit_focus_target
         )
         if is_mut_dc and not gui_allowed:
             return (
@@ -754,6 +774,7 @@ class ActuatorArbiter:
         return bool(
             any(re.search(p, task_lower) for p in _PURE_WINDOW_IPC_PATTERNS)
             or re.search(r"\b(focus|switch\s+to|move\s+to|close|minimize|maximize|tile|float|fullscreen)\b[^.\n]{0,40}\b(window|workspace|display|monitor|hyprland|0x[0-9a-f]+)\b", task_lower)
+            or re.search(r"\b(?:on|in)\s+(?:my\s+|the\s+)?(?:floorp|firefox|zen(?:\s+browser)?|chromium|chrome|brave|edge|vivaldi|[a-z0-9_.-]+)\s+window\b", task_lower)
         )
 
     @classmethod

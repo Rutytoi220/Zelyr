@@ -22,7 +22,7 @@ A critical secondary concern was **security**. Zelyr runs with the user's full O
 
 We implemented a two-tier plugin architecture:
 
-### Tier 1: The `@zelyr.tool` Decorator SDK ([sdk/plugin.py](file:///home/rutytoi/Documents/ChienGPT/zelyr/sdk/plugin.py))
+### Tier 1: The `@zelyr.tool` Decorator SDK ([sdk/plugin.py](../../zelyr/sdk/plugin.py))
 
 For the simplest use case — a single Python file dropped into `~/.config/zelyr/plugins/` — we provide a decorator-based registration:
 
@@ -37,9 +37,9 @@ def get_weather(city: str) -> str:
     return r.text
 ```
 
-The `@tool` decorator captures the function, its name, description, and module, registering it in a global `_PLUGIN_REGISTRY` dict. The `PluginLoaderService` ([engine/plugin_loader.py](file:///home/rutytoi/Documents/ChienGPT/zelyr/engine/plugin_loader.py)) scans `~/.config/zelyr/plugins/` on daemon boot, dynamically imports each `.py` file via `importlib.util.spec_from_file_location()`, and collects all registered tools.
+The `@tool` decorator captures the function, its name, description, and module, registering it in a global `_PLUGIN_REGISTRY` dict. The `PluginLoaderService` ([engine/plugin_loader.py](../../zelyr/engine/plugin_loader.py)) scans `~/.config/zelyr/plugins/` on daemon boot, dynamically imports each `.py` file via `importlib.util.spec_from_file_location()`, and collects all registered tools.
 
-### Tier 2: Manifest-Based Plugin Packages ([plugins/loader.py](file:///home/rutytoi/Documents/ChienGPT/zelyr/plugins/loader.py) + [plugins/manager.py](file:///home/rutytoi/Documents/ChienGPT/zelyr/plugins/manager.py))
+### Tier 2: Manifest-Based Plugin Packages ([plugins/loader.py](../../zelyr/plugins/loader.py) + [plugins/manager.py](../../zelyr/plugins/manager.py))
 
 For production-grade plugins that need explicit permissions, version gating, and sandboxed execution, we require a `plugin.toml` manifest inside a subdirectory of `~/.zelyr/plugins/`:
 

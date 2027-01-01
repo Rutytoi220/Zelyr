@@ -19,9 +19,19 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from zelyr.core.file_backups import (
+    BackupError,
+    atomic_write_bytes,
+    compact_backup_event,
+    find_latest_backup_for_path,
+    get_backup_dir,
+    prepare_file_backup,
+    undo_backup,
+)
+from zelyr.core.syntax_check import check_file_syntax
 from zelyr.tools.core import BaseTool, ToolParameter, ToolResult
 
-PRIMARY_BACKUP_DIR = Path(tempfile.gettempdir()) / "zelyr_backups"
+PRIMARY_BACKUP_DIR = Path.home() / ".cache" / "zelyr_backups"
 LEGACY_BACKUP_DIR = Path(tempfile.gettempdir()) / "axiom_backups"
 BACKUP_DIR = PRIMARY_BACKUP_DIR
 DEFAULT_IGNORES = {
@@ -38,11 +48,23 @@ DEFAULT_IGNORES = {
 }
 
 _last_modified_file: Optional[Path] = None
+_last_modified_at: float = 0.0
+
+
+def _record_last_modified_file(path: Optional[Path]) -> None:
+    global _last_modified_file, _last_modified_at
+    _last_modified_file = path
+    _last_modified_at = time.time() if path is not None else 0.0
 
 
 def get_last_modified_file() -> Optional[Path]:
     """Returns the last file path modified by write, patch, or rollback."""
     return _last_modified_file
+
+
+def get_last_modified_file_info() -> tuple[Optional[Path], float]:
+    """Return ``(last_modified_path, recorded_timestamp)`` for undo precedence checks."""
+    return _last_modified_file, _last_modified_at
 
 
 def _unescape_double_escaped_text(text: str, suffix: str = "") -> str:
@@ -243,14 +265,22 @@ class ManageWorkspaceFileTool(BaseTool):
             return p.resolve()
         return (base_dir / p).resolve()
 
+    def _raw_target_path(self, path_str: str, cwd: Optional[Path] = None) -> Path:
+        base_dir = cwd if cwd is not None else Path.cwd()
+        if not path_str or path_str.strip() == "":
+            return base_dir
+        expanded = os.path.expanduser(path_str.strip()) if path_str.strip().startswith("~") else path_str.strip()
+        p = Path(expanded)
+        if p.is_absolute():
+            return p
+        return base_dir / p
+
     def _create_backup(self, file_path: Path) -> Optional[str]:
         if not file_path.is_file():
             return None
-        PRIMARY_BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-        timestamp = int(time.time() * 1000)
-        backup_file = PRIMARY_BACKUP_DIR / f"{file_path.name}.{timestamp}.bak"
-        shutil.copy2(file_path, backup_file)
-        return str(backup_file)
+        handle = prepare_file_backup(file_path, tool_name="manage_workspace_file")
+        handle.finalize_failure("legacy _create_backup helper unused", cleanup_if_untouched=False)
+        return handle.backup_path
 
     def _load_gitignore_patterns(self, root_dir: Path) -> List[str]:
         patterns = list(DEFAULT_IGNORES)
@@ -604,6 +634,7 @@ class ManageWorkspaceFileTool(BaseTool):
                     ),
                 )
 
+            raw_target = self._raw_target_path(path_str, cwd=cwd_dir)
             content = _unescape_double_escaped_text(
                 str(merged.get("content", "")),
                 suffix=target_path.suffix,
@@ -611,22 +642,44 @@ class ManageWorkspaceFileTool(BaseTool):
             syntax_err = _validate_python_syntax(content, target_path, "Write")
             if syntax_err is not None:
                 return syntax_err
-            backup_path = self._create_backup(target_path)
 
             try:
-                target_path.parent.mkdir(parents=True, exist_ok=True)
-                target_path.write_text(content, encoding="utf-8")
-                _last_modified_file = target_path
+                handle = prepare_file_backup(raw_target, tool_name="manage_workspace_file")
+            except BackupError as exc:
+                return ToolResult(False, error=f"Write aborted ({exc.code}): {exc.message}", error_type=exc.code)
+
+            try:
+                encoded = content.encode("utf-8")
+                atomic_write_bytes(handle.target_path, encoded, mode=handle.record.get("file_mode"))
+                rec = handle.finalize_success(post_bytes=encoded)
+                _record_last_modified_file(handle.target_path)
+                b_meta = compact_backup_event(rec)
+                post_err = check_file_syntax(handle.target_path)
+                if post_err is not None:
+                    return ToolResult(
+                        False,
+                        error=f"Syntax check failed for {handle.target_path.name}: {post_err} (backup_id={rec['backup_id']})",
+                        error_type="SYNTAX_ERROR",
+                        output={
+                            "path": str(handle.target_path),
+                            "backup": rec.get("backup_path"),
+                            **b_meta,
+                            "syntax_error": post_err,
+                        },
+                        metadata=b_meta,
+                    )
                 out_payload: Dict[str, Any] = {
-                    "path": str(target_path),
-                    "bytes_written": len(content.encode("utf-8")),
-                    "backup": backup_path,
-                    "message": f"Successfully wrote {len(content)} characters to {target_path.name}.",
+                    "path": str(handle.target_path),
+                    "bytes_written": len(encoded),
+                    "backup": rec.get("backup_path"),
+                    **b_meta,
+                    "message": f"Successfully wrote {len(content)} characters to {handle.target_path.name}.",
                 }
                 self._attach_file_preview(out_payload, content, "written_content")
-                return ToolResult(True, output=out_payload)
+                return ToolResult(True, output=out_payload, metadata=b_meta)
             except Exception as e:
-                return ToolResult(False, error=f"Failed to write file {target_path}: {e}")
+                handle.finalize_failure(str(e), cleanup_if_untouched=True)
+                return ToolResult(False, error=f"Failed to write file {handle.target_path}: {e}")
 
         elif action == "patch":
             if not path_str:
@@ -775,22 +828,57 @@ class ManageWorkspaceFileTool(BaseTool):
                 if syntax_err is not None:
                     return syntax_err
 
-                backup_path = self._create_backup(target_path)
-                target_path.write_text(new_content, encoding="utf-8")
-                _last_modified_file = target_path
+                raw_target = self._raw_target_path(path_str, cwd=cwd_dir)
+                try:
+                    handle = prepare_file_backup(raw_target, tool_name="manage_workspace_file")
+                except BackupError as exc:
+                    return ToolResult(False, error=f"Patch aborted ({exc.code}): {exc.message}", error_type=exc.code)
+                try:
+                    encoded = new_content.encode("utf-8")
+                    atomic_write_bytes(handle.target_path, encoded, mode=handle.record.get("file_mode"))
+                    rec = handle.finalize_success(post_bytes=encoded)
+                    _record_last_modified_file(handle.target_path)
+                except Exception as patch_exc:
+                    handle.finalize_failure(str(patch_exc), cleanup_if_untouched=True)
+                    raise
 
+                b_meta = compact_backup_event(rec)
+                post_err = check_file_syntax(handle.target_path)
+                if post_err is not None:
+                    return ToolResult(
+                        False,
+                        error=f"Syntax check failed for {handle.target_path.name}: {post_err} (backup_id={rec['backup_id']})",
+                        error_type="SYNTAX_ERROR",
+                        output={
+                            "path": str(handle.target_path),
+                            "backup": rec.get("backup_path"),
+                            **b_meta,
+                            "syntax_error": post_err,
+                        },
+                        metadata=b_meta,
+                    )
                 out_payload: Dict[str, Any] = {
-                    "path": str(target_path),
-                    "backup": backup_path,
+                    "path": str(handle.target_path),
+                    "backup": rec.get("backup_path"),
+                    **b_meta,
                     "occurrences_replaced": 1,
-                    "message": f"Successfully patched {target_path.name}.",
+                    "message": f"Successfully patched {handle.target_path.name}.",
                 }
                 self._attach_file_preview(out_payload, new_content, "patched_content")
-                return ToolResult(True, output=out_payload)
+                return ToolResult(True, output=out_payload, metadata=b_meta)
             except Exception as e:
                 return ToolResult(False, error=f"Failed to patch file {target_path}: {e}")
 
         elif action in ("rollback", "undo", "revert"):
+            backup_id_arg = str(merged.get("backup_id") or "").strip()
+            if backup_id_arg:
+                res = undo_backup(backup_id_arg)
+                if res.get("ok"):
+                    _record_last_modified_file(Path(str(res["original_path"])) if res.get("original_path") else None)
+                    compat_out = {**res, "restored_path": res.get("original_path")}
+                    return ToolResult(True, output=compat_out, metadata=compat_out)
+                return ToolResult(False, output=res, error=res.get("message") or res.get("error"), error_type=res.get("error"))
+
             if not path_str:
                 return ToolResult(
                     False,
@@ -800,7 +888,16 @@ class ManageWorkspaceFileTool(BaseTool):
                     ),
                 )
 
-            candidate_dirs = [PRIMARY_BACKUP_DIR, LEGACY_BACKUP_DIR]
+            latest_meta = find_latest_backup_for_path(target_path)
+            if latest_meta is not None:
+                res = undo_backup(str(latest_meta["backup_id"]))
+                if res.get("ok"):
+                    _record_last_modified_file(target_path)
+                    compat_out = {**res, "restored_path": res.get("original_path")}
+                    return ToolResult(True, output=compat_out, metadata=compat_out)
+                return ToolResult(False, output=res, error=res.get("message") or res.get("error"), error_type=res.get("error"))
+
+            candidate_dirs = [get_backup_dir(), PRIMARY_BACKUP_DIR, LEGACY_BACKUP_DIR]
             matching_backups = []
             filename = target_path.name
             for b_dir in candidate_dirs:
@@ -829,7 +926,7 @@ class ManageWorkspaceFileTool(BaseTool):
                     shutil.copymode(latest_bak, target_path)
                 except Exception:
                     pass
-                _last_modified_file = target_path
+                _record_last_modified_file(target_path)
                 restored_size = len(content.encode("utf-8"))
 
                 try:

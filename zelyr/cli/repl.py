@@ -432,32 +432,9 @@ def clear_screen() -> None:
 
 def ensure_ollama_running(base_url: str = "http://127.0.0.1:11434") -> bool:
     """Checks if Ollama daemon is responsive; if not, attempts to spawn it."""
-    import urllib.request
-    clean_url = (base_url or "http://127.0.0.1:11434").rstrip("/")
-    try:
-        req = urllib.request.Request(f"{clean_url}/api/version", method="GET")
-        with urllib.request.urlopen(req, timeout=1.0) as resp:
-            if resp.status == 200:
-                return True
-    except Exception:
-        pass
+    from zelyr.core.ollama_runtime import ensure_ollama_running as _ensure_ollama
 
-    try:
-        from zelyr.services.ollama_monitor import OllamaHealthMonitor
-        OllamaHealthMonitor.spawn_ollama_service()
-        import time
-        for _ in range(6):
-            time.sleep(0.5)
-            try:
-                req = urllib.request.Request(f"{clean_url}/api/version", method="GET")
-                with urllib.request.urlopen(req, timeout=1.0) as resp:
-                    if resp.status == 200:
-                        return True
-            except Exception:
-                pass
-    except Exception:
-        pass
-    return False
+    return _ensure_ollama(base_url=base_url, timeout_s=3.0)
 
 
 def select_model_interactive(models: List[str], active_model: str) -> Optional[str]:
@@ -3019,15 +2996,19 @@ class InlineRepl:
             explicit_is_checkpoint = explicit.startswith("cp_")
 
             # Explicit non-checkpoint paths keep the legacy workspace rollback.
-            # Bare /undo falls back to the newest checkpoint only when there is
-            # no surviving legacy workspace-file edit to roll back.
-            from zelyr.tools.workspace_file import get_last_modified_file
+            # Bare /undo picks whichever edit is newer between legacy workspace-file
+            # rollback and EditFileTool checkpoints so a stale _last_modified_file
+            # never shadows a more recent checkpoint.
+            from zelyr.tools.workspace_file import get_last_modified_file_info
 
-            legacy_target = get_last_modified_file()
+            legacy_target, legacy_ts = get_last_modified_file_info()
             legacy_usable = bool(legacy_target and Path(str(legacy_target)).is_file())
+            latest_cps = list_checkpoints(limit=1)
+            latest_cp_ts = float(latest_cps[0].get("created_at") or 0.0) if latest_cps else 0.0
+            legacy_is_newer = legacy_usable and (not latest_cps or legacy_ts >= latest_cp_ts)
             use_legacy = bool(
                 explicit and not explicit_is_checkpoint and sub not in ("restore", "last")
-            ) or (not explicit and legacy_usable)
+            ) or (not explicit and legacy_is_newer)
 
             if use_legacy:
                 from zelyr.tools.workspace_file import ManageWorkspaceFileTool

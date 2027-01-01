@@ -412,7 +412,8 @@ Returns:
     custom_tool_tags: list[list[str]] = field(default_factory=list)
     custom_tool_aliases: dict[str, str] = field(default_factory=dict)
     tui: TuiConfig = field(default_factory=TuiConfig)
-    edge_mode: str = "auto"
+    runtime_profile: str = "auto"  # 'auto', 'budget-8k', 'standard-32k'
+    edge_mode: str = "auto"  # legacy alias for runtime_profile ('auto', 'on', 'off')
     edge_num_ctx: int = 3072
     edge_max_tools: int = 3
     edge_max_observation_chars: int = 600
@@ -631,6 +632,7 @@ Returns:
             'local_fast_model': self.local_fast_model,
             'local_balanced_model': self.local_balanced_model,
             'local_heavy_model': self.local_heavy_model,
+            'runtime_profile': self.runtime_profile,
             'ollama_num_ctx': self.ollama_num_ctx,
             'ollama_keep_alive': self.ollama_keep_alive,
             'ollama_read_timeout': self.ollama_read_timeout,
@@ -794,9 +796,9 @@ Returns:
             base_ctx = DEFAULT_NUM_CTX
 
         try:
-            from zelyr.engine.edge_profile import resolve_edge_profile
+            from zelyr.engine.edge_profile import resolve_runtime_profile
 
-            prof = resolve_edge_profile(getattr(self, "ollama_model", ""), config=self)
+            prof = resolve_runtime_profile(getattr(self, "ollama_model", ""), config=self)
             if prof.is_edge:
                 return min(base_ctx, prof.num_ctx)
         except Exception:

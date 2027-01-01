@@ -5,14 +5,15 @@ from __future__ import annotations
 import base64
 import html
 import json
+import math
 import subprocess
 import time
 from pathlib import Path
 from typing import Any, Optional
 
 import markdown
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QIcon
+from PySide6.QtCore import QEvent, QRectF, Qt, QSize, QTimer, Signal
+from PySide6.QtGui import QColor, QIcon, QPainter, QPen
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
@@ -29,6 +30,15 @@ from PySide6.QtWidgets import (
 )
 
 from zelyr.gui.styles.theme_manager import ThemeManager
+from zelyr.gui.widgets.animations import (
+    FADE_IN_MS,
+    FOCUS_MS,
+    HOVER_MS,
+    PRESS_MS,
+    animate_float,
+    blend_color,
+    fade_in_widget,
+)
 
 
 class AutoExpandTextEdit(QTextEdit):
@@ -40,11 +50,11 @@ class AutoExpandTextEdit(QTextEdit):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setPlaceholderText("Ask Zelyr anything…")
         self.textChanged.connect(self.adjust_height)
-        self.setFixedHeight(44)
+        self.setFixedHeight(48)
 
     def adjust_height(self) -> None:
         doc_height = self.document().size().height()
-        self.setFixedHeight(max(44, min(int(doc_height) + 8, 150)))
+        self.setFixedHeight(max(48, min(int(doc_height) + 10, 160)))
 
     def keyPressEvent(self, event) -> None:
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
@@ -67,39 +77,55 @@ class ModernInputBar(QFrame):
         super().__init__()
         self.setObjectName("composerCard")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.setMaximumWidth(820)
-        self.setMinimumHeight(64)
+        self.setMaximumWidth(740)
+        self.setMinimumWidth(260)
+        self.setMinimumHeight(60)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(12, 9, 10, 9)
+        layout.setContentsMargins(14, 8, 10, 8)
         layout.setSpacing(8)
         layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
 
-        base_dir = Path(__file__).parent.parent.resolve()
+        base_dir = Path(__file__).resolve().parent.parent
         icons_dir = base_dir / "assets" / "icons"
 
         self.attach_btn = QPushButton()
         self.attach_btn.setObjectName("composerIconBtn")
-        self.attach_btn.setIcon(QIcon(str(icons_dir / "attach.svg")))
-        self.attach_btn.setFixedSize(34, 34)
+        self.attach_btn.setIcon(QIcon(str(icons_dir / "paperclip.svg")))
+        self.attach_btn.setIconSize(QSize(16, 16))
+        self.attach_btn.setFixedSize(32, 32)
         self.attach_btn.setToolTip("Attach a screenshot")
 
         self.input_area = AutoExpandTextEdit(theme_manager)
         self.input_edit = self.input_area
+        self.input_area.installEventFilter(self)
         self.input_area.return_pressed.connect(self._on_send)
+        self._focus_t = 0.0
+        self._send_press_t = 0.0
 
         self.mic_btn = QPushButton()
         self.mic_btn.setObjectName("composerIconBtn")
         self.mic_btn.setIcon(QIcon(str(icons_dir / "mic.svg")))
+        self.mic_btn.setIconSize(QSize(16, 16))
         self.mic_btn.setCheckable(True)
-        self.mic_btn.setFixedSize(34, 34)
+        self.mic_btn.setFixedSize(32, 32)
         self.mic_btn.toggled.connect(self.mic_toggled.emit)
 
-        self.send_btn = QPushButton("➤")
+        self._send_icon = QIcon(str(icons_dir / "send.svg"))
+        self._stop_icon = QIcon(str(icons_dir / "stop.svg"))
+
+        self.send_btn = QPushButton()
         self.send_btn.setObjectName("composerSendBtn")
-        self.send_btn.setFixedSize(36, 36)
+        self.send_btn.setIcon(self._send_icon)
+        self.send_btn.setIconSize(QSize(16, 16))
+        self.send_btn.setFixedSize(34, 34)
+        self.send_btn.setAccessibleName("Send message")
         self.send_btn.setToolTip("Send message")
+        self.send_btn.setProperty("streaming", "false")
         self.send_btn.clicked.connect(self._on_action_clicked)
+        self.send_btn.pressed.connect(self._on_send_pressed)
+        self.send_btn.released.connect(self._on_send_released)
 
         layout.addWidget(self.attach_btn)
         layout.addWidget(self.input_area, 1)
@@ -109,11 +135,55 @@ class ModernInputBar(QFrame):
 
     def set_streaming(self, streaming: bool) -> None:
         self._streaming = bool(streaming)
-        self.send_btn.setText("■" if streaming else "➤")
+        self.send_btn.setIcon(self._stop_icon if streaming else self._send_icon)
+        self.send_btn.setIconSize(QSize(16, 16))
         self.send_btn.setProperty("streaming", "true" if streaming else "false")
-        self.send_btn.setToolTip("Stop generation" if streaming else "Send message")
+        label = "Stop generation" if streaming else "Send message"
+        self.send_btn.setAccessibleName(label)
+        self.send_btn.setToolTip(label)
         self.send_btn.style().unpolish(self.send_btn)
         self.send_btn.style().polish(self.send_btn)
+
+    def _set_focus_t(self, val: float) -> None:
+        self._focus_t = val
+        self.update()
+
+    def _on_send_pressed(self) -> None:
+        animate_float(self.send_btn, "press", self._send_press_t, 1.0, self._set_send_press_t, PRESS_MS)
+
+    def _on_send_released(self) -> None:
+        animate_float(self.send_btn, "press", self._send_press_t, 0.0, self._set_send_press_t, PRESS_MS)
+
+    def _set_send_press_t(self, val: float) -> None:
+        self._send_press_t = val
+        if self._streaming:
+            base = QColor("#f87171")
+            pressed = QColor("#ef4444")
+        else:
+            base = QColor("#a78bfa")
+            pressed = QColor("#8b6bf5")
+        c = blend_color(base, pressed, val)
+        self.send_btn.setStyleSheet(
+            f"#composerSendBtn {{ background-color: {c.name()}; border: none; border-radius: 11px; padding: 0; margin: 0; }}"
+        )
+
+    def eventFilter(self, obj, event) -> bool:
+        if obj is self.input_area:
+            if event.type() == QEvent.Type.FocusIn:
+                animate_float(self, "focus", self._focus_t, 1.0, self._set_focus_t, FOCUS_MS)
+            elif event.type() == QEvent.Type.FocusOut:
+                animate_float(self, "focus", self._focus_t, 0.0, self._set_focus_t, FOCUS_MS)
+        return super().eventFilter(obj, event)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        painter.setBrush(QColor("#0f101a"))
+        border = blend_color(QColor(255, 255, 255, 23), QColor(167, 139, 250, 115), self._focus_t)
+        painter.setPen(QPen(border, 1.0))
+        painter.drawRoundedRect(rect, 16.0, 16.0)
+        painter.end()
 
     def _on_action_clicked(self) -> None:
         if self._streaming:
@@ -135,16 +205,32 @@ class ModernChatBubble(QFrame):
         self.setObjectName("chatBubble")
         self.setProperty("role", role)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        if role == "user":
+            self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Maximum)
+            self.setMaximumWidth(520)
+        else:
+            self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         self._raw_text = text
         self.theme_manager = theme_manager
+        self.text_label: Optional[QLabel] = None
+        self.text_browser: Optional[QTextBrowser] = None
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 14, 18, 14)
-        layout.setSpacing(8)
-
-        if role == "assistant":
+        if role == "user":
+            layout.setContentsMargins(14, 10, 14, 10)
+            layout.setSpacing(0)
+            self.text_label = QLabel(text)
+            self.text_label.setObjectName("bubbleUserText")
+            self.text_label.setWordWrap(True)
+            self.text_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            self.text_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+            self.text_label.setMaximumWidth(492)
+            layout.addWidget(self.text_label)
+        else:
+            layout.setContentsMargins(16, 12, 16, 12)
+            layout.setSpacing(6)
             top = QHBoxLayout()
+            top.setContentsMargins(0, 0, 0, 0)
             label = QLabel("Zelyr.")
             label.setObjectName("assistantTurnLabel")
             top.addWidget(label)
@@ -155,13 +241,15 @@ class ModernChatBubble(QFrame):
             top.addWidget(self.copy_btn)
             layout.addLayout(top)
 
-        self.text_browser = QTextBrowser()
-        self.text_browser.setObjectName("bubbleText")
-        self.text_browser.setOpenExternalLinks(True)
-        self.text_browser.document().setDocumentMargin(0)
-        self.text_browser.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.text_browser.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        layout.addWidget(self.text_browser)
+            self.text_browser = QTextBrowser()
+            self.text_browser.setObjectName("bubbleText")
+            self.text_browser.setFrameShape(QFrame.Shape.NoFrame)
+            self.text_browser.setOpenExternalLinks(True)
+            self.text_browser.document().setDocumentMargin(2)
+            self.text_browser.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self.text_browser.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self.text_browser.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            layout.addWidget(self.text_browser)
 
         self.set_text(text)
 
@@ -172,15 +260,37 @@ class ModernChatBubble(QFrame):
 
     def set_text(self, text: str) -> None:
         self._raw_text = text or ""
-        html = markdown.markdown(self._raw_text, extensions=["fenced_code", "tables", "sane_lists"])
-        html = html.replace("<pre>", '<pre style="background:#0d0e14;border:1px solid #26283b;border-radius:8px;padding:10px;">')
-        self.text_browser.setHtml(html)
+        if self.role == "user" and self.text_label is not None:
+            self.text_label.setText(self._raw_text)
+            return
+        if self.text_browser is None:
+            return
+        rendered = markdown.markdown(self._raw_text, extensions=["fenced_code", "tables", "sane_lists"])
+        rendered = rendered.replace("<pre>", '<pre style="background:#0d0e14;border:1px solid #26283b;border-radius:8px;padding:10px;">')
+        self.text_browser.setHtml(rendered)
+        self._resize_to_content()
         QTimer.singleShot(0, self._resize_to_content)
 
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._resize_to_content()
+
     def _resize_to_content(self) -> None:
-        self.text_browser.document().setTextWidth(max(100, self.text_browser.viewport().width()))
-        height = int(self.text_browser.document().size().height()) + 4
-        self.text_browser.setMinimumHeight(max(24, height))
+        if self.text_browser is None:
+            return
+        avail = self.text_browser.viewport().width()
+        if avail < 60:
+            avail = max(240, self.width() - 32)
+        self.text_browser.document().setTextWidth(max(100, avail))
+        cm = self.text_browser.contentsMargins()
+        height = (
+            math.ceil(self.text_browser.document().size().height())
+            + self.text_browser.frameWidth() * 2
+            + cm.top()
+            + cm.bottom()
+            + 6
+        )
+        self.text_browser.setFixedHeight(max(24, height))
 
 
 class ThinkingCard(QFrame):
@@ -190,6 +300,7 @@ class ThinkingCard(QFrame):
         super().__init__()
         self.setObjectName("thinkingCard")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         self._expanded = False
         self._started = time.monotonic()
         self._finished_at: Optional[float] = None
@@ -197,10 +308,11 @@ class ThinkingCard(QFrame):
         self._text = ""
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 10, 14, 10)
-        layout.setSpacing(8)
+        layout.setContentsMargins(10, 5, 10, 5)
+        layout.setSpacing(4)
         self.header_btn = QPushButton("▸ Thinking... 0.0s")
         self.header_btn.setObjectName("thinkingHeader")
+        self.header_btn.setFixedHeight(24)
         self.header_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.header_btn.clicked.connect(self.toggle)
         layout.addWidget(self.header_btn)
@@ -367,25 +479,111 @@ class PolicyApprovalCard(QFrame):
 class StarterCard(QFrame):
     clicked = Signal(str)
 
-    def __init__(self, title: str, description: str, prompt: str):
+    def __init__(
+        self,
+        meta: str,
+        title: str,
+        description: str,
+        prompt: str,
+        icon_path: Optional[Path] = None,
+    ):
         super().__init__()
         self.setObjectName("starterCard")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMinimumHeight(0)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.prompt = prompt
+        self._hover_t = 0.0
+        self._press_t = 0.0
+
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(6)
+        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+
+        # Row 1: micro-header (tag left, Run ↗ action right)
+        meta_row = QHBoxLayout()
+        meta_row.setContentsMargins(0, 0, 0, 2)
+        meta_row.setSpacing(8)
+        meta_label = QLabel(meta)
+        meta_label.setObjectName("starterMeta")
+        meta_row.addWidget(meta_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        meta_row.addStretch(1)
+        self._action_label = QLabel("Run ↗")
+        self._action_label.setObjectName("starterAction")
+        self._action_label.setProperty("hovered", "false")
+        meta_row.addWidget(self._action_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addLayout(meta_row)
+
+        # Row 2: standalone 18×18 violet outline icon
+        if icon_path is not None and icon_path.exists():
+            icon_label = QLabel()
+            icon_label.setObjectName("starterIcon")
+            icon_label.setFixedSize(20, 20)
+            icon_label.setPixmap(QIcon(str(icon_path)).pixmap(QSize(18, 18)))
+            icon_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            layout.addWidget(icon_label)
+
+        # Row 3: bold 14px title
         title_label = QLabel(title)
         title_label.setObjectName("starterTitle")
+        layout.addWidget(title_label)
+
+        # Row 4: crisp muted 12px description
         desc_label = QLabel(description)
         desc_label.setObjectName("starterDesc")
         desc_label.setWordWrap(True)
-        layout.addWidget(title_label)
+        desc_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        layout.setSizeConstraint(QVBoxLayout.SizeConstraint.SetMinimumSize)
         layout.addWidget(desc_label)
 
+    def _set_hover_t(self, val: float) -> None:
+        self._hover_t = val
+        action_color = blend_color(QColor("#8a8ca2"), QColor("#b49cff"), val)
+        self._action_label.setStyleSheet(
+            f"background: transparent; border: none; color: {action_color.name()}; "
+            'font-family: "JetBrains Mono", "Fira Code", monospace; font-size: 10px;'
+        )
+        self.update()
+
+    def _set_press_t(self, val: float) -> None:
+        self._press_t = val
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        bg = blend_color(QColor("#0f101a"), QColor("#141624"), self._hover_t)
+        if self._press_t > 0.0:
+            bg = blend_color(bg, QColor("#1b1d30"), self._press_t)
+        border = blend_color(QColor(255, 255, 255, 20), QColor(167, 139, 250, 115), self._hover_t)
+        painter.setBrush(bg)
+        painter.setPen(QPen(border, 1.0))
+        painter.drawRoundedRect(rect, 10.0, 10.0)
+        painter.end()
+
+    def enterEvent(self, event) -> None:
+        self._action_label.setProperty("hovered", "true")
+        animate_float(self, "hover", self._hover_t, 1.0, self._set_hover_t, HOVER_MS)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._action_label.setProperty("hovered", "false")
+        animate_float(self, "hover", self._hover_t, 0.0, self._set_hover_t, HOVER_MS)
+        if self._press_t > 0.0:
+            animate_float(self, "press", self._press_t, 0.0, self._set_press_t, PRESS_MS)
+        super().leaveEvent(event)
+
     def mousePressEvent(self, event) -> None:
+        animate_float(self, "press", self._press_t, 1.0, self._set_press_t, PRESS_MS)
         self.clicked.emit(self.prompt)
         super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        animate_float(self, "press", self._press_t, 0.0, self._set_press_t, PRESS_MS)
+        super().mouseReleaseEvent(event)
 
 
 class ModernChatDisplay(QWidget):
@@ -417,24 +615,23 @@ class ModernChatDisplay(QWidget):
         self.chat_layout = QVBoxLayout(self.scroll_widget)
         self.chat_layout.setContentsMargins(28, 24, 28, 16)
         self.chat_layout.setSpacing(18)
-        self.chat_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.chat_layout.addStretch(1)
         self.scroll_area.setWidget(self.scroll_widget)
         root.addWidget(self.scroll_area, 1)
 
         self.welcome = self._build_welcome()
-        self.chat_layout.insertWidget(0, self.welcome)
+        self.chat_layout.insertWidget(0, self.welcome, 100)
 
         composer_wrap = QWidget()
         composer_layout = QHBoxLayout(composer_wrap)
-        composer_layout.setContentsMargins(28, 0, 28, 22)
-        composer_layout.addStretch()
+        composer_layout.setContentsMargins(24, 6, 24, 20)
+        composer_layout.addStretch(0)
         self.input_bar = ModernInputBar(self.theme_manager)
         self.input_bar.stop_requested.connect(self.stop_requested.emit)
         self.input_bar.message_ready.connect(self._handle_user_message)
         self.input_bar.attach_btn.clicked.connect(self._capture_screen)
-        composer_layout.addWidget(self.input_bar)
-        composer_layout.addStretch()
+        composer_layout.addWidget(self.input_bar, 1)
+        composer_layout.addStretch(0)
         root.addWidget(composer_wrap)
 
         # Compatibility aliases used by MainWindow.
@@ -447,10 +644,11 @@ class ModernChatDisplay(QWidget):
     def _build_welcome(self) -> QWidget:
         page = QWidget()
         page.setObjectName("welcomePage")
+        page.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(32, 32, 32, 20)
+        layout.setContentsMargins(32, 16, 32, 24)
         layout.setSpacing(12)
-        layout.addStretch(1)
+        layout.addStretch(3)
 
         pill = QLabel("● Open source · Local-first")
         pill.setObjectName("welcomePill")
@@ -471,22 +669,34 @@ class ModernChatDisplay(QWidget):
         tagline.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(tagline)
 
-        grid = QGridLayout()
-        grid.setContentsMargins(0, 18, 0, 0)
-        grid.setHorizontalSpacing(12)
-        grid.setVerticalSpacing(12)
+        icons_dir = Path(__file__).resolve().parent.parent / "assets" / "icons"
+        grid_wrap = QWidget()
+        grid_wrap.setObjectName("starterGridWrap")
+        grid_wrap.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
+        grid_wrap.setAutoFillBackground(False)
+        grid_wrap.setMaximumWidth(680)
+        grid_wrap.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        grid = QGridLayout(grid_wrap)
+        grid.setContentsMargins(0, 16, 0, 0)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(10)
         starters = [
-            ("System Health Check", "Check CPU, RAM, GPU VRAM, and disk usage", "Check my CPU, RAM, GPU VRAM, and disk usage."),
-            ("Organize Files", "Sort messy files in a folder safely", "Help me organize the files in my Downloads folder safely."),
-            ("Inspect Workspace", "Summarize git status, recent commits, and project structure", "Inspect this workspace: summarize git status, recent commits, and project structure."),
-            ("PC Automation", "List open windows or check running local services", "List my open windows and check which local services are running."),
+            ("01 / HEALTH", "System Health Check", "CPU, RAM, GPU, and disk status", "Check my CPU, RAM, GPU VRAM, and disk usage.", "activity.svg"),
+            ("02 / FILES", "Organize Files", "Sort messy folders safely", "Help me organize the files in my Downloads folder safely.", "folder.svg"),
+            ("03 / WORKSPACE", "Inspect Workspace", "Git status and recent commits", "Inspect this workspace: summarize git status, recent commits, and project structure.", "git-branch.svg"),
+            ("04 / DESKTOP", "PC Automation", "Open windows and local services", "List my open windows and check which local services are running.", "layout-grid.svg"),
         ]
-        for i, (title, desc, prompt) in enumerate(starters):
-            card = StarterCard(title, desc, prompt)
+        for i, (meta, title, desc, prompt, icon_name) in enumerate(starters):
+            card = StarterCard(meta, title, desc, prompt, icon_path=icons_dir / icon_name)
             card.clicked.connect(self.starter_prompt.emit)
             grid.addWidget(card, i // 2, i % 2)
-        layout.addLayout(grid)
-        layout.addStretch(1)
+        grid_row = QHBoxLayout()
+        grid_row.setContentsMargins(0, 0, 0, 0)
+        grid_row.addStretch(1)
+        grid_row.addWidget(grid_wrap, 10)
+        grid_row.addStretch(1)
+        layout.addLayout(grid_row)
+        layout.addStretch(2)
         return page
 
     def set_streaming(self, streaming: bool) -> None:
@@ -497,6 +707,7 @@ class ModernChatDisplay(QWidget):
             item = self.chat_layout.itemAt(i)
             widget = item.widget()
             if widget is not None and widget is not self.welcome:
+                widget.hide()
                 widget.deleteLater()
         self.welcome.show()
         self._thinking_card = None
@@ -509,7 +720,19 @@ class ModernChatDisplay(QWidget):
     def add_bubble(self, role: str, text: str) -> ModernChatBubble:
         self.welcome.hide()
         bubble = ModernChatBubble(role, text, self.theme_manager)
-        self._insert_before_stretch(bubble)
+        if role == "user":
+            row = QWidget()
+            row.setObjectName("userBubbleRow")
+            row.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.addStretch(1)
+            row_layout.addWidget(bubble, 0, Qt.AlignmentFlag.AlignRight)
+            self._insert_before_stretch(row)
+            fade_in_widget(row, duration_ms=FADE_IN_MS)
+        else:
+            self._insert_before_stretch(bubble)
+            fade_in_widget(bubble, duration_ms=FADE_IN_MS)
         self._scroll_to_bottom()
         return bubble
 

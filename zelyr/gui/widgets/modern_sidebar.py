@@ -5,8 +5,10 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
+from pathlib import Path
+
 from PySide6.QtCore import Qt, QSize, Signal
-from PySide6.QtGui import QAction
+from PySide6.QtGui import QAction, QIcon
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -62,8 +64,8 @@ class ModernSidebar(QFrame):
         self._active_session_id = ""
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 14, 14, 12)
-        root.setSpacing(12)
+        root.setContentsMargins(12, 12, 12, 10)
+        root.setSpacing(8)
 
         header = QHBoxLayout()
         header.setSpacing(6)
@@ -77,8 +79,11 @@ class ModernSidebar(QFrame):
         header.addWidget(brand_dot)
         header.addWidget(brand_name)
         header.addStretch()
-        self.collapse_btn = QPushButton("◧")
+        icons_dir = Path(__file__).resolve().parent.parent / "assets" / "icons"
+        self.collapse_btn = QPushButton()
         self.collapse_btn.setObjectName("sidebarCollapseBtn")
+        self.collapse_btn.setIcon(QIcon(str(icons_dir / "sidebar-close.svg")))
+        self.collapse_btn.setIconSize(QSize(16, 16))
         self.collapse_btn.setFixedSize(30, 30)
         self.collapse_btn.setToolTip("Collapse sidebar")
         self.collapse_btn.clicked.connect(self.collapse_requested.emit)
@@ -87,12 +92,14 @@ class ModernSidebar(QFrame):
 
         self.new_chat_btn = QPushButton("+ New Chat")
         self.new_chat_btn.setObjectName("newChatBtn")
+        self.new_chat_btn.setFixedHeight(36)
         self.new_chat_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.new_chat_btn.clicked.connect(self.new_chat_requested.emit)
         root.addWidget(self.new_chat_btn)
 
         self.search_input = QLineEdit()
         self.search_input.setObjectName("conversationSearch")
+        self.search_input.setFixedHeight(32)
         self.search_input.setPlaceholderText("Search conversations…")
         self.search_input.textChanged.connect(self._apply_filter)
         root.addWidget(self.search_input)
@@ -110,8 +117,8 @@ class ModernSidebar(QFrame):
         footer = QFrame()
         footer.setObjectName("sidebarFooter")
         footer_layout = QVBoxLayout(footer)
-        footer_layout.setContentsMargins(0, 8, 0, 0)
-        footer_layout.setSpacing(8)
+        footer_layout.setContentsMargins(0, 6, 0, 0)
+        footer_layout.setSpacing(2)
 
         self.skills_memory_btn = QPushButton("Skills && Memory")
         self.skills_memory_btn.setObjectName("sidebarFooterBtn")
@@ -177,6 +184,9 @@ class ModernSidebar(QFrame):
             if query and query not in title.lower() and query not in str(session.get("session_id") or "").lower():
                 continue
             count = int(session.get("message_count") or 0)
+            sid = str(session.get("session_id") or "")
+            if not query and count == 0 and sid != self._active_session_id and title.lower().startswith("cli session"):
+                continue
             stamp = _relative_time(session.get("updated_at") or session.get("created_at"))
             item = QListWidgetItem(f"{title}\n{count} msgs · {stamp}")
             item.setData(Qt.ItemDataRole.UserRole, str(session.get("session_id") or ""))

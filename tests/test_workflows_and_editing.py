@@ -184,8 +184,10 @@ def test_edit_file_surgical_replace_ambiguity_and_rollback(tmp_path):
     )
     assert ok.success is True
     assert "return 10" in target.read_text(encoding="utf-8")
-    assert (tmp_path / "module.py.bak").is_file()
-    assert stat.S_IMODE((tmp_path / "module.py.bak").stat().st_mode) == 0o600
+    backup_path = Path(ok.metadata["backup"])
+    assert ok.metadata.get("backup_id")
+    assert backup_path.is_file()
+    assert stat.S_IMODE(backup_path.stat().st_mode) == 0o600
 
     ambiguous = tool.execute(
         {"path": str(target), "old_text": "    return", "new_text": "    return 0"}

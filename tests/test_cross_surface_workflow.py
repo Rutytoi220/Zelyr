@@ -971,6 +971,7 @@ async def test_verified_cross_surface_run_completes_desktop_step_and_records_fil
 
     exp_rec = ws_info["expected_result"]["expected_record"]
     seen_tools_after_md: list[int] = []
+    turn_user_prompts: list[dict[str, object]] = []
     turn = 0
 
     async def mock_stream(payload, *_a, **_kw):
@@ -979,6 +980,21 @@ async def test_verified_cross_surface_run_completes_desktop_step_and_records_fil
         tools_len = len(payload.get("tools") or [])
         if ws_info["report_md_path"].exists():
             seen_tools_after_md.append(tools_len)
+            u_msgs = [
+                str(m.get("content", ""))
+                for m in (payload.get("messages") or [])
+                if isinstance(m, dict) and m.get("role") == "user" and not str(m.get("content", "")).startswith("[SYSTEM")
+            ]
+            joined = " ".join(u_msgs)
+            turn_user_prompts.append(
+                {
+                    "turn": turn,
+                    "tools_len": tools_len,
+                    "user_count": len(u_msgs),
+                    "len": len(joined),
+                    "head": joined[:100],
+                }
+            )
         seq = [
             ("b0", "interact_with_browser", {"action": "open_tab", "url": "http://127.0.0.1:43210/"}),
             ("c0", "execute_command", {"command": "curl -sS http://127.0.0.1:43210/api/records/REC-204"}),
@@ -1027,7 +1043,30 @@ async def test_verified_cross_surface_run_completes_desktop_step_and_records_fil
     assert rc == 0
     # Tools MUST remain enabled after report.md satisfied --verify until Step 4 desktop actions + post-capture finish,
     # then disable cleanly for the synthesis turn.
-    assert len(seen_tools_after_md) >= 4 and all(n > 0 for n in seen_tools_after_md[:3]) and seen_tools_after_md[-1] == 0
+    if not (len(seen_tools_after_md) >= 4 and all(n > 0 for n in seen_tools_after_md[:3]) and seen_tools_after_md[-1] == 0):
+        import os as _os
+        from zelyr.engine.execution_ledger import (
+            _assess_desktop_verification_state as _assess_dvs,
+            has_remaining_explicit_steps as _hres,
+        )
+        from zelyr.engine.edge_profile import resolve_runtime_profile as _rrp
+
+        _last_u = turn_user_prompts[-1] if turn_user_prompts else {}
+        _dvs = _assess_dvs(orch.current_ledger)
+        _rem = _hres(prompt, orch.current_ledger)
+        _prof = _rrp(str(getattr(orch, "model", "") or ""), config=None)
+        _diag = (
+            f"seen_tools_after_md={seen_tools_after_md} "
+            f"desktop_ver_state={_dvs} "
+            f"has_remaining_explicit_steps={_rem} "
+            f"prompt_len={len(prompt)} last_user_msg={_last_u} "
+            f"ZELYR_RUNTIME_PROFILE={_os.environ.get('ZELYR_RUNTIME_PROFILE')!r} "
+            f"resolved_profile={_prof.profile_name}({_prof.reason}) "
+            f"has_unresolved={orch.current_ledger.has_unresolved_failures()}"
+        )
+    else:
+        _diag = ""
+    assert len(seen_tools_after_md) >= 4 and all(n > 0 for n in seen_tools_after_md[:3]) and seen_tools_after_md[-1] == 0, _diag
 
     cli_json = json.loads(capsys.readouterr().out.strip())
     assert cli_json["root_execution_status"] == "completed"

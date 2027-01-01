@@ -12,36 +12,44 @@ TINY_MODEL_RE = re.compile(r"(?:^|[:\-_/])(?:0\.6b|1b|1\.5b|1\.7b|2b)(?=$|[:\-_/
 
 TOOL_BUCKETS: Dict[str, tuple[str, ...]] = {
     "coding": (
-        "manage_workspace_file",
-        "execute_command",
-        "search_code",
+        "shell",
+        "file_read",
+        "file_search",
         "edit_file",
+        "file_write",
+        "manage_workspace_file",
+        "search_code",
         "git_workspace",
         "run_tests",
-        "manage_dev_server",
+    ),
+    "files": (
+        "shell",
+        "file_search",
+        "file_read",
+        "file_write",
     ),
     "browser": (
         "interact_with_browser",
         "web_search",
         "fetch_web_page",
-        "execute_command",
+        "shell",
     ),
     "desktop": (
         "manage_desktop_window",
         "desktop_control",
         "capture_screen",
-        "execute_command",
+        "shell",
     ),
     "wiring": (
         "configure_zelyr",
-        "manage_workspace_file",
-        "execute_command",
+        "shell",
     ),
     "general": (
-        "execute_command",
-        "manage_workspace_file",
-        "configure_zelyr",
-        "search_code",
+        "shell",
+        "file_read",
+        "file_search",
+        "file_write",
+        "system_info",
     ),
 }
 
@@ -58,16 +66,31 @@ BUCKET_KEYWORDS: Dict[str, tuple[str, ...]] = {
         "desktop", "window", "hyprland", "screenshot", "capture_screen", "cursor",
         "mouse", "click button", "monitor", "dp-1", "edp-1", "focus",
     ),
+    "files": (
+        "folder", "directory", "downloads", "pdf", "essay", "find", "where",
+        "locate", "move", "organize", "sort", "delete", "junk", "log", "crash",
+        "file", "files", "backup", "disk", "clean",
+    ),
     "coding": (
-        "file", "code", "repo", "repository", "git", "test", "pytest", "unittest",
-        "bug", "fix", "patch", "edit", "script", ".py", ".js", ".html", ".json", ".txt",
+        "code", "repo", "repository", "git", "test", "pytest", "unittest",
+        "bug", "fix", "patch", "edit", "script", ".py", ".js", ".html", ".json",
         "server", "write", "read", "create",
     ),
 }
 
 
-def should_use_compact_mode(model_name: Optional[str], *, explicit: Optional[bool] = None) -> bool:
-    """Return True when compact tool diet mode should be enabled."""
+def should_use_compact_mode(
+    model_name: Optional[str],
+    *,
+    explicit: Optional[bool] = None,
+    config: Optional[Any] = None,
+) -> bool:
+    """Return True when compact tool diet mode should be enabled.
+
+    Defers to :func:`zelyr.engine.edge_profile.resolve_runtime_profile` when
+    ``explicit`` and ``ZELYR_COMPACT_TOOLS`` are unset so runtime profile
+    selection has a single source of truth.
+    """
     if explicit is True:
         return True
     if explicit is False:
@@ -77,6 +100,14 @@ def should_use_compact_mode(model_name: Optional[str], *, explicit: Optional[boo
         return True
     if env_raw in ("0", "false", "no", "off"):
         return False
+    try:
+        from zelyr.engine.edge_profile import resolve_runtime_profile
+
+        prof = resolve_runtime_profile(str(model_name or ""), config=config)
+        if prof.is_edge:
+            return True
+    except Exception:
+        pass
     return bool(TINY_MODEL_RE.search(str(model_name or "").strip()))
 
 

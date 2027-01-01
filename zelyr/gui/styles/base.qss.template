@@ -30,17 +30,16 @@ QLineEdit, QTextEdit, QPlainTextEdit, QComboBox {
 
 QComboBox::drop-down {
     subcontrol-origin: padding;
-    subcontrol-position: top right;
-    width: 24px;
-    border-left: none;
+    subcontrol-position: center right;
+    width: 22px;
+    border: none;
+    background: transparent;
 }
 
 QComboBox::down-arrow {
-    image: none;
-    border-left: 5px solid transparent;
-    border-right: 5px solid transparent;
-    border-top: 5px solid @text_muted@;
-    margin-right: 8px;
+    image: url(@icons_dir@/chevron-down.svg);
+    width: 12px;
+    height: 12px;
 }
 
 QComboBox QAbstractItemView {
@@ -984,11 +983,11 @@ QPushButton#settings_btn:pressed {
    zelyr.org Desktop Redesign
    ========================================================================= */
 #mainCanvas, #workspacePane, QMainWindow {
-    background: #0d0e14;
+    background: #0b0b12;
 }
 #modernSidebar {
-    background: #13141f;
-    border-right: 1px solid #26283b;
+    background: #0f1018;
+    border-right: 1px solid rgba(255, 255, 255, 0.07);
 }
 #sidebarBrandZ, #sidebarBrandName {
     background: transparent;
@@ -1006,25 +1005,84 @@ QPushButton#settings_btn:pressed {
 }
 #sidebarCollapseBtn, #drawerCloseBtn {
     background: transparent;
-    border: 1px solid #26283b;
+    border: 1px solid rgba(255, 255, 255, 0.09);
     color: #9898b0;
     border-radius: 8px;
+    padding: 0;
+    font-size: 15px;
+    font-weight: 600;
+}
+#sidebarCollapseBtn:hover, #drawerCloseBtn:hover {
+    border: 1px solid rgba(167, 139, 250, 0.45);
+    color: #f4f4f6;
+    background: rgba(167, 139, 250, 0.08);
 }
 #newChatBtn {
-    background: #a78bfa;
-    color: #0d0e14;
-    border: 1px solid #a78bfa;
-    border-radius: 10px;
-    padding: 10px 14px;
-    font-weight: 700;
+    background: rgba(167, 139, 250, 0.14);
+    color: #e9e4ff;
+    border: 1px solid rgba(167, 139, 250, 0.28);
+    border-radius: 9px;
+    padding: 0 12px;
+    min-height: 36px;
+    max-height: 36px;
+    font-size: 13px;
+    font-weight: 600;
 }
-#conversationSearch, #presetSelector, #workspaceModelCombo, #workspaceContextCombo, #conversationTitleEdit {
-    background: #181926;
+#newChatBtn:hover {
+    background: rgba(167, 139, 250, 0.24);
+    border: 1px solid rgba(167, 139, 250, 0.50);
+}
+#newChatBtn:pressed {
+    background: rgba(167, 139, 250, 0.32);
+}
+#conversationSearch {
+    background: rgba(255, 255, 255, 0.04);
     color: #f4f4f6;
-    border: 1px solid #26283b;
-    border-radius: 10px;
-    padding: 6px 10px;
-    min-height: 34px;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    padding: 4px 10px;
+    min-height: 32px;
+    font-size: 13px;
+}
+#conversationSearch:focus {
+    background: #141520;
+    border: 1px solid rgba(167, 139, 250, 0.55);
+}
+#presetSelector, #workspaceModelCombo, #workspaceContextCombo, #conversationTitleEdit, #autonomyToggleButton {
+    background: transparent;
+    color: #d7d7e2;
+    border: none;
+    border-radius: 8px;
+    padding: 4px 8px;
+    min-height: 30px;
+    max-height: 32px;
+    font-size: 13px;
+}
+#conversationTitleEdit {
+    color: #f4f4f8;
+    font-weight: 600;
+}
+#presetSelector:hover, #workspaceModelCombo:hover, #workspaceContextCombo:hover, #conversationTitleEdit:hover, #autonomyToggleButton:hover {
+    background: rgba(255, 255, 255, 0.06);
+    color: #f4f4f8;
+}
+#conversationTitleEdit:focus, #workspaceModelCombo:focus, #workspaceContextCombo:focus {
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(167, 139, 250, 0.45);
+}
+#thinkingToggleBtn {
+    background: rgba(167, 139, 250, 0.14);
+    color: #c4b5fd;
+    border: none;
+    border-radius: 14px;
+    padding: 4px 12px;
+    min-height: 28px;
+    max-height: 30px;
+    font-size: 12px;
+    font-weight: 600;
+}
+#thinkingToggleBtn:hover {
+    background: rgba(167, 139, 250, 0.22);
 }
 #conversationList {
     background: transparent;
@@ -1198,72 +1256,110 @@ QPushButton#settings_btn:pressed {
     font-weight: 700;
 }
 #thinkingToggleBtn {
-    background: #181926;
-    border: 1px solid #26283b;
-    border-radius: 10px;
+    background-color: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 14px;
     color: #9898b0;
-    padding: 6px 12px;
+    padding: 0 12px;
+    height: 28px;
     font-size: 12px;
 }
 #thinkingToggleBtn[active="true"] {
-    border: 1px solid #a78bfa;
-    color: #a78bfa;
+    background-color: rgba(167, 139, 250, 0.14);
+    border: 1px solid rgba(167, 139, 250, 0.30);
+    color: #c4b5fd;
 }
-#welcomePage, #chatScrollWidget, #chatScrollArea {
-    background: #0d0e14;
+#chatScrollWidget, #chatScrollArea {
+    background-color: #07070d;
     border: none;
 }
 #welcomePill {
-    color: #a78bfa;
-    background: #181926;
-    border: 1px solid #26283b;
-    border-radius: 12px;
-    padding: 5px 12px;
+    color: #b49cff;
+    background-color: rgba(167, 139, 250, 0.08);
+    border: 1px solid rgba(167, 139, 250, 0.28);
+    border-radius: 14px;
+    padding: 5px 14px;
+    font-family: "JetBrains Mono", "Fira Code", monospace;
     font-size: 11px;
 }
 #welcomePage {
-    background: transparent;
+    background: qradialgradient(
+        cx: 0.5, cy: 0.36, radius: 0.55,
+        fx: 0.5, fy: 0.36,
+        stop: 0 rgba(167, 139, 250, 0.08),
+        stop: 0.55 rgba(167, 139, 250, 0.02),
+        stop: 1 rgba(7, 7, 13, 0.0)
+    );
     border: none;
 }
 #welcomeHero {
     background: transparent;
     border: none;
-    color: #f4f4f6;
-    font-size: 32px;
+    color: #f8f8fc;
+    font-size: 44px;
     font-weight: 800;
+    letter-spacing: -1.5px;
 }
 #welcomeTagline {
     background: transparent;
     border: none;
-    color: #9898b0;
-    font-size: 14px;
+    color: #a1a3b8;
+    font-size: 15px;
 }
 #autonomyDock {
-    background: #13141f;
-    border-left: 1px solid #26283b;
+    background: #0f1018;
+    border-left: 1px solid rgba(255, 255, 255, 0.07);
 }
 #autonomyDock QScrollArea, #autonomyDock QScrollArea > QWidget > QWidget {
     background: transparent;
     border: none;
 }
+#starterGridWrap {
+    background: transparent;
+    border: none;
+}
 #starterCard {
-    background: #181926;
-    border: 1px solid #26283b;
+    background-color: #0f101a;
+    border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 10px;
-    min-height: 72px;
 }
 #starterCard:hover {
-    border: 1px solid #a78bfa;
-    background: #1b1d2c;
+    background-color: #141624;
+    border: 1px solid rgba(167, 139, 250, 0.45);
+}
+#starterMeta {
+    background: transparent;
+    border: none;
+    color: #6f7288;
+    font-family: "JetBrains Mono", "Fira Code", monospace;
+    font-size: 10px;
+}
+#starterAction {
+    background: transparent;
+    border: none;
+    color: #8a8ca2;
+    font-family: "JetBrains Mono", "Fira Code", monospace;
+    font-size: 10px;
+}
+#starterAction[hovered="true"] {
+    color: #b49cff;
+}
+#starterIcon {
+    background: transparent;
+    border: none;
 }
 #starterTitle {
-    color: #f4f4f6;
+    background: transparent;
+    border: none;
+    color: #f4f4fa;
     font-weight: 700;
-    font-size: 13px;
+    font-size: 14px;
 }
 #starterDesc {
-    color: #9898b0;
-    font-size: 11px;
+    background: transparent;
+    border: none;
+    color: #8f91a6;
+    font-size: 12px;
 }
 #chatBubble {
     background: #181926;
@@ -1271,18 +1367,37 @@ QPushButton#settings_btn:pressed {
     border-radius: 12px;
 }
 #chatBubble[role="user"] {
-    background: #1b1d2c;
-    border: 1px solid #2c2f47;
+    background-color: #1c1e2e;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 14px;
+}
+#userBubbleRow {
+    background: transparent;
+    border: none;
 }
 #chatBubble[role="assistant"] {
-    background: #141520;
+    background-color: #0f101a;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 12px;
 }
 #bubbleText {
     background: transparent;
     border: none;
+    padding: 0px;
+    margin: 0px;
+    min-height: 0px;
+    color: #f4f4f6;
+}
+#bubbleUserText {
+    background: transparent;
+    border: none;
+    padding: 0px;
+    margin: 0px;
     color: #f4f4f6;
 }
 #assistantTurnLabel {
+    background: transparent;
+    border: none;
     color: #a78bfa;
     font-weight: 700;
 }
@@ -1306,6 +1421,7 @@ QPushButton#settings_btn:pressed {
     color: #7c809b;
     font-size: 12px;
     font-weight: 600;
+    padding: 0 2px;
 }
 #thinkingBody {
     color: #7c809b;
@@ -1355,18 +1471,44 @@ QPushButton#settings_btn:pressed {
     border-radius: 7px;
     padding: 5px 10px;
 }
+#composerCard QTextEdit {
+    background: transparent;
+    border: none;
+    color: #f4f4f8;
+    font-size: 14px;
+    padding: 8px 4px;
+}
+#composerIconBtn {
+    background: transparent;
+    border: none;
+    border-radius: 8px;
+    padding: 0;
+    margin: 0;
+}
+#composerIconBtn:hover {
+    background: rgba(255, 255, 255, 0.07);
+}
 #composerCard {
-    background: #181926;
-    border: 1px solid #2c2f47;
-    border-radius: 14px;
+    background-color: #0f101a;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 16px;
+}
+#composerCard:hover, #composerCard[focused="true"] {
+    border: 1px solid rgba(167, 139, 250, 0.45);
 }
 #composerSendBtn {
     background: #a78bfa;
-    color: #0d0e14;
+    color: #0b0b12;
     border: none;
-    border-radius: 10px;
-    font-size: 17px;
-    font-weight: 800;
+    border-radius: 11px;
+    padding: 0;
+    margin: 0;
+}
+#composerSendBtn:hover {
+    background: #b49cff;
+}
+#composerSendBtn:pressed {
+    background: #9071f6;
 }
 #composerSendBtn[streaming="true"] {
     background: #f87171;
