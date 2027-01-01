@@ -295,7 +295,9 @@ _TOOL_ACTION_HINT_RE = re.compile(
     r"|\b(?:file|files|directory|dir|folder|repo|repository|git|branch|commit"
     r"|shell|bash|cmd|command|terminal|script|pytest|test|tests|build|install"
     r"|web|url|http|https|search|browse|fetch|network|dns|ping|port|ip"
-    r"|window|desktop|clipboard|notification|media|memory|process|journal|log|system"
+    r"|window|desktop|clipboard|notification|media|memory|process|journal|log|logs|system"
+    r"|screen|screenshot|ui|gui|page|tab|browser|button|layout|display|render|visual|menu|modal"
+    r"|broken|clipped|overlap|misaligned|bug|issue|error|crash|glitch|weird|wrong|off"
     r"|list|read|write|create|edit|delete|remove|run|exec|execute|check|inspect"
     r"|find|open|close|fix|debug|save|remember|launch)\b"
     r")",
@@ -336,6 +338,10 @@ def select_edge_tools(
         w in q
         for w in ("window", "desktop", "focus", "launch app", "open app", "workspace", "monitor", "minimize", "maximize")
     )
+    is_visual_ui = any(
+        w in q
+        for w in ("screen", "screenshot", "ui", "gui", "layout", "display", "render", "visual", "button", "clipped", "overlap", "misaligned", "page", "tab")
+    )
     is_system = any(
         w in q
         for w in ("disk", "memory", "ram", "cpu", "uptime", "system info", "os info", "hardware", "gpu", "battery")
@@ -366,6 +372,17 @@ def select_edge_tools(
             "shell",
             "system_info",
             "file_search",
+            "execute_command",
+        )
+    elif is_visual_ui:
+        preferred_order = (
+            "capture_screen",
+            "interact_with_browser",
+            "interact_with_ui",
+            "manage_workspace_file",
+            "search_code",
+            "file_search",
+            "shell",
             "execute_command",
         )
     elif is_system:
@@ -432,6 +449,9 @@ def build_micro_system_prompt(
         return "\n".join(lines)
     lines.append("Local Linux assistant. Be concise. One tool call per step.")
     lines.append("If [Recent Files] or [Excerpt] is provided, use it directly; never guess filenames.")
+    lines.append(
+        "Observe first: for vague or visual/layout reports in any language, inspect actual state (screen, DOM, logs, or files) before diagnosing or fixing."
+    )
     if cwd:
         lines.append(f"CWD: {cwd} (use relative paths).")
     tool_names: list[str] = []
