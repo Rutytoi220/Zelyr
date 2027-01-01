@@ -16,6 +16,34 @@ The goal is always: *"I executed it, exercised the behavior, and verified the re
 
 ---
 
+## Persistent Memory, Task Queue & Autonomous Loop
+
+`TASKS.md` and `MEMORY.md` at the repo root are your persistent state across sessions and context compactions.
+
+### Startup & Compaction Recovery (Always Do This First)
+1. **Read line 1 of `TASKS.md` and obey `DESKTOP_ACCESS` strictly.**
+   - If it says `DESKTOP_ACCESS: OFF`, skip all live GUI, Hyprland, X11, screenshot, and browser-control tests.
+   - Only run desktop-dependent tests when line 1 says `DESKTOP_ACCESS: ON`.
+2. **Read `MEMORY.md` in full** to restore active state, completed tasks, benchmarks, disk budget, and known dead ends (do not retry listed dead ends).
+3. **Check workspace & disk state** (`git status -s`, and `du -sh` on model/Ollama directories before pulling any new model — tags share blobs, so do not just sum `ollama list` sizes).
+
+### Long-Term Memory (`MEMORY.md`)
+- Treat `MEMORY.md` as your source of truth across compactions.
+- Immediately after completing a task, hitting a dead end, or changing benchmarks/model disk usage, update `MEMORY.md` (`Active State`, `Environment & Disk Budget`, `Current Benchmarks`, `Completed Tasks`, `Known Dead Ends`, and `Next Action`) before starting the next task.
+- Mirror line 1's `DESKTOP_ACCESS` status in `MEMORY.md`.
+
+### Task Queue (`TASKS.md`)
+- Work through **Queue A** (`A-01`–`A-14`) in order until each task is marked `[x]` with passing verification commands.
+- When Queue A is finished, move straight into **Queue B** (continuous R&D backlog) and iterate on the highest-impact open loop.
+- Never tune prompts or rules on `held_out` eval splits — inspect and fix root causes using `dev` only, then score on `held_out` to catch regressions.
+
+### Resource & Safety Caps
+- **Model download cap:** Never exceed **200 GB** total across downloaded models. Always verify with `du -sh` first and log the updated total in `MEMORY.md`.
+- **Protected paths:** Never touch `~/.config/axiom` or CI release workflows (`publish.yml`, `build-all.yml`, `release.yml`).
+- **Git & verification:** Follow the headless-only, fail-closed, and zero-unprompted-git-mutation rules below. Verify every code change with `uv run pytest`, `uv run ruff check .`, and `git diff --check`.
+
+---
+
 ## 2. Discover the Project & Environment
 Before modifying code or running commands:
 1. **Inspect Repo Conventions & Documentation Index:** Read [`README.md`](README.md), [`pyproject.toml`](pyproject.toml), and the documentation hub [`docs/INDEX.md`](docs/INDEX.md). Prefer documented project commands over guessing generic workflows.
