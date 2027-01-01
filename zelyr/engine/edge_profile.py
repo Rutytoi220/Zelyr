@@ -575,12 +575,30 @@ def enforce_budget_8k(
         allowed_sys = max(24, max_system_and_tools - t_tok - 4)
         sys_msg["content"] = _truncate_to_tokens(str(sys_msg.get("content") or ""), allowed_sys)
 
-    # 3. History (capped <= max_history): drop oldest non-final messages first, then compact contents.
+    # 3. History (capped <= max_history): drop oldest non-anchor messages first, then compact contents.
     def _history_tokens() -> int:
         return sum(_estimate_msg_tokens(m) for m in history)
 
+    def _active_user_anchor_idx() -> Optional[int]:
+        for idx in range(len(history) - 1, -1, -1):
+            m = history[idx]
+            if isinstance(m, dict) and m.get("role") == "user" and not str(m.get("content", "")).startswith("[SYSTEM"):
+                return idx
+        return None
+
+    def _drop_oldest_history() -> bool:
+        if len(history) <= 1:
+            return False
+        anchor = _active_user_anchor_idx()
+        drop_idx = 1 if anchor == 0 else 0
+        if drop_idx < len(history):
+            history.pop(drop_idx)
+            return True
+        return False
+
     while len(history) > 1 and _history_tokens() > max_history:
-        history.pop(0)
+        if not _drop_oldest_history():
+            break
 
     if _history_tokens() > max_history:
         # Compact tool outputs first, then the remaining messages proportionally.
@@ -592,7 +610,8 @@ def enforce_budget_8k(
     # 4. Enforce global ceiling leaving response_reserve + min_headroom inside max_ctx.
     total_budget = max(256, max_ctx - response_reserve - min_headroom)
     while len(history) > 1 and (_sys_tools_tokens() + ctx_tokens + _history_tokens()) > total_budget:
-        history.pop(0)
+        if not _drop_oldest_history():
+            break
     while trimmed_tools and (_sys_tools_tokens() + ctx_tokens + _history_tokens()) > total_budget:
         trimmed_tools.pop()
     if (_sys_tools_tokens() + ctx_tokens + _history_tokens()) > total_budget and history:

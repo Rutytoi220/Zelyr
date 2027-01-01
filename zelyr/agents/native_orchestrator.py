@@ -3479,7 +3479,20 @@ class NativeOrchestrator:
                 tail = msgs
             max_msgs = max(2, edge_profile.max_history_turns * 2)
             if len(tail) > max_msgs:
-                tail = tail[-max_msgs:]
+                anchor_idx = next(
+                    (
+                        i
+                        for i in range(len(tail) - 1, -1, -1)
+                        if isinstance(tail[i], dict)
+                        and tail[i].get("role") == "user"
+                        and not str(tail[i].get("content", "")).startswith("[SYSTEM")
+                    ),
+                    None,
+                )
+                if anchor_idx is not None and anchor_idx < len(tail) - max_msgs:
+                    tail = [tail[anchor_idx], *tail[-(max_msgs - 1) :]]
+                else:
+                    tail = tail[-max_msgs:]
             budget_tools = list(payload.get("tools") or []) if edge_profile.use_native_tools else []
             enforced_msgs, enforced_tools, _budget_report = enforce_budget_8k(
                 [sys_msg, *tail],
