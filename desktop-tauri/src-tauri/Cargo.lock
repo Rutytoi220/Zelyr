@@ -4272,7 +4272,7 @@ dependencies = [
 
 [[package]]
 name = "zelyr-desktop"
-version = "1.6.0-alpha.1"
+version = "1.6.0-alpha.2"
 dependencies = [
  "reqwest 0.12.28",
  "serde",

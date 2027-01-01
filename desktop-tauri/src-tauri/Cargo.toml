@@ -1,6 +1,6 @@
 [package]
 name = "zelyr-desktop"
-version = "1.6.0-alpha.1"
+version = "1.6.0-alpha.2"
 description = "Zelyr local-first desktop shell"
 edition = "2021"
 
