@@ -105,6 +105,12 @@ Every tool call passes through `ExecutionPolicyEngine` with fail-closed shell au
 
 ---
 
+## Contributors
+
+- **Lxeeo2** (nobody)
+
+---
+
 ## License
 
 Distributed under the MIT License. See [`LICENSE`](LICENSE) for more information.
