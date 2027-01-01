@@ -192,3 +192,46 @@ When testing newly authored tools, adhere to the non-negotiable headless safegua
    uv run zelyr tool list
    uv run zelyr tool run inspect_git_status --args '{"repo_path": "."}'
    ```
+
+---
+
+## 6. Models, Providers & Dual-Era stdio MCP Presets
+
+### Local and remote Ollama
+
+```bash
+zelyr run "Summarize the repository status"
+zelyr run --base-url http://192.168.1.50:11434 "List system memory"
+```
+
+Inside the TUI:
+
+```text
+/ollama                     # show the active endpoint
+/ollama 192.168.1.50:11434  # switch to a remote Ollama host
+```
+
+Remote endpoints are validated by `validate_ollama_base_url`, and keep-alive/read timeouts resolve from `ZELYR_OLLAMA_KEEP_ALIVE` and `ZELYR_OLLAMA_READ_TIMEOUT`.
+
+### Cloud API keys
+
+```text
+/provider openrouter        # ollama | openrouter | openai | anthropic | custom
+/key                        # store a masked API key for the active provider
+```
+
+Keys are persisted to the config file with owner-only `0600` permissions and masked in status output.
+
+### Dual-era stdio MCP presets
+
+Zelyr's stdio bridge probes the stateless MCP `2026-07-28` `server/discover` method first (attaching `_meta.io.modelcontextprotocol/protocolVersion`), then falls back automatically to the legacy `initialize` + `notifications/initialized` handshake for older servers.
+
+```text
+/mcp list
+/mcp add git        # uvx mcp-server-git
+/mcp add fetch      # uvx mcp-server-fetch
+/mcp add filesystem # npx -y @modelcontextprotocol/server-filesystem <workspace>
+/mcp remove fetch
+```
+
+Bridged tools are marked external, so every MCP call still passes through `ExecutionPolicyEngine` and requires confirmation unless an explicit trusted policy allowlist is configured. The desktop `zelyr ui` Settings dialog exposes the same `git` / `fetch` / `filesystem` presets and writes them to `config.json`.

@@ -207,3 +207,130 @@ Zelyr supports both consuming external MCP servers and exposing Zelyr tools as a
 | Tool call blocked (`REQUIRE_CONFIRMATION` / `DENY`) | `zelyr policy explain <tool> --args '{...}'` | Inspect `reason_code` / `determining_rule_id`. For `--plan` workflows pass `--confirm`; in headless non-TTY runs explicit `ZELYR_AUTOPILOT=1` or confirmation is required. |
 | Interrupted task refuses auto-resume | `zelyr resume <id> --inspect` & `zelyr diagnose <id> --verify` | Cancelled tasks require `--confirm`; ambiguous post-dispatch mutating operations require state reconciliation or explicit `--allow-unverified-retry`. |
 | Suspected false success / missing output | `zelyr diagnose <id> --verify` | Compares model/tool reported output against independent `OutcomeVerifier` filesystem/state evidence and highlights `reported_only_unverified`. |
+
+---
+
+## 10. Daily Controls, Context & Memory/Skills
+
+Run `zelyr` to enter the full-screen TUI. The same surface is available explicitly via `zelyr chat` (TUI) and `zelyr repl` (inline streaming CLI).
+
+| Control | What it does |
+| :--- | :--- |
+| `Alt+H` / `Alt+L` | Move the cursor left / right; navigate modal panes |
+| `Alt+J` / `Alt+K` | Move down / up; recall composer and history entries |
+| `Esc` | Dismiss a modal or cancel the active stream |
+| `Ctrl+C` | Cancel generation, or exit when idle |
+| `Ctrl+P` / `?` | Open the command & keyboard-shortcut palette |
+| `Ctrl+T` | Toggle thinking mode on / off |
+| `Ctrl+Y` | Copy the last turn (scope follows `Copy Mode`) |
+| `/settings` | Open the interactive settings menu |
+| `/conversations` | Browse, switch, rename, or delete saved conversations |
+| `/skills` | List installed playbooks; `/skills <name>` shows the full recipe |
+| `/learn` / `/distill` | Distill successful session trajectories into reusable `SKILL.md` playbooks |
+| `/mcp` | Manage stdio MCP servers and presets (`list`, `add`, `remove`) |
+| `/context` / `/usage` | Inspect or set the context budget and show token/cost usage |
+| `/flow` / `/goal` | Generate, graph, install, and run workflows; manage durable goals |
+
+### Context & Copy Mode
+
+- `/context <tokens|16k|32k|64k|128k>` sets the session context budget. Zelyr defaults to **32,768 tokens** and reuses the prompt-prefix KV cache so repeated system prompts and conversation prefixes are not re-evaluated each turn. Operators on tighter hardware can lower it with `/context 16k`.
+- `Copy Mode` (`/copymode response|all`) controls whether `Ctrl+Y` copies only the assistant reply or the full transcript including tool output.
+
+### Memory & Skills
+
+- **`MEMORY.md`** — plain-text user, machine, and workflow facts (hard-capped at 2,000 characters) stored in the config directory. Edit it directly or let the agent update it through `manage_user_memory`.
+- **`SKILL.md` playbooks** — progressive-disclosure recipes. Only a compact `<available_skills>` index is injected into the system prompt; the full recipe loads on demand via `load_skill(name)`.
+- **`/learn [name]`** — distills the current session's successful tool trajectory into `<config_dir>/skills/<kebab-name>/SKILL.md` with valid YAML frontmatter (`name`, `description`, `triggers`) and numbered tool steps. The skill index refreshes immediately, so the new playbook is available on the next turn without restarting Zelyr. Deterministic trajectory extraction is used offline; a model-connected orchestrator can refine the body through its distillation hook.
+
+Built-in playbooks ship under `zelyr/skills_builtin/`; user playbooks live under `~/.config/zelyr/skills/`.
+
+### Session Continuity
+
+`zelyr chat --continue` resumes the most recent conversation, while `zelyr chat --resume <session_id>` reopens a specific durable session. The desktop GUI and TUI share the same session store.
+
+---
+
+## 11. Autonomy, Workflows & Remote Operations
+
+Zelyr can run as a bounded autonomous operator rather than a single-turn chat surface. All durable state uses owner-only (`0600` files, `0700` directories) paths under the configured data directory.
+
+- **Workflow nodes** support per-node `retries` / `retry_delay_ms`, `on_error` recovery branches, tool/branch/llm/notify/trajectory nodes, file-change/schedule/webhook/manual triggers, and a cycle-safe topology visualizer (`zelyr flow graph`).
+- **Approvals** pause confirmation-required remote/headless calls into `pending_approvals.json`; `/approve <id>` and `/deny <id>` execute through `ExecutionPolicyEngine`, while hard-denied destructive commands remain blocked even after approval.
+- **Remote channels** share a single policy-gated router. Configured tokens are stored `0600` and are never printed by `zelyr doctor` or briefing output.
+- **`zelyr doctor --json`** includes a secret-free `autonomy` block: SOUL/HEARTBEAT presence, workflow/goal/approval/checkpoint counts, and configured remote channels (booleans only).
+- **MCP federation** (`zelyr mcp serve`) advertises `repo_map`, `search_codebase`, `edit_file`, `run_tests`, `git_workspace`, `run_workflow`, `manage_goal`, `spawn_subagent`, and `parallel_subagents` through `tools/list` and dispatches them through `tools/call` under registry authorization and execution policy.
+- **Desktop HUD** (`zelyr ui`) includes an **Autonomy & Ops** panel for briefings, one-click workflow runs, goal stepping, and approval approve/deny actions.
+
+---
+
+## 12. CLI Reference
+
+```bash
+# Interfaces
+zelyr                    # full-screen TUI on a TTY; inline REPL otherwise
+zelyr chat               # explicit full-screen TUI
+zelyr repl               # explicit inline streaming CLI
+zelyr ui                 # PySide6 desktop GUI
+
+# One-shot autonomous runs (optional --base-url, --plan, --verify)
+zelyr run "Inspect open windows and list system memory"
+zelyr run --base-url http://192.168.1.50:11434 "Summarize repository status"
+zelyr run --plan --confirm --max-concurrency 2 "Verify config and generate report.txt"
+
+# Validation and diagnostics
+zelyr doctor
+zelyr config validate --strict
+zelyr model check
+zelyr env --model-check
+zelyr policy show
+zelyr policy explain manage_workspace_file --args '{"action": "write", "path": "a.txt", "content": "hi"}'
+
+# Executions, checkpoints, resume, and metrics
+zelyr executions --resumable
+zelyr checkpoint list
+zelyr resume <execution_id> --inspect
+zelyr diagnose <execution_id> --verify
+zelyr metrics [<execution_id>]
+
+# Tools and MCP gateway
+zelyr tool list
+zelyr tool run query_system_journal --args '{"lines": 10}'
+zelyr mcp serve
+
+# Remote shell token (0600, no secret in argv or logs)
+zelyr remote-shell init-token
+
+# Autonomy, workflows, goals, and remote channels
+zelyr init
+zelyr flow list
+zelyr flow generate 'run `pytest -q` and if it fails notify telegram'
+zelyr flow templates
+zelyr flow install-template repo-test-guard --as my-guard
+zelyr flow graph my-guard --mermaid
+zelyr flow run my-guard
+zelyr flow serve-webhooks --port 8787
+zelyr goal add "Ship the release" "inspect" "build" "verify"
+zelyr goal list
+zelyr goal step <goal_id>
+zelyr fix "Repair the failing parser test"
+zelyr undo --diff
+zelyr approve list
+zelyr approve allow <apr_id>
+zelyr approve deny <apr_id>
+zelyr briefing
+zelyr soul
+zelyr heartbeat
+zelyr bridge
+zelyr gateway pair
+zelyr gateway approve
+zelyr telegram setup --token <token> --chat-id <chat_id>
+zelyr discord setup --token <token> --channel-id <channel_id>
+zelyr stoat setup --token <token> --channel-id <channel_id>
+zelyr whatsapp setup --mode bridge --api-url <url> --token <token> --phone-number <number>
+
+# Status, tests, benchmarks
+zelyr status
+zelyr test
+python -m zelyr.eval --level 1
+python -m zelyr.eval --level 2 --live -m qwen3:8b --json benchmark_report.json
+```
