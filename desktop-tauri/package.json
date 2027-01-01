@@ -1,7 +1,7 @@
 {
   "name": "zelyr-desktop",
   "private": true,
-  "version": "1.6.0-alpha.2",
+  "version": "1.6.0-alpha.3",
   "packageManager": "pnpm@10.34.10",
   "type": "module",
   "scripts": {

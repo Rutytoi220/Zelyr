@@ -694,14 +694,15 @@ class TestDistributionMetadataIntegrity:
 
         if importlib.util.find_spec("build") is not None:
             outdir = tmp_path / "dist"
+            cmd = [
+                sys.executable,
+                str(REPO_ROOT / "scripts" / "build_dist.py"),
+            ]
+            if importlib.util.find_spec("setuptools") is not None:
+                cmd.append("--no-isolation")
+            cmd.extend(["--outdir", str(outdir)])
             proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(REPO_ROOT / "scripts" / "build_dist.py"),
-                    "--no-isolation",
-                    "--outdir",
-                    str(outdir),
-                ],
+                cmd,
                 cwd=REPO_ROOT,
                 capture_output=True,
                 text=True,

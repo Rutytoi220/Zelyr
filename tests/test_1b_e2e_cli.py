@@ -165,10 +165,10 @@ def test_e2e_zelyr_run_1b_policy_blocks_destructive_shell(tmp_path: Path) -> Non
 def test_live_ollama_1b_zelyr_run(tmp_path: Path) -> None:
     import re
 
+    if os.environ.get("ZELYR_REQUIRE_LIVE_1B") != "1":
+        pytest.skip("Set ZELYR_REQUIRE_LIVE_1B=1 to run the live Ollama 1B smoke test")
     model = _detect_live_1b_model()
-    if model is None and os.environ.get("ZELYR_REQUIRE_LIVE_1B") != "1":
-        pytest.skip("No local <=2.2B Ollama model detected")
-    assert model is not None
+    assert model is not None, "ZELYR_REQUIRE_LIVE_1B=1 set but no <=2.2B Ollama model detected"
     res = _run_zelyr_cli(
         tmp_path, ["--model", model, "Reply with only the word PONG"]
     )

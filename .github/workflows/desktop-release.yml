@@ -177,6 +177,8 @@ jobs:
         shell: bash
         run: |
           cd release-assets
+          find . -mindepth 2 -type f -exec mv -t . -- {} +
+          find . -mindepth 1 -type d -empty -delete
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
