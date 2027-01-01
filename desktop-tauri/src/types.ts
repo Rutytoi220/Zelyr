@@ -114,6 +114,11 @@ export interface UiSettings {
   show_thinking: boolean;
 }
 
+export interface StatusResponse {
+  ok: boolean;
+  data: Record<string, unknown>;
+}
+
 export interface SettingsResponse {
   ok: boolean;
   settings: UiSettings;

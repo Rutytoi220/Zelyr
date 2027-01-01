@@ -8,6 +8,7 @@ import type {
   SessionDetailResponse,
   SessionsResponse,
   SettingsResponse,
+  StatusResponse,
   StreamStartResult,
   UiSettings,
   UndoBackupResponse,
@@ -15,6 +16,7 @@ import type {
 
 export const api = {
   health: () => invoke<HealthResponse>("gateway_health"),
+  status: () => invoke<StatusResponse>("gateway_status"),
   models: () => invoke<ModelsResponse>("gateway_models"),
   listSessions: () => invoke<SessionsResponse>("gateway_list_sessions"),
   getSession: (sessionId: string) =>

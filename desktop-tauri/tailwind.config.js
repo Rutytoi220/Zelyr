@@ -4,15 +4,15 @@ export default {
   theme: {
     extend: {
       colors: {
-        obsidian: "#07070d",
+        obsidian: "#09090d",
         surface: "#0f101a",
         elevated: "#141624",
         userpill: "#1c1e2e",
         accent: "#a78bfa",
         "accent-hover": "#b49cff",
         ink: "#f4f4fa",
-        muted: "#8f91a6",
-        faint: "#6f7288",
+        muted: "#a1a1b5",
+        faint: "#6f7187",
       },
       fontFamily: {
         sans: ["Inter", "ui-sans-serif", "system-ui", "-apple-system", "sans-serif"],

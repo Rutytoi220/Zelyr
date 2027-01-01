@@ -6,12 +6,12 @@
   color-scheme: dark;
   --ease-hypr: cubic-bezier(0.05, 0.9, 0.1, 1);
   --ease-hypr-settle: cubic-bezier(0.16, 1, 0.3, 1);
-  --dur-fast: 140ms;
-  --dur-panel: 200ms;
-  --glass-bg: rgba(12, 13, 22, 0.72);
-  --glass-bg-dense: rgba(10, 11, 18, 0.84);
+  --dur-fast: 75ms;
+  --dur-panel: 180ms;
+  --glass-bg: rgba(15, 15, 23, 0.72);
+  --glass-bg-dense: rgba(9, 9, 14, 0.84);
   --glass-border: rgba(255, 255, 255, 0.07);
-  --glass-specular: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  --glass-specular: inset 0 1px 0 rgba(255, 255, 255, 0.04);
 }
 
 html,
@@ -19,8 +19,8 @@ body,
 #root {
   height: 100%;
   margin: 0;
-  background: #07070d;
-  color: #f4f4fa;
+  background: #09090d;
+  color: #f4f4f9;
   font-family: Inter, ui-sans-serif, system-ui, -apple-system, sans-serif;
 }
 
@@ -35,14 +35,15 @@ textarea {
 button:focus-visible,
 select:focus-visible {
   box-shadow: 0 0 0 2px rgba(167, 139, 250, 0.35);
+  transition: none;
 }
 
-/* Very restrained obsidian radial wash focused behind the hero */
+/* Restrained obsidian radial wash so the background never reads as flat black */
 .ambient-canvas {
   pointer-events: none;
   background:
-    radial-gradient(560px circle at 50% 30%, rgba(167, 139, 250, 0.075), transparent 65%),
-    radial-gradient(480px circle at 18% 20%, rgba(99, 102, 241, 0.045), transparent 65%);
+    radial-gradient(680px circle at 50% 28%, rgba(167, 139, 250, 0.085), transparent 65%),
+    radial-gradient(520px circle at 16% 18%, rgba(99, 102, 241, 0.05), transparent 65%);
 }
 
 /* Liquid glass surface tokens (include -webkit-backdrop-filter for WebKitGTK) */
@@ -83,6 +84,67 @@ select:focus-visible {
   transition: none !important;
 }
 
+/* Instant keyboard-focus indicators (no easing lag) */
+.kbd-focus {
+  position: relative;
+  box-shadow: inset 2px 0 0 0 #a78bfa;
+  background-color: rgba(167, 139, 250, 0.12) !important;
+  color: #f4f4f9 !important;
+  transition: none;
+}
+
+.kbd-focus-top {
+  background-color: rgba(167, 139, 250, 0.16) !important;
+  box-shadow: inset 0 0 0 1px rgba(167, 139, 250, 0.55);
+  color: #ede9fe !important;
+  transition: none;
+}
+
+.kbd-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(255, 255, 255, 0.035);
+  padding: 1px 6px;
+  font-family: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, monospace;
+  font-size: 10px;
+  line-height: 16px;
+  color: #8e90a8;
+  white-space: nowrap;
+}
+
+.control-pill {
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+}
+
+.command-row[data-kbd-focused="true"] {
+  background-color: rgba(255, 255, 255, 0.045);
+  transition: none;
+}
+
+.command-row[data-kbd-focused="true"]::before {
+  opacity: 1;
+}
+
+.command-row[data-kbd-focused="true"] .run-action {
+  color: #c4b5fd;
+  transform: translate(2px, -2px);
+}
+
+.composer-surface[data-zone-focused="true"] {
+  border-color: rgba(167, 139, 250, 0.42);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 0 0 1px rgba(167, 139, 250, 0.14);
+}
+
+.composer-surface.composer-focused {
+  border-color: rgba(167, 139, 250, 0.32);
+}
+
 /* Tactile press feedback for ghost controls and send button */
 .hypr-press {
   transition:
@@ -100,18 +162,18 @@ select:focus-visible {
 .command-panel {
   position: relative;
   overflow: hidden;
-  background-color: rgba(12, 13, 22, 0.75);
+  background-color: rgba(15, 15, 23, 0.72);
   -webkit-backdrop-filter: blur(16px) saturate(140%);
   backdrop-filter: blur(16px) saturate(140%);
   border: 1px solid rgba(255, 255, 255, 0.07);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
 }
 
 .command-row {
   position: relative;
   overflow: hidden;
   transition:
-    background-color var(--dur-fast) var(--ease-hypr),
+    background-color 140ms var(--ease-hypr),
     transform 110ms var(--ease-hypr);
 }
 
@@ -126,7 +188,7 @@ select:focus-visible {
     rgba(167, 139, 250, 0.1),
     transparent 68%
   );
-  transition: opacity var(--dur-fast) var(--ease-hypr);
+  transition: opacity 140ms var(--ease-hypr);
 }
 
 .command-row:hover,
@@ -136,7 +198,7 @@ select:focus-visible {
 }
 
 .command-row:active {
-  transform: scale(0.992);
+  transform: scale(0.995);
 }
 
 .command-row:hover::before,
@@ -146,8 +208,8 @@ select:focus-visible {
 
 .command-row .run-action {
   transition:
-    color var(--dur-fast) var(--ease-hypr),
-    transform var(--dur-fast) var(--ease-hypr);
+    color 140ms var(--ease-hypr),
+    transform 140ms var(--ease-hypr);
 }
 
 .command-row:hover .run-action,
@@ -157,43 +219,45 @@ select:focus-visible {
 }
 
 .composer-surface {
-  background-color: rgba(12, 13, 22, 0.85);
-  -webkit-backdrop-filter: blur(16px) saturate(140%);
-  backdrop-filter: blur(16px) saturate(140%);
+  background-color: rgba(15, 15, 23, 0.86);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  backdrop-filter: blur(18px) saturate(140%);
   border: 1px solid rgba(255, 255, 255, 0.08);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.05),
+    0 12px 32px -18px rgba(0, 0, 0, 0.9);
   transition:
     border-color var(--dur-fast) var(--ease-hypr),
     box-shadow var(--dur-fast) var(--ease-hypr);
 }
 
 .composer-surface:focus-within {
-  border-color: rgba(167, 139, 250, 0.45);
+  border-color: rgba(167, 139, 250, 0.42);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.07),
-    0 0 0 1px rgba(167, 139, 250, 0.16);
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 0 0 1px rgba(167, 139, 250, 0.14);
 }
 
 /* Directional GPU-only incoming message settle */
 @keyframes msgSettleUser {
   from {
     opacity: 0;
-    transform: translateX(6px) translateY(4px) scale(0.98);
+    transform: translateY(4px) scale(0.99);
   }
   to {
     opacity: 1;
-    transform: translateX(0) translateY(0) scale(1);
+    transform: translateY(0) scale(1);
   }
 }
 
 @keyframes msgSettleAssistant {
   from {
     opacity: 0;
-    transform: translateX(-4px) translateY(6px) scale(0.99);
+    transform: translateY(6px);
   }
   to {
     opacity: 1;
-    transform: translateX(0) translateY(0) scale(1);
+    transform: translateY(0);
   }
 }
 
@@ -207,7 +271,7 @@ select:focus-visible {
 
 /* Thought accordion chevron rotation + reveal */
 .thought-chevron {
-  transition: transform 180ms var(--ease-hypr);
+  transition: transform 160ms var(--ease-hypr);
 }
 
 .thought-chevron-open {
@@ -226,7 +290,7 @@ select:focus-visible {
 }
 
 .thought-body {
-  animation: thoughtReveal 180ms var(--ease-hypr-settle) both;
+  animation: thoughtReveal 160ms var(--ease-hypr-settle) both;
 }
 
 /* Sleek text-shimmer gradient sweep for Thinking label (no bouncing dots) */
@@ -242,11 +306,11 @@ select:focus-visible {
 .thinking-text-shimmer {
   background: linear-gradient(
     90deg,
-    #6f7288 0%,
-    #6f7288 35%,
+    #6f7187 0%,
+    #6f7187 35%,
     #d4c8ff 50%,
-    #6f7288 65%,
-    #6f7288 100%
+    #6f7187 65%,
+    #6f7187 100%
   );
   background-size: 220% 100%;
   -webkit-background-clip: text;
@@ -280,7 +344,7 @@ select:focus-visible {
     animation: none;
   }
   .thinking-text-shimmer {
-    color: #8f91a6;
+    color: #a1a1b5;
     background: none;
   }
   .sidebar-animate,

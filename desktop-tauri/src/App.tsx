@@ -4,20 +4,27 @@ import {
   Folder,
   GitBranch,
   LayoutGrid,
-  PanelLeftClose,
   PanelLeftOpen,
-  Plus,
+  PanelRight,
   RefreshCw,
-  Search,
-  Send,
-  Settings,
-  Sparkles,
   Terminal,
-  Trash2,
   X,
 } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { Markdown } from "./components/Markdown";
+import { Sidebar } from "./components/Sidebar";
+import { TopControls } from "./components/TopControls";
+import { Composer } from "./components/Composer";
+import { ShortcutSettingsModal } from "./components/ShortcutSettingsModal";
+import { StatusPopover } from "./components/StatusPopover";
+import { AutonomyDrawer } from "./components/AutonomyDrawer";
+import { useKeybindings } from "./hooks/useKeybindings";
+import {
+  eventToCombo,
+  formatCombo,
+  normalizeCombo,
+  type KeybindingId,
+} from "./lib/keybindings";
 import { api } from "./lib/api";
 import type {
   ChatStreamEvent,
@@ -66,6 +73,12 @@ const STARTERS = [
   },
 ] as const;
 
+type FocusZone = "sidebar" | "actions" | "composer" | "top";
+type TypingField = "composer" | "search" | null;
+type ContextSize = "32k" | "64k" | "128k";
+
+const TOP_CONTROL_COUNT = 3;
+
 export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(() =>
     typeof window !== "undefined" ? window.innerWidth >= 760 : true,
@@ -83,7 +96,7 @@ export default function App() {
 
   const [models, setModels] = useState<string[]>([]);
   const [activeModel, setActiveModel] = useState<string>("gemma4:e4b");
-  const [contextSize, setContextSize] = useState<"32k" | "64k" | "128k">("128k");
+  const [contextSize, setContextSize] = useState<ContextSize>("128k");
   const [thinkingOn, setThinkingOn] = useState(true);
 
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
@@ -98,13 +111,27 @@ export default function App() {
   const [settings, setSettings] = useState<UiSettings>(DEFAULT_UI_SETTINGS);
   const [waylandBackends, setWaylandBackends] = useState<string[]>([]);
   const [settingsNote, setSettingsNote] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [autonomyOpen, setAutonomyOpen] = useState(false);
 
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [thinkingElapsed, setThinkingElapsed] = useState(0);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
+  // Keyboard-navigation state (HJKL + arrows, instant logical focus).
+  const [focusZone, setFocusZone] = useState<FocusZone>("composer");
+  const [editing, setEditing] = useState<TypingField>(null);
+  const [sidebarIdx, setSidebarIdx] = useState(0);
+  const [actionsIdx, setActionsIdx] = useState(0);
+  const [topIdx, setTopIdx] = useState(0);
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [modelMenuIdx, setModelMenuIdx] = useState(0);
+
+  const { bindings, setBinding, resetBindings } = useKeybindings();
+
   const composerRef = useRef<HTMLTextAreaElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
   const scrollEndRef = useRef<HTMLDivElement>(null);
   const streamTargetIdxRef = useRef<number | null>(null);
 
@@ -160,6 +187,20 @@ export default function App() {
     }, 100);
     return () => window.clearInterval(id);
   }, [sending]);
+
+  // Sync real DOM focus with the logical keyboard editing state.
+  useEffect(() => {
+    if (editing === "composer") {
+      composerRef.current?.focus();
+    } else if (editing === "search") {
+      searchRef.current?.focus();
+    } else {
+      const active = document.activeElement as HTMLElement | null;
+      if (active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA")) {
+        active.blur();
+      }
+    }
+  }, [editing]);
 
   // Listen for live SSE events forwarded from Rust (bearer token never leaves Rust).
   useEffect(() => {
@@ -249,6 +290,9 @@ export default function App() {
     setMessages([]);
     setExpandedThoughts({});
     setErrorBanner(null);
+    setModelMenuOpen(false);
+    setFocusZone("composer");
+    setEditing("composer");
     composerRef.current?.focus();
   }, []);
 
@@ -270,32 +314,9 @@ export default function App() {
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
-  // Keyboard shortcuts: strictly 0ms instantaneous state changes.
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const key = e.key.toLowerCase();
-      if ((e.ctrlKey || e.metaKey) && key === "b") {
-        e.preventDefault();
-        setSidebarInstant(true);
-        setSidebarOpen((v) => !v);
-      } else if ((e.ctrlKey || e.metaKey) && key === "n") {
-        e.preventDefault();
-        handleNewChat();
-      } else if ((e.ctrlKey || e.metaKey) && key === "k") {
-        e.preventDefault();
-        composerRef.current?.focus();
-      } else if (e.key === "Escape") {
-        setSettingsOpen(false);
-        setErrorBanner(null);
-        composerRef.current?.focus();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleNewChat]);
-
   const openSession = useCallback(async (sid: string) => {
     setErrorBanner(null);
+    setModelMenuOpen(false);
     try {
       const detail = await api.getSession(sid);
       setActiveSessionId(detail.session.session_id);
@@ -326,6 +347,9 @@ export default function App() {
       if (!text || sending) return;
       setDraft("");
       setErrorBanner(null);
+      setModelMenuOpen(false);
+      setFocusZone("composer");
+      setEditing("composer");
       setSending(true);
       const placeholderIdx = messages.length + 1;
       streamTargetIdxRef.current = placeholderIdx;
@@ -373,6 +397,8 @@ export default function App() {
       } finally {
         streamTargetIdxRef.current = null;
         setSending(false);
+        setFocusZone("composer");
+        setEditing("composer");
         composerRef.current?.focus();
       }
     },
@@ -399,6 +425,8 @@ export default function App() {
 
   const openSettings = useCallback(() => {
     setSettingsNote(null);
+    setModelMenuOpen(false);
+    setEditing(null);
     setSettingsOpen(true);
     void api
       .getSettings()
@@ -488,129 +516,350 @@ export default function App() {
     });
   }, [sessions, search, activeSessionId]);
 
+  const clampedSidebarIdx = filteredSessions.length
+    ? Math.min(Math.max(sidebarIdx, 0), filteredSessions.length - 1)
+    : 0;
+
   const modelOptions = useMemo(() => {
     const list = [activeModel, ...models].filter(Boolean);
     return Array.from(new Set(list));
   }, [activeModel, models]);
+
+  // ---- Keyboard navigation actions -------------------------------------
+
+  const openModelMenu = useCallback(() => {
+    setEditing(null);
+    setModelMenuOpen(false);
+    setFocusZone("top");
+    setTopIdx(0);
+    setModelMenuIdx(Math.max(0, modelOptions.indexOf(activeModel)));
+    setModelMenuOpen(true);
+  }, [modelOptions, activeModel]);
+
+  const selectModel = useCallback((model: string) => {
+    setActiveModel(model);
+    setModelMenuOpen(false);
+    setFocusZone("top");
+    setTopIdx(0);
+  }, []);
+
+  const cycleContext = useCallback(() => {
+    setContextSize((prev) => (prev === "32k" ? "64k" : prev === "64k" ? "128k" : "32k"));
+  }, []);
+
+  const toggleThink = useCallback(() => {
+    setThinkingOn((v) => !v);
+  }, []);
+
+  const moveWithin = useCallback(
+    (dir: -1 | 1) => {
+      if (focusZone === "sidebar") {
+        const len = filteredSessions.length;
+        if (!len) return;
+        setSidebarIdx((prev) => (Math.min(prev, len - 1) + dir + len) % len);
+      } else if (focusZone === "actions") {
+        setActionsIdx((prev) => (prev + dir + STARTERS.length) % STARTERS.length);
+      } else if (focusZone === "top") {
+        setTopIdx((prev) => (prev + dir + TOP_CONTROL_COUNT) % TOP_CONTROL_COUNT);
+      }
+    },
+    [focusZone, filteredSessions.length],
+  );
+
+  const moveZone = useCallback(
+    (dir: -1 | 1) => {
+      const zones: FocusZone[] =
+        messages.length === 0
+          ? ["sidebar", "actions", "composer", "top"]
+          : ["sidebar", "composer", "top"];
+      const current = zones.includes(focusZone) ? focusZone : "composer";
+      const next = zones[(zones.indexOf(current) + dir + zones.length) % zones.length];
+      setModelMenuOpen(false);
+      setFocusZone(next);
+      if (next === "composer") {
+        setEditing("composer");
+      } else {
+        setEditing(null);
+        if (next === "sidebar" && !sidebarOpen) {
+          setSidebarInstant(true);
+          setSidebarOpen(true);
+        }
+      }
+    },
+    [focusZone, messages.length, sidebarOpen],
+  );
+
+  const activate = useCallback(() => {
+    if (focusZone === "sidebar") {
+      const session = filteredSessions[clampedSidebarIdx];
+      if (session) void openSession(session.session_id);
+    } else if (focusZone === "actions") {
+      const starter = STARTERS[Math.min(Math.max(actionsIdx, 0), STARTERS.length - 1)];
+      setFocusZone("composer");
+      void sendMessage(starter.prompt);
+    } else if (focusZone === "composer") {
+      setEditing("composer");
+    } else if (focusZone === "top") {
+      if (topIdx === 0) openModelMenu();
+      else if (topIdx === 1) cycleContext();
+      else toggleThink();
+    }
+  }, [
+    focusZone,
+    filteredSessions,
+    clampedSidebarIdx,
+    actionsIdx,
+    topIdx,
+    openSession,
+    sendMessage,
+    openModelMenu,
+    cycleContext,
+    toggleThink,
+  ]);
+
+  // Global keyboard handler: customisable shortcuts + HJKL/arrow navigation.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      // The shortcuts modal owns its own key handling.
+      if (shortcutsOpen) return;
+      if (settingsOpen) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          setSettingsOpen(false);
+        }
+        return;
+      }
+
+      const pressed = eventToCombo(e);
+      if (!pressed) return;
+      const is = (id: KeybindingId) => pressed === normalizeCombo(bindings[id]);
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      const typing =
+        tag === "INPUT" || tag === "TEXTAREA" || target?.isContentEditable === true;
+
+      // Modifier shortcuts stay active even while typing.
+      if (is("openShortcutSettings")) {
+        e.preventDefault();
+        setModelMenuOpen(false);
+        setEditing(null);
+        setShortcutsOpen(true);
+        return;
+      }
+      if (is("openSettings")) {
+        e.preventDefault();
+        openSettings();
+        return;
+      }
+      if (is("newChat")) {
+        e.preventDefault();
+        handleNewChat();
+        return;
+      }
+      if (is("toggleSidebar")) {
+        e.preventDefault();
+        setSidebarInstant(true);
+        setSidebarOpen((v) => !v);
+        return;
+      }
+      if (is("focusComposer")) {
+        e.preventDefault();
+        setModelMenuOpen(false);
+        setFocusZone("composer");
+        setEditing("composer");
+        return;
+      }
+      if (is("focusSearch")) {
+        e.preventDefault();
+        setModelMenuOpen(false);
+        setSidebarOpen(true);
+        setFocusZone("sidebar");
+        setEditing("search");
+        return;
+      }
+      if (is("openModelMenu")) {
+        e.preventDefault();
+        openModelMenu();
+        return;
+      }
+      if (is("toggleThink")) {
+        e.preventDefault();
+        toggleThink();
+        return;
+      }
+      if (is("toggleAutonomy")) {
+        e.preventDefault();
+        setModelMenuOpen(false);
+        setAutonomyOpen((v) => !v);
+        return;
+      }
+
+      // Escape closes menus and leaves text inputs (works while typing).
+      if (e.key === "Escape") {
+        if (autonomyOpen) {
+          e.preventDefault();
+          setAutonomyOpen(false);
+          return;
+        }
+        if (modelMenuOpen) {
+          e.preventDefault();
+          setModelMenuOpen(false);
+          setFocusZone("top");
+          setTopIdx(0);
+          return;
+        }
+        if (editing) {
+          e.preventDefault();
+          setEditing(null);
+          return;
+        }
+        if (errorBanner) {
+          e.preventDefault();
+          setErrorBanner(null);
+        }
+        return;
+      }
+
+      // Inside a text field, letters and arrows behave as normal text input.
+      if (typing) return;
+
+      const key = e.key;
+      const navUp = is("navUp") || key === "ArrowUp";
+      const navDown = is("navDown") || key === "ArrowDown";
+      const navLeft = is("navLeft") || key === "ArrowLeft";
+      const navRight = is("navRight") || key === "ArrowRight";
+
+      if (modelMenuOpen) {
+        if (navUp || navDown) {
+          e.preventDefault();
+          const len = modelOptions.length;
+          if (len > 0) {
+            setModelMenuIdx(
+              (prev) =>
+                (Math.min(Math.max(prev, 0), len - 1) + (navUp ? -1 : 1) + len) % len,
+            );
+          }
+          return;
+        }
+        if (key === "Enter") {
+          e.preventDefault();
+          const choice =
+            modelOptions[Math.min(Math.max(modelMenuIdx, 0), modelOptions.length - 1)];
+          if (choice) selectModel(choice);
+          return;
+        }
+        if (navLeft || navRight) {
+          e.preventDefault();
+          setModelMenuOpen(false);
+          setFocusZone("top");
+          setTopIdx(0);
+        }
+        return;
+      }
+
+      if (navUp) {
+        e.preventDefault();
+        moveWithin(-1);
+        return;
+      }
+      if (navDown) {
+        e.preventDefault();
+        moveWithin(1);
+        return;
+      }
+      if (navLeft) {
+        e.preventDefault();
+        moveZone(-1);
+        return;
+      }
+      if (navRight) {
+        e.preventDefault();
+        moveZone(1);
+        return;
+      }
+      if (key === "Enter") {
+        e.preventDefault();
+        activate();
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    bindings,
+    shortcutsOpen,
+    settingsOpen,
+    autonomyOpen,
+    editing,
+    focusZone,
+    modelMenuOpen,
+    modelMenuIdx,
+    modelOptions,
+    errorBanner,
+    openSettings,
+    handleNewChat,
+    openModelMenu,
+    selectModel,
+    toggleThink,
+    moveWithin,
+    moveZone,
+    activate,
+  ]);
+
+  const zoneForShortcuts = focusZone === "top" && !modelMenuOpen ? topIdx : -1;
 
   return (
     <div className="relative flex h-screen w-screen overflow-hidden bg-obsidian text-ink">
       {/* Restrained ambient obsidian wash */}
       <div className="ambient-canvas fixed inset-0 z-0" aria-hidden="true" />
 
-      {/* Sidebar — GPU-composited transform/opacity overlay slide (zero width reflow) */}
-      <aside
-        data-instant={sidebarInstant ? "true" : "false"}
-        className={`glass-surface-dense sidebar-panel fixed inset-y-0 left-0 z-20 flex w-[236px] shrink-0 flex-col border-r border-white/[0.06] ${
-          sidebarInstant ? "" : "sidebar-animate"
-        } ${sidebarOpen ? "" : "sidebar-panel-closed"}`}
-        aria-hidden={!sidebarOpen}
-      >
-        <div className="flex h-11 items-center justify-between px-3.5">
-          <div className="flex items-center gap-1.5 whitespace-nowrap tracking-[-0.02em]">
-            <span className="text-[13px] font-semibold text-ink">
-              Z<span className="text-accent">.</span>
-            </span>
-            <span className="text-[13px] font-medium text-ink/90">Zelyr</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              setSidebarInstant(false);
-              setSidebarOpen(false);
-            }}
-            title="Hide sidebar (Ctrl+B)"
-            className="hypr-press flex h-7 w-7 items-center justify-center rounded-md text-faint hover:bg-white/[0.05] hover:text-ink"
-          >
-            <PanelLeftClose className="h-3.5 w-3.5" strokeWidth={1.75} />
-          </button>
-        </div>
-
-        <div className="px-2 pb-1.5">
-          <button
-            type="button"
-            onClick={handleNewChat}
-            className="hypr-press flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-[12.5px] font-medium text-ink/90 hover:bg-white/[0.05]"
-          >
-            <Plus className="h-3.5 w-3.5 text-accent" strokeWidth={2} />
-            <span>New chat</span>
-            <span className="ml-auto font-mono text-[10px] text-faint">^N</span>
-          </button>
-        </div>
-
-        <div className="px-2 pb-2">
-          <div className="flex h-7 items-center gap-2 rounded-md px-2.5 text-muted focus-within:bg-white/[0.04]">
-            <Search className="h-3 w-3 shrink-0 text-faint" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Filter sessions..."
-              className="w-full bg-transparent text-[12px] text-ink placeholder:text-faint focus:outline-none"
-            />
-          </div>
-        </div>
-
-        <div className="flex-1 space-y-px overflow-y-auto px-2 py-0.5">
-          {filteredSessions.map((s) => {
-            const active = s.session_id === activeSessionId;
-            return (
-              <div
-                key={s.session_id}
-                className={`group flex h-8 items-center gap-1 rounded-md px-2.5 text-[12.5px] transition-[background-color,color,transform] duration-100 active:scale-[0.99] ${
-                  active
-                    ? "bg-white/[0.06] font-medium text-ink"
-                    : "text-[#8f91a6] hover:bg-white/[0.03] hover:text-ink"
-                }`}
-              >
-                <button
-                  type="button"
-                  onClick={() => void openSession(s.session_id)}
-                  className="min-w-0 flex-1 truncate text-left"
-                >
-                  {s.title}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void deleteSession(s.session_id)}
-                  title="Delete session"
-                  className="hidden h-5 w-5 shrink-0 items-center justify-center rounded text-faint hover:bg-white/[0.08] hover:text-red-400 group-hover:flex"
-                >
-                  <Trash2 className="h-3 w-3" />
-                </button>
-              </div>
-            );
-          })}
-          {filteredSessions.length === 0 && (
-            <p className="px-2.5 py-3 font-mono text-[11px] text-faint/80">No sessions</p>
-          )}
-        </div>
-
-        <div className="flex h-10 items-center justify-between gap-2 border-t border-white/[0.06] px-3.5 font-mono text-[11px] text-faint">
-          <div className="flex min-w-0 items-center gap-2">
-            <span
-              className={`h-1.5 w-1.5 shrink-0 rounded-full ${health.online ? "bg-emerald-400" : "bg-amber-400"}`}
-            />
-            <span className="truncate">{health.online ? "Local" : "Offline"}</span>
-          </div>
-          <button
-            type="button"
-            onClick={openSettings}
-            title="Settings"
-            aria-label="Open settings"
-            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-faint transition-colors hover:bg-white/[0.06] hover:text-ink"
-          >
-            <Settings className="h-3.5 w-3.5" strokeWidth={1.75} />
-          </button>
-        </div>
-      </aside>
+      <Sidebar
+        open={sidebarOpen}
+        instant={sidebarInstant}
+        onHide={() => {
+          setSidebarInstant(false);
+          setSidebarOpen(false);
+        }}
+        onNewChat={handleNewChat}
+        search={search}
+        onSearchChange={setSearch}
+        searchRef={searchRef}
+        searchEditing={editing === "search"}
+        onSearchFocus={() => {
+          setFocusZone("sidebar");
+          setEditing("search");
+        }}
+        onSearchBlur={() => {
+          setEditing((prev) => (prev === "search" ? null : prev));
+        }}
+        sessions={filteredSessions}
+        activeSessionId={activeSessionId}
+        focusedIndex={clampedSidebarIdx}
+        zoneFocused={focusZone === "sidebar" && !editing}
+        onFocusSession={(index) => {
+          setFocusZone("sidebar");
+          setSidebarIdx(index);
+          setEditing(null);
+        }}
+        onOpenSession={(sid) => void openSession(sid)}
+        onDeleteSession={(sid) => void deleteSession(sid)}
+        healthOnline={health.online}
+        onOpenSettings={openSettings}
+        onOpenShortcuts={() => {
+          setModelMenuOpen(false);
+          setEditing(null);
+          setShortcutsOpen(true);
+        }}
+        onToggleAutonomy={() => setAutonomyOpen((v) => !v)}
+        bindings={bindings}
+      />
 
       {/* Main Column */}
       <main
-        className={`relative z-10 flex min-w-0 flex-1 flex-col ${sidebarOpen ? "md:pl-[236px]" : ""}`}
+        className={`relative z-10 flex min-w-0 flex-1 flex-col ${sidebarOpen ? "md:pl-[260px]" : ""}`}
       >
         {/* Ultra-thin Linear Top Bar */}
-        <header className="flex h-11 shrink-0 items-center gap-2 border-b border-white/[0.06] bg-[#07070d]/70 px-3 backdrop-blur-md sm:px-4">
+        <header className="relative z-30 flex h-11 shrink-0 items-center gap-2 border-b border-white/[0.06] bg-[#09090d]/70 px-3 backdrop-blur-md sm:px-4">
           {!sidebarOpen && (
             <button
               type="button"
@@ -618,7 +867,7 @@ export default function App() {
                 setSidebarInstant(false);
                 setSidebarOpen(true);
               }}
-              title="Show sidebar (Ctrl+B)"
+              title={`Show sidebar (${formatCombo(bindings.toggleSidebar)})`}
               className="hypr-press flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted hover:bg-white/[0.05] hover:text-ink"
             >
               <PanelLeftOpen className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -629,54 +878,52 @@ export default function App() {
             {activeTitle}
           </h1>
 
-          <div className="hidden flex-1 sm:block" />
+          <div className="flex-1" />
 
-          {/* Borderless ghost controls */}
-          <div className="flex min-w-0 shrink-0 items-center gap-1">
-            <select
-              value={activeModel}
-              onChange={(e) => setActiveModel(e.target.value)}
-              aria-label="Model"
-              className="h-7 min-w-0 max-w-[130px] cursor-pointer truncate rounded-md bg-transparent px-2 text-[12px] font-medium text-muted transition-colors duration-100 ease-zelyr hover:bg-white/[0.05] hover:text-ink focus:bg-white/[0.05] focus:outline-none sm:max-w-[180px]"
-            >
-              {modelOptions.map((m) => (
-                <option key={m} value={m} className="bg-[#0c0d16] text-ink">
-                  {m}
-                </option>
-              ))}
-            </select>
+          <StatusPopover
+            health={health}
+            activeModel={activeModel}
+            contextSize={contextSize}
+            thinkingOn={thinkingOn}
+            sessionsCount={sessions.length}
+            modelsCount={models.length}
+          />
 
-            <select
-              value={contextSize}
-              onChange={(e) => setContextSize(e.target.value as "32k" | "64k" | "128k")}
-              aria-label="Context window"
-              className="h-7 shrink-0 cursor-pointer rounded-md bg-transparent px-2 font-mono text-[11px] text-faint transition-colors duration-100 ease-zelyr hover:bg-white/[0.05] hover:text-muted focus:bg-white/[0.05] focus:outline-none"
-            >
-              <option value="32k" className="bg-[#0c0d16] text-ink">
-                32k
-              </option>
-              <option value="64k" className="bg-[#0c0d16] text-ink">
-                64k
-              </option>
-              <option value="128k" className="bg-[#0c0d16] text-ink">
-                128k
-              </option>
-            </select>
+          <button
+            type="button"
+            onClick={() => setAutonomyOpen((v) => !v)}
+            title={`Autonomy panel (${formatCombo(bindings.toggleAutonomy)})`}
+            aria-label="Toggle Autonomy panel"
+            className={`hypr-press flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-colors duration-75 ${
+              autonomyOpen
+                ? "bg-[#a78bfa]/15 text-[#c4b5fd]"
+                : "text-faint hover:bg-white/[0.05] hover:text-muted"
+            }`}
+          >
+            <PanelRight className="h-3.5 w-3.5" strokeWidth={1.75} />
+          </button>
 
-            <button
-              type="button"
-              onClick={() => setThinkingOn((v) => !v)}
-              title="Toggle reasoning display"
-              className={`hypr-press flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2 text-[12px] font-medium ${
-                thinkingOn
-                  ? "bg-[#a78bfa]/15 text-[#c4b5fd]"
-                  : "bg-transparent text-faint hover:bg-white/[0.05] hover:text-muted"
-              }`}
-            >
-              <Sparkles className="h-3 w-3" strokeWidth={1.75} />
-              <span>Think</span>
-            </button>
-          </div>
+          <TopControls
+            modelOptions={modelOptions}
+            activeModel={activeModel}
+            onSelectModel={selectModel}
+            modelMenuOpen={modelMenuOpen}
+            modelMenuIdx={modelMenuIdx}
+            onOpenModelMenu={openModelMenu}
+            onHoverModelIdx={setModelMenuIdx}
+            contextSize={contextSize}
+            onCycleContext={cycleContext}
+            thinkingOn={thinkingOn}
+            onToggleThink={toggleThink}
+            zoneFocused={focusZone === "top"}
+            focusedIndex={zoneForShortcuts}
+            onFocusControl={(index) => {
+              setFocusZone("top");
+              setTopIdx(index);
+              setEditing(null);
+            }}
+            bindings={bindings}
+          />
         </header>
 
         {/* Offline Banner */}
@@ -731,43 +978,54 @@ export default function App() {
               <h2 className="text-[42px] font-semibold leading-none tracking-[-0.04em] text-[#f8f8fc]">
                 Zelyr<span className="text-accent">.</span>
               </h2>
-              <p className="mt-2.5 text-[14px] tracking-[-0.01em] text-[#7c7f96]">
-                Your AI. Your machine. <span className="text-[#b49cff]">Your rules.</span>
+              <p className="mt-2.5 text-[14px] tracking-[-0.01em] text-[#a3a6bd]">
+                Your AI. Your machine. <span className="text-[#c4b5fd]">Your rules.</span>
               </p>
 
               {/* Unified Linear command panel */}
-              <div className="command-panel mt-7 w-full max-w-[600px] divide-y divide-white/[0.06] rounded-xl">
-                {STARTERS.map(({ index, title, desc, prompt, Icon }) => (
-                  <button
-                    key={index}
-                    type="button"
-                    onPointerMove={(e) => {
-                      const rect = e.currentTarget.getBoundingClientRect();
-                      e.currentTarget.style.setProperty("--mx", `${e.clientX - rect.left}px`);
-                      e.currentTarget.style.setProperty("--my", `${e.clientY - rect.top}px`);
-                    }}
-                    onClick={() => void sendMessage(prompt)}
-                    className="command-row flex w-full items-center gap-3.5 px-4 py-3 text-left"
-                  >
-                    <div className="relative z-10 flex shrink-0 items-center gap-3">
-                      <span className="font-mono text-[10.5px] text-faint">{index}</span>
-                      <Icon className="h-[15px] w-[15px] text-accent" strokeWidth={1.75} />
-                    </div>
-                    <div className="relative z-10 flex min-w-0 flex-1 flex-col sm:flex-row sm:items-baseline sm:gap-2.5">
-                      <span className="truncate text-[13px] font-medium tracking-[-0.01em] text-[#f4f4fa]">
-                        {title}
+              <div className="command-panel mt-7 w-full max-w-3xl divide-y divide-white/[0.06] rounded-xl">
+                {STARTERS.map(({ index, title, desc, prompt, Icon }, i) => {
+                  const focused = focusZone === "actions" && actionsIdx === i;
+                  return (
+                    <button
+                      key={index}
+                      type="button"
+                      data-kbd-focused={focused ? "true" : "false"}
+                      onPointerMove={(e) => {
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        e.currentTarget.style.setProperty("--mx", `${e.clientX - rect.left}px`);
+                        e.currentTarget.style.setProperty("--my", `${e.clientY - rect.top}px`);
+                      }}
+                      onClick={() => {
+                        setFocusZone("actions");
+                        setActionsIdx(i);
+                        setEditing(null);
+                        void sendMessage(prompt);
+                      }}
+                      className={`command-row flex w-full items-center gap-3.5 px-4 py-3 text-left ${
+                        focused ? "kbd-focus" : ""
+                      }`}
+                    >
+                      <div className="relative z-10 flex shrink-0 items-center gap-3">
+                        <span className="font-mono text-[10.5px] text-[#8c8fa6]">{index}</span>
+                        <Icon className="h-[15px] w-[15px] text-accent" strokeWidth={1.75} />
+                      </div>
+                      <div className="relative z-10 flex min-w-0 flex-1 flex-col sm:flex-row sm:items-baseline sm:gap-2.5">
+                        <span className="truncate text-[13px] font-medium tracking-[-0.01em] text-[#f4f4fa]">
+                          {title}
+                        </span>
+                        <span className="truncate text-[12px] text-[#a3a6bd]">{desc}</span>
+                      </div>
+                      <span className="run-action relative z-10 shrink-0 font-mono text-[10.5px] text-[#b0b3c8]">
+                        Run ↗
                       </span>
-                      <span className="truncate text-[12px] text-[#7c7f96]">{desc}</span>
-                    </div>
-                    <span className="run-action relative z-10 shrink-0 font-mono text-[10.5px] text-faint">
-                      Run ↗
-                    </span>
-                  </button>
-                ))}
+                    </button>
+                  );
+                })}
               </div>
             </div>
           ) : (
-            <div className="mx-auto flex w-full max-w-[68ch] flex-col gap-6 px-6 py-8">
+            <div className="mx-auto flex w-full max-w-3xl flex-col gap-7 px-6 py-8">
               {messages.map((m, idx) => {
                 if (m.role === "user") {
                   return (
@@ -775,25 +1033,20 @@ export default function App() {
                       key={idx}
                       className={`flex justify-end ${m.animate ? "msg-enter-user" : ""}`}
                     >
-                      <div className="max-w-[520px] whitespace-pre-wrap break-words rounded-2xl bg-white/[0.07] px-4 py-2.5 text-[14px] leading-relaxed text-ink">
+                      <div className="w-fit max-w-[78%] whitespace-pre-wrap break-words rounded-2xl rounded-tr-sm border border-violet-400/20 bg-violet-500/15 px-4 py-2.5 text-[14.5px] leading-relaxed text-[#f4f4f9]">
                         {m.content}
                       </div>
                     </div>
                   );
                 }
-                const isStreamingThis = sending && idx === messages.length - 1;
-                const thoughtExplicit = expandedThoughts[idx];
-                const thoughtOpen =
-                  thoughtExplicit !== undefined
-                    ? thoughtExplicit
-                    : isStreamingThis && thinkingOn && Boolean(m.thought);
+                const thoughtOpen = !!expandedThoughts[idx];
                 return (
                   <div
                     key={idx}
                     className={`flex flex-col gap-2 ${m.animate ? "msg-enter-assistant" : ""}`}
                   >
-                    <div className="flex items-center gap-3">
-                      <span className="text-[12px] font-medium tracking-[-0.01em] text-accent">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="mr-1 text-[12px] font-medium tracking-[-0.01em] text-[#a78bfa]">
                         Zelyr.
                       </span>
                       {m.thought && (
@@ -805,21 +1058,32 @@ export default function App() {
                               [idx]: !thoughtOpen,
                             }))
                           }
-                          className="inline-flex items-center gap-1 rounded px-1 py-0.5 font-mono text-[11px] text-faint transition-colors duration-100 hover:text-muted"
+                          aria-expanded={thoughtOpen}
+                          className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[10.5px] transition-colors duration-100 ${
+                            thoughtOpen
+                              ? "border-[#a78bfa]/30 bg-[#a78bfa]/10 text-[#c4b5fd]"
+                              : "border-white/[0.07] bg-white/[0.03] text-[#a1a1b5] hover:border-white/[0.12] hover:text-ink"
+                          }`}
                         >
                           <ChevronRight
                             className={`thought-chevron h-3 w-3 ${
                               thoughtOpen ? "thought-chevron-open" : ""
                             }`}
                           />
-                          Thought
+                          Thinking
                         </button>
                       )}
                     </div>
-                    {m.thought && thoughtOpen && (
-                      <p className="thought-body max-h-48 overflow-y-auto whitespace-pre-wrap border-l border-white/[0.08] pl-3.5 font-mono text-[12px] leading-[1.6] text-muted/90">
+                    {m.thought && (
+                      <div
+                        className={
+                          thoughtOpen
+                            ? "thought-body max-h-48 overflow-y-auto whitespace-pre-wrap border-l border-white/[0.08] pl-3.5 font-mono text-[12px] leading-[1.6] text-muted/90"
+                            : "hidden"
+                        }
+                      >
                         {m.thought}
-                      </p>
+                      </div>
                     )}
                     {m.tools && m.tools.length > 0 && (
                       <div className="flex flex-col gap-1.5">
@@ -835,14 +1099,21 @@ export default function App() {
                           return (
                             <div
                               key={t.id}
-                              className="overflow-hidden rounded-lg border border-white/[0.06] bg-white/[0.025]"
+                              className={`overflow-hidden border border-white/[0.07] ${
+                                open
+                                  ? "rounded-xl bg-white/[0.025]"
+                                  : "rounded-full bg-white/[0.03]"
+                              }`}
                             >
                               <button
                                 type="button"
                                 onClick={() =>
                                   setExpandedTools((prev) => ({ ...prev, [key]: !prev[key] }))
                                 }
-                                className="flex w-full items-center gap-2.5 px-3 py-2 text-left transition-colors duration-100 hover:bg-white/[0.03]"
+                                aria-expanded={open}
+                                className={`flex w-full items-center gap-2.5 text-left transition-colors duration-100 hover:bg-white/[0.04] ${
+                                  open ? "px-3 py-2" : "px-3 py-1.5"
+                                }`}
                               >
                                 <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotColor}`} />
                                 <span className="shrink-0 font-mono text-[11.5px] font-medium text-ink/90">
@@ -854,67 +1125,67 @@ export default function App() {
                                   </span>
                                 )}
                                 {!t.summary && <span className="flex-1" />}
-                                  {typeof t.duration_ms === "number" && (
-                                    <span className="shrink-0 font-mono text-[10.5px] text-faint">
-                                      {t.duration_ms}ms
-                                    </span>
-                                  )}
-                                  {t.backup_id && (
-                                    <span
-                                      className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[9.5px] uppercase tracking-wide ${
-                                        t.undo_status === "undone"
-                                          ? "bg-white/[0.06] text-muted"
-                                          : t.undo_status === "conflict" || t.undo_status === "failed"
-                                            ? "bg-red-500/15 text-red-300"
-                                            : "bg-accent/15 text-accent"
-                                      }`}
-                                    >
-                                      {t.undo_status === "undone"
-                                        ? "Undone"
-                                        : t.undo_status === "conflict"
-                                          ? "Conflict"
-                                          : t.undo_status === "failed"
-                                            ? "Failed"
-                                            : t.backup_action === "create"
-                                              ? "New file"
-                                              : "Backup"}
-                                    </span>
-                                  )}
-                                  <ChevronRight
-                                    className={`thought-chevron h-3.5 w-3.5 shrink-0 text-faint ${
-                                      open ? "thought-chevron-open" : ""
+                                {typeof t.duration_ms === "number" && (
+                                  <span className="shrink-0 font-mono text-[10.5px] text-faint">
+                                    {t.duration_ms}ms
+                                  </span>
+                                )}
+                                {t.backup_id && (
+                                  <span
+                                    className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[9.5px] uppercase tracking-wide ${
+                                      t.undo_status === "undone"
+                                        ? "bg-white/[0.06] text-muted"
+                                        : t.undo_status === "conflict" || t.undo_status === "failed"
+                                          ? "bg-red-500/15 text-red-300"
+                                          : "bg-accent/15 text-accent"
                                     }`}
-                                  />
-                                </button>
-                                {open && (
-                                  <div className="thought-body space-y-2 border-t border-white/[0.06] px-3 py-2.5 font-mono text-[11px]">
-                                    {t.backup_id && (
-                                      <div className="flex flex-wrap items-center justify-between gap-2 rounded bg-[#0a0b12] px-2.5 py-1.5">
-                                        <span className="text-[10.5px] text-muted">
-                                          {t.undo_message
-                                            ? t.undo_message
-                                            : t.undo_status === "undone"
-                                              ? "Reverted successfully."
-                                              : t.undo_available
-                                                ? t.backup_action === "create"
-                                                  ? "Created file tracked — undo will remove it if unchanged."
-                                                  : "Pre-edit snapshot saved."
-                                                : `Backup status: ${t.undo_status || "unavailable"}`}
-                                        </span>
-                                        {t.undo_available && t.undo_status === "available" && (
-                                          <button
-                                            type="button"
-                                            disabled={!!undoPending[key]}
-                                            onClick={() =>
-                                              void handleUndoBackup(idx, t.id, t.backup_id as string)
-                                            }
-                                            className="shrink-0 rounded border border-white/[0.1] bg-white/[0.05] px-2 py-0.5 font-mono text-[10px] font-medium text-ink transition-colors hover:bg-accent/20 hover:text-accent disabled:opacity-50"
-                                          >
-                                            {undoPending[key] ? "Undoing..." : "Undo"}
-                                          </button>
-                                        )}
-                                      </div>
-                                    )}
+                                  >
+                                    {t.undo_status === "undone"
+                                      ? "Undone"
+                                      : t.undo_status === "conflict"
+                                        ? "Conflict"
+                                        : t.undo_status === "failed"
+                                          ? "Failed"
+                                          : t.backup_action === "create"
+                                            ? "New file"
+                                            : "Backup"}
+                                  </span>
+                                )}
+                                <ChevronRight
+                                  className={`thought-chevron h-3.5 w-3.5 shrink-0 text-faint ${
+                                    open ? "thought-chevron-open" : ""
+                                  }`}
+                                />
+                              </button>
+                              {open && (
+                                <div className="thought-body space-y-2 border-t border-white/[0.06] px-3 py-2.5 font-mono text-[11px]">
+                                  {t.backup_id && (
+                                    <div className="flex flex-wrap items-center justify-between gap-2 rounded bg-[#0a0b12] px-2.5 py-1.5">
+                                      <span className="text-[10.5px] text-muted">
+                                        {t.undo_message
+                                          ? t.undo_message
+                                          : t.undo_status === "undone"
+                                            ? "Reverted successfully."
+                                            : t.undo_available
+                                              ? t.backup_action === "create"
+                                                ? "Created file tracked — undo will remove it if unchanged."
+                                                : "Pre-edit snapshot saved."
+                                              : `Backup status: ${t.undo_status || "unavailable"}`}
+                                      </span>
+                                      {t.undo_available && t.undo_status === "available" && (
+                                        <button
+                                          type="button"
+                                          disabled={!!undoPending[key]}
+                                          onClick={() =>
+                                            void handleUndoBackup(idx, t.id, t.backup_id as string)
+                                          }
+                                          className="shrink-0 rounded border border-white/[0.1] bg-white/[0.05] px-2 py-0.5 font-mono text-[10px] font-medium text-ink transition-colors hover:bg-accent/20 hover:text-accent disabled:opacity-50"
+                                        >
+                                          {undoPending[key] ? "Undoing..." : "Undo"}
+                                        </button>
+                                      )}
+                                    </div>
+                                  )}
                                   {t.args && (
                                     <div>
                                       <div className="mb-1 text-[10px] uppercase tracking-wider text-faint">
@@ -943,7 +1214,7 @@ export default function App() {
                       </div>
                     )}
                     {m.content && (
-                      <div className="max-w-[68ch]">
+                      <div className="w-full">
                         <Markdown content={m.content} />
                       </div>
                     )}
@@ -962,38 +1233,64 @@ export default function App() {
           )}
         </div>
 
-        {/* Command-bar Composer */}
-        <div className="shrink-0 px-4 pb-4 pt-2 sm:px-6">
-          <div className="composer-surface mx-auto flex w-full max-w-[680px] items-end gap-2 rounded-xl px-2.5 py-2">
-            <textarea
-              ref={composerRef}
-              rows={1}
-              value={draft}
-              onChange={(e) => setDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
-                  e.preventDefault();
-                  void sendMessage(draft);
-                }
-              }}
-              placeholder="Ask Zelyr anything..."
-              className="max-h-36 min-h-[32px] flex-1 resize-none bg-transparent px-1.5 py-1 text-[13.5px] text-ink placeholder:text-faint focus:outline-none"
-            />
-            <span className="hidden shrink-0 select-none pb-1.5 pr-0.5 font-mono text-[10px] text-faint/80 sm:inline">
-              Ctrl K · ↵
-            </span>
-            <button
-              type="button"
-              disabled={!draft.trim() || sending}
-              onClick={() => void sendMessage(draft)}
-              title="Send message (Enter)"
-              className="hypr-press flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-accent text-obsidian hover:bg-accent-hover disabled:opacity-35"
-            >
-              <Send className="h-3.5 w-3.5" strokeWidth={2} />
-            </button>
-          </div>
-        </div>
+        <Composer
+          draft={draft}
+          onChange={setDraft}
+          onSend={() => void sendMessage(draft)}
+          sending={sending}
+          zoneFocused={focusZone === "composer"}
+          textareaRef={composerRef}
+          onFocus={() => {
+            setFocusZone("composer");
+            setEditing("composer");
+          }}
+          onBlur={() => {
+            setEditing((prev) => (prev === "composer" ? null : prev));
+          }}
+          bindings={bindings}
+        />
       </main>
+
+      <AutonomyDrawer
+        open={autonomyOpen}
+        onClose={() => setAutonomyOpen(false)}
+        health={health}
+        activeModel={activeModel}
+        contextSize={contextSize}
+        thinkingOn={thinkingOn}
+        sessionsCount={sessions.length}
+        modelsCount={models.length}
+        activeTitle={activeTitle}
+        bindings={bindings}
+        onNewChat={() => {
+          setAutonomyOpen(false);
+          handleNewChat();
+        }}
+        onFocusSearch={() => {
+          setAutonomyOpen(false);
+          setSidebarOpen(true);
+          setFocusZone("sidebar");
+          setEditing("search");
+        }}
+        onOpenShortcuts={() => {
+          setAutonomyOpen(false);
+          setEditing(null);
+          setShortcutsOpen(true);
+        }}
+        onOpenSettings={() => {
+          setAutonomyOpen(false);
+          openSettings();
+        }}
+      />
+
+      {shortcutsOpen && (
+        <ShortcutSettingsModal
+          bindings={bindings}
+          onChange={setBinding}
+          onReset={resetBindings}
+          onClose={() => setShortcutsOpen(false)}
+        />
+      )}
 
       {settingsOpen && (
         <div
