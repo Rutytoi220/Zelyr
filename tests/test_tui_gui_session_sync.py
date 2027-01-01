@@ -111,3 +111,28 @@ def test_import_skips_corrupt_data_dir_memory_and_imports_config_dir_memory(
     ]
     # Corrupt file untouched
     assert corrupt_db.read_bytes() == b"not a valid sqlite database!"
+
+
+def test_import_legacy_memory_skips_directory_and_respects_list_limit(tmp_path: Path, monkeypatch) -> None:
+    """An empty directory named memory.db is skipped cleanly, and list_sessions(limit=...) paginates >50 rows."""
+    cfg_dir = tmp_path / "config" / "zelyr"
+    data_dir = tmp_path / "data" / "zelyr"
+    cfg_dir.mkdir(parents=True)
+    data_dir.mkdir(parents=True)
+    (data_dir / "memory.db").mkdir()
+
+    valid_db = str(cfg_dir / "memory.db")
+    for idx in range(55):
+        legacy_create_session(f"sess_lim_{idx:02d}", title=f"Chat {idx}", db_path=valid_db)
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("ZELYR_CONFIG_DIR", str(cfg_dir))
+    monkeypatch.delenv("ZELYR_MEMORY_DB", raising=False)
+
+    mgr = SessionManager(db_path=data_dir / "sessions.db")
+    first = mgr.import_legacy_memory_sessions(config_dir=cfg_dir)
+    assert first == {"sessions_imported": 55, "messages_imported": 0}
+    assert len(mgr.list_sessions()) == 50
+    assert len(mgr.list_sessions(limit=100)) == 55
+    assert (data_dir / "memory.db").is_dir()

@@ -193,3 +193,134 @@ class TestOutputRepairForSmallModels:
         assert res.data == {"status": "ok", "count": 7}
         assert "count" in captured["hint"]
         assert captured["fmt"] == ollama_format_schema(self.METRIC_SCHEMA)
+
+
+class TestHeadTailTruncationAndAnchorPreservation:
+    def test_truncation_preserves_error_header_and_tail_summary(self) -> None:
+        from zelyr.engine.edge_profile import _truncate_to_tokens
+
+        huge_stdout = (
+            "ERROR: AssertionError in test_alpha\n"
+            + ("DEBUG noise line 0123456789abcdef\n" * 1500)
+            + "SUMMARY: 1 failed, 83 passed in 4.12s\n"
+        )
+        compacted = _truncate_to_tokens(huge_stdout, max_tokens=200)
+        assert len(compacted) <= 200 * 4
+        assert "ERROR: AssertionError in test_alpha" in compacted
+        assert "truncated" in compacted and "chars]" in compacted
+        assert "1 failed, 83 passed in 4.12s" in compacted
+
+    def test_8_turn_pressure_preserves_active_user_anchor_under_8k(self) -> None:
+        reg = ToolRegistry()
+        full_tools = CompactSchemaGenerator.compact_schemas(reg.get_tool_schemas())
+        anchor_goal = "GOAL_ANCHOR: verify pyproject.toml and summarize zelyr status"
+        sys_prompt = build_micro_system_prompt(full_tools[:3], use_native_tools=True, no_think=True)
+        messages = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": anchor_goal},
+        ]
+        for i in range(8):
+            messages.append({"role": "assistant", "content": f"Step {i} running tool"})
+            messages.append(
+                {
+                    "role": "tool",
+                    "content": f"ERR_HDR_{i}\n" + ("payload chunk " * 400) + f"\nTAIL_OK_{i}",
+                }
+            )
+
+        out_msgs, _out_tools, report = enforce_budget_8k(messages, full_tools)
+        assert report["total_prompt_tokens"] + report["response_reserve_tokens"] <= BUDGET_8K_MAX_CTX
+        assert report["history_tokens"] <= BUDGET_8K_MAX_HISTORY_TOKENS
+        assert any(
+            m.get("role") == "user" and "GOAL_ANCHOR" in str(m.get("content", ""))
+            for m in out_msgs
+        )
+
+
+class TestDelimiterAndBraceRepair:
+    def test_hash_think_and_heading_thinking_stripped(self) -> None:
+        raw_hash = '#think planning the answer\n\n{"ok": true, "mode": "budget-8k"}'
+        res = repair_and_validate_json(raw_hash)
+        assert res.ok is True
+        assert res.data == {"ok": True, "mode": "budget-8k"}
+
+        raw_h3 = '### Thinking:\nstep 1\nstep 2\n```json\n{"ok": true}\n```'
+        res2 = repair_and_validate_json(raw_h3)
+        assert res2.ok is True
+        assert res2.data == {"ok": True}
+
+    def test_unclosed_think_stripped_without_crash(self) -> None:
+        from zelyr.engine.output_repair import strip_thinking_blocks
+
+        assert strip_thinking_blocks('Answer ready.<think>cut off mid thought') == "Answer ready."
+
+    def test_unclosed_outer_brace_and_duplicate_closing_brace(self) -> None:
+        res_open = repair_and_validate_json('{"ok": true, "count": 3')
+        assert res_open.ok is True
+        assert res_open.repaired is True
+        assert res_open.data == {"ok": True, "count": 3}
+
+        res_dup = repair_and_validate_json('{"ok": true, "count": 3}}')
+        assert res_dup.ok is True
+        assert res_dup.data == {"ok": True, "count": 3}
+
+    def test_workspace_cwd_and_active_window_headers_do_not_trigger_tools(self) -> None:
+        from zelyr.engine.edge_profile import edge_should_attach_tools
+
+        wrapped = (
+            '[Workspace CWD: "/home/rutytoi/Documents/ChienGPT" | entries: docs/, scripts/]\n'
+            '[Active Window: title="Zen Browser", class="zen", workspace=1]\n'
+            "Name one benefit of running an AI assistant locally in one short sentence."
+        )
+        assert edge_should_attach_tools(wrapped) is False
+        wrapped_math = (
+            '[Workspace CWD: "/home/rutytoi/Documents/ChienGPT" | entries: docs/]\n'
+            "What is 17 + 25? Reply with just the number."
+        )
+        assert edge_should_attach_tools(wrapped_math) is False
+        wrapped_real = (
+            '[Workspace CWD: "/home/rutytoi/Documents/ChienGPT" | entries: docs/]\n'
+            "Read pyproject.toml and show the version."
+        )
+        assert edge_should_attach_tools(wrapped_real) is True
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            '{"ok": true, "mode": "budget-8k"} </think>。<tool_response>。</think>',
+            '```json\n{"ok": true, "mode": "budget-8k",}\n```\nDone!',
+            '<think>unfinished reasoning before cutoff',
+            '{"ok": true, "mode": "budget-8k"',
+            '{"ok": true, "mode": "budget-8k"}} trailing prose',
+        ],
+    )
+    def test_b05_adversarial_stream_and_dialect_fuzz(self, raw: str) -> None:
+        res = repair_and_validate_json(raw)
+        if raw.startswith("<think>"):
+            assert res.ok is False
+        else:
+            assert res.ok is True
+            assert res.data == {"ok": True, "mode": "budget-8k"}
+
+    def test_micro_prompt_omits_context_headers_when_no_context(self) -> None:
+        plain = build_micro_system_prompt([], use_native_tools=False, include_tools=False, has_active_context=False)
+        assert "[Recent Files]" not in plain
+        assert "[Excerpt]" not in plain
+
+        with_ctx = build_micro_system_prompt([], use_native_tools=False, include_tools=False, has_active_context=True)
+        assert "[Recent Files]" in with_ctx
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            '<reasoning>step 1</reasoning>\n{"ok": true, "mode": "budget-8k"}',
+            '<thought>checking</thought>{"ok": true, "mode": "budget-8k"}',
+            '<|channel|>thought\nplan<|message|>{"ok": true, "mode": "budget-8k"}',
+            '{"ok": true, "mode": "budget-8k"}</think>',
+            '### Reasoning:\nchecking schema\n\n{"ok": true, "mode": "budget-8k"}',
+        ],
+    )
+    def test_b05_multidialect_thinking_stripping(self, raw: str) -> None:
+        res = repair_and_validate_json(raw)
+        assert res.ok is True
+        assert res.data == {"ok": True, "mode": "budget-8k"}

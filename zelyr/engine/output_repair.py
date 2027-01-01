@@ -15,8 +15,19 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from zelyr.agents.fallback_parser import _strip_trailing_commas
 from zelyr.engine.tool_diet import format_missing_arg_hint
 
-_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
-_UNCLOSED_THINK_RE = re.compile(r"<think>.*$", re.IGNORECASE | re.DOTALL)
+_THINK_BLOCK_RE = re.compile(
+    r"<(?:think|reasoning|thought)>.*?</(?:think|reasoning|thought)>|<\|channel\|>thought.*?<\|message\|>",
+    re.IGNORECASE | re.DOTALL,
+)
+_UNCLOSED_THINK_RE = re.compile(
+    r"<(?:think|reasoning|thought)>.*$|<\|channel\|>thought.*$",
+    re.IGNORECASE | re.DOTALL,
+)
+_ORPHAN_CLOSE_THINK_RE = re.compile(r"</(?:think|reasoning|thought)>", re.IGNORECASE)
+_HASH_THINK_PREFIX_RE = re.compile(
+    r"^\s*(?:#\s*think\b|###\s*(?:thinking|reasoning)\s*:).*?(?=\n\s*\n|\n\s*[\{\[`]|$)",
+    re.IGNORECASE | re.DOTALL,
+)
 _FENCE_RE = re.compile(r"```(?:json|JSON)?\s*\n?(.*?)\n?```", re.DOTALL)
 _JSON_ONLY_RE = re.compile(
     r"\b(?:"
@@ -58,9 +69,11 @@ class JsonRepairResult:
 
 
 def strip_thinking_blocks(text: str) -> str:
-    """Remove closed and unclosed ``<think>...</think>`` blocks."""
+    """Remove closed/unclosed thinking blocks, orphan closing tags, and ``#think`` / ``### Reasoning:`` prefixes."""
     cleaned = _THINK_BLOCK_RE.sub("", str(text or ""))
     cleaned = _UNCLOSED_THINK_RE.sub("", cleaned)
+    cleaned = _ORPHAN_CLOSE_THINK_RE.sub("", cleaned)
+    cleaned = _HASH_THINK_PREFIX_RE.sub("", cleaned)
     return cleaned.strip()
 
 
@@ -165,12 +178,48 @@ def _replace_python_literals_outside_strings(raw: str) -> str:
     return "".join(out)
 
 
+def _balance_outer_delimiters(s: str) -> str:
+    """Trim extra trailing ``}``/``]`` or close missing outer ``}``/``]`` outside strings."""
+    in_str = False
+    escape = False
+    stack: List[str] = []
+    match_close = {"{": "}", "[": "]"}
+    trim_end: Optional[int] = None
+    for i, ch in enumerate(s):
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in ("{", "["):
+            stack.append(match_close[ch])
+        elif ch in ("}", "]"):
+            if stack and stack[-1] == ch:
+                stack.pop()
+                if not stack:
+                    trim_end = i + 1
+                    break
+            elif not stack:
+                return s[:i].rstrip()
+    if trim_end is not None and trim_end < len(s):
+        return s[:trim_end]
+    if stack and not in_str:
+        return s + "".join(reversed(stack))
+    return s
+
+
 def repair_json_text(raw: str) -> str:
     """Apply lightweight, deterministic repairs to near-valid JSON text."""
     s = str(raw or "").strip()
     s = s.replace("\u201c", '"').replace("\u201d", '"').replace("\u2018", "'").replace("\u2019", "'")
     s = _strip_trailing_commas(s)
     s = _replace_python_literals_outside_strings(s)
+    s = _balance_outer_delimiters(s)
     return s
 
 

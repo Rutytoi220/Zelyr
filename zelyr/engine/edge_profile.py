@@ -285,7 +285,14 @@ _NON_TOOL_GREETING_RE = re.compile(
     re.IGNORECASE,
 )
 _TEXT_ONLY_DIRECTIVE_RE = re.compile(
-    r"^\s*(?:reply|respond|answer|say|output|print)\s+(?:with\s+)?only\b",
+    r"(?:^\s*(?:reply|respond|answer|say|output|print)\s+(?:with\s+)?(?:only|just)\b"
+    r"|\b(?:reply|respond|answer)\s+with\s+just\s+(?:the\s+)?(?:number|word|answer|result)\b)",
+    re.IGNORECASE,
+)
+_CODE_SNIPPET_ONLY_RE = re.compile(
+    r"^\s*(?:write|show|give|provide)\s+(?:me\s+)?(?:a|an|one)\s+"
+    r"(?:single[- ]line\s+|one[- ]line\s+|short\s+|simple\s+)?"
+    r"(?:python|bash|shell|js|javascript|typescript|sql|regex|rust|go|list\s+comprehension|function|snippet|one[- ]liner)\b",
     re.IGNORECASE,
 )
 _TOOL_ACTION_HINT_RE = re.compile(
@@ -306,7 +313,7 @@ _TOOL_ACTION_HINT_RE = re.compile(
 
 
 _ACTIVE_WINDOW_PREFIX_RE = re.compile(
-    r"^(?:\[(?:Active Window|Clipboard|System)[^\]]*\]\s*\n)+",
+    r"^(?:\[(?:Workspace CWD|Active Window|Clipboard|System|Recent Files|Browser Tab|Excerpt)[^\]]*\]\s*\n)+",
     re.IGNORECASE,
 )
 
@@ -316,7 +323,9 @@ def edge_should_attach_tools(query: str) -> bool:
     q = _ACTIVE_WINDOW_PREFIX_RE.sub("", str(query or "")).strip()
     if not q:
         return False
-    if _NON_TOOL_GREETING_RE.match(q) or _TEXT_ONLY_DIRECTIVE_RE.match(q):
+    if _NON_TOOL_GREETING_RE.match(q) or _TEXT_ONLY_DIRECTIVE_RE.search(q):
+        return False
+    if _CODE_SNIPPET_ONLY_RE.match(q) and not re.search(r"\.[a-z0-9]{1,5}\b|(?<!\d)/(?!\d)|\./", q, re.IGNORECASE):
         return False
     return bool(_TOOL_ACTION_HINT_RE.search(q))
 
@@ -441,17 +450,20 @@ def build_micro_system_prompt(
     no_think: bool = False,
     include_tools: bool = True,
     cwd: Optional[str] = None,
+    has_active_context: bool = False,
 ) -> str:
     """Build a compact (<280 tokens) system prompt for budget-8k / 1B models."""
     lines = []
     if no_think:
         lines.append("/no_think")
     if not include_tools:
-        lines.append("Local assistant. Answer directly and concisely.")
-        lines.append("Use [Recent Files], [Excerpt], and [Active Window] context directly; never guess filenames.")
+        lines.append("Local assistant. Answer directly and concisely. Never guess filenames.")
+        if has_active_context or str(memory_snippet or "").strip():
+            lines.append("Use [Recent Files], [Excerpt], and [Active Window] context directly.")
         return "\n".join(lines)
-    lines.append("Local Linux assistant. Be concise. One tool call per step.")
-    lines.append("If [Recent Files] or [Excerpt] is provided, use it directly; never guess filenames.")
+    lines.append("Local Linux assistant. Be concise. One tool call per step. Never guess filenames.")
+    if has_active_context or str(memory_snippet or "").strip():
+        lines.append("If [Recent Files] or [Excerpt] is provided, use it directly.")
     lines.append(
         "Observe first: for vague or visual/layout reports in any language, inspect actual state (screen, DOM, logs, or files) before diagnosing or fixing."
     )
@@ -540,11 +552,17 @@ def _truncate_to_tokens(text: str, max_tokens: int) -> str:
     max_chars = max_tokens * 4
     if len(text) <= max_chars:
         return text
-    if max_chars <= 32:
+    if max_chars <= 48:
         return text[:max_chars]
-    head = text[: max_chars // 2 - 8].rstrip()
-    tail = text[-(max_chars // 2 - 8) :].lstrip()
-    return f"{head}\n...[truncated]\n{tail}"[:max_chars]
+    omitted_est = len(text) - max_chars
+    marker = f"\n...[truncated {omitted_est} chars]\n"
+    if len(marker) >= max_chars:
+        return text[:max_chars]
+    half = (max_chars - len(marker)) // 2
+    head = text[:half].rstrip()
+    tail = text[-half:].lstrip() if half > 0 else ""
+    out = f"{head}{marker}{tail}"
+    return out[:max_chars]
 
 
 def enforce_budget_8k(

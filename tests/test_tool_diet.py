@@ -88,6 +88,31 @@ class TestSelectToolsForGoal:
         assert "interact_with_browser" in picked
         assert "manage_desktop_window" in picked
 
+    def test_plugin_catalog_file_lookup_avoids_alphabetical_fallback(self) -> None:
+        plugin_like = [
+            _fake_schema("capture_screen"),
+            _fake_schema("configure_zelyr"),
+            _fake_schema("delegate_subtask"),
+            _fake_schema("execute_command"),
+            _fake_schema("git_workspace"),
+            _fake_schema("manage_workspace_file"),
+            _fake_schema("search_code"),
+        ]
+        picked_cfg = [
+            s["function"]["name"]
+            for s in select_tools_for_goal("Read version from config.toml", plugin_like, max_tools=3)
+        ]
+        assert "manage_workspace_file" in picked_cfg
+        assert "configure_zelyr" not in picked_cfg
+        assert "capture_screen" not in picked_cfg
+
+        picked_py = [
+            s["function"]["name"]
+            for s in select_tools_for_goal("Check if tests/sample.py exists", plugin_like, max_tools=3)
+        ]
+        assert "manage_workspace_file" in picked_py
+        assert "execute_command" in picked_py
+
 
 class TestCompactionAndHints:
     def test_compact_schema_truncates_descriptions(self) -> None:

@@ -3405,7 +3405,7 @@ class NativeOrchestrator:
             eff_ctx = min(eff_ctx, edge_profile.num_ctx)
             opts = payload.setdefault("options", {})
             opts["num_ctx"] = eff_ctx
-            opts.setdefault("repeat_penalty", 1.18)
+            opts.setdefault("repeat_penalty", 1.0 if _is_json_only else 1.05)
             opts.setdefault("repeat_last_n", 128)
             opts.setdefault("num_predict", BUDGET_8K_RESPONSE_RESERVE_TOKENS)
             opts.setdefault("temperature", 0.2)
@@ -3458,9 +3458,8 @@ class NativeOrchestrator:
                 _tools_stripped_intentionally = True
             if _is_json_only:
                 micro_sys = (
-                    ("/no_think\n" if not edge_profile.think else "")
-                    + "Output ONLY a single valid JSON object matching the user request. "
-                    + "No markdown fences, no prose, no tool calls."
+                    "Output ONLY a single valid JSON object matching the user request. "
+                    "No markdown fences, no prose, no tool calls."
                 )
             else:
                 micro_sys = build_micro_system_prompt(
@@ -3469,6 +3468,7 @@ class NativeOrchestrator:
                     no_think=not edge_profile.think,
                     include_tools=attach_tools,
                     cwd=os.getcwd(),
+                    has_active_context=bool(active_ctx_block or has_existing_active_ctx),
                 )
             msgs = list(payload.get("messages") or [])
             if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system":
@@ -3525,8 +3525,11 @@ class NativeOrchestrator:
             "Do NOT claim browser access until the Zelyr Browser Bridge extension is connected."
         )
         _p_msgs = list(payload.get("messages") or [])
-        _want_br_line = not edge_profile.is_edge or bool(
-            re.search(r"\b(?:browser|tab|floorp|firefox|zen|chrom|extension|bridge)\b", _user_q_json, re.IGNORECASE)
+        _want_br_line = (not _is_json_only) and (
+            not edge_profile.is_edge
+            or bool(
+                re.search(r"\b(?:browser|tab|floorp|firefox|zen|chrom|extension|bridge)\b", _user_q_json, re.IGNORECASE)
+            )
         )
         if _want_br_line and _p_msgs and isinstance(_p_msgs[0], dict) and _p_msgs[0].get("role") == "system":
             if "Browser bridge:" not in str(_p_msgs[0].get("content") or ""):
