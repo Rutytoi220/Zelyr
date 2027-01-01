@@ -3714,15 +3714,19 @@ class NativeOrchestrator:
                 if buffering:
                     if "tool_calls" in delta or pending_tool_calls:
                         buffering = False
-                        clean_so_far = "".join(collected_assistant_text)
-                        if not is_recovery_turn and not clean_so_far.lstrip().startswith(("{", "[", "```", "<")):
-                            for b in buffered_chunks:
-                                yield b
-                            if open_think_buffered:
-                                open_think_yielded = True
+                        # Do NOT flush intermediate pre-tool prose as final assistant output;
+                        # keep it in collected_assistant_text for model history only.
                         buffered_chunks.clear()
                         open_think_buffered = False
-                        yield data
+                        if "tool_calls" in delta:
+                            if delta.get("content"):
+                                tc_only_choice = dict(data["choices"][0])
+                                tc_only_delta = dict(delta)
+                                tc_only_delta.pop("content", None)
+                                tc_only_choice["delta"] = tc_only_delta
+                                yield {**data, "choices": [tc_only_choice, *data["choices"][1:]]}
+                            else:
+                                yield data
                     elif (
                         is_reasoning
                         and not is_recovery_turn

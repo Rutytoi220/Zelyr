@@ -2359,15 +2359,18 @@ def create_tui_app() -> Application[None]:
             tag_filter = StreamingTagFilter()
             token_counter = 0
             pending_text = ""
+            step_visible_start: Optional[int] = None
             last_invalidate_time = 0.0
 
             async def flush_ui(force: bool = False) -> None:
-                nonlocal pending_text, token_counter, last_invalidate_time
+                nonlocal pending_text, step_visible_start, token_counter, last_invalidate_time
                 if not pending_text and not force:
                     return
                 now = asyncio.get_event_loop().time()
                 if force or (token_counter % 5 == 0) or (now - last_invalidate_time >= 0.05):
                     if pending_text:
+                        if step_visible_start is None:
+                            step_visible_start = len(chat_history.text)
                         chat_history.text += pending_text
                         pending_text = ""
                     if AUTO_SCROLL:
@@ -2460,6 +2463,16 @@ def create_tui_app() -> Application[None]:
 
                 if delta.get("tool_calls"):
                     _finish_thinking()
+                    # Drop any intermediate prose emitted before a tool call in this step
+                    # so it is not concatenated into the final post-tool synthesis reply.
+                    if pending_text or step_visible_start is not None or turn_response_parts:
+                        pending_text = ""
+                        turn_response_parts.clear()
+                        if step_visible_start is not None and step_visible_start <= len(chat_history.text):
+                            chat_history.text = chat_history.text[:step_visible_start]
+                            step_visible_start = None
+                            chat_history.buffer.cursor_position = len(chat_history.text)
+                        full_response = ""
                     await flush_ui(force=True)
                     if is_loading:
                         is_loading = False
