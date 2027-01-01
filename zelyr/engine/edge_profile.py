@@ -297,7 +297,7 @@ _TOOL_ACTION_HINT_RE = re.compile(
     r"|web|url|http|https|search|browse|fetch|network|dns|ping|port|ip"
     r"|window|desktop|clipboard|notification|media|memory|process|journal|log|logs|system"
     r"|screen|screenshot|ui|gui|page|tab|browser|button|layout|display|render|visual|menu|modal"
-    r"|broken|clipped|overlap|misaligned|bug|issue|error|crash|glitch|weird|wrong|off"
+    r"|broken|clipped|overlap|misaligned|bug|error|crash|glitch"
     r"|list|read|write|create|edit|delete|remove|run|exec|execute|check|inspect"
     r"|find|open|close|fix|debug|save|remember|launch)\b"
     r")",
@@ -321,6 +321,12 @@ def edge_should_attach_tools(query: str) -> bool:
     return bool(_TOOL_ACTION_HINT_RE.search(q))
 
 
+_VISUAL_UI_RE = re.compile(
+    r"\b(?:screen|screenshot|ui|gui|layout|display|render|visual|button|clipped|overlap|misaligned|page|tab)\b",
+    re.IGNORECASE,
+)
+
+
 def select_edge_tools(
     query: str,
     all_schemas: Sequence[Dict[str, Any]],
@@ -338,10 +344,7 @@ def select_edge_tools(
         w in q
         for w in ("window", "desktop", "focus", "launch app", "open app", "workspace", "monitor", "minimize", "maximize")
     )
-    is_visual_ui = any(
-        w in q
-        for w in ("screen", "screenshot", "ui", "gui", "layout", "display", "render", "visual", "button", "clipped", "overlap", "misaligned", "page", "tab")
-    )
+    is_visual_ui = bool(_VISUAL_UI_RE.search(q))
     is_system = any(
         w in q
         for w in ("disk", "memory", "ram", "cpu", "uptime", "system info", "os info", "hardware", "gpu", "battery")

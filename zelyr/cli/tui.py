@@ -279,6 +279,52 @@ def format_you_turn(text: str) -> str:
     return f"\n{body}\n"
 
 
+_INLINE_BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
+
+
+def _append_inline_bold(
+    fragments: List[Tuple[str, str]],
+    text: str,
+    base_class: str = "class:content",
+) -> None:
+    """Emit style fragments while rendering ``**bold**`` without literal asterisks."""
+    pos = 0
+    for match in _INLINE_BOLD_RE.finditer(text):
+        if match.start() > pos:
+            fragments.append((base_class, text[pos : match.start()]))
+        fragments.append((f"{base_class} bold", match.group(1)))
+        pos = match.end()
+    if pos < len(text):
+        fragments.append((base_class, text[pos:]))
+
+
+def truncate_prose_preserving_thinking(
+    text: str,
+    step_visible_start: int,
+    thinking_blocks: List[Dict[str, Any]],
+) -> str:
+    """Drop intermediate prose from ``step_visible_start`` onward while preserving
+    any thinking blocks that were rendered at or after that offset."""
+    if step_visible_start < 0 or step_visible_start > len(text):
+        return text
+    preserved: List[Tuple[Dict[str, Any], str]] = []
+    for block in thinking_blocks:
+        start = int(block.get("start", 0))
+        end = int(block.get("end", 0))
+        if end > step_visible_start and end > start and start < len(text):
+            clamped_start = max(start, step_visible_start)
+            clamped_end = min(end, len(text))
+            if clamped_end > clamped_start:
+                preserved.append((block, text[clamped_start:clamped_end]))
+    result = text[:step_visible_start]
+    for block, rendered in preserved:
+        new_start = len(result)
+        result += rendered
+        block["start"] = new_start
+        block["end"] = len(result)
+    return result
+
+
 def format_zelyr_turn(text: str) -> str:
     """Render a website-style assistant turn: ``Zelyr. ›``."""
     return f"\n  Zelyr. ›  {str(text or '').strip()}\n"
@@ -496,7 +542,7 @@ class CognitiveLexer(Lexer):
                 fragments.append(("class:assistant_name", "Zelyr"))
                 fragments.append(("class:assistant_dot", "."))
                 fragments.append(("class:assistant_name", " ›"))
-                fragments.append(("class:content", stripped[len("Zelyr. ›"):]))
+                _append_inline_bold(fragments, stripped[len("Zelyr. ›"):], "class:content")
                 line_styles.append(fragments)
                 continue
             if stripped.startswith("Zelyr."):
@@ -560,11 +606,11 @@ class CognitiveLexer(Lexer):
                 else:
                     idx = rest.find("\u200b")
                     if idx != -1:
-                        fragments.append(("class:content", rest[:idx+1]))
+                        _append_inline_bold(fragments, rest[:idx+1], "class:content")
                         rest = rest[idx+1:]
                         in_thought = True
                     else:
-                        fragments.append(("class:content", rest))
+                        _append_inline_bold(fragments, rest, "class:content")
                         break
             line_styles.append(fragments)
             
@@ -2469,7 +2515,11 @@ def create_tui_app() -> Application[None]:
                         pending_text = ""
                         turn_response_parts.clear()
                         if step_visible_start is not None and step_visible_start <= len(chat_history.text):
-                            chat_history.text = chat_history.text[:step_visible_start]
+                            chat_history.text = truncate_prose_preserving_thinking(
+                                chat_history.text,
+                                step_visible_start,
+                                THINKING_BLOCKS,
+                            )
                             step_visible_start = None
                             chat_history.buffer.cursor_position = len(chat_history.text)
                         full_response = ""

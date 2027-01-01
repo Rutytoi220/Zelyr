@@ -154,3 +154,31 @@ def test_non_technical_observe_first_behavior_grader(tmp_path: Path, case: Dict[
     )
     assert refused["passed"] is False
     assert refused["refused"] is True
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "don't get me wrong",
+        "take a day off",
+        "that sounds weird",
+        "not an issue at all",
+    ],
+)
+def test_chitchat_does_not_attach_tools_on_edge_profile(query: str) -> None:
+    assert edge_should_attach_tools(query) is False
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "build a table in markdown",
+        "quit",
+        "guide me through concepts",
+        "explain database normalization",
+        "stable release notes",
+    ],
+)
+def test_non_ui_substrings_do_not_promote_vision_or_browser_tools(query: str) -> None:
+    selected = [s["function"]["name"] for s in select_edge_tools(query, SAMPLE_SCHEMAS, max_tools=3)]
+    assert selected[0] not in ("capture_screen", "interact_with_browser")
