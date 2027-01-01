@@ -3444,6 +3444,53 @@ def cmd_browser(args: argparse.Namespace) -> None:
     user_data_dir = Path(args.user_data_dir) if getattr(args, "user_data_dir", None) else None
     output_json = bool(getattr(args, "json", False))
 
+    if sub == "detect":
+        from zelyr.tools.browser_extension import detect_installed_browsers
+
+        browsers = detect_installed_browsers()
+        if output_json:
+            print(json.dumps({"browsers": browsers}, indent=2))
+        else:
+            for item in browsers:
+                state = f"found ({item['binary']})" if item["installed"] else "not found"
+                print(f"  {item['browser']:<10} [{item['family']:<8}] {state}")
+        return
+
+    if sub == "install":
+        from zelyr.tools.browser_extension import install_browser_bridge
+
+        try:
+            res = install_browser_bridge(
+                browser=browser_name,
+                launch=bool(getattr(args, "launch", False)),
+            )
+        except (ValueError, OSError) as exc:
+            if output_json:
+                print(json.dumps({"success": False, "error": str(exc)}, indent=2))
+            else:
+                print(f"Browser install failed: {exc}", file=sys.stderr)
+            sys.exit(1)
+        if output_json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"Zelyr Browser Bridge install guide ({res['browser']} / {res['family']}):")
+            if res["binary"]:
+                print(f"  Binary:        {res['binary']}")
+            if res["family"] == "gecko":
+                print(f"  XPI Package:   {res['xpi_path']}")
+            else:
+                print(f"  Extension Dir: {res['extension_dir']}")
+            if res["launched"]:
+                print("  Status:        Launched browser.")
+            print("  Steps:")
+            for idx, step in enumerate(res["steps"], 1):
+                print(f"    {idx}. {step}")
+            if res["mv3_notes"]:
+                print("  Chromium MV3 Notes:")
+                for note in res["mv3_notes"]:
+                    print(f"    - {note}")
+        return
+
     if sub == "token":
         from zelyr.tools.browser_extension import default_bridge_token_path, get_or_create_bridge_token
 
@@ -8167,6 +8214,26 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_br_tabs = browser_sub.add_parser("tabs", help="List open tabs from the connected browser extension")
     p_br_tabs.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+
+    p_br_detect = browser_sub.add_parser(
+        "detect",
+        help="Detect installed Gecko and Chromium-family browsers on PATH",
+    )
+    p_br_detect.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+
+    p_br_guided = browser_sub.add_parser(
+        "install",
+        help="Print guided install steps (and optionally launch browser) for the Zelyr Browser Bridge",
+    )
+    p_br_guided.add_argument(
+        "--browser",
+        type=str,
+        required=True,
+        choices=["firefox", "zen", "floorp", "chromium", "chrome", "brave"],
+        help="Target browser",
+    )
+    p_br_guided.add_argument("--launch", action="store_true", default=False, help="Launch browser with extension path/page")
+    p_br_guided.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
 
     p_br_tok = browser_sub.add_parser(
         "token",

@@ -704,6 +704,117 @@ async def interact_with_browser(
     return await bridge.send_command(action, timeout=timeout, **cmd_args)
 
 
+_SUPPORTED_BROWSERS: Dict[str, Dict[str, Any]] = {
+    "firefox": {"family": "gecko", "bins": ("firefox",), "ext_url": "about:addons"},
+    "zen": {"family": "gecko", "bins": ("zen-browser", "zen"), "ext_url": "about:addons"},
+    "floorp": {"family": "gecko", "bins": ("floorp",), "ext_url": "about:addons"},
+    "chromium": {"family": "chromium", "bins": ("chromium", "chromium-browser"), "ext_url": "chrome://extensions"},
+    "chrome": {"family": "chromium", "bins": ("google-chrome", "google-chrome-stable", "chrome"), "ext_url": "chrome://extensions"},
+    "brave": {"family": "chromium", "bins": ("brave-browser", "brave"), "ext_url": "brave://extensions"},
+}
+
+DEFAULT_EXTENSION_DIR = Path(__file__).resolve().parent / "extension"
+DEFAULT_XPI_PATH = Path.home() / ".local" / "share" / "zelyr" / "extensions" / "zelyr-browser-bridge.xpi"
+
+
+def detect_installed_browsers() -> List[Dict[str, Any]]:
+    """Detect supported Gecko and Chromium-family browsers on ``PATH``."""
+    import shutil
+
+    found: List[Dict[str, Any]] = []
+    for name, meta in _SUPPORTED_BROWSERS.items():
+        binary = next((shutil.which(b) for b in meta["bins"] if shutil.which(b)), None)
+        found.append(
+            {
+                "browser": name,
+                "family": meta["family"],
+                "installed": bool(binary),
+                "binary": binary,
+                "extensions_url": meta["ext_url"],
+            }
+        )
+    return found
+
+
+def install_browser_bridge(
+    browser: str,
+    *,
+    launch: bool = False,
+    xpi_path: Optional[Path] = None,
+    extension_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Return guided install steps (and optionally launch the browser) for the Zelyr Browser Bridge.
+
+    Designed as a single callable backend entrypoint for both ``zelyr browser install``
+    and future GUI/TUI "Install browser bridge" buttons.
+    """
+    import shutil
+    import subprocess
+
+    key = (browser or "").strip().lower()
+    if key not in _SUPPORTED_BROWSERS:
+        valid = ", ".join(sorted(_SUPPORTED_BROWSERS))
+        raise ValueError(f"Unsupported browser {browser!r}. Choose one of: {valid}")
+
+    meta = _SUPPORTED_BROWSERS[key]
+    family = meta["family"]
+    binary = next((shutil.which(b) for b in meta["bins"] if shutil.which(b)), None)
+    xpi = Path(xpi_path) if xpi_path else DEFAULT_XPI_PATH
+    ext_dir = Path(extension_dir) if extension_dir else DEFAULT_EXTENSION_DIR
+
+    mv3_notes: List[str] = []
+    if family == "gecko":
+        launch_cmd = [binary, str(xpi)] if binary else None
+        steps = [
+            f"Package extension first if needed: uv run zelyr browser package --zip",
+            f"Open {xpi} in {key.title()} (or drag it onto an {meta['ext_url']} tab).",
+            "For permanent unsigned installs on Floorp/Zen/Firefox Dev/ESR, set about:config -> xpinstall.signatures.required = false or use policies.json.",
+            "Copy your bridge auth token (`zelyr browser token`) into the extension popup and click Reconnect now.",
+        ]
+        if key == "firefox":
+            steps.insert(
+                2,
+                "Note: Standard Firefox Release requires AMO signing (web-ext sign --channel=unlisted) for permanent installs.",
+            )
+    else:
+        launch_cmd = [binary, meta["ext_url"]] if binary else None
+        steps = [
+            f"Open {meta['ext_url']} in {key.title()}.",
+            "Enable Developer mode (top-right toggle).",
+            f"Click 'Load unpacked' and select: {ext_dir}",
+            "Copy your bridge auth token (`zelyr browser token`) into the extension popup and click Reconnect now.",
+        ]
+        mv3_notes = [
+            "manifest.json includes background.scripts alongside service_worker for Gecko compatibility (Chromium MV3 ignores background.scripts with a warning).",
+            "manifest.json includes browser_specific_settings.gecko (Chromium logs an unrecognized-key warning but loads the extension).",
+        ]
+
+    launched = False
+    if launch and launch_cmd:
+        subprocess.Popen(
+            launch_cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        launched = True
+
+    return {
+        "success": True,
+        "browser": key,
+        "family": family,
+        "installed": bool(binary),
+        "binary": binary,
+        "xpi_path": str(xpi),
+        "extension_dir": str(ext_dir),
+        "extensions_url": meta["ext_url"],
+        "launch_command": launch_cmd,
+        "launched": launched,
+        "steps": steps,
+        "mv3_notes": mv3_notes,
+    }
+
+
 def __getattr__(name: str) -> Any:
     if name == "InteractWithBrowserTool":
         from zelyr.tools.browser_cdp import InteractWithBrowserTool
