@@ -186,10 +186,29 @@ fn resolve_config_path(override_dir: Option<&str>, home: &str) -> PathBuf {
     primary
 }
 
+fn resolve_home_dir(
+    home: Option<&str>,
+    userprofile: Option<&str>,
+    appdata: Option<&str>,
+) -> PathBuf {
+    for candidate in [home, userprofile, appdata] {
+        if let Some(val) = candidate {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+    }
+    PathBuf::from(".")
+}
+
 fn config_path() -> PathBuf {
     let override_dir = env::var("ZELYR_CONFIG_DIR").ok();
-    let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    resolve_config_path(override_dir.as_deref(), &home)
+    let home = env::var("HOME").ok();
+    let userprofile = env::var("USERPROFILE").ok();
+    let appdata = env::var("APPDATA").ok();
+    let base = resolve_home_dir(home.as_deref(), userprofile.as_deref(), appdata.as_deref());
+    resolve_config_path(override_dir.as_deref(), &base.to_string_lossy())
 }
 
 fn load_local_auth() -> Result<LocalGatewayAuth, String> {
@@ -803,28 +822,80 @@ pub async fn gateway_ollama_install() -> Result<OllamaStatusResponse, String> {
     Ok(parse_ollama_status(&val, ok))
 }
 
+fn zelyr_bin_candidates(home: &PathBuf) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    #[cfg(windows)]
+    {
+        candidates.push(PathBuf::from("zelyr.exe"));
+        candidates.push(PathBuf::from("zelyr"));
+        candidates.push(home.join(".local").join("bin").join("zelyr.exe"));
+        candidates.push(home.join(".local").join("bin").join("zelyr"));
+    }
+    #[cfg(not(windows))]
+    {
+        candidates.push(PathBuf::from("zelyr"));
+        candidates.push(home.join(".local").join("bin").join("zelyr"));
+    }
+    candidates
+}
+
 #[tauri::command]
 pub async fn gateway_start() -> Result<ActionResult, String> {
-    let output = Command::new("zelyr")
-        .args(["gateway", "start", "--no-token"])
-        .output()
-        .or_else(|_| {
-            let home = env::var("HOME").unwrap_or_default();
-            let bin = PathBuf::from(home).join(".local").join("bin").join("zelyr");
-            Command::new(bin)
-                .args(["gateway", "start", "--no-token"])
-                .output()
-        })
-        .map_err(|_| "Could not invoke 'zelyr gateway start'.".to_string())?;
+    let home = resolve_home_dir(
+        env::var("HOME").ok().as_deref(),
+        env::var("USERPROFILE").ok().as_deref(),
+        env::var("APPDATA").ok().as_deref(),
+    );
 
-    if output.status.success() {
-        Ok(ActionResult {
-            ok: true,
-            message: "Gateway start requested.".to_string(),
-        })
-    } else {
-        Err("Failed to start Zelyr gateway.".to_string())
+    let mut last_not_found = false;
+    for bin in zelyr_bin_candidates(&home) {
+        match Command::new(&bin)
+            .args(["gateway", "start", "--no-token"])
+            .output()
+        {
+            Ok(output) if output.status.success() => {
+                return Ok(ActionResult {
+                    ok: true,
+                    message: "Gateway start requested.".to_string(),
+                });
+            }
+            Ok(_) => {
+                return Err("Failed to start Zelyr gateway.".to_string());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                last_not_found = true;
+                continue;
+            }
+            Err(_) => {
+                continue;
+            }
+        }
     }
+
+    // Fallback: try `uv tool run` / `uv run` if uv is installed.
+    if let Ok(output) = Command::new("uv")
+        .args(["run", "zelyr", "gateway", "start", "--no-token"])
+        .output()
+    {
+        if output.status.success() {
+            return Ok(ActionResult {
+                ok: true,
+                message: "Gateway start requested via uv.".to_string(),
+            });
+        }
+    }
+
+    if last_not_found {
+        return Err(
+            "Zelyr backend ('zelyr') is not installed yet. Install uv (https://docs.astral.sh/uv/) and run: uv tool install zelyr-core"
+                .to_string(),
+        );
+    }
+
+    Err(
+        "Could not start Zelyr gateway. Ensure 'zelyr' is installed (e.g. via `uv tool install zelyr-core`) and on PATH."
+            .to_string(),
+    )
 }
 
 #[cfg(test)]
@@ -944,5 +1015,30 @@ mod tests {
         assert_eq!(resolve_config_path(None, &home), primary);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_home_dir_falls_back_for_windows_env() {
+        assert_eq!(
+            resolve_home_dir(Some("/home/alice"), Some("C:\\Users\\alice"), None),
+            PathBuf::from("/home/alice")
+        );
+        assert_eq!(
+            resolve_home_dir(None, Some("C:\\Users\\alice"), Some("C:\\Users\\alice\\AppData\\Roaming")),
+            PathBuf::from("C:\\Users\\alice")
+        );
+        assert_eq!(
+            resolve_home_dir(Some("  "), None, Some("C:\\Users\\alice\\AppData\\Roaming")),
+            PathBuf::from("C:\\Users\\alice\\AppData\\Roaming")
+        );
+        assert_eq!(resolve_home_dir(None, None, None), PathBuf::from("."));
+    }
+
+    #[test]
+    fn zelyr_bin_candidates_includes_local_bin() {
+        let home = PathBuf::from("/tmp/example-home");
+        let candidates = zelyr_bin_candidates(&home);
+        assert!(candidates.iter().any(|p| p == &PathBuf::from("zelyr")));
+        assert!(candidates.iter().any(|p| p.ends_with(".local/bin/zelyr") || p.ends_with(".local\\bin\\zelyr.exe")));
     }
 }
