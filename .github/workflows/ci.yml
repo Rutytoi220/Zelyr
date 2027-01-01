@@ -18,7 +18,7 @@ concurrency:
 jobs:
   test:
     name: Test (Python ${{ matrix.python-version }} on ${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ (github.event_name != 'pull_request' && github.actor == 'Rutytoi220') && fromJSON('["self-hosted","linux","x64","arch"]') || matrix.os }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -31,6 +31,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up Python ${{ matrix.python-version }}
+        if: runner.environment != 'self-hosted'
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
@@ -38,6 +39,10 @@ jobs:
 
       - name: Install system dependencies
         run: |
+          if ! command -v apt-get >/dev/null 2>&1; then
+            echo "Skipping apt-get (non-Debian host)"
+            exit 0
+          fi
           sudo apt-get update && sudo apt-get install -y --no-install-recommends \
             libegl1 \
             libgl1-mesa-dev \
@@ -50,7 +55,16 @@ jobs:
             libdbus-1-dev \
             pkg-config
 
+      - name: Install dependencies (self-hosted via uv)
+        if: runner.environment == 'self-hosted'
+        run: |
+          uv venv --python "${{ matrix.python-version }}" --clear .venv
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          uv pip install --python .venv/bin/python build pytest pytest-asyncio pytest-qt pytest-cov
+          uv pip install --python .venv/bin/python -e .
+
       - name: Install dependencies
+        if: runner.environment != 'self-hosted'
         run: |
           python -m pip install --upgrade pip
           pip install build

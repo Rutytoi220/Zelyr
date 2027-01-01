@@ -14,19 +14,25 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   lint:
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' && github.actor == 'Rutytoi220') && fromJSON('["self-hosted","linux","x64","arch"]') || 'ubuntu-latest' }}
     steps:
       - name: Check out code
         uses: actions/checkout@v4
 
       - name: Install uv
+        if: runner.environment != 'self-hosted'
         uses: astral-sh/setup-uv@v3
         with:
           enable-cache: true
 
       - name: Set up Python
+        if: runner.environment != 'self-hosted'
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
