@@ -146,8 +146,7 @@ async function connect(forceReconnect = false) {
   }
 
   socket.onopen = async () => {
-    connectionState = "CONNECTED";
-    log(`Connected to Zelyr daemon (${targetUrl}).`);
+    log(`WebSocket opened (${targetUrl}); starting auth handshake...`);
     reconnectDelay = INITIAL_RECONNECT_DELAY;
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
@@ -157,7 +156,9 @@ async function connect(forceReconnect = false) {
       const wsToken = settings.wsToken || "";
       if (wsToken && socket && socket.readyState === WebSocket.OPEN) {
         socket.send(JSON.stringify({ type: "auth", token: wsToken }));
-        log("Sent auth token to daemon.");
+        log("Sent auth token to daemon; awaiting auth_ok...");
+      } else {
+        log("No Auth Token configured — run `zelyr browser token` and paste it into the popup Auth Token field.");
       }
     } catch (authErr) {
       log("Auth send error:", authErr);
@@ -169,6 +170,13 @@ async function connect(forceReconnect = false) {
     try {
       const msg = JSON.parse(event.data);
       if (!msg) return;
+
+      // Handle auth handshake confirmation from daemon
+      if (msg.type === "auth_ok" || msg.action === "auth_ok") {
+        connectionState = "CONNECTED";
+        log("Authenticated with Zelyr daemon.");
+        return;
+      }
 
       // Handle pong frames from daemon
       if (msg.type === "pong" || msg.action === "pong") {

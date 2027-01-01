@@ -1878,7 +1878,7 @@ def create_gateway_server(
         def serve_forever(self, poll_interval: float = 0.5) -> None:  # type: ignore[override]
             import threading
 
-            for extra in self.extra_servers:
+            for extra in getattr(self, "extra_servers", ()):
                 threading.Thread(
                     target=extra.serve_forever,
                     kwargs={"poll_interval": poll_interval},
@@ -1887,7 +1887,7 @@ def create_gateway_server(
             super().serve_forever(poll_interval)
 
         def shutdown(self) -> None:
-            for extra in self.extra_servers:
+            for extra in getattr(self, "extra_servers", ()):
                 try:
                     extra.shutdown()
                 except Exception:
@@ -1895,7 +1895,7 @@ def create_gateway_server(
             super().shutdown()
 
         def server_close(self) -> None:
-            for extra in self.extra_servers:
+            for extra in getattr(self, "extra_servers", ()):
                 try:
                     extra.server_close()
                 except Exception:

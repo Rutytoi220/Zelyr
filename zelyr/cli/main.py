@@ -3444,6 +3444,17 @@ def cmd_browser(args: argparse.Namespace) -> None:
     user_data_dir = Path(args.user_data_dir) if getattr(args, "user_data_dir", None) else None
     output_json = bool(getattr(args, "json", False))
 
+    if sub == "token":
+        from zelyr.tools.browser_extension import default_bridge_token_path, get_or_create_bridge_token
+
+        token_path = default_bridge_token_path()
+        token = get_or_create_bridge_token(token_path=token_path)
+        if output_json:
+            print(json.dumps({"token_path": str(token_path), "token": token}, indent=2))
+        else:
+            print(token)
+        return
+
     if sub == "package":
         import importlib.util
 
@@ -8156,6 +8167,12 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_br_tabs = browser_sub.add_parser("tabs", help="List open tabs from the connected browser extension")
     p_br_tabs.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+
+    p_br_tok = browser_sub.add_parser(
+        "token",
+        help="Print the local WebSocket bridge shared secret for pasting into the browser extension popup",
+    )
+    p_br_tok.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
 
     p_br_pkg = browser_sub.add_parser(
         "package",
