@@ -54,8 +54,16 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build Tauri Windows installers (NSIS + MSI)
-        run: pnpm tauri build --bundles nsis,msi
+      - name: Build Tauri Windows installers (NSIS + optional MSI)
+        shell: pwsh
+        run: |
+          $ver = (Get-Content src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          if ($ver -match '^\d+\.\d+\.\d+(-\d+)?$') {
+            pnpm tauri build --bundles nsis,msi
+          } else {
+            Write-Host "Skipping MSI for non-numeric prerelease version '$ver' (WiX requires numeric-only prerelease)."
+            pnpm tauri build --bundles nsis
+          }
 
       - name: Upload Windows installer artifacts
         uses: actions/upload-artifact@v4
@@ -69,7 +77,7 @@ jobs:
   build-linux:
     name: Build Linux (deb + rpm + AppImage)
     if: github.event_name != 'pull_request' && github.repository == 'Rutytoi220/Zelyr'
-    runs-on: [self-hosted, linux, rutytoi-pc]
+    runs-on: [self-hosted, Linux, X64, arch]
     defaults:
       run:
         working-directory: desktop-tauri
@@ -115,8 +123,7 @@ jobs:
 
   build-macos:
     name: Build macOS (DMG)
-    if: github.event_name != 'pull_request' && github.repository == 'Rutytoi220/Zelyr'
-    runs-on: [self-hosted, macos, rutytoi-macos-vm]
+    runs-on: macos-latest
     defaults:
       run:
         working-directory: desktop-tauri
@@ -196,7 +203,7 @@ jobs:
           tag_name: ${{ github.ref_name }}
           prerelease: ${{ steps.meta.outputs.prerelease }}
           generate_release_notes: true
-          fail_on_unmatched_files: true
+          fail_on_unmatched_files: false
           files: |
             release-assets/*.exe
             release-assets/*.msi
