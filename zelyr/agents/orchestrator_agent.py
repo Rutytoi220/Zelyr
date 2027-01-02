@@ -343,13 +343,7 @@ Returns:
                 hippocampus = LongTermMemory()
                 return await hippocampus.recall_memory(task)
                 
-            try:
-                loop = asyncio.get_running_loop()
-                import concurrent.futures
-                future = asyncio.run_coroutine_threadsafe(_run_recall(), loop)
-                recalled = future.result(timeout=10.0)
-            except RuntimeError:
-                recalled = asyncio.run(_run_recall())
+            recalled = await _run_recall()
                 
             if recalled:
                 mem_str = "\n".join(recalled)
@@ -422,13 +416,7 @@ Returns:
                     router = NeuralRouter()
                     return await router.route(task_type=intent, user_prompt=task, available_models=available_models)
         
-                try:
-                    loop = asyncio.get_running_loop()
-                    import concurrent.futures
-                    future = asyncio.run_coroutine_threadsafe(_run_router(), loop)
-                    best_model = future.result(timeout=10.0)
-                except RuntimeError:
-                    best_model = asyncio.run(_run_router())
+                best_model = await _run_router()
         
                 if best_model and hasattr(self._llm, 'config'):
                     self._llm.config.model = f"ollama/{best_model}" if not best_model.startswith("ollama/") else best_model

@@ -355,12 +355,16 @@ class TestMemoryHydration(unittest.IsolatedAsyncioTestCase):
 
         orch = NativeOrchestrator()
 
+        async def _noop_stream(_payload):
+            if False:
+                yield {}
+
         # Case 1: Standard depth == 0 turn -> Should hydrate
         payload_standard = {
             "messages": [{"role": "user", "content": "What is my favorite user.shell?"}],
             "tools": [],
         }
-        async for _ in orch.generate_stream(payload_standard, depth=0, is_retry=False):
+        async for _ in orch.generate_stream(payload_standard, depth=0, is_retry=False, stream_provider=_noop_stream):
             break
 
         sys_msg = payload_standard["messages"][0]["content"]
@@ -375,7 +379,7 @@ class TestMemoryHydration(unittest.IsolatedAsyncioTestCase):
             ],
             "tools": [],
         }
-        async for _ in orch.generate_stream(payload_depth1, depth=1, is_retry=False):
+        async for _ in orch.generate_stream(payload_depth1, depth=1, is_retry=False, stream_provider=_noop_stream):
             break
         sys_msg_d1 = payload_depth1["messages"][0]["content"]
         self.assertNotIn("[Contextual Memory]:", sys_msg_d1)
@@ -385,7 +389,7 @@ class TestMemoryHydration(unittest.IsolatedAsyncioTestCase):
             "messages": [{"role": "user", "content": "What is my favorite user.shell?"}],
             "tools": [],
         }
-        async for _ in orch.generate_stream(payload_retry, depth=0, is_retry=True):
+        async for _ in orch.generate_stream(payload_retry, depth=0, is_retry=True, stream_provider=_noop_stream):
             break
         sys_msg_retry = payload_retry["messages"][0]["content"]
         self.assertNotIn("[Contextual Memory]:", sys_msg_retry)
@@ -399,7 +403,7 @@ class TestMemoryHydration(unittest.IsolatedAsyncioTestCase):
             ],
             "tools": [],
         }
-        async for _ in orch.generate_stream(payload_recovery, depth=0, is_retry=False):
+        async for _ in orch.generate_stream(payload_recovery, depth=0, is_retry=False, stream_provider=_noop_stream):
             break
         sys_msg_recovery = payload_recovery["messages"][0]["content"]
         self.assertNotIn("[Contextual Memory]:", sys_msg_recovery)
