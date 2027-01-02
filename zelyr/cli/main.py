@@ -8356,6 +8356,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_router_status.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
     p_router_sync = router_sub.add_parser("sync", help="Auto-discover local models and update MODELS.md preserving manual edits")
     p_router_sync.add_argument("--path", type=str, default=None, help="Optional path to MODELS.md")
+    p_router_sync.add_argument("--remote", action="store_true", default=False, help="Fetch curated remote catalog (ZELYR_MODELS_CATALOG_URL) with ETag cache")
+    p_router_sync.add_argument("--catalog-url", type=str, default=None, help="Override remote catalog JSON/MODELS.md URL")
+    p_router_sync.add_argument("--enrich-web", action="store_true", default=False, help="Opt-in web enrichment for unknown public model names (never sends private/custom tags)")
     p_router_sync.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
 
     return parser
@@ -8631,13 +8634,21 @@ def main(argv: Optional[List[str]] = None) -> None:
             from zelyr.engine.models_registry import sync_models_registry
 
             target_p = Path(args.path) if getattr(args, "path", None) else None
-            summary = sync_models_registry(path=target_p)
+            summary = sync_models_registry(
+                path=target_p,
+                remote=bool(getattr(args, "remote", False)),
+                catalog_url=getattr(args, "catalog_url", None),
+                enrich_web=bool(getattr(args, "enrich_web", False)),
+            )
             if getattr(args, "json", False):
                 print(
                     json.dumps(
                         {
                             "path": str(summary.path),
                             "total": summary.total,
+                            "remote_status": summary.remote_status,
+                            "probed_local": list(summary.probed_local),
+                            "web_enriched": list(summary.web_enriched),
                             "added": list(summary.added),
                             "removed": list(summary.removed),
                             "unchanged": list(summary.unchanged),
