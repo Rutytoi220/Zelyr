@@ -109,7 +109,7 @@ def main() -> int:
     parser.add_argument("--out-dir", type=Path, default=Path("/tmp/zelyr-eval-results"))
     args = parser.parse_args()
 
-    print(f"| Model | Split | Pass | Rate | Median (s) | Buckets |")
+    print("| Model | Split | Pass | Rate | Median (s) | Buckets |")
     print("|---|---|---:|---:|---:|---|")
     for model in args.models:
         res = run_model_eval(model, args.split, out_dir=args.out_dir, timeout_s=args.timeout)
