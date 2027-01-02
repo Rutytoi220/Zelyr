@@ -527,6 +527,8 @@ def _infer_domains_and_caps(model: DiscoveredModel) -> tuple[str, tuple[str, ...
             tier = "medium"
         else:
             tier = "large"
+    elif tier == "medium" and param_b is None and model.size_gb is not None and model.size_gb >= 18.0:
+        tier = "large"
 
     caps_low = {c.lower() for c in model.capabilities}
     vision = "vision" in caps_low or bool(_VISION_NAME_RE.search(model.name))

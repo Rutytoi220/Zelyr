@@ -279,3 +279,20 @@ def test_provenance_priority_and_opt_in_web_enrichment(tmp_path: Path) -> None:
     by_sel2 = {m.selector: m for m in parse_models_md(md_path)}
     assert by_sel2["ollama/public-new:3b"].provenance == "local_probed"
     assert summary2.web_enriched == ()
+
+
+def test_tagless_large_latest_model_infers_large_tier() -> None:
+    from zelyr.engine.models_registry import _infer_domains_and_caps
+
+    qwen4 = DiscoveredModel(provider="ollama", name="qwen4:latest", size_gb=36.0)
+    tier, domains, _vis, _tools, max_c = _infer_domains_and_caps(qwen4)
+    assert tier == "large"
+    assert max_c == 1.0
+    assert "coding" in domains
+    assert "reasoning" in domains
+
+    # Explicit parameter count in tag still takes precedence over size_gb.
+    small_named = DiscoveredModel(provider="ollama", name="qwen3:4b", size_gb=20.0)
+    tier_named, _d2, _v2, _t2, max_c2 = _infer_domains_and_caps(small_named)
+    assert tier_named == "small"
+    assert max_c2 == 0.55
