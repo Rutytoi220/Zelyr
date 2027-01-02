@@ -270,7 +270,7 @@ Returns:
             return
         txn = txns.pop()
         txn.commit()
-        print(f'[✓] Successfully committed transaction.')
+        print('[✓] Successfully committed transaction.')
 
     def do_rollback(self, arg: str) -> None:
         """Rollback the pending workspace transaction. Usage: rollback"""
@@ -280,7 +280,7 @@ Returns:
             return
         txn = txns.pop()
         txn.rollback()
-        print(f'[✓] Successfully rolled back transaction.')
+        print('[✓] Successfully rolled back transaction.')
 
     def do_routine(self, arg: str) -> None:
         """Manage background routines. Usage: routine add "<prompt>", routine list, routine delete <id>"""
@@ -307,7 +307,7 @@ Returns:
             if not self.routine_engine:
                 print('Routine engine not initialized.')
                 return
-            print(f'Parsing natural language schedule via LLM...')
+            print('Parsing natural language schedule via LLM...')
             cron_expr = self._run_async(self.routine_engine.parse_schedule_to_cron(prompt))
             rid = self.routine_engine.add_routine(prompt, cron_expr)
             print(f"[✓] Added routine {rid[:8]} running at '{cron_expr}'")
@@ -436,7 +436,7 @@ Returns:
             print(f"    Description: {info['description']}")
             print(f"    Executions: {info['execution_count']}")
             if info['parameters']:
-                print(f'    Parameters:')
+                print('    Parameters:')
                 for param in info['parameters']:
                     req = 'required' if param['required'] else 'optional'
                     print(f"      - {param['name']} ({param['type']}) [{req}]")
@@ -479,31 +479,31 @@ Returns:
         print('\n' + '=' * 60)
         print('Zelyr System Status')
         print('=' * 60)
-        print(f'\nEngine:')
+        print('\nEngine:')
         print(f'  Running: {self.engine.is_running()}')
-        print(f'\nLLM & Routing:')
-        print(f'  Router: SmartRouter (qwen3:0.6b micro-model)')
+        print('\nLLM & Routing:')
+        print('  Router: SmartRouter (qwen3:0.6b micro-model)')
         print(f'  Current model: {self.ollama.config.model}')
         provider = self.ollama.config.model.split('/')[0] if '/' in self.ollama.config.model else 'ollama'
         print(f'  Provider: {provider}')
         from zelyr.perception.vision_pipeline import VisionPipeline
         vp = VisionPipeline()
-        print(f'\nVision Pipeline:')
+        print('\nVision Pipeline:')
         print(f'  Enabled: {vp.is_available}')
         if vp.is_available:
-            print(f'  Set-of-Mark Grid: Active')
+            print('  Set-of-Mark Grid: Active')
         mcp_status = self.mcp_hub.get_status()
-        print(f'\nMCP Hub:')
+        print('\nMCP Hub:')
         print(f"  Connected Servers: {len(mcp_status['connected_servers'])}")
         print(f"  Bridged Tools: {mcp_status['bridged_tools_count']}")
-        print(f'\nMemory:')
+        print('\nMemory:')
         print(f'  Current conversation: {self.memory.get_conversation()}')
         history = self.memory.get_conversation_history(limit=1)
         print(f'  Messages in conversation: {len(self.memory.get_conversation_history())}')
         tools = self.engine.registry.list_tools()
         agents = self.engine.registry.list_agents()
         plugins = self.engine.registry.list_plugins()
-        print(f'\nRegistry:')
+        print('\nRegistry:')
         print(f'  Tools: {len(tools)}')
         print(f'  Agents: {len(agents)}')
         print(f'  Plugins: {len(plugins)}')

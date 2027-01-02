@@ -928,7 +928,7 @@ def _deterministic_workflow(prompt: str, name: Optional[str] = None) -> Dict[str
                 "id": "alert",
                 "type": "notify",
                 "channel": channel,
-                "message": f"Alert for workflow {{{{workflow.name}}}}: {{{{steps.check.output}}}}",
+                "message": "Alert for workflow {{workflow.name}}: {{steps.check.output}}",
             }
         )
         if re.search(r"\b(summari[sz]e|summary|report)\b", low):

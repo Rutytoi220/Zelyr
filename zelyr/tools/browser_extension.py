@@ -766,7 +766,7 @@ def install_browser_bridge(
     if family == "gecko":
         launch_cmd = [binary, str(xpi)] if binary else None
         steps = [
-            f"Package extension first if needed: uv run zelyr browser package --zip",
+            "Package extension first if needed: uv run zelyr browser package --zip",
             f"Open {xpi} in {key.title()} (or drag it onto an {meta['ext_url']} tab).",
             "For permanent unsigned installs on Floorp/Zen/Firefox Dev/ESR, set about:config -> xpinstall.signatures.required = false or use policies.json.",
             "Copy your bridge auth token (`zelyr browser token`) into the extension popup and click Reconnect now.",

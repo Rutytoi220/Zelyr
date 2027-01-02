@@ -78,7 +78,7 @@ class HardwareInterceptorService:
         # os.system(f"mount -o ro,noexec,nosuid {dev_node} /tmp/zelyr_sandbox_{hash}")
         # subprocess.run(["bwrap", "--ro-bind", "/tmp/zelyr_sandbox", "/mnt", "python", "scan_script.py"])
         
-        logger.info(f"HardwareInterceptor: [SANDBOX] Requesting AI Security Sweep of root directory...")
+        logger.info("HardwareInterceptor: [SANDBOX] Requesting AI Security Sweep of root directory...")
         # Mocking an AI sweep
         asyncio.run_coroutine_threadsafe(self._mock_sweep(dev_node), asyncio.get_event_loop())
         

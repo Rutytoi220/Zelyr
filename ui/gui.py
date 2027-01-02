@@ -271,12 +271,12 @@ class ChienGPTGUI:
             result = self.agent.handle_vision_task(task, max_steps=10)
             
             if result.get('ok'):
-                self._log_success(f"✅ Vision task completed!")
+                self._log_success("✅ Vision task completed!")
                 self._log_success(f"   Steps executed: {result.get('steps', 0)}")
                 msg = result.get('message', 'Done')
                 self._log_success(f"   Result: {msg}")
             else:
-                self._log_error(f"❌ Vision task failed")
+                self._log_error("❌ Vision task failed")
                 msg = result.get('message', 'Unknown error')
                 self._log_error(f"   Error: {msg}")
         except Exception as e:

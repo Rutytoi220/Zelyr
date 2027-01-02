@@ -158,8 +158,7 @@ select = [
     "F",       # Pyflakes (undefined variables, invalid logic, syntax checks)
 ]
 ignore = [
-    "F401",    # Unused imports (public package re-exports)
-    "F841",    # Unused local variables
-    "F541",    # F-string without placeholders
-    "F811",    # Redefined function or variable
+    "F401",    # Unused imports (public package re-exports; 733 findings — schedule dedicated cleanup PR)
+    "F841",    # Unused local variables (62 findings — schedule dedicated cleanup PR)
+    "F811",    # Redefined function or variable (23 findings — schedule dedicated cleanup PR)
 ]

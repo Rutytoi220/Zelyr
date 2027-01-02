@@ -80,7 +80,7 @@ class TestInstallBootstrap(unittest.TestCase):
             if "/var/home/rutytoi" in content:
                 violations.append(f"{py_path.relative_to(repo_root)} contains '/var/home/rutytoi'")
 
-        self.assertEqual(violations, [], f"Hardcoded developer paths found in production code:\n" + "\n".join(violations))
+        self.assertEqual(violations, [], "Hardcoded developer paths found in production code:\n" + "\n".join(violations))
 
     def test_pyproject_entrypoints_and_callables(self) -> None:
         """Verify pyproject.toml scripts point to valid, callable entry points."""

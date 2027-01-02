@@ -98,7 +98,7 @@ class TemporalDebuggerService:
             success = True
         except Exception as e:
             error_msg = traceback.format_exc()
-            logger.warning(f"Temporal Debugger: Caught exception. Generating Time-Travel Trace...")
+            logger.warning("Temporal Debugger: Caught exception. Generating Time-Travel Trace...")
         finally:
             # Remove trace
             sys.settrace(old_trace)

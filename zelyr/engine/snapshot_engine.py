@@ -64,7 +64,7 @@ class SnapshotManager:
             if self._tool == "timeshift":
                 logger.info(f"Simulating: sudo timeshift --restore --snapshot '{checkpoint_id}'")
             elif self._tool == "snapper":
-                logger.info(f"Simulating: sudo snapper undochange ...")
+                logger.info("Simulating: sudo snapper undochange ...")
             elif self._tool == "rpm-ostree":
                 logger.info("Simulating: rpm-ostree rollback")
                 

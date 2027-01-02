@@ -49,7 +49,7 @@ Returns:
             with self.console.status('[bold magenta][⏳] OrchestratorAgent analyzing and refactoring...[/bold magenta]') as status:
                 result = self.orchestrator.run(prompt, use_tools=True, session_id=session_id)
             if result.success:
-                self.console.print(f'[green][✓][/green] Orchestrator completed successfully.')
+                self.console.print('[green][✓][/green] Orchestrator completed successfully.')
                 self.console.print("[yellow][!][/yellow] Ready to commit. Run 'zelyr commit' to apply.")
             else:
                 self.console.print(f'[red][✗][/red] Orchestrator failed: {result.error}')

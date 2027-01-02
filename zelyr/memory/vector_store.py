@@ -493,7 +493,7 @@ class LongTermMemory:
                 metadatas=[metadata],
                 documents=[interaction_text]
             )
-            logger.info(f"[LongTermMemory] Successfully stored interaction in Hippocampus.")
+            logger.info("[LongTermMemory] Successfully stored interaction in Hippocampus.")
         except Exception as e:
             logger.error(f"[LongTermMemory] Failed to upsert memory: {e}")
 

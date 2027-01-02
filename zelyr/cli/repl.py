@@ -2543,7 +2543,7 @@ class InlineRepl:
         elif cmd == "/rules":
             from zelyr.core.instructions import InstructionManager
             im = InstructionManager()
-            console.print(f"\n[title]Active Zelyr Rules & Instructions:[/title]\n")
+            console.print("\n[title]Active Zelyr Rules & Instructions:[/title]\n")
 
             global_text = im.get_global_instructions()
             proj_path = im.get_project_instructions_path()
@@ -3401,7 +3401,7 @@ class InlineRepl:
             name = NativeOrchestrator.normalize_tool_name(name)
             name, kwargs = canonicalize_tool_invocation(name, kwargs)
             if name == "interact_with_browser" and raw_name == "interact_with_ui":
-                console.print(f"\n  [dim yellow]⚡ Tier Route Correction:[/dim yellow] Redirecting 'interact_with_ui' with element_id to Tier 2 'interact_with_browser'")
+                console.print("\n  [dim yellow]⚡ Tier Route Correction:[/dim yellow] Redirecting 'interact_with_ui' with element_id to Tier 2 'interact_with_browser'")
             kwargs = NativeOrchestrator.normalize_tool_arguments(
                 name, kwargs, original_name=raw_name, active_schemas=payload.get("tools")
             )

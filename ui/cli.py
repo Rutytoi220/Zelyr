@@ -85,12 +85,12 @@ def run_repl(model: str = None, verbose: bool = False, system_prompt: str = None
             result = agent.handle_vision_task(task, max_steps=10)
             
             if result.get('ok'):
-                print(f"✅ Vision task completed!")
+                print("✅ Vision task completed!")
                 print(f"   Steps executed: {result.get('steps', 0)}")
                 msg = result.get('message', 'Done')
                 print(f"   Result: {msg}")
             else:
-                print(f"❌ Vision task failed")
+                print("❌ Vision task failed")
                 msg = result.get('message', 'Unknown error')
                 print(f"   Error: {msg}")
             print()

@@ -116,7 +116,7 @@ class UpdateDialog(QDialog):
     def _init_ui(self):
         self.layout = QVBoxLayout(self)
 
-        self.header = QLabel(f"<h2>Checking for updates...</h2>")
+        self.header = QLabel("<h2>Checking for updates...</h2>")
         self.header.setObjectName("update_header")
         self.layout.addWidget(self.header)
 
@@ -155,7 +155,7 @@ class UpdateDialog(QDialog):
             else:
                 self.changelog_view.append("\n\n*No binary asset found for this release.*")
         else:
-            self.header.setText(f"<h2>You are up to date!</h2>")
+            self.header.setText("<h2>You are up to date!</h2>")
             self.changelog_view.setText("No new updates found.")
 
     def _on_install(self):

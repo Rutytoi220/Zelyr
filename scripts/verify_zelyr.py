@@ -55,18 +55,18 @@ def test_engine_lifecycle():
         from zelyr import Engine
         
         engine = Engine()
-        print(f"✓ Engine created")
+        print("✓ Engine created")
         print(f"  Running: {engine.is_running()}")
         
         engine.initialize()
-        print(f"✓ Engine initialized")
+        print("✓ Engine initialized")
         print(f"  Running: {engine.is_running()}")
         
         context = engine.create_context("test input")
         print(f"✓ Context created: {context.context_id[:8]}...")
         
         engine.shutdown()
-        print(f"✓ Engine shutdown")
+        print("✓ Engine shutdown")
         print(f"  Running: {engine.is_running()}")
         
         return True
@@ -88,19 +88,19 @@ def test_tools():
         shell = ShellCommandTool()
         result = shell(command="echo 'test'")
         assert result.success
-        print(f"✓ ShellCommandTool works")
+        print("✓ ShellCommandTool works")
         
         # Test PythonExecTool
         python = PythonExecTool()
         result = python(code="print(2 + 2)")
         assert result.success
-        print(f"✓ PythonExecTool works")
+        print("✓ PythonExecTool works")
         
         # Test tool info
         info = shell.get_info()
         assert info["tool_id"] == "shell_command"
         assert len(info["parameters"]) > 0
-        print(f"✓ Tool introspection works")
+        print("✓ Tool introspection works")
         
         return True
     except Exception as e:
@@ -127,13 +127,13 @@ def test_agents():
         response = agent("test input")
         assert response is not None
         assert response.success
-        print(f"✓ Agent processing works")
+        print("✓ Agent processing works")
         
         # Test agent info
         info = agent.get_info()
         assert info["agent_id"] == "orchestrator"
         assert info["execution_count"] > 0
-        print(f"✓ Agent introspection works")
+        print("✓ Agent introspection works")
         
         engine.shutdown()
         return True
@@ -158,12 +158,12 @@ def test_memory():
             
             # Test conversation
             conv_id = memory.create_conversation("Test")
-            print(f"✓ Conversation created")
+            print("✓ Conversation created")
             
             # Test messages
             memory.add_message("user", "Hello")
             memory.add_message("assistant", "Hi there!")
-            print(f"✓ Messages added")
+            print("✓ Messages added")
             
             # Test history
             history = memory.get_conversation_history()
@@ -172,7 +172,7 @@ def test_memory():
             
             # Test tool execution
             memory.save_tool_execution("test_tool", {"input": "x"}, {"output": "y"})
-            print(f"✓ Tool execution stored")
+            print("✓ Tool execution stored")
         
         return True
     except Exception as e:
@@ -196,18 +196,18 @@ def test_events():
             received.append(event)
         
         bus.subscribe("test.event", handler)
-        print(f"✓ Subscription works")
+        print("✓ Subscription works")
         
         event = Event(event_type="test.event", source="test", data={"value": 42})
         bus.publish(event)
         
         assert len(received) == 1
         assert received[0].data["value"] == 42
-        print(f"✓ Event publishing works")
+        print("✓ Event publishing works")
         
         history = bus.get_history("test.event")
         assert len(history) == 1
-        print(f"✓ Event history works")
+        print("✓ Event history works")
         
         return True
     except Exception as e:
@@ -233,7 +233,7 @@ def test_registry():
         retrieved = engine.registry.get_tool(tool.tool_id)
         assert retrieved is not None
         assert retrieved.tool_id == tool.tool_id
-        print(f"✓ Tool registration works")
+        print("✓ Tool registration works")
         
         tools = engine.registry.list_tools()
         assert len(tools) > 0
@@ -258,21 +258,21 @@ def test_plugins():
         # Test NXBT plugin
         nxbt = NXBTPlugin()
         assert nxbt.initialize()
-        print(f"✓ NXBT plugin initializes")
+        print("✓ NXBT plugin initializes")
         
         nxbt.enable()
         assert nxbt.is_enabled()
-        print(f"✓ NXBT plugin enable/disable works")
+        print("✓ NXBT plugin enable/disable works")
         
         info = nxbt.get_info()
         assert info["plugin_id"] == "nxbt"
         assert info["enabled"] == True
-        print(f"✓ NXBT plugin info works")
+        print("✓ NXBT plugin info works")
         
         # Test Automation plugin
         auto = AutomationPlugin()
         assert auto.initialize()
-        print(f"✓ Automation plugin initializes")
+        print("✓ Automation plugin initializes")
         
         return True
     except Exception as e:
@@ -290,23 +290,23 @@ def test_context():
         from zelyr import ExecutionContext
         
         ctx = ExecutionContext(user_input="test")
-        print(f"✓ Context created")
+        print("✓ Context created")
         
         ctx.set_variable("key1", "value1")
         assert ctx.get_variable("key1") == "value1"
-        print(f"✓ Variable storage works")
+        print("✓ Variable storage works")
         
         ctx.add_tool_result("tool1", {"result": "ok"})
         assert "tool1" in ctx.tool_results
-        print(f"✓ Tool result storage works")
+        print("✓ Tool result storage works")
         
         ctx.add_agent_output("agent1", "output")
         assert "agent1" in ctx.agent_outputs
-        print(f"✓ Agent output storage works")
+        print("✓ Agent output storage works")
         
         ctx_dict = ctx.to_dict()
         assert ctx_dict["user_input"] == "test"
-        print(f"✓ Context serialization works")
+        print("✓ Context serialization works")
         
         return True
     except Exception as e:
@@ -324,15 +324,15 @@ def test_configuration():
         from zelyr import ZelyrConfig, get_config
         
         config = ZelyrConfig(debug=True, log_level="DEBUG")
-        print(f"✓ Config created")
+        print("✓ Config created")
         
         config_dict = config.to_dict()
         assert config_dict["debug"] == True
-        print(f"✓ Config serialization works")
+        print("✓ Config serialization works")
         
         default_config = get_config()
         assert default_config is not None
-        print(f"✓ Default config works")
+        print("✓ Default config works")
         
         return True
     except Exception as e:

@@ -137,7 +137,7 @@ Returns:
                 txn.rollback()
             failure_log = result.stdout + '\n' + result.stderr
             sanitized_traceback = TracebackSanitizer.sanitize(failure_log)
-            logger.warning(f'Tests failed. Traceback extracted. Invoking Swarm Critic.')
+            logger.warning('Tests failed. Traceback extracted. Invoking Swarm Critic.')
             if self.event_bus:
                 consensus_engine = ConsensusEngine(self.event_bus)
                 await consensus_engine.run_debate(task='Fix the failing tests', context=sanitized_traceback, pending_tools=pending_tools)

@@ -1318,7 +1318,7 @@ def test_browser_only_scenarios_never_launch_desktop_fixtures_or_touch_hyprland(
         exp["status"] = "APPROVED"
         (out_dir / "report.json").write_text(json.dumps(exp, indent=2), encoding="utf-8")
         (out_dir / "report.md").write_text(
-            f"# Verified\n\n- REC-204 billing-ledger fin-core eu-central-1 98 BL-204-OK APPROVED\n",
+            "# Verified\n\n- REC-204 billing-ledger fin-core eu-central-1 98 BL-204-OK APPROVED\n",
             encoding="utf-8",
         )
         records = [

@@ -94,8 +94,8 @@ if __name__ == "__main__":
         print(f"\n[Zelyr FATAL CRASH]\n{trace}", file=sys.stderr)
         
         with open(crash_log, "w") as log_file:
-            log_file.write(f"Zelyr CRASH REPORT\n")
-            log_file.write(f"==================\n")
+            log_file.write("Zelyr CRASH REPORT\n")
+            log_file.write("==================\n")
             log_file.write(trace)
             
         sys.exit(1)

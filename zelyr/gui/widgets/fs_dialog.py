@@ -54,7 +54,7 @@ class ZelyrFSDialog(QDialog):
             self.unmount_btn.setEnabled(True)
             self._refresh_list()
         else:
-            self.status_label.setText(f"Status: Not Mounted")
+            self.status_label.setText("Status: Not Mounted")
             self.mount_btn.setEnabled(True)
             self.unmount_btn.setEnabled(False)
             self.file_list.clear()

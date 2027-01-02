@@ -1,6 +1,6 @@
 # Zelyr Documentation Index & AI Navigation Map
 
-Welcome to the technical documentation map for **Zelyr** (v1.6.0a1).
+Welcome to the technical documentation map for **Zelyr** (v1.6.0a3).
 This index serves as the primary navigation hub for software engineers and local coding agents (including smaller models running via OpenCode and Ollama) navigating the repository.
 
 Every statement, code path, and interface in these documents is grounded in verified source code, active configurations, and observed test executions.
@@ -56,6 +56,9 @@ Zelyr/
 │   │   ├── active_context.py       # [VERIFIED] Deterministic Active Context Resolver (window, clipboard, recent files, tab)
 │   │   ├── output_repair.py        # [VERIFIED] JSON sanitization, extraction, repair, and retry-once helper
 │   │   ├── tool_diet.py            # [VERIFIED] Compact tool-subset selection & 1-line missing-arg hints
+│   │   ├── task_flow.py            # [VERIFIED] Durable SQLite resumable multi-step TaskFlow store
+│   │   ├── models_registry.py      # [VERIFIED] Human-editable MODELS.md auto-discovery registry
+│   │   ├── task_classifier.py      # [VERIFIED] Fast (<1ms CPU) learned (domain, complexity) classifier
 │   │   ├── checkpoint.py           # [VERIFIED] TaskCheckpoint & PendingActionProposal continuity
 │   │   ├── task_graph.py           # [VERIFIED] Dependency-aware TaskGraph & conflict reservations
 │   │   ├── recovery.py             # [VERIFIED] Evidence-driven node recovery engine
@@ -77,8 +80,9 @@ Zelyr/
 │   ├── gui/                   # Desktop graphical user interface
 │   │   ├── app.py             # [VERIFIED] PySide6 desktop application entry point
 │   │   └── bridge.py          # [VERIFIED] Asynchronous GUI bridge connecting Qt to IPC
-│   ├── memory/                # Context memory hydration and blackboard
+│   ├── memory/                # Context memory hydration, provenance, and blackboard
 │   │   ├── hydration.py       # [VERIFIED] Injects top-k memories into system prompt
+│   │   ├── provenance.py      # [VERIFIED] Origin-tagged memory (user_confirmed > observed_source > transcript_imported > model_inferred)
 │   │   └── blackboard.py      # [VERIFIED] Multi-agent shared blackboard with namespace isolation
 │   ├── security/              # Security and network validation
 │   │   └── network.py         # [VERIFIED] SSRF guard, IP subnet validation, safe HTTP client

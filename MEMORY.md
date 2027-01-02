@@ -212,9 +212,16 @@ DESKTOP_ACCESS: OFF (I CANNOT access the user's desktop right now — user is on
 - **`B-01` (`qwen3:1.7b` 86.7% / `qwen3:0.6b` 53.3% / `llama3.2:1b` 73.3% on `held_out`):** Remaining `dev` failures are mostly model-side arithmetic/formatting (`range(5)` vs `[0,1,4,9]`) and tool-arg formatting on 1B. Ready for **`B-03` LoRA fine-tuning** once disk space is pruned under 200 GB.
 - **`B-07` (`MODELS.md` + classifier + CLI):** Implemented & verified (`zelyr router sync`, `zelyr router status --classifier --prompt`). User can set `enabled=no` on test/copy Ollama tags (`localhost:5000/test/*`, `qwen36-text:latest`, etc.) in `MODELS.md`.
 - **`B-03` v5 (`zelyr-qwen3:1.7b-v5`):** Best fine-tuned checkpoint yet — tied base `13/15 (86.7%)` on `held_out` with **`BAD_JSON: 0`**, **`0.66s`** median (`-32%` vs base), and **`1.1 GB`** (`-21%` vs base). Superseded `v1`–`v4` removed from Ollama. Local CI green (`102 passed`, `ruff` clean).
-- **OpenClaw-Parity Edge Wave (2027-01-02, unstaged):**
+- **OpenClaw-Parity Edge Wave (2027-01-02, committed `ba2a44a`, pushed):**
   - Durable SQLite `TaskFlow` engine (`zelyr/engine/task_flow.py` + `zelyr tasks list|resume <id>`)
   - Provenance-labeled memory (`zelyr/memory/provenance.py`, `user_confirmed > observed_source > transcript_imported > model_inferred`, zero bloat on greetings/plain chat)
   - Safe proactive `zelyr heartbeat --once` (silent exit `0` when OK, fail-closed `blocked_mutation` alert exit `1` on mutating checks)
   - Spec: `docs/specs/openclaw-parity-and-edge.md`
+- **4-Milestone Polish Wave (2027-01-02, unstaged):**
+  - **CI Fix (`ubuntu-latest` run `53195278896`):** Fixed `cmd_memory distill` fallback to `zelyr.db.memory.get_session_messages` (`zelyr/cli/main.py`) + added `--sort path` to `rg` in `zelyr/tools/search_codebase.py` (`2 passed in 4.15s`).
+  - **Anthropic Federation Tool Calling:** Implemented `_to_anthropic_tools`, `_to_anthropic_messages` (merging consecutive `tool_result` blocks), `_parse_anthropic_tool_response`, `chat_with_tools_async`, and `chat_with_tools` in `zelyr/llm/federation_client.py` (`tests/test_federation_anthropic_tools.py` `3 passed`).
+  - **Expanded 32-Task `1b_8k` Eval Splits (`dev_1b_8k.jsonl` + `held_out_1b_8k.jsonl`, strictly disjoint) — `zelyr-qwen3:1.7b-v5` PROMOTION GATE PASSED (`+25.0%` on `held_out`!):**
+    - Base `qwen3:1.7b`: `dev 25/32 (78.1%, 0.79s)` | `held_out 20/32 (62.5%, BAD_JSON:1, FALSE_SUCCESS:11, 0.98s)`
+    - **`zelyr-qwen3:1.7b-v5` (`1.1 GB`):** `dev 24/32 (75.0%, 0.79s)` | **`held_out 28/32 (87.5%, BAD_JSON:0, FALSE_SUCCESS:4, 0.87s)`** (**`+8 tasks / +25.0%`**, **`-64% FALSE_SUCCESS`**, **`-11%` faster**, **`-21%` smaller!**)
+  - **Repo Hygiene & Version Drift:** Aligned `web_ui/package.json` (`1.5.1 → 1.6.0-alpha.3`), updated `docs/INDEX.md` (`v1.6.0a1 → v1.6.0a3` + new module map), confirmed `.env.example` present, re-enabled `F541` in `pyproject.toml` (`62/62` auto-fixed, `ruff` clean). Deferred legacy backlog: `F401: 733`, `F841: 62`, `F811: 23` (schedule dedicated cleanup PR).
 - **Disk:** **`182.1 / 200 GB`** (`~17.9 GB` headroom). Ready for review/commit when requested.

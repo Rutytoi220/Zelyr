@@ -789,7 +789,7 @@ def extract_prohibited_targets(prompt: str, ledger: Optional[Any] = None) -> Lis
         # Check if prompt contains an affirmative non-negated creation request for this target
         has_affirmative_create = False
         for cm in re.finditer(
-            rf"\b(?:create|make|generate)\s+(?:(?:a|an|the)\s+)?(?:new\s+)?(?:file\s+)?[\"'`]?([^\s\"'`,;:!?]+)",
+            r"\b(?:create|make|generate)\s+(?:(?:a|an|the)\s+)?(?:new\s+)?(?:file\s+)?[\"'`]?([^\s\"'`,;:!?]+)",
             cleaned,
             flags=re.IGNORECASE,
         ):
