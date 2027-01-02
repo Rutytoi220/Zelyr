@@ -4250,6 +4250,13 @@ def cmd_memory(args: argparse.Namespace) -> None:
                 messages = SessionManager().get_messages(session_id)
             except Exception:
                 messages = []
+            if not messages:
+                try:
+                    from zelyr.db.memory import get_session_messages as _legacy_get_messages
+
+                    messages = _legacy_get_messages(session_id)
+                except Exception:
+                    messages = []
         result = distill_memory_from_messages(messages, config_dir=get_config_dir())
         payload = {"ok": True, "session_id": session_id, "messages": len(messages), **result}
         if want_json:

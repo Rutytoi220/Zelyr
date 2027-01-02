@@ -100,6 +100,8 @@ def _rg_search(
         "--no-heading",
         "--color",
         "never",
+        "--sort",
+        "path",
         "--max-count",
         str(max(1, max_matches)),
     ]
