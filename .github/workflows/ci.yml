@@ -60,7 +60,7 @@ jobs:
         run: |
           uv venv --python "${{ matrix.python-version }}" --clear .venv
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
-          uv pip install --python .venv/bin/python build pytest pytest-asyncio pytest-qt pytest-cov
+          uv pip install --python .venv/bin/python build pytest pytest-asyncio pytest-qt pytest-cov pytest-xdist
           uv pip install --python .venv/bin/python -e .
 
       - name: Install dependencies
@@ -68,14 +68,19 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install build
-          pip install -e . && pip install pytest pytest-asyncio pytest-qt pytest-cov
+          pip install -e . && pip install pytest pytest-asyncio pytest-qt pytest-cov pytest-xdist
 
       - name: Run tests with pytest
         env:
           QT_QPA_PLATFORM: offscreen
           ZELYR_DISABLE_NOTIFY: "1"
         run: |
-          timeout -k 10 1200 pytest -v --no-qt-log --cov=zelyr --cov-report=xml --cov-report=term
+          timeout -k 10 600 pytest -n auto --dist loadfile --no-qt-log -q \
+            --ignore=tests/test_interactive_chat.py \
+            --ignore=tests/test_subcommand_performance.py \
+            --cov=zelyr --cov-report=xml --cov-report=term
+          timeout -k 10 120 pytest -v --no-qt-log --cov=zelyr --cov-append --cov-report=xml --cov-report=term \
+            tests/test_interactive_chat.py tests/test_subcommand_performance.py
 
       - name: Upload coverage reports to Codecov
         uses: codecov/codecov-action@v4
