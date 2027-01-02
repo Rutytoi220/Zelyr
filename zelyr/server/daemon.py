@@ -464,7 +464,7 @@ class ZelyrDaemonServer:
         # We may be inside a ThreadPoolExecutor (e.g. from orchestrator LLM calls)
         # We must schedule the async task on the main loop thread-safely
         try:
-            loop = asyncio.get_running_loop()
+            asyncio.get_running_loop()
         except RuntimeError:
             # We are not in the main thread with a running loop, find the actual loop
             # Fallback for some environments, though get_running_loop might throw here

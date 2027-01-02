@@ -290,7 +290,7 @@ class TestMCPServerGateway:
         with tempfile.NamedTemporaryFile(suffix=".db") as tmp:
             store = MemoryStore(tmp.name)
             id1 = store.store("User prefers Tokyo Night color theme", category="preference", key="ui.theme")
-            id2 = store.store("System is Ubuntu Linux on x86_64", category="environment", key="os.info")
+            store.store("System is Ubuntu Linux on x86_64", category="environment", key="os.info")
 
             gateway = ZelyrMCPServerGateway(
                 registry=isolated_registry,

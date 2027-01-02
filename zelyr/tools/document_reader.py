@@ -135,7 +135,7 @@ Returns:
                         return text
             except ImportError:
                 return "[!] Error: 'PyPDF2' and 'pdfplumber' are not installed. Please install one of them for robust PDF parsing. Falling back to raw binary string extraction.\n" + self._extract_binary_strings(path)
-            except Exception as e:
+            except Exception:
                 pass
             return ''
         return self._extract_binary_strings(path)

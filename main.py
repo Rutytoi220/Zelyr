@@ -19,7 +19,7 @@ def _patch_tiktoken_for_pyinstaller():
         if getattr(tiktoken.registry, "ENCODING_CONSTRUCTORS", None) is None:
             tiktoken.registry.ENCODING_CONSTRUCTORS = {}
         tiktoken.registry.ENCODING_CONSTRUCTORS.update(tiktoken_ext.openai_public.ENCODING_CONSTRUCTORS)
-    except Exception as e:
+    except Exception:
         pass # Not critical if tiktoken isn't installed yet, or let it fail normally later
 
 _patch_tiktoken_for_pyinstaller()
@@ -84,7 +84,7 @@ if __name__ == "__main__":
         main()
     except (KeyboardInterrupt, SystemExit):
         raise
-    except Exception as e:
+    except Exception:
         from zelyr.compat import data_dir
         crash_log = data_dir() / "zelyr_crash.log"
         # Make sure directory exists even if it failed before _ensure_directories

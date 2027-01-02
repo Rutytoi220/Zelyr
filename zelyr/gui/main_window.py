@@ -575,18 +575,15 @@ class MainWindow(QMainWindow):
             if widget is not None:
                 widget.deleteLater()
 
-    def showEvent(self, event) -> None:
-        super().showEvent(event)
-        def _clear_title_selection() -> None:
-            te = getattr(self, "title_edit", None)
-            if te is not None:
-                te.deselect()
-                te.setCursorPosition(0)
-                te.clearFocus()
-            chat = getattr(self, "_chat_display", None)
-            if chat is not None and getattr(chat, "input_bar", None) is not None:
-                chat.input_bar.input_area.setFocus()
-        QTimer.singleShot(0, _clear_title_selection)
+    def _clear_title_selection_on_show(self) -> None:
+        te = getattr(self, "title_edit", None)
+        if te is not None:
+            te.deselect()
+            te.setCursorPosition(0)
+            te.clearFocus()
+        chat = getattr(self, "_chat_display", None)
+        if chat is not None and getattr(chat, "input_bar", None) is not None:
+            chat.input_bar.input_area.setFocus()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -1350,7 +1347,7 @@ class MainWindow(QMainWindow):
             self._chat_display.add_bubble("tool", f"Policy approved: {label}.")
 
     def _apply_theme(self):
-        t = self._theme_manager.theme
+        pass
 
     def _show_settings(self):
         dialog = SettingsDialog(self)

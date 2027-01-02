@@ -23,7 +23,7 @@ class CICDUpgraderService:
         # Step 1: Verification in Sandbox
         logger.info("CICD: Step 1 - Running pytest in Sandbox.")
         workspace_dir = os.getcwd()
-        test_command = self.sandbox.wrap_command("pytest tests/", workspace_dir)
+        self.sandbox.wrap_command("pytest tests/", workspace_dir)
         
         try:
             # We mock actual subprocess run in development so it doesn't hang if tests aren't configured perfectly

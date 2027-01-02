@@ -6,8 +6,6 @@ import logging
 import os
 from pathlib import Path
 from typing import Optional
-from pathlib import Path
-from typing import Optional
 import sys
 zelyr_log_dir = state_dir()
 zelyr_log_dir.mkdir(exist_ok=True, parents=True)
@@ -259,7 +257,7 @@ Returns:
         runner = InteractiveWorkflowRunner(engine=self.engine, orchestrator=self.orchestrator)
         try:
             runner.run(arg)
-        except Exception as e:
+        except Exception:
             pass
 
     def do_commit(self, arg: str) -> None:
@@ -498,7 +496,7 @@ Returns:
         print(f"  Bridged Tools: {mcp_status['bridged_tools_count']}")
         print('\nMemory:')
         print(f'  Current conversation: {self.memory.get_conversation()}')
-        history = self.memory.get_conversation_history(limit=1)
+        self.memory.get_conversation_history(limit=1)
         print(f'  Messages in conversation: {len(self.memory.get_conversation_history())}')
         tools = self.engine.registry.list_tools()
         agents = self.engine.registry.list_agents()
@@ -971,25 +969,6 @@ Returns:
         else:
             print(f'Unknown plugin command: {cmd}')
 
-    def do_autopilot(self, arg: str) -> None:
-        """Toggle or set autopilot mode. Usage: autopilot [on|off]"""
-        import os
-        arg = arg.strip().lower()
-        if arg == 'on':
-            os.environ['ZELYR_AUTOPILOT'] = '1'
-            print('[✓] Autopilot ENABLED. Security warnings will be bypassed.')
-        elif arg == 'off':
-            os.environ['ZELYR_AUTOPILOT'] = '0'
-            print('[✓] Autopilot DISABLED. Security warnings are active.')
-        else:
-            current = get_env('AUTOPILOT', '0')
-            if current == '1':
-                os.environ['ZELYR_AUTOPILOT'] = '0'
-                print('[✓] Autopilot DISABLED. Security warnings are active.')
-            else:
-                os.environ['ZELYR_AUTOPILOT'] = '1'
-                print('[✓] Autopilot ENABLED. Security warnings will be bypassed.')
-
     def do_package(self, arg: str) -> None:
         """Build & package Zelyr. Usage: package --target [freeze|deb|rpm|appimage|exe|dmg|all]"""
         parts = arg.strip().split()
@@ -1184,7 +1163,6 @@ def run_cli() -> None:
 # Pip entry-point fallback
 def main():
     import argparse
-    import sys
     import logging.config
     from pathlib import Path
     
@@ -1219,7 +1197,7 @@ def main():
     debrief_parser.add_argument('--hours', type=float, default=8.0, help="Hours to look back (default: 8.0)")
     
     # Chat subcommand
-    chat_parser = subparsers.add_parser('chat', help="Enter the interactive REPL")
+    subparsers.add_parser('chat', help="Enter the interactive REPL")
 
     # HUD subcommand
     subparsers.add_parser('hud', help="Launch the Zelyr PySide6 desktop HUD")

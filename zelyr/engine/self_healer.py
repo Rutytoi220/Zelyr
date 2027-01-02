@@ -83,7 +83,7 @@ class AutonomousSelfHealer:
     async def _remediate(self, data: dict):
         reason = data.get("reason", "Unknown Incident")
         unit = data.get("unit", "unknown.service")
-        message = data.get("message", "")
+        data.get("message", "")
         
         logger.info(f"AutonomousSelfHealer initiating remediation for {unit}")
         

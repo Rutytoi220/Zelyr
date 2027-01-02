@@ -98,7 +98,7 @@ class HUDWindow(QWidget):
         super().showEvent(event)
         
         # Connect client when shown
-        loop = asyncio.get_event_loop()
+        asyncio.get_event_loop()
         asyncio.create_task(self._client.connect())
 
     def _on_paste_context(self):
@@ -171,7 +171,7 @@ class HUDWindow(QWidget):
             self.status_icon.setText("❌")
             return
             
-        loop = asyncio.get_event_loop()
+        asyncio.get_event_loop()
         asyncio.create_task(self._client.submit_task(prompt))
 
     def _on_daemon_event(self, data: dict):

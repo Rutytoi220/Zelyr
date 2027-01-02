@@ -99,7 +99,7 @@ class TelemetryService:
                 # A proper implementation might query the manager, but here we emit standard metrics.
                 mcp_servers = 0
                 from zelyr.config import get_config
-                cfg = get_config()
+                get_config()
                 try:
                     import json
                     from pathlib import Path

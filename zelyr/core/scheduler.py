@@ -72,11 +72,9 @@ def schedule_job(cron_expression: str, payload_type: str, payload: str | list) -
     job_id = f"cron_{uuid.uuid4().hex[:8]}"
     
     # Check if it's an ISO timestamp
-    is_date = False
     try:
         dt = datetime.fromisoformat(cron_expression.replace("Z", "+00:00"))
         trigger = DateTrigger(run_date=dt)
-        is_date = True
     except ValueError:
         trigger = CronTrigger.from_crontab(cron_expression)
 

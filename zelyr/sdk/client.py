@@ -246,7 +246,6 @@ Returns:
                 finally:
                     await client.disconnect()  # pragma: no cover
                     with condition:  # pragma: no cover
-                        closed = True  # pragma: no cover
                         condition.notify()  # pragma: no cover
             try:  # pragma: no cover
                 loop.run_until_complete(consume())  # pragma: no cover

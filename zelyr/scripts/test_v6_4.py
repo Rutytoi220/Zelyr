@@ -11,7 +11,7 @@ async def test_os_detection():
     # Mock /etc/os-release for Debian
     debian_mock = "NAME=\"Ubuntu\"\nID=ubuntu\nID_LIKE=debian"
     with patch("builtins.open", mock_open(read_data=debian_mock)):
-        with patch("zelyr.services.updater.urllib.request.urlopen") as mock_urlopen:
+        with patch("zelyr.services.updater.urllib.request.urlopen"):
             with patch("zelyr.services.updater.subprocess.run") as mock_run:
                 # We expect an error because mock_urlopen will fail, but we just want to see if it uses 'deb'
                 mock_run.return_value.returncode = 0

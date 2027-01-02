@@ -103,7 +103,7 @@ class TestBrowserTransport(unittest.IsolatedAsyncioTestCase):
         await bridge.start_server()
         try:
             uri = f"ws://127.0.0.1:{bridge.port}"
-            client1 = await ws_connect(uri, additional_headers={"Authorization": f"Bearer {bridge.auth_token}"})
+            await ws_connect(uri, additional_headers={"Authorization": f"Bearer {bridge.auth_token}"})
             await asyncio.sleep(0.05)
             server_conn1 = bridge._client
             self.assertIsNotNone(server_conn1)

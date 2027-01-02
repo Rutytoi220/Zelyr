@@ -430,7 +430,7 @@ class TestRoutineScheduler:
 
     def test_cli_routine_lifecycle_e2e(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         """Verify CLI subcommands (add, list, run, history, remove) end-to-end."""
-        test_db = str(tmp_path / "cli_routines.db")
+        str(tmp_path / "cli_routines.db")
         env = os.environ.copy()
         env["QT_QPA_PLATFORM"] = "offscreen"
         env["ZELYR_TESTING"] = "1"

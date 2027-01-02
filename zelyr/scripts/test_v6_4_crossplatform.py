@@ -14,7 +14,7 @@ async def test_cross_platform():
         print("  - Sandbox Backend Degraded Correctly.")
 
         # Updater OS check
-        with patch("zelyr.services.updater.urllib.request.urlopen") as mock_urlopen:
+        with patch("zelyr.services.updater.urllib.request.urlopen"):
             with patch("zelyr.services.updater.subprocess.run") as mock_run:
                 mock_run.return_value.returncode = 0
                 await updater.perform_update(mock_mode=False)

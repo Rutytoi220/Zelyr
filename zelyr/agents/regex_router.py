@@ -97,7 +97,7 @@ class RegexRouter(BaseAgent):
             for subtask in subtasks:
                 result = await self._delegate_subtask(subtask, context, steps)
                 
-                agent_name = subtask.get("agent", "unknown")
+                subtask.get("agent", "unknown")
                 subtask_desc = subtask.get("description", "unnamed")
                 results[subtask_desc] = result
                 

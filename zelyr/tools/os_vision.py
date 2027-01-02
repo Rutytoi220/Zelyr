@@ -26,7 +26,7 @@ def capture_screen() -> str:
             return "Error: 'grim' is required on Linux Wayland for screen capture. Please install it (e.g. 'sudo apt install grim' or 'sudo pacman -S grim')."
             
         try:
-            result = subprocess.run(["grim", output_path], capture_output=True, text=True, check=True)
+            subprocess.run(["grim", output_path], capture_output=True, text=True, check=True)
             return output_path
         except subprocess.CalledProcessError as e:
             return f"Error executing grim: {e.stderr}"

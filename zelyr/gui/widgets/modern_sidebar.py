@@ -216,7 +216,7 @@ class ModernSidebar(QFrame):
         if item is None:
             return
         session_id = str(item.data(Qt.ItemDataRole.UserRole) or "")
-        title = item.text().splitlines()[0] if item.text() else "Conversation"
+        item.text().splitlines()[0] if item.text() else "Conversation"
         menu = QMenu(self)
         rename_action = QAction("Rename", menu)
         delete_action = QAction("Delete", menu)

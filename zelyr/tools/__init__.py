@@ -92,7 +92,6 @@ from typing import Any, Dict, List, Optional
 from pathlib import Path
 logger = logging.getLogger(__name__)
 
-from .core import ToolResult, ToolParameter, BaseTool
 class EchoTool(BaseTool):
     """A tool that returns the input string unchanged."""
 
@@ -1026,7 +1025,7 @@ Returns:
             
             # create_subprocess_exec must be run inside an event loop
             try:
-                loop = asyncio.get_running_loop()
+                asyncio.get_running_loop()
                 # If there's a running loop, we can't block it with asyncio.run. We must run in an executor or use run_coroutine_threadsafe.
                 import concurrent.futures
                 with concurrent.futures.ThreadPoolExecutor() as pool:
@@ -1139,7 +1138,6 @@ Returns:
     def execute(self, code: str = "", **kwargs) -> ToolResult:  # type: ignore[override]
         """Execute Python code in an isolated subprocess with strict AST verification."""
         from zelyr.security.ast_validator import SecurityASTValidator, SecurityViolationError
-        import subprocess
         import sys
         import tempfile
         from pathlib import Path

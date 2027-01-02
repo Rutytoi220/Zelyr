@@ -113,7 +113,7 @@ def run_repl(model: str = None, verbose: bool = False, system_prompt: str = None
         
         # Display results with better formatting
         if parsed.get('type') == 'instruction':
-            action = parsed.get('action')
+            parsed.get('action')
             ok = result.get('ok')
             msg = result.get('message')
             

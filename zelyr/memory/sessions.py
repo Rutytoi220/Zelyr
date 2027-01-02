@@ -625,7 +625,7 @@ class SessionDatabase:
         """Delete a session by its ID."""
         try:
             db = await self._conn()
-            async with db.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,)) as cursor:
+            async with db.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,)):
                 pass
             await db.commit()
             return True

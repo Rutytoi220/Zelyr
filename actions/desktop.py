@@ -38,7 +38,7 @@ def _get_wayland_ctrl() -> Optional[WaylandInputController]:
     return WAYLAND_CONTROLLER
 
 
-def click_mouse(x: int = None, y: int = None, button: str = 'left', clicks: int = 1) -> Tuple[bool, str]:
+def _wayland_click_mouse(x: int = None, y: int = None, button: str = 'left', clicks: int = 1) -> Tuple[bool, str]:
     """Click the mouse at specified coordinates."""
     ctrl = _get_wayland_ctrl()
     if ctrl:
@@ -65,7 +65,7 @@ def click_mouse(x: int = None, y: int = None, button: str = 'left', clicks: int 
         return False, f"Click failed: {e}"
 
 
-def type_text(text: str, interval: float = 0.05) -> Tuple[bool, str]:
+def _wayland_type_text(text: str, interval: float = 0.05) -> Tuple[bool, str]:
     """Type text at current cursor position."""
     ctrl = _get_wayland_ctrl()
     if ctrl:
@@ -89,7 +89,7 @@ def type_text(text: str, interval: float = 0.05) -> Tuple[bool, str]:
         return False, f"Type failed: {e}"
 
 
-def press_keys(keys: str) -> Tuple[bool, str]:
+def _wayland_press_keys(keys: str) -> Tuple[bool, str]:
     """Press keyboard keys."""
     ctrl = _get_wayland_ctrl()
     if ctrl:
@@ -114,7 +114,7 @@ def press_keys(keys: str) -> Tuple[bool, str]:
         return False, f"Key press failed: {e}"
 
 
-def move_mouse(x: int, y: int, duration: float = 0.5) -> Tuple[bool, str]:
+def _wayland_move_mouse(x: int, y: int, duration: float = 0.5) -> Tuple[bool, str]:
     """Move mouse to specified coordinates."""
     ctrl = _get_wayland_ctrl()
     if ctrl:

@@ -9,7 +9,7 @@ async def profile_memory():
     tracemalloc.start()
     
     agent = OrchestratorAgent()
-    config = get_config()
+    get_config()
     
     # Take initial snapshot
     snapshot1 = tracemalloc.take_snapshot()

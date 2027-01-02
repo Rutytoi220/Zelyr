@@ -332,7 +332,7 @@ class ToolManager:
 
         file_exists = target_file.exists()
 
-        from zelyr.core.plugins import get_tool_schemas, unregister_plugin
+        from zelyr.core.plugins import get_tool_schemas
         schemas = get_tool_schemas()
         is_registered = any((s.get("function", {}).get("name") or s.get("name")) == clean_name for s in schemas)
 

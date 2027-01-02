@@ -97,7 +97,7 @@ Returns:
                         self._dispatch_payload(payload)
                     except json.JSONDecodeError:
                         continue
-            except Exception as e:
+            except Exception:
                 self.daemon_online = False
                 await asyncio.sleep(2)
 

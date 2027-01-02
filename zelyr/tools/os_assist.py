@@ -89,7 +89,7 @@ Returns:
                         results.append({'name': path.name, 'path': str(path.absolute()), 'size': stat.st_size, 'mtime': stat.st_mtime})
                         if len(results) >= 50:
                             break
-            except Exception as e:
+            except Exception:
                 pass
             if len(results) >= 50:
                 break

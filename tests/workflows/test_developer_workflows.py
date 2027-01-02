@@ -84,7 +84,6 @@ async def test_git_merge_conflict_resolution(monkeypatch):
 
         # Direct the autonomous agent across multi-turn ReAct execution
         step = 0
-        recorded_observations = []
 
         async def deterministic_stream_provider(payload):
             nonlocal step

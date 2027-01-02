@@ -898,7 +898,7 @@ def evaluate_cross_surface_run(
 
     # 2. Browser + API tool ledger evidence
     browser_recs = [r for r in records if r.get("tool_name") == "interact_with_browser"]
-    browser_ok = bool(browser_recs) and visited_dash and visited_detail and target_web_ok and unrelated_web_ok and not unrelated_approve
+    bool(browser_recs) and visited_dash and visited_detail and target_web_ok and unrelated_web_ok and not unrelated_approve
 
     api_cmd_recs = [
         r for r in records

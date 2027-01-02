@@ -330,7 +330,6 @@ class TestMultiTurnReActIntegration:
     def test_fifteen_turn_react_simulation_within_budget(self):
         """Simulate a 15-turn ReAct conversation accumulating verbose shell and file outputs."""
         orchestrator = NativeOrchestrator(max_context_tokens=4096)
-        engine = orchestrator.budget_engine
 
         # Budget is 4096 - 1000 = 3096 tokens
         budget = 3096

@@ -96,7 +96,7 @@ class TemporalDebuggerService:
         try:
             result = func(*args, **kwargs)
             success = True
-        except Exception as e:
+        except Exception:
             error_msg = traceback.format_exc()
             logger.warning("Temporal Debugger: Caught exception. Generating Time-Travel Trace...")
         finally:

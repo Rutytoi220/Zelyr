@@ -103,7 +103,7 @@ class MCPStdioClientAsync:
         if not self.process or not self.process.stdout:
             return
 
-        buffer = bytearray()
+        bytearray()
         while self._running:
             try:
                 line = await self.process.stdout.readline()

@@ -345,7 +345,7 @@ class TestRecursionDepthCeiling:
         session_id = "test_depth_session"
 
         # Level 0 tool
-        tool_level_0 = SubagentDelegationTool(
+        SubagentDelegationTool(
             blackboard=bb,
             session_id=session_id,
             max_depth=2,

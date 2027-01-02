@@ -620,7 +620,7 @@ class InteractWithBrowserTool(BaseTool):
                     allowed_actions=["get_page_snapshot"],
                 )
             except Exception as exc:
-                elem_id = params.get("element_id")
+                params.get("element_id")
                 target_url = params.get("query") or params.get("url") or "<url>"
                 base_err = (
                     f"Browser extension bridge error: {exc}. "

@@ -552,7 +552,7 @@ async def chat_completions(req: ChatRequest, request: Request):
             yield ("data: " + json.dumps(err_data) + "\n\n").encode("utf-8")
             yield b"data: [DONE]\n\n"
             return
-        except httpx.RequestError as exc:
+        except httpx.RequestError:
             # We must yield 'delta' instead of 'message' so the TUI parser can read it.
             err_data = {
                 "choices": [
@@ -672,7 +672,6 @@ async def chat_completions(req: ChatRequest, request: Request):
                     import logging
                     logging.warning(f"Failed to persist chat session {session_id} to database: {db_err}")
 
-    from fastapi.responses import StreamingResponse
     return StreamingResponse(stream_wrapper(), media_type="text/event-stream")
 
 

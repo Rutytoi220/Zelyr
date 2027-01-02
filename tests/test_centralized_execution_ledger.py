@@ -611,7 +611,7 @@ def test_persistence_failure_surfaced_explicitly_never_silently_dropped(tmp_path
     db_path = tmp_path / "fail_surface.db"
 
     strict_ledger = CentralExecutionLedger(db_path=db_path, raise_on_persistence_error=True)
-    strict_rec = strict_ledger.create_execution("test")
+    strict_ledger.create_execution("test")
     with patch.object(strict_ledger, "_conn", None):
         with patch.object(strict_ledger, "_ensure_connection", side_effect=sqlite3.OperationalError("disk full")):
             # _ensure_connection isn't raising unless _open_connection fails inside; patch _open_connection cleanly

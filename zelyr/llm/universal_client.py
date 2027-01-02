@@ -83,8 +83,8 @@ Returns:
                     msg['content'] = new_content
                     break
 
-        priority = kwargs.pop('priority', 0)  # Default priority is 0 (Critical/Real-time)
-        scheduler = get_scheduler()
+        kwargs.pop('priority', 0)  # Default priority is 0 (Critical/Real-time)
+        get_scheduler()
 
         async def _do_completion():
             litellm = _get_litellm()

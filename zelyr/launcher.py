@@ -2,7 +2,6 @@ import sys
 import runpy
 
 import os
-import sys
 import time
 import socket
 import subprocess

@@ -41,7 +41,6 @@ class _FakeApp:
             def focus(self, widget: Any) -> None:
                 self_outer.focused = widget
 
-        outer = self
         self_outer = self
         self.layout = _Layout()
 
@@ -1955,7 +1954,7 @@ def test_tui_context_renders_snapshot_breakdown(
     cfg.mcp_servers = {"files": {"command": ["x"]}}
     monkeypatch.setattr(tui_mod, "get_config", lambda: cfg)
     app = create_tui_app()
-    history = app.layout.container.content.children[1]
+    app.layout.container.content.children[1]
     accept = app.current_buffer.accept_handler
     fake_app = _FakeApp()
     monkeypatch.setattr(tui_mod, "get_app", lambda: fake_app)

@@ -247,7 +247,6 @@ async def test_cdp_client_snapshot_tree_format():
 
 def test_snapshot_js_includes_selector_and_label_hints():
     """Verify SNAPSHOT_JS_SCRIPT extracts label[for], id, and distinct name hints safely."""
-    from zelyr.engine.browser_cdp import SNAPSHOT_JS_SCRIPT
 
     assert "label[for=" in SNAPSHOT_JS_SCRIPT
     assert "id=\"${domId}\"" in SNAPSHOT_JS_SCRIPT

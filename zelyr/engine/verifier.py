@@ -1095,10 +1095,8 @@ def _validate_and_parse_command(
         )
 
     # Check against active python
-    is_active_python = False
     try:
         if raw_exe == sys.executable or (Path(raw_exe).is_file() and Path(raw_exe).resolve() == Path(sys.executable).resolve()):
-            is_active_python = True
             exe_name = "python"
     except Exception:
         pass

@@ -813,7 +813,6 @@ class TestPendingActionContinuity:
             ledger2.close()
 
     def test_interrupted_provider_error_preserves_queue_and_resumes_in_order(self, tmp_path: Path):
-        import asyncio
         import httpx
         from zelyr.engine import CentralExecutionLedger, CheckpointManager, ProposalStatus
 
@@ -916,7 +915,6 @@ class TestPendingActionContinuity:
         asyncio.run(_run())
 
     def test_dependency_ordering_failure_blocking_and_runtime_enforcement(self, tmp_path: Path):
-        import asyncio
         from zelyr.engine import CentralExecutionLedger, CheckpointManager, ExecutionStatus, ProposalStatus
 
         db_path = tmp_path / "deps.db"
@@ -1335,7 +1333,6 @@ class TestPendingActionContinuity:
             ledger3.close()
 
     def test_verified_dep_resume_cancellation_env_drift_and_persistence_errors(self, tmp_path: Path, monkeypatch):
-        import asyncio
         import sqlite3
         from zelyr.engine import (
             CentralExecutionLedger,

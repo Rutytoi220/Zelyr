@@ -332,7 +332,6 @@ Returns:
         deadline = time.time() + timeout
         self._tool_call_history = []
         override_prompt = None
-        force_text_response = False
         
         # [NEW] Phase 4.0 - Persistent Vector Memory Recall
         try:
@@ -540,7 +539,6 @@ Returns:
                 except Exception:
                     pass
                 response_msg = await self._call_llm(messages, current_schemas, timeout=time_left, temperature=temp_override)
-                force_text_response = False
                 tool_calls = response_msg.get('tool_calls') or []
                 content = response_msg.get('content')
                 logger.debug("RAW CONTENT: %r TOOL_CALLS: %s", content, tool_calls)
@@ -644,7 +642,7 @@ Returns:
                     for pattern in (pattern_python, pattern_md, pattern_colon, pattern_link, pattern_paren_json, pattern_native_json):
                         m = re.search(pattern, str(content), flags=re.IGNORECASE | re.DOTALL)
                         if m:
-                            func_name_cand = m.group(1).strip()
+                            m.group(1).strip()
                             # Allow matching even if the schema isn't found so that the error handler can catch hallucinations
                             match = m
                             break
@@ -737,7 +735,6 @@ Returns:
                     self._persist_step(session_id, 'reasoning', response_msg)
                     state = AgentState.ACT
                     pending_calls = tool_calls
-                    assistant_msg = response_msg
                 else:
                     if accumulated_response.strip():
                         final_response = accumulated_response.strip()
@@ -806,7 +803,6 @@ Returns:
                     if dedup_sig in executed_signatures:
                         if self._tool_call_history.count(sig) >= 3:
                             override_prompt = 'You are repeating yourself exactly. Abort current strategy and re-evaluate. You MUST output a plain-text final answer or ask for clarification.'
-                            force_text_response = True
                         else:
                             override_prompt = f"[System Notice] Tool '{tool_name}' with these arguments was already executed this turn. Use the existing output above to formulate your final response."
                         result = self._structured_tool_result(tool_name, arguments, {'error': override_prompt}, False)

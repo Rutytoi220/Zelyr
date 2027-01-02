@@ -338,7 +338,6 @@ class ZelyrHubDialog(QDialog):
             cmd_lbl.setObjectName("hub_desc")
             
             status = srv.get("status", "OFFLINE")
-            color = "#00cc66" if status == "ONLINE" else "#ff4444"
             status_lbl = QLabel(f"● {status} ({srv.get('tools_count', 0)} tools)")
             status_lbl.setObjectName("hub_tags")
             

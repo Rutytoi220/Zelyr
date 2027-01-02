@@ -63,7 +63,7 @@ Returns:
             Matched action dict, or None.
         """
         process_lower = process.lower()  # pragma: no cover
-        title_lower = window_title.lower()  # pragma: no cover
+        window_title.lower()  # pragma: no cover
         if process_lower in _TERMINAL_PROCESSES:  # pragma: no cover
             action = {'action_mode': 'silent', 'task': 'context_terminal', 'process': process, 'message': 'Terminal context active.'}  # pragma: no cover
             self.event_bus.publish(Event(event_type='perception.intent.context', source='IntentEngine', data=action))  # pragma: no cover

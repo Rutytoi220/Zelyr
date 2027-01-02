@@ -157,7 +157,7 @@ def test_memory():
             memory = MemoryManager(db_path)
             
             # Test conversation
-            conv_id = memory.create_conversation("Test")
+            memory.create_conversation("Test")
             print("✓ Conversation created")
             
             # Test messages

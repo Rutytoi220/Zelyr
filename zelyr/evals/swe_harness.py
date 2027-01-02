@@ -137,7 +137,7 @@ Returns:
         self.metrics = BenchmarkMetrics(scenario_name=scenario_name)
         self.setup_sandbox()
         coder = CoderAgent(event_bus=self.event_bus, tool_registry=self.engine.registry)
-        tester = TestRunnerAgent(event_bus=self.event_bus, tool_registry=self.engine.registry)
+        TestRunnerAgent(event_bus=self.event_bus, tool_registry=self.engine.registry)
         start_time = time.time()
         logger.info(f'Starting SWE-Bench scenario: {scenario_name}')
         try:

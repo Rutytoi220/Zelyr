@@ -243,8 +243,8 @@ class TestMCPServer:
         """7. Resource access: verify resources/list and resources/read query memory store."""
         with tempfile.NamedTemporaryFile(suffix=".db") as tmp:
             store = MemoryStore(tmp.name)
-            id1 = store.store("Developer prefers dark mode theme", category="preference", key="theme.mode")
-            id2 = store.store("Linux kernel 6.8 on x86_64 architecture", category="environment", key="sys.kernel")
+            store.store("Developer prefers dark mode theme", category="preference", key="theme.mode")
+            store.store("Linux kernel 6.8 on x86_64 architecture", category="environment", key="sys.kernel")
 
             server = MCPServer(memory_store=store, expose_memory=True)
             client, tg = await create_connected_session(server)

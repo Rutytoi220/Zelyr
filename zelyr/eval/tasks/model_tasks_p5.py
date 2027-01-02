@@ -496,7 +496,7 @@ def build_task_adaptive_context_budget_compaction() -> EvalTask:
                 return False, f"Historical tool message at index {idx} was not truncated: {tool_msg.get('content')[:100]}"
 
         # Recent tool preserved untouched
-        recent_tool = messages[11] if len(messages) > 11 else messages[-2]
+        messages[11] if len(messages) > 11 else messages[-2]
         # In the 12-message sequence:
         # 0: sys
         # 1: u1, 2: a1, 3: t1 (compacted)

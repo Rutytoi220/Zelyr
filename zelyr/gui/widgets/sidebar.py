@@ -51,7 +51,7 @@ class SessionSidebar(QDockWidget):
                 item = QListWidgetItem(s["title"])
                 item.setData(Qt.ItemDataRole.UserRole, s["session_id"])
                 self.list_widget.addItem(item)
-        except Exception as e:
+        except Exception:
             pass
             
     def _on_item_clicked(self, item: QListWidgetItem):

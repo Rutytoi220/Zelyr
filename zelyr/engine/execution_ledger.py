@@ -4969,8 +4969,6 @@ async def find_unfulfilled_task_requirements_async(
     acceptance_spec: Optional[Any] = None,
 ) -> Tuple[List[str], List[str]]:
     """Async counterpart to find_unfulfilled_task_requirements avoiding sync-in-loop deadlocks."""
-    verified_outcomes: List[str] = []
-    unfulfilled_outcomes: List[str] = []
 
     parsed_criteria = parse_acceptance_criteria(acceptance_spec)
     pre_verified: Dict[int, Any] = {}

@@ -1982,7 +1982,6 @@ def create_tui_app() -> Application[None]:
             cols = 80
         available = max(0, cols - 1)
         session_short = CURRENT_SESSION_ID or "session"
-        session_display = f"({session_short})"
         title = (CURRENT_SESSION_TITLE or "New Conversation").strip()
         model = str(getattr(cfg, "ollama_model", "unknown"))
         ctx_k = format_num_ctx_short(get_display_num_ctx())

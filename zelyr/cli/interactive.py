@@ -32,7 +32,7 @@ Returns:
     def run(self, prompt: str) -> None:
         """Run the magic DevEx workflow for a single prompt."""
         self.console.print(f"\n[bold blue]zelyr run[/bold blue] '{prompt}'\n")
-        with self.console.status('[bold cyan]Indexing AST Workspace...[/bold cyan]') as status:
+        with self.console.status('[bold cyan]Indexing AST Workspace...[/bold cyan]'):
             index = CodeGraphIndex()
             workspace_dir = Path.cwd()
             index.index_workspace(workspace_dir)
@@ -46,7 +46,7 @@ Returns:
         try:
             txn.begin()
             self.console.print('[green][✓][/green] Transaction Staged (Copy-on-write backup active)')
-            with self.console.status('[bold magenta][⏳] OrchestratorAgent analyzing and refactoring...[/bold magenta]') as status:
+            with self.console.status('[bold magenta][⏳] OrchestratorAgent analyzing and refactoring...[/bold magenta]'):
                 result = self.orchestrator.run(prompt, use_tools=True, session_id=session_id)
             if result.success:
                 self.console.print('[green][✓][/green] Orchestrator completed successfully.')

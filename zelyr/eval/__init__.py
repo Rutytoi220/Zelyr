@@ -1,6 +1,5 @@
 """Zelyr Deterministic Evaluation Subsystem."""
 
-from zelyr.eval.context import EvaluationContext
 from zelyr.eval.distributed import (
     DistributedEvalRunner,
     DistributedTaskResult,

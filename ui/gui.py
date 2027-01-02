@@ -392,7 +392,7 @@ EXAMPLES:
                 status_text = "● Server Online" if up else "● Server Offline"
                 color = "green" if up else "red"
                 self.status_label.config(text=status_text, foreground=color)
-            except Exception as e:
+            except Exception:
                 self.status_label.config(text="● Unknown", foreground="gray")
         
         thread = threading.Thread(target=check_status)
@@ -403,5 +403,5 @@ EXAMPLES:
 def run_gui(model: str = None, verbose: bool = False, system_prompt: str = None):
     """Launch the GUI application."""
     root = tk.Tk()
-    app = ChienGPTGUI(root, model=model, system_prompt=system_prompt, verbose=verbose)
+    ChienGPTGUI(root, model=model, system_prompt=system_prompt, verbose=verbose)
     root.mainloop()

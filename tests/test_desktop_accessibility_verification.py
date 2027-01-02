@@ -1026,7 +1026,6 @@ async def test_verify_outcome_tool_cli_and_external_oracle_independence(tmp_path
     assert any(c["check"] == "desktop_visible_text" for c in parsed_bench)
     assert any(c["check"] == "desktop_widget_state" for c in parsed_bench)
 
-    import copy
 
     exp_rec = copy.deepcopy(INITIAL_RECORDS["REC-204"])
     exp_rec["status"] = "APPROVED"

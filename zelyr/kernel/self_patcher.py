@@ -69,7 +69,7 @@ class SelfPatcherEngine:
         else:
             try:
                 # Wrap with bwrap
-                cmd = self.bwrap_sandbox.wrap_command("pytest", workspace_dir)
+                self.bwrap_sandbox.wrap_command("pytest", workspace_dir)
                 # Mock run
                 # subprocess.run(cmd, shell=True, check=True)
             except Exception as e:
