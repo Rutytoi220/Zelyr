@@ -4433,7 +4433,8 @@ def cmd_heartbeat(args: argparse.Namespace) -> None:
     )
 
     want_json = bool(getattr(args, "json", False))
-    action = getattr(args, "heartbeat_cmd", None) or "status"
+    once_mode = bool(getattr(args, "once", False))
+    action = "run" if once_mode else (getattr(args, "heartbeat_cmd", None) or "status")
     dry_run = bool(getattr(args, "dry_run", False))
     cfg_dir = Path(get_config_dir()).expanduser()
     path = cfg_dir / HEARTBEAT_FILENAME
@@ -4460,20 +4461,27 @@ def cmd_heartbeat(args: argparse.Namespace) -> None:
         payload["dry_run"] = dry_run
         if want_json:
             print(json.dumps(payload, ensure_ascii=False, indent=2))
+            if once_mode and not payload.get("ok"):
+                sys.exit(1)
             return
         if not payload.get("available"):
-            _print("[dim]No HEARTBEAT.md configured. Run `zelyr heartbeat init`.[/dim]")
+            if not once_mode:
+                _print("[dim]No HEARTBEAT.md configured. Run `zelyr heartbeat init`.[/dim]")
             return
         if payload.get("ok"):
-            print("HEARTBEAT_OK")
+            if not once_mode:
+                print("HEARTBEAT_OK")
             return
         for check in payload.get("checks", []):
             if not check.get("ok"):
                 _print(f"[yellow]⚠[/yellow] {check.get('check')}: {check.get('detail')}")
-        _print(
-            f"[bold]Heartbeat alert:[/bold] {payload.get('alerts', 0)} anomaly(ies) "
-            f"logged to {payload.get('history_path') or 'routine_history.jsonl'}."
-        )
+        if not once_mode:
+            _print(
+                f"[bold]Heartbeat alert:[/bold] {payload.get('alerts', 0)} anomaly(ies) "
+                f"logged to {payload.get('history_path') or 'routine_history.jsonl'}."
+            )
+        else:
+            sys.exit(1)
         return
 
     # status (default)
@@ -7313,6 +7321,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_soul_path.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
 
     p_heartbeat = sub.add_parser("heartbeat", help="Inspect, initialize, or run HEARTBEAT.md proactive checks")
+    p_heartbeat.add_argument("--once", action="store_true", default=False, help="Run checks once silently (exit 0 when OK, alert + exit 1 on anomaly)")
+    p_heartbeat.add_argument("--dry-run", action="store_true", default=False, help="Evaluate without logging or notifying")
     p_heartbeat.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
     hb_sub = p_heartbeat.add_subparsers(dest="heartbeat_cmd")
     p_hb_status = hb_sub.add_parser("status", help="Show HEARTBEAT.md status and parsed checks")
@@ -7320,8 +7330,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_hb_init = hb_sub.add_parser("init", help="Create a starter HEARTBEAT.md checklist at 0o600")
     p_hb_init.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
     p_hb_run = hb_sub.add_parser("run", help="Evaluate HEARTBEAT.md silently; alert only on anomalies")
-    p_hb_run.add_argument("--dry-run", action="store_true", default=False, help="Evaluate without logging or notifying")
+    p_hb_run.add_argument("--dry-run", action="store_true", default=argparse.SUPPRESS, help="Evaluate without logging or notifying")
     p_hb_run.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output structured JSON")
+
+    p_tasks = sub.add_parser("tasks", help="List and resume durable SQLite TaskFlows")
+    tasks_sub = p_tasks.add_subparsers(dest="tasks_cmd")
+    p_tasks_list = tasks_sub.add_parser("list", help="List durable TaskFlows")
+    p_tasks_list.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+    p_tasks_resume = tasks_sub.add_parser("resume", help="Inspect next resumable step for a TaskFlow")
+    p_tasks_resume.add_argument("task_id", type=str, help="TaskFlow ID")
+    p_tasks_resume.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
 
     p_gateway = sub.add_parser("gateway", help="Run and manage the bearer-authenticated mobile/Tailscale HTTP gateway")
     p_gateway.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
@@ -8558,6 +8576,44 @@ def main(argv: Optional[List[str]] = None) -> None:
                 print(summary.format_summary())
         else:
             parser.parse_args(["router", "--help"])
+    elif args.command == "tasks":
+        from zelyr.engine.task_flow import TaskFlowStore
+
+        store = TaskFlowStore()
+        tcmd = getattr(args, "tasks_cmd", None) or "list"
+        out_json = bool(getattr(args, "json", False))
+        if tcmd == "list":
+            flows = store.list_flows()
+            if out_json:
+                print(json.dumps([f.__dict__ for f in flows], indent=2))
+            elif not flows:
+                print("No durable TaskFlows recorded.")
+            else:
+                for f in flows:
+                    print(f"{f.task_id}  status={f.status}  step={f.current_step}/{f.total_steps}  model={f.model_used or '-'}  goal={f.goal[:60]}")
+        elif tcmd == "resume":
+            tid = str(getattr(args, "task_id", "")).strip()
+            flow = store.get_flow(tid)
+            if flow is None:
+                print(f"TaskFlow not found: {tid}", file=sys.stderr)
+                sys.exit(1)
+            nxt = store.next_incomplete_step(tid)
+            payload = {
+                "task_id": flow.task_id,
+                "status": flow.status,
+                "current_step": flow.current_step,
+                "total_steps": flow.total_steps,
+                "model_used": flow.model_used,
+                "next_step": nxt.__dict__ if nxt is not None else None,
+            }
+            if out_json:
+                print(json.dumps(payload, indent=2))
+            elif nxt is None:
+                print(f"TaskFlow {tid} is already completed ({flow.total_steps}/{flow.total_steps}).")
+            else:
+                print(f"Resume {tid} at step {nxt.step_index}/{flow.total_steps}: {nxt.title} (last status={nxt.status})")
+        else:
+            parser.parse_args(["tasks", "--help"])
     elif args.command == "model":
         if getattr(args, "model_cmd", None) == "check":
             cmd_model(args)

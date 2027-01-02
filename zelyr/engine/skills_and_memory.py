@@ -3742,6 +3742,14 @@ def parse_heartbeat_checks(text: str) -> List[str]:
     return checks
 
 
+_HEARTBEAT_MUTATION_RE = re.compile(
+    r"(?:^\s*(?:shell|exec|run|bash|sh)\s*:"
+    r"|\b(?:rm\s+-|rm\s+/|sudo\s+|chmod\s+|chown\s+|git\s+push|kill\s+-?\d|pkill\s+|apt\s+|pacman\s+|dd\s+if=|mkfs|curl\s+-X)\b"
+    r"|(?:>>?\s*/))",
+    re.IGNORECASE,
+)
+
+
 def _evaluate_heartbeat_check(
     item: str,
     config_dir: Path,
@@ -3750,6 +3758,14 @@ def _evaluate_heartbeat_check(
     """Evaluate one HEARTBEAT.md checklist item without side effects."""
     import shutil as _shutil
     import subprocess as _subprocess
+
+    if _HEARTBEAT_MUTATION_RE.search(str(item or "")):
+        return {
+            "check": item,
+            "ok": False,
+            "status": "blocked_mutation",
+            "detail": "blocked (fail-closed): mutating heartbeat check requires explicit approval",
+        }
 
     low = item.lower()
     if "systemd" in low or "failed service" in low or "failed unit" in low:
