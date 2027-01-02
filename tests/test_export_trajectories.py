@@ -20,7 +20,13 @@ def test_export_trajectories_filters_non_pass_held_out_and_redacts_secrets(tmp_p
     src.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
 
     stats = export_pass_trajectories([src], out)
-    assert stats == {"exported": 2, "skipped_non_pass": 1, "skipped_held_out": 1}
+    assert stats == {
+        "exported": 2,
+        "multi_turn": 0,
+        "single_turn": 2,
+        "skipped_non_pass": 1,
+        "skipped_held_out": 1,
+    }
 
     text = out.read_text(encoding="utf-8")
     assert "sk-1234567890abcdefghijklmnop" not in text

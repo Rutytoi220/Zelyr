@@ -72,6 +72,7 @@ def run_model_eval(model: str, split: str, *, out_dir: Path, timeout_s: int = 45
                 "split": split,
                 "category": task["category"],
                 "model": model,
+                "prompt": task["prompt"],
                 "bucket": bucket.value,
                 "reason": reason,
                 "latency_s": dt,

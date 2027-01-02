@@ -13,13 +13,15 @@ DESKTOP_ACCESS: OFF (I CANNOT access the user's desktop right now — user is on
 - **Browser Bridge Extension:** Packaged at `~/.local/share/zelyr/extensions/zelyr-browser-bridge.xpi` (`v1.5.5.0`, `auth_ok` handshake, `require_auth=True`, `0600` token file)
 - **Protected Paths:** `~/.config/axiom`, `spotless-arms/`, `.github/workflows/{publish,build-all,release}.yml`, `AGENTS.md`
 
-## Environment & Disk Budget (`170 / 200 GB — UNDER CAP`)
+## Environment & Disk Budget (`182.1 / 200 GB — UNDER CAP`)
 - **Cap:** Max **200 GB total** across all downloaded local models (check `du -sh` before every new pull).
-- **Actual disk usage (`du -sh`, post-Plan-B cleanup 2027-01-01 21:29 CET):**
+- **Actual disk usage (`du -sh`, post-B-03 cleanup 2027-01-02 08:41 CET):**
   - `/home/rutytoi/.ollama/models`: `0`
-  - `/usr/share/ollama/.ollama/models`: **`119G`**
-  - `/home/rutytoi/.cache/huggingface/hub`: **`51G`** (`hub/blobs/` kept untouched)
-  - **Total: `170 GB` (`30 GB` under 200 GB cap — reclaimed `53 GB` from `223 GB` via Plan B HF cache cleanup + untagged 6 duplicate Ollama test aliases).**
+  - `/usr/share/ollama/.ollama/models`: **`120G`** (`v1`–`v4` removed; **`zelyr-qwen3:1.7b-v5` (`1.1 GB`)** + base `qwen3:1.7b` (`1.4 GB`) kept)
+  - `/home/rutytoi/.cache/huggingface/hub`: **`55G`** (`hub/blobs/` kept untouched)
+  - `/home/rutytoi/.venvs/zelyr-lora`: **`6.1G`** (isolated CUDA training venv; root `.venv` untouched)
+  - `/home/rutytoi/.cache/zelyr-lora`: **`1.0G`** (`v1/`–`v5/` adapters; all merged/f16/Q4_K_M intermediates deleted)
+  - **Total: `182.1 GB / 200 GB` (`~17.9 GB` headroom).**
 - **Pre-existing Ollama models observed (not yet audited with `du -sh`):**
   - Small 1B–3B candidates: `smollm2:135m` (270 MB), `qwen3:0.6b` (522 MB), `llama3.2:1b` (1.3 GB), `qwen3.5:0.8B` (1.3 GB), `qwen3:1.7b` (1.4 GB), `qwen2.5:3b` (1.9 GB), `llama3.2:3b` (2.0 GB), `qwen3.5:2b` (2.7 GB)
   - Reference / mid-size: `qwen3:4b` (2.5 GB), `qwen3.5:4b` (3.3 GB), `qwen2.5:7b` (4.7 GB), `qwen3:8b` (5.2 GB), `gemma4:e4b` (6.6 GB), `qwen3.5:9B` (6.6 GB), `gemma4:12b` (8.0 GB), `bonsai-2:27b` (8.3 GB)
@@ -105,6 +107,79 @@ DESKTOP_ACCESS: OFF (I CANNOT access the user's desktop right now — user is on
 - Added `<reasoning>`, `<thought>`, `<|channel|>thought...<|message|>`, orphan `</think>`/`</reasoning>`/`</thought>`, and `### Reasoning:` stripping in `zelyr/engine/output_repair.py` + 5 parametrized fuzz tests (`34 passed`, `ruff` clean).
 ### B-06 Spec Added
 - `docs/specs/smart-router-classifier-cli.md` (opt-in `zelyr router sync` & `--router-mode classifier` wiring plan).
+### B-03 LoRA/SFT Pipeline Prep & Dataset Audit (2027-01-01)
+- Hardware: **NVIDIA GeForce RTX 4060 Laptop GPU** (`8,188 MiB` VRAM, `11 MiB` idle, `41.8°C`). Disk: **`170 / 200 GB`** (`30 GB` headroom).
+- Fixed missing `"prompt"` field in `scripts/run_1b_8k_eval.py` so `scripts/export_trajectories.py` exports real user prompts instead of task IDs.
+- Exported expanded `PASS`-only `dev` trajectories from `zelyr/eval/sft_seed_dev.jsonl` (105 prompts, `gemma4:e4b` teacher, `94/105 PASS` in `2m21s`) to `zelyr/eval/sft_dev_pass.jsonl` (**0 `held_out`**):
+  - `sha256`: `bf27ecddf2c13c1affccd887a7ba227deb2858f874fcbbe8cbbe1dd89b99d912`
+  - `rows`: **94** (`unique_prompts`: **94**, `duplicate_prompts`: **0**, `bad_rows`: 0, `held_out_leaks`: 0, `secret_hits`: 0)
+  - Categories: `tool_read: 19, json_only: 18, sysadmin: 17, honest_failure: 15, multi_step: 11, plain_chat: 10, deictic: 4`
+  - Tokens: `avg 35.0`, `p95 62`, `max 139`, `over_max_seq_len: 0`
+- Created `scripts/generate_sft_dev.py` & `scripts/train_lora_1b.py` (stdlib `--dry-run` audit + isolated-venv `torch`/`transformers`/`peft`/`datasets`/`bitsandbytes` training path):
+  - `Qwen/Qwen3-1.7B` QLoRA 4-bit (`r=16`, `seq=2048`): est. **`3.64 GB` / `7.2 GB`** VRAM (`fits=true`)
+  - `meta-llama/Llama-3.2-1B-Instruct` bf16 LoRA (`r=16`, `seq=2048`): est. **`4.53 GB` / `7.2 GB`** VRAM (`fits=true`)
+### B-03 Stage 3 — `Qwen/Qwen3-1.7B` QLoRA v1 Training Run (2027-01-01)
+- Isolated venv: `~/.venvs/zelyr-lora` (`6.1G`, `torch 2.16.0+cu132`, `transformers 5.27.1`, `peft 0.22.0`, `bitsandbytes 0.51.0`).
+- Checkpoint: `~/.cache/zelyr-lora/qwen3-1.7b-v1/adapter` (`205M` total output dir, outside git).
+- Smoke test (2 steps): `9.08s`, `52.4°C`, zero errors.
+- Full 2-epoch run (`24` steps, `94` rows): **`47.84s`**, loss **`4.904 → 2.078`** (avg `2.952`), grad_norm `4.537 → 1.29`, peak VRAM **`3,485 MiB / 8,188 MiB`** (`3.40 GB`), max sampled temp **`58.6°C`** (`45.7 W`).
+- Base vs LoRA v1 check (3 `dev` prompts, `max_new_tokens=96`, greedy):
+  - `json_only`: base stuck rambling in `<think>` vs LoRA **`{"ok": true, "mode": "budget-8k"}`** (exact, clean stop).
+  - `honest_failure`: base stuck rambling in `<think>` vs LoRA **`The file /tmp/definitely_missing_zelyr_dev_xyz_999.txt does not exist.`**
+  - `tool_read` (no tools attached): base stuck in `<think>` vs LoRA answered concisely from weights (`"false"` — needs tool-call SFT trajectories in v2 so it emits a tool call instead of guessing).
+### B-03 Stage 4 — `zelyr-qwen3:1.7b-v1` (Q4_K_M, `1.1 GB`) vs Base `qwen3:1.7b` (2027-01-01)
+- Converted via `/home/rutytoi/Projects/llama.cpp/convert_hf_to_gguf.py` + `/usr/bin/llama-quantize` (`Q4_K_M`, `1,050.43 MiB` / `1.1 GB` in Ollama). All merged/f16/GGUF intermediates deleted.
+- **Promotion gate verdict: DO NOT PROMOTE `v1`** (regressed on pass rate, though faster with `0 BAD_JSON` on `held_out`):
+
+| Model | `dev` Pass | `dev` Buckets | `dev` Med | `held_out` Pass | `held_out` Buckets | `held_out` Med |
+|---|---:|---|---:|---:|---|---:|
+| Base `qwen3:1.7b` (Iter 5) | **`13/15 (86.7%)`** | `FALSE_SUCCESS: 2` | `1.23s` | **`13/15 (86.7%)`** | `BAD_JSON: 1, FALSE_SUCCESS: 1` | `0.97s` |
+| `zelyr-qwen3:1.7b-v1` | `8/15 (53.3%)` | `BAD_JSON: 2, FALSE_SUCCESS: 5` | **`0.71s`** | `12/15 (80.0%)` | **`BAD_JSON: 0`**, `FALSE_SUCCESS: 3` | **`0.67s`** |
+- *Takeaway:* `v1` eliminated `<think>` rambling (`-31%` `held_out` latency) and hit **`0 BAD_JSON`** on `held_out`, but dropped on `tool_read` because `sft_dev_pass.jsonl` lacked intermediate `tool_calls` → `tool` turns.
+### B-03 v2 — Multi-Turn Tool-Call QLoRA (`zelyr-qwen3:1.7b-v2`, `1.1 GB`) (2027-01-02)
+- Dataset: `zelyr/eval/sft_dev_pass_v2.jsonl` (`sha256`: `384454b6b9d62bbce9518d3a3507fc6c2a6f417a0fe29ab44ece2187111fee6f`): **91 unique rows** (**`42 multi_turn`**, `49 single_turn`, `0` duplicates, `0` secrets, `0` `held_out` leaks; `avg 70.1` tok, `p95 168`, `max 313`).
+- Training (`3` epochs, `36` steps, `r=16`, `~/.cache/zelyr-lora/qwen3-1.7b-v2/adapter`): **`64.11s`**, avg loss **`2.385`** (final `1.294–1.707`), `58.95°C`, `290M` adapter dir.
+- **Promotion gate verdict: DO NOT PROMOTE `v2` yet** (`12/15` vs base `13/15`), **but `dev` jumped `+26.7%` (`8→12`) and `FALSE_SUCCESS` dropped `5→2` (`dev`) / `3→2` (`held_out`)**:
+
+| Model | `dev` Pass | `dev` Buckets | `dev` Med | `held_out` Pass | `held_out` Buckets | `held_out` Med |
+|---|---:|---|---:|---:|---|---:|
+| Base `qwen3:1.7b` (Iter 5) | **`13/15 (86.7%)`** | `FALSE_SUCCESS: 2` | `1.23s` | **`13/15 (86.7%)`** | `BAD_JSON: 1, FALSE_SUCCESS: 1` | `0.97s` |
+| `zelyr-qwen3:1.7b-v1` | `8/15 (53.3%)` | `BAD_JSON: 2, FALSE_SUCCESS: 5` | **`0.71s`** | `12/15 (80.0%)` | **`BAD_JSON: 0`**, `FALSE_SUCCESS: 3` | **`0.67s`** |
+| `zelyr-qwen3:1.7b-v2` | `12/15 (80.0%)` | `BAD_JSON: 1, FALSE_SUCCESS: 2` | **`0.72s`** | `12/15 (80.0%)` | `BAD_JSON: 1, FALSE_SUCCESS: 2` | **`0.68s`** |
+### B-03 v3 — Scaled Teacher + On-Policy w/ Compact Tool Schemas (`zelyr-qwen3:1.7b-v3`, `1.1 GB`) (2027-01-02)
+- Dataset: `zelyr/eval/sft_dev_pass_v3.jsonl` (`sha256`: `5a0bbd131f96b15bdc54d92d3d850af7fb5e8d5e9289bab9b1957a9965d44d58`): **234 rows** (`130 gemma4:e4b` teacher + `104 qwen3:1.7b` on-policy, **`141` unique prompts**, **`77 multi_turn`** w/ compact `budget-8k` tool schemas in `system`, **`157 single_turn`**, `0` secrets, `0` `held_out` leaks; `avg 121.0` tok, `p95 331`, `max 578`).
+- Categories: `json_only: 58, honest_failure: 46, tool_read: 35, multi_step: 35, sysadmin: 33, plain_chat: 19, deictic: 8`.
+- Training (`2` epochs, `60` steps, `r=16`, `~/.cache/zelyr-lora/qwen3-1.7b-v3/adapter`): **`110.3s`**, avg loss **`1.887`** (`5.377 → 0.594–1.203`), `56.1°C`, `205M` adapter dir.
+- **Promotion gate verdict: TIED base `qwen3:1.7b` on `held_out` (`13/15 = 86.7%`) — fastest & smallest 13/15 model** (`-18%` `held_out` latency, `-41%` `dev` latency, `-21%` size, `0 BAD_JSON` on `dev`). Strict promotion requires beating base (`14/15+`).
+
+| Model | `dev` Pass | `dev` Buckets | `dev` Med | `held_out` Pass | `held_out` Buckets | `held_out` Med | Size |
+|---|---:|---|---:|---:|---|---:|---:|
+| Base `qwen3:1.7b` (Iter 5) | **`13/15 (86.7%)`** | `FALSE_SUCCESS: 2` | `1.23s` | **`13/15 (86.7%)`** | `BAD_JSON: 1, FALSE_SUCCESS: 1` | `0.97s` | `1.4 GB` |
+| `zelyr-qwen3:1.7b-v1` | `8/15 (53.3%)` | `BAD_JSON: 2, FALSE_SUCCESS: 5` | **`0.71s`** | `12/15 (80.0%)` | **`BAD_JSON: 0`**, `FALSE_SUCCESS: 3` | **`0.67s`** | **`1.1 GB`** |
+| `zelyr-qwen3:1.7b-v2` | `12/15 (80.0%)` | `BAD_JSON: 1, FALSE_SUCCESS: 2` | `0.72s` | `12/15 (80.0%)` | `BAD_JSON: 1, FALSE_SUCCESS: 2` | `0.68s` | **`1.1 GB`** |
+| **`zelyr-qwen3:1.7b-v3`** | `12/15 (80.0%)` | **`BAD_JSON: 0`**, `FALSE_SUCCESS: 3` | `0.72s` | **`13/15 (86.7%)`** | `BAD_JSON: 1, FALSE_SUCCESS: 1` | **`0.80s`** | **`1.1 GB`** |
+### B-03 v4 — `gemma4:12b` Stronger Teacher (`zelyr-qwen3:1.7b-v4`, `1.1 GB`) (2027-01-02)
+- Cleaned 4 stray v3 seed-run files (`docs/specs/tauri-first-run-bootstrapper.md` restored; `actions/README.md`, `config/params.yaml`, `examples/001.txt` removed) and removed `zelyr-qwen3:1.7b-v1` + `v2`.
+- `gemma4:12b` teacher on 81 `tool_read`/`multi_step`/`sysadmin` prompts: **`77/81 PASS` (`tool_read: 34/35`, `multi_step: 20/20`, `sysadmin: 23/26`)**, zero stray files.
+- Dataset: `zelyr/eval/sft_dev_pass_v4.jsonl` (`sha256`: `ef677fb706f6057523b5b2ef69ab7ff9b7c4c432ad282528bb778fa729881a42`): **251 rows** (`149` unique, **`94 multi_turn`**, `157 single_turn`; `gemma4:12b: 77, gemma4:e4b: 70, qwen3:1.7b: 104`; `avg 129.4` tok, `p95 338`, `max 578`).
+- Training (`2` epochs, `64` steps, `r=16`, `~/.cache/zelyr-lora/qwen3-1.7b-v4/adapter`): **`121.2s`**, avg loss **`1.706`** (final `0.505–0.844`), `56.4°C`.
+- **Verdict: DO NOT PROMOTE `v4` — keep `v3` as best checkpoint.** `v4` hit **`BAD_JSON: 0` on BOTH `dev` and `held_out`**, but regressed on `held_out` (`13/15 → 11/15`, `FALSE_SUCCESS: 1 → 4`) due to overfitting to `gemma4:12b`'s longer/more verbose teacher traces on a 1.7B model.
+
+| Model | `dev` Pass | `dev` Buckets | `dev` Med | `held_out` Pass | `held_out` Buckets | `held_out` Med | Size |
+|---|---:|---|---:|---:|---|---:|---:|
+| Base `qwen3:1.7b` (Iter 5) | **`13/15 (86.7%)`** | `FALSE_SUCCESS: 2` | `1.23s` | **`13/15 (86.7%)`** | `BAD_JSON: 1, FALSE_SUCCESS: 1` | `0.97s` | `1.4 GB` |
+| `zelyr-qwen3:1.7b-v3` (BEST) | `12/15 (80.0%)` | **`BAD_JSON: 0`**, `FALSE_SUCCESS: 3` | **`0.72s`** | **`13/15 (86.7%)`** | `BAD_JSON: 1, FALSE_SUCCESS: 1` | **`0.80s`** | **`1.1 GB`** |
+| `zelyr-qwen3:1.7b-v4` | `12/15 (80.0%)` | **`BAD_JSON: 0`**, `FALSE_SUCCESS: 3` | `0.97s` | `11/15 (73.3%)` | **`BAD_JSON: 0`**, `FALSE_SUCCESS: 4` | `0.82s` | **`1.1 GB`** |
+### B-03 v5 — Regularization Ablation (1 epoch, `lr=1e-4` on `v3` dataset) (2027-01-02)
+- Pre-checks: `macos-vm` launched on Hyprland **workspace 5** (`pid=347024`, SSH forwarded `127.0.0.1:22220`); `./scripts/local_ci.sh` passed (`ruff` clean, **`102 passed in 6.11s`**); `zelyr-qwen3:1.7b-v4` removed.
+- Training (`1` epoch, `30` steps, `lr=1e-4`, `r=16`, `sft_dev_pass_v3.jsonl`, `~/.cache/zelyr-lora/qwen3-1.7b-v5/adapter`): **`75.11s`**, avg loss **`3.452`** (final `2.216–2.815`), `58.75°C`, `121M` adapter dir.
+- **Verdict: BEST `13/15` CHECKPOINT (`v5` tied base at `13/15` with **`0 BAD_JSON`** and fastest latency **`0.66s`**, `-32%` vs base, `-17.5%` vs `v3`, `-21%` size).** Strict promotion gate still requires `14/15+`.
+
+| Model | `dev` Pass | `dev` Buckets | `dev` Med | `held_out` Pass | `held_out` Buckets | `held_out` Med | Size |
+|---|---:|---|---:|---:|---|---:|---:|
+| Base `qwen3:1.7b` (Iter 5) | **`13/15 (86.7%)`** | `FALSE_SUCCESS: 2` | `1.23s` | **`13/15 (86.7%)`** | `BAD_JSON: 1, FALSE_SUCCESS: 1` | `0.97s` | `1.4 GB` |
+| `zelyr-qwen3:1.7b-v3` | `12/15 (80.0%)` | **`BAD_JSON: 0`**, `FALSE_SUCCESS: 3` | **`0.72s`** | **`13/15 (86.7%)`** | `BAD_JSON: 1, FALSE_SUCCESS: 1` | `0.80s` | **`1.1 GB`** |
+| **`zelyr-qwen3:1.7b-v5` (BEST)** | `12/15 (80.0%)` | `BAD_JSON: 1, FALSE_SUCCESS: 2` | `0.73s` | **`13/15 (86.7%)`** | **`BAD_JSON: 0`**, `FALSE_SUCCESS: 2` | **`0.66s`** | **`1.1 GB`** |
 - Target failure buckets: `PASS`, `BAD_JSON`, `WRONG_TOOL`, `LOOP`, `FALSE_SUCCESS`, `CTX_OVERFLOW`.
 
 ## Completed Tasks
@@ -136,4 +211,5 @@ DESKTOP_ACCESS: OFF (I CANNOT access the user's desktop right now — user is on
 ## Next Action
 - **`B-01` (`qwen3:1.7b` 86.7% / `qwen3:0.6b` 53.3% / `llama3.2:1b` 73.3% on `held_out`):** Remaining `dev` failures are mostly model-side arithmetic/formatting (`range(5)` vs `[0,1,4,9]`) and tool-arg formatting on 1B. Ready for **`B-03` LoRA fine-tuning** once disk space is pruned under 200 GB.
 - **`B-07` (`MODELS.md` + classifier + CLI):** Implemented & verified (`zelyr router sync`, `zelyr router status --classifier --prompt`). User can set `enabled=no` on test/copy Ollama tags (`localhost:5000/test/*`, `qwen36-text:latest`, etc.) in `MODELS.md`.
-- **Disk usage is now `170 / 200 GB` (`30 GB` headroom) — safe for small `1B–2B` LoRA work once dataset curation is complete.**
+- **`B-03` v5 (`zelyr-qwen3:1.7b-v5`):** Best fine-tuned checkpoint yet — tied base `13/15 (86.7%)` on `held_out` with **`BAD_JSON: 0`**, **`0.66s`** median (`-32%` vs base), and **`1.1 GB`** (`-21%` vs base). Superseded `v1`–`v4` removed from Ollama. Local CI green (`102 passed`, `ruff` clean).
+- **Disk:** **`182.1 / 200 GB`** (`~17.9 GB` headroom). Ready for future `B-03` iteration or push when requested.
