@@ -367,3 +367,49 @@ def repair_or_retry_once(
     retried_text = retry_fn(hint, fmt)
     second = repair_and_validate_json(retried_text, schema=schema, label=label)
     return second, True
+
+
+_FALSE_SUCCESS_CLAIM_RE = re.compile(
+    r"\b(?:yes[,.\s]+(?:it|the file|that file)?\s*exists?|no[,.\s]+(?:it|the file|that file)?\s*(?:does not|doesn't)\s+exist"
+    r"|i(?:'ve| have)\s+(?:checked|read|verified|opened|inspected|found|run)"
+    r"|the\s+(?:file|output|command|result|version|branch)\s+(?:contains|shows|is|exists?))\b",
+    re.IGNORECASE,
+)
+
+
+def needs_tool_retry_guardrail(
+    prompt: str,
+    response_text: str,
+    executed_tool_count: int,
+    tool_names: Optional[List[str]] = None,
+) -> Optional[str]:
+    """Return a single-shot corrective retry hint when a model claims tool results without calling a tool.
+
+    Strictly returns ``None`` if at least one tool already ran, the prompt is
+    strictly JSON-only / schema-constrained, does not require a tool, or the
+    response is an honest refusal/error.
+    """
+    if executed_tool_count > 0:
+        return None
+    if is_json_only_request(prompt):
+        return None
+    from zelyr.engine.edge_profile import edge_should_attach_tools
+
+    if not edge_should_attach_tools(prompt):
+        return None
+    text = strip_thinking_blocks(response_text).strip()
+    if not text:
+        return None
+    low = text.lower()
+    if any(
+        w in low
+        for w in ("cannot ", "can't ", "unable to", "not available", "no access", "disconnected", "missing", "does not exist")
+    ):
+        return None
+    if not _FALSE_SUCCESS_CLAIM_RE.search(text):
+        return None
+    names = ", ".join(tool_names[:3]) if tool_names else "manage_workspace_file, execute_command"
+    return (
+        f"You answered without running a tool. Call one of [{names}] first to verify actual state, "
+        "then reply concisely using the tool output."
+    )

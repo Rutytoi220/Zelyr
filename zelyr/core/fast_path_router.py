@@ -241,6 +241,19 @@ class FastestPathRouter:
                     f"model={getattr(cfg, 'ollama_model', 'unknown')} | ctx={prof.num_ctx}",
                 )
 
+            if plan.category == "tasks_builtin":
+                from zelyr.engine.task_flow import TaskFlowStore
+
+                store = TaskFlowStore()
+                flows = store.list_flows(limit=10)
+                if not flows:
+                    return True, "No durable TaskFlow records found."
+                lines = [
+                    f"{f['task_id']} | status={f['status']} | step={f['step_index']} | model={f.get('model_used') or '-'}"
+                    for f in flows
+                ]
+                return True, "Durable TaskFlow records:\n" + "\n".join(lines)
+
             # For GUI launching tools (xdg-open, apps, window focus), run detached/non-blocking
             if plan.category in ("browser", "app", "file", "window"):
                 subprocess.Popen(
@@ -289,7 +302,9 @@ class FastestPathRouter:
         volume/mute, or read-only status lookup). Returns ``None`` for ambiguous,
         multi-step, or potentially risky prompts so the LLM + policy gates handle them.
         """
-        raw = str(prompt or "").strip()
+        from zelyr.engine.edge_profile import _ACTIVE_WINDOW_PREFIX_RE
+
+        raw = _ACTIVE_WINDOW_PREFIX_RE.sub("", str(prompt or "")).strip()
         if not raw or len(raw) > 200 or "\n" in raw:
             return None
         low = raw.lower().rstrip(".!?")
@@ -429,6 +444,16 @@ class FastestPathRouter:
                 description="Reading local Zelyr status without an LLM call",
                 confidence=0.95,
                 category="status_builtin",
+            )
+
+        # 7. Quick read-only durable TaskFlow listing without waking an LLM
+        if low in ("zelyr tasks list", "tasks list", "list durable tasks"):
+            return FastPathPlan(
+                original_action=raw,
+                command=["builtin:tasks_list"],
+                description="Listing durable TaskFlow records without an LLM call",
+                confidence=0.96,
+                category="tasks_builtin",
             )
 
         return None

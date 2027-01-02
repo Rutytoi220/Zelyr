@@ -2658,6 +2658,37 @@ def cmd_doctor(args: argparse.Namespace) -> None:
 
     _add("chromium", bool(shutil.which("chromium")), shutil.which("chromium") or "not installed")
 
+    try:
+        from zelyr.engine.edge_profile import detect_hardware_limits
+
+        hw = detect_hardware_limits()
+        ram_s = f"{hw['ram_gb']:.1f} GB" if hw.get("ram_gb") else "unknown"
+        vram_s = f"{hw['vram_gb']:.1f} GB" if hw.get("vram_gb") else "cpu/unknown"
+        tier_rec = "budget-8k" if (hw.get("vram_gb") is not None and hw["vram_gb"] < 6.0) else "standard-32k"
+        _add("hardware_profile", True, f"RAM={ram_s}, VRAM={vram_s}, recommended={tier_rec}")
+    except Exception as exc:
+        _add("hardware_profile", False, str(exc))
+
+    try:
+        du = shutil.disk_usage(str(cfg_dir))
+        free_gb = du.free / (1024.0 ** 3)
+        _add("disk_free", free_gb >= 10.0, f"{free_gb:.1f} GB free at {cfg_dir}")
+    except Exception as exc:
+        _add("disk_free", False, str(exc))
+
+    try:
+        from zelyr.engine.models_registry import default_models_md_path, parse_models_md
+
+        md_path = default_models_md_path()
+        tracked = parse_models_md(md_path)
+        _add(
+            "models_registry",
+            md_path.is_file() and len(tracked) > 0,
+            f"{len(tracked)} model(s) in {md_path.name}" if md_path.is_file() else "MODELS.md missing (run: zelyr router sync)",
+        )
+    except Exception as exc:
+        _add("models_registry", False, str(exc))
+
     from zelyr.tool_registry import ToolRegistry
 
     try:
@@ -6532,7 +6563,7 @@ def cmd_fix(args: argparse.Namespace) -> None:
 
 
 def cmd_init(args: argparse.Namespace) -> None:
-    """Idempotently bootstrap SOUL.md, HEARTBEAT.md, and starter workflows."""
+    """Idempotently bootstrap SOUL.md, HEARTBEAT.md, starter workflows, and MODELS.md."""
     from zelyr.engine.briefing import bootstrap_workstation
 
     want_json = bool(getattr(args, "json", False))
@@ -6541,6 +6572,27 @@ def cmd_init(args: argparse.Namespace) -> None:
     except Exception as exc:
         _routine_error(args, f"Initialization failed: {exc}")
         return
+    try:
+        from zelyr.engine.edge_profile import detect_hardware_limits
+        from zelyr.engine.models_registry import parse_models_md, sync_models_registry
+        from zelyr.engine.profile_presets import get_active_profile
+
+        sync_summary = sync_models_registry()
+        hw = detect_hardware_limits()
+        vram_gb = hw.get("vram_gb")
+        reg_models = [m for m in parse_models_md(sync_summary.path) if m.installed and m.enabled]
+        if vram_gb is not None and vram_gb < 6.0:
+            rec_cand = next((m for m in reg_models if m.tier == "tiny"), reg_models[0] if reg_models else None)
+        else:
+            rec_cand = next((m for m in reg_models if m.tier in ("small", "medium")), reg_models[0] if reg_models else None)
+        rec_model = rec_cand.name if rec_cand is not None else "qwen3:1.7b"
+        report["models_registry"] = sync_summary.format_summary()
+        report["recommended_model"] = rec_model
+        report["active_profile"] = get_active_profile().name
+        report["first_command"] = f'zelyr run -m {rec_model} "hi"'
+    except Exception:
+        report.setdefault("first_command", 'zelyr run -m qwen3:1.7b "hi"')
+
     if want_json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return
@@ -6549,6 +6601,9 @@ def cmd_init(args: argparse.Namespace) -> None:
         _print(f"  [green]+[/green] {path}")
     for path in report["existing"]:
         _print(f"  [dim]=[/dim] {path}")
+    if report.get("models_registry"):
+        _print(f"  [cyan]*[/cyan] {report['models_registry']}")
+    _print(f"[bold]Recommended first command:[/bold] {report['first_command']}")
     _print("[bold]Next steps:[/bold]")
     for step in report["next_steps"]:
         _print(f"  - {step}")
@@ -7500,9 +7555,20 @@ def _build_parser() -> argparse.ArgumentParser:
     p_fix.add_argument("--max-attempts", dest="max_attempts", type=int, default=3, help="Repair attempts (default 3)")
     p_fix.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
 
-    p_init = sub.add_parser("init", help="Bootstrap SOUL.md, HEARTBEAT.md, and starter workflows")
+    p_init = sub.add_parser("init", help="Bootstrap SOUL.md, HEARTBEAT.md, starter workflows, and MODELS.md")
     p_init.add_argument("--force", action="store_true", default=False, help="Overwrite existing files")
+    p_init.add_argument("--non-interactive", "--yes", "-y", action="store_true", default=False, help="Run non-interactively with safe fail-closed defaults")
     p_init.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+
+    p_profile = sub.add_parser("profile", help="Manage runtime profile presets (minimal, balanced, power)")
+    profile_sub = p_profile.add_subparsers(dest="profile_cmd")
+    p_prof_list = profile_sub.add_parser("list", help="List available profile presets")
+    p_prof_list.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+    p_prof_show = profile_sub.add_parser("show", help="Show active profile preset")
+    p_prof_show.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
+    p_prof_use = profile_sub.add_parser("use", help="Switch active profile preset")
+    p_prof_use.add_argument("name", type=str, help="Preset name (minimal, balanced, power)")
+    p_prof_use.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
 
     p_briefing = sub.add_parser("briefing", help="Render an executive workstation briefing")
     p_briefing.add_argument("--notify", action="store_true", default=False, help="Push the briefing to configured remote channels")
@@ -8583,6 +8649,36 @@ def main(argv: Optional[List[str]] = None) -> None:
                 print(summary.format_summary())
         else:
             parser.parse_args(["router", "--help"])
+    elif args.command == "profile":
+        from zelyr.engine.profile_presets import get_active_profile, list_profile_presets, set_active_profile
+
+        pcmd = getattr(args, "profile_cmd", None) or "show"
+        out_json = bool(getattr(args, "json", False))
+        if pcmd == "list":
+            presets = list_profile_presets()
+            active = get_active_profile().name
+            if out_json:
+                print(json.dumps({"active": active, "presets": [p.to_dict() for p in presets]}, indent=2))
+            else:
+                for p in presets:
+                    mark = "*" if p.name == active else " "
+                    print(f" {mark} {p.name:<10} runtime={p.runtime_profile:<12} max_tools={p.max_tools}  {p.description}")
+        elif pcmd == "use":
+            try:
+                preset = set_active_profile(str(getattr(args, "name", "")))
+            except ValueError as exc:
+                print(str(exc), file=sys.stderr)
+                sys.exit(1)
+            if out_json:
+                print(json.dumps({"active_profile": preset.name, **preset.to_dict()}, indent=2))
+            else:
+                print(f"Active profile set to '{preset.name}' (runtime={preset.runtime_profile}, max_tools={preset.max_tools}).")
+        else:
+            preset = get_active_profile()
+            if out_json:
+                print(json.dumps({"active_profile": preset.name, **preset.to_dict()}, indent=2))
+            else:
+                print(f"Active profile: {preset.name} (runtime={preset.runtime_profile}, max_tools={preset.max_tools}, router={preset.router_mode})")
     elif args.command == "tasks":
         from zelyr.engine.task_flow import TaskFlowStore
 

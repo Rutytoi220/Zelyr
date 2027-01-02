@@ -467,10 +467,28 @@ def build_micro_system_prompt(
     lines.append(
         "Observe first: for vague or visual/layout reports in any language, inspect actual state (screen, DOM, logs, or files) before diagnosing or fixing."
     )
-    if cwd:
-        lines.append(f"CWD: {cwd} (use relative paths).")
+    priority_names: list[str] = [
+        str(
+            ((sc.get("function") if isinstance(sc.get("function"), dict) else {}) or {}).get("name")
+            or sc.get("name")
+            or ""
+        ).strip()
+        for sc in tools
+    ]
+    priority_names = [n for n in priority_names if n]
+
+    # Emit tool definitions in deterministic sorted order BEFORE volatile cwd/context
+    # so llama.cpp / Ollama KV-cache prefix reuse survives across turns.
+    sorted_tools = sorted(
+        tools,
+        key=lambda sc: str(
+            ((sc.get("function") if isinstance(sc.get("function"), dict) else {}) or {}).get("name")
+            or sc.get("name")
+            or ""
+        ),
+    )
     tool_names: list[str] = []
-    for schema in tools:
+    for schema in sorted_tools:
         fn = schema.get("function") if isinstance(schema.get("function"), dict) else {}
         name = str(fn.get("name") or schema.get("name") or "").strip()
         if not name:
@@ -496,12 +514,12 @@ def build_micro_system_prompt(
         lines.append("Windows: manage_desktop_window to focus, move, or list desktop windows.")
     lines.append("When done, reply with only the final answer.")
 
-    if not use_native_tools and tool_names:
+    if not use_native_tools and priority_names:
         lines.append(
             "When a tool is needed, output ONLY the XML tool tag on its own line; never list tools in prose."
         )
         examples = []
-        for t in tool_names[:2]:
+        for t in priority_names[:2]:
             if t in ("shell", "execute_command"):
                 examples.append("<shell>ls -la</shell>")
             elif t == "manage_workspace_file":
@@ -522,6 +540,9 @@ def build_micro_system_prompt(
                 examples.append(f'<{t}>{{"query": "..."}}</{t}>')
         lines.append("Examples: " + " | ".join(examples))
 
+    # Volatile context goes strictly LAST to preserve KV-cache prefix stability.
+    if cwd:
+        lines.append(f"CWD: {cwd} (use relative paths).")
     mem = str(memory_snippet or "").strip()
     if mem:
         lines.append(f"Context: {mem[:250]}")

@@ -3408,7 +3408,14 @@ class NativeOrchestrator:
             opts.setdefault("repeat_penalty", 1.0 if _is_json_only else 1.05)
             opts.setdefault("repeat_last_n", 128)
             opts.setdefault("num_predict", BUDGET_8K_RESPONSE_RESERVE_TOKENS)
-            opts.setdefault("temperature", 0.2)
+            _edge_temp_env = os.environ.get("ZELYR_EDGE_TEMPERATURE")
+            _edge_temp = float(_edge_temp_env) if _edge_temp_env else 0.0
+            opts["temperature"] = _edge_temp
+            payload["temperature"] = _edge_temp
+            if _edge_temp == 0.0:
+                opts["top_k"] = 1
+                opts["top_p"] = 1.0
+                opts["seed"] = 42
             payload.setdefault("think", edge_profile.think)
             user_query = _user_q_json
             is_deictic = needs_active_context(user_query)

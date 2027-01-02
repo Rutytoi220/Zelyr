@@ -57,6 +57,7 @@ Zelyr/
 │   │   ├── output_repair.py        # [VERIFIED] JSON sanitization, extraction, repair, and retry-once helper
 │   │   ├── tool_diet.py            # [VERIFIED] Compact tool-subset selection & 1-line missing-arg hints
 │   │   ├── task_flow.py            # [VERIFIED] Durable SQLite resumable multi-step TaskFlow store
+│   │   ├── profile_presets.py      # [VERIFIED] User profile presets (minimal, balanced, power)
 │   │   ├── models_registry.py      # [VERIFIED] Human-editable MODELS.md auto-discovery registry
 │   │   ├── task_classifier.py      # [VERIFIED] Fast (<1ms CPU) learned (domain, complexity) classifier
 │   │   ├── checkpoint.py           # [VERIFIED] TaskCheckpoint & PendingActionProposal continuity
